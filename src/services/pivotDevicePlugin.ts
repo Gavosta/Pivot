@@ -49,6 +49,7 @@ export interface WifiShareStatusResult {
   url: string | null;
   deviceName: string;
   sharedCount?: number;
+  error?: string;
 }
 
 export interface PivotDeviceSyncPlugin {
@@ -143,6 +144,20 @@ export interface PivotDeviceSyncPlugin {
   addListener(
     eventName: 'deviceFilesChanged',
     listenerFunc: (event: { granted: boolean; timestamp: number }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'lanScanProgress',
+    listenerFunc: (event: {
+      scanned: number;
+      total: number;
+      localIp: string | null;
+      subnet: string | null;
+      mixedContentRestricted: boolean;
+    }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'lanHostFound',
+    listenerFunc: (event: NativeDiscoveredDevice) => void
   ): Promise<PluginListenerHandle>;
 }
 

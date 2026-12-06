@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { CloudAccount, CloudProviderId, CloudRemoteItem } from '../types/files';
 import { PivotDeviceSync } from './pivotDevicePlugin';
 
@@ -12,6 +12,7 @@ export interface CloudProviderMeta {
   authKind: 'oauth-google' | 'oauth-onedrive' | 'oauth-dropbox' | 'webdav';
   defaultUrl?: string;
   urlPlaceholder?: string;
+  loginPortalUrl?: string;
   color: string;
 }
 
@@ -22,6 +23,7 @@ export const CLOUD_PROVIDERS: CloudProviderMeta[] = [
     shortLabel: 'Google Drive',
     description: 'Fichiers Drive, Google Docs, PDF, Word, photos et vidéos.',
     authKind: 'oauth-google',
+    loginPortalUrl: 'https://accounts.google.com',
     color: '#2563EB',
   },
   {
@@ -30,13 +32,14 @@ export const CLOUD_PROVIDERS: CloudProviderMeta[] = [
     shortLabel: 'OneDrive',
     description: 'Drive Microsoft (Graph API) — fichiers personnels & Microsoft 365.',
     authKind: 'oauth-onedrive',
+    loginPortalUrl: 'https://onedrive.live.com',
     color: '#0078D4',
   },
   {
     id: 'nextcloud',
     label: 'Nextcloud',
     shortLabel: 'Nextcloud',
-    description: 'Serveur Nextcloud personnel ou entreprise via WebDAV sécurisé.',
+    description: 'Serveur Nextcloud personnel ou entreprise — connexion directe par page web.',
     authKind: 'webdav',
     urlPlaceholder: 'https://cloud.mondomaine.fr',
     color: '#0082C9',
@@ -47,45 +50,49 @@ export const CLOUD_PROVIDERS: CloudProviderMeta[] = [
     shortLabel: 'Dropbox',
     description: 'Stockage cloud Dropbox (API v2) — parcourir, ouvrir et envoyer.',
     authKind: 'oauth-dropbox',
+    loginPortalUrl: 'https://www.dropbox.com/login',
     color: '#0061FF',
   },
   {
     id: 'kdrive',
     label: 'Infomaniak kDrive',
     shortLabel: 'kDrive',
-    description: 'Drive suisse kDrive via WebDAV (connect.drive.infomaniak.com).',
+    description: 'Drive suisse kDrive — connectez-vous avec vos identifiants Infomaniak.',
     authKind: 'webdav',
     defaultUrl: 'https://connect.drive.infomaniak.com',
     urlPlaceholder: 'https://connect.drive.infomaniak.com',
+    loginPortalUrl: 'https://login.infomaniak.com',
     color: '#0098FF',
   },
   {
     id: 'pcloud',
     label: 'pCloud',
     shortLabel: 'pCloud',
-    description: 'Cloud pCloud Europe/US via WebDAV (ewebdav.pcloud.com ou webdav.pcloud.com).',
+    description: 'Cloud pCloud Europe / USA — sélectionnez votre région et connectez votre compte.',
     authKind: 'webdav',
     defaultUrl: 'https://ewebdav.pcloud.com',
     urlPlaceholder: 'https://ewebdav.pcloud.com',
+    loginPortalUrl: 'https://my.pcloud.com',
     color: '#0E9F6E',
   },
   {
     id: 'koofr',
     label: 'Koofr Cloud',
     shortLabel: 'Koofr',
-    description: 'Cloud européen Koofr via WebDAV (app.koofr.net/dav/Koofr).',
+    description: 'Cloud européen Koofr — connectez-vous directement avec votre compte.',
     authKind: 'webdav',
     defaultUrl: 'https://app.koofr.net/dav/Koofr',
     urlPlaceholder: 'https://app.koofr.net/dav/Koofr',
+    loginPortalUrl: 'https://app.koofr.net',
     color: '#16A34A',
   },
   {
     id: 'webdav',
     label: 'Autre Cloud / WebDAV',
     shortLabel: 'WebDAV Cloud',
-    description: 'ownCloud, Synology Drive, Box WebDAV ou tout autre serveur WebDAV.',
+    description: 'ownCloud, Synology Drive, Box ou serveur personnel.',
     authKind: 'webdav',
-    urlPlaceholder: 'https://monserveur.fr/remote.php/dav/files/utilisateur/',
+    urlPlaceholder: 'https://monserveur.fr',
     color: '#0F766E',
   },
 ];
@@ -1103,6 +1110,133 @@ function getNextcloudFallbackBaseUrl(account: CloudAccount): string | null {
     .replace(/\/apps\/.*$/i, '')
     .replace(/\/+$/, '');
   return `${stripped}/remote.php/webdav`;
+}
+
+export interface NextcloudLoginV2StartResult {
+  loginUrl: string;
+  pollEndpoint: string;
+  pollToken: string;
+  serverOrigin: string;
+}
+
+export async function startNextcloudLoginFlow(
+  rawServerUrl: string
+): Promise<NextcloudLoginV2StartResult> {
+  const cleanInput = rawServerUrl.trim();
+  if (!cleanInput) {
+    throw new Error('Entrez simplement l’adresse de votre Nextcloud (ex. cloud.exemple.fr).');
+  }
+
+  if (!Capacitor.isNativePlatform()) {
+    const res = await fetch('/api/cloud/nextcloud-login-v2/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverUrl: cleanInput }),
+    });
+    const json = (await res.json()) as NextcloudLoginV2StartResult & { error?: string };
+    if (!res.ok || json.error || !json.loginUrl) {
+      throw new Error(
+        json.error || `Connexion web Nextcloud indisponible (${res.status}).`
+      );
+    }
+    return json;
+  }
+
+  const withScheme = /^https?:\/\//i.test(cleanInput) ? cleanInput : `https://${cleanInput}`;
+  const baseClean = withScheme
+    .replace(/\/remote\.php\/.*$/i, '')
+    .replace(/\/index\.php\/.*$/i, '')
+    .replace(/\/+$/, '');
+  const parsed = new URL(baseClean);
+
+  const candidates = [
+    `${parsed.origin}/index.php/login/v2`,
+    `${parsed.origin}/login/v2`,
+  ];
+
+  for (const endpoint of candidates) {
+    try {
+      const res = await CapacitorHttp.post({
+        url: endpoint,
+        headers: {
+          'User-Agent': 'Pivot-Cloud-Client/1.0',
+          Accept: 'application/json',
+        },
+        responseType: 'json',
+      });
+      if (res.status >= 200 && res.status < 300 && res.data?.login && res.data?.poll?.endpoint && res.data?.poll?.token) {
+        return {
+          loginUrl: String(res.data.login),
+          pollEndpoint: String(res.data.poll.endpoint),
+          pollToken: String(res.data.poll.token),
+          serverOrigin: parsed.origin,
+        };
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+
+  throw new Error(
+    'Ce serveur Nextcloud ne répond pas sur Login Flow v2. Utilisez vos identifiants ci-dessous.'
+  );
+}
+
+export async function pollNextcloudLoginFlow(
+  pollEndpoint: string,
+  token: string
+): Promise<
+  | { status: 'pending' }
+  | { status: 'authorized'; server: string; loginName: string; appPassword: string }
+> {
+  if (!Capacitor.isNativePlatform()) {
+    const res = await fetch('/api/cloud/nextcloud-login-v2/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pollEndpoint, token }),
+    });
+    const json = (await res.json()) as {
+      status?: 'pending' | 'authorized';
+      server?: string;
+      loginName?: string;
+      appPassword?: string;
+      error?: string;
+    };
+    if (!res.ok || json.error) {
+      throw new Error(json.error || `Erreur vérification Nextcloud (${res.status}).`);
+    }
+    if (json.status === 'authorized' && json.server && json.loginName && json.appPassword) {
+      return {
+        status: 'authorized',
+        server: json.server,
+        loginName: json.loginName,
+        appPassword: json.appPassword,
+      };
+    }
+    return { status: 'pending' };
+  }
+
+  const res = await CapacitorHttp.post({
+    url: pollEndpoint,
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+      'User-Agent': 'Pivot-Cloud-Client/1.0',
+    },
+    data: new URLSearchParams({ token }).toString(),
+    responseType: 'json',
+  });
+
+  if (res.status === 404) return { status: 'pending' };
+  if (res.status >= 200 && res.status < 300 && res.data?.server && res.data?.loginName && res.data?.appPassword) {
+    return {
+      status: 'authorized',
+      server: String(res.data.server),
+      loginName: String(res.data.loginName),
+      appPassword: String(res.data.appPassword),
+    };
+  }
+  return { status: 'pending' };
 }
 
 function buildBasicAuthHeader(username?: string, password?: string): string | undefined {

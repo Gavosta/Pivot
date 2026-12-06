@@ -166,6 +166,7 @@ export default function App() {
   const [sortField, setSortField] = useState<SortField>('modifiedAt');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
+  const [photoFolderFilter, setPhotoFolderFilter] = useState<string>('ALL');
 
   const [cleanerOpen, setCleanerOpen] = useState(false);
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
@@ -532,7 +533,7 @@ export default function App() {
             setWifiShareStatus(status);
           } else {
             const started = await startWifiShareServer(8765);
-            if (started) setWifiShareStatus(started);
+            setWifiShareStatus(started);
           }
         });
       }
@@ -661,6 +662,7 @@ export default function App() {
 
   useEffect(() => {
     clearSelection();
+    setPhotoFolderFilter('ALL');
   }, [activeTab, browseView, searchQuery, clearSelection]);
 
   const toggleSelectItem = useCallback((id: string) => {
@@ -1044,6 +1046,32 @@ export default function App() {
     };
   }, [files]);
 
+  const { photoFolderCounts, folderNameById } = useMemo(() => {
+    const idNameMap = new Map<string, string>();
+    for (const f of files) {
+      if (f.kind === 'folder') {
+        idNameMap.set(f.id, f.name);
+      }
+    }
+    const counts = new Map<string, number>();
+    for (const f of files) {
+      if (f.trashed || f.kind !== 'image') continue;
+      const folderLabel =
+        f.parentFolderName ||
+        (f.parentId && idNameMap.get(f.parentId)) ||
+        (f.parentId === ROOT_IDS.DOWNLOADS
+          ? 'Téléchargements'
+          : f.parentId === ROOT_IDS.DCIM
+          ? 'Photos'
+          : 'Pivot');
+      counts.set(folderLabel, (counts.get(folderLabel) || 0) + 1);
+    }
+    const sorted = Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'fr'));
+    return { photoFolderCounts: sorted, folderNameById: idNameMap };
+  }, [files]);
+
   // Filtered and sorted items for current view or search query
   const displayedItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1058,7 +1086,19 @@ export default function App() {
       if (cat === 'trash') {
         list = files.filter((f) => f.trashed);
       } else if (cat === 'images') {
-        list = files.filter((f) => !f.trashed && f.kind === 'image');
+        list = files.filter((f) => {
+          if (f.trashed || f.kind !== 'image') return false;
+          if (photoFolderFilter === 'ALL') return true;
+          const folderLabel =
+            f.parentFolderName ||
+            (f.parentId && folderNameById.get(f.parentId)) ||
+            (f.parentId === ROOT_IDS.DOWNLOADS
+              ? 'Téléchargements'
+              : f.parentId === ROOT_IDS.DCIM
+              ? 'Photos'
+              : 'Pivot');
+          return folderLabel === photoFolderFilter;
+        });
       } else if (cat === 'audio') {
         list = files.filter((f) => !f.trashed && f.kind === 'audio');
       } else if (cat === 'videos') {
@@ -1089,11 +1129,11 @@ export default function App() {
       if (sortField === 'kind') return a.kind.localeCompare(b.kind) * factor;
       return (a.modifiedAt - b.modifiedAt) * factor;
     });
-  }, [files, browseView, searchQuery, sortField, sortDir]);
+  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById]);
 
   useEffect(() => {
     setVisibleLimit(60);
-  }, [activeTab, browseView, searchQuery, sortField, sortDir]);
+  }, [activeTab, browseView, searchQuery, sortField, sortDir, photoFolderFilter]);
 
   const visibleItems = useMemo(
     () => displayedItems.slice(0, visibleLimit),
@@ -1153,6 +1193,10 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
+      <div
+        aria-hidden="true"
+        className="fixed top-0 inset-x-0 h-[env(safe-area-inset-top,0px)] bg-[#F8FAFC]/95 backdrop-blur-md z-30 pointer-events-none"
+      />
       <input
         ref={fileInputRef}
         type="file"
@@ -1197,7 +1241,7 @@ export default function App() {
       )}
 
       {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
-      <nav className="sticky top-0 z-20 bg-white/90 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div className="max-w-6xl mx-auto grid grid-cols-3">
           {(
             [
@@ -1299,10 +1343,10 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h3 className="text-base font-semibold text-slate-900">
-                    Accéder à vos Google Docs et fichiers Word Drive
+                    Accéder à vos Google Docs et fichiers Drive
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600">
-                    Connexion directe par jeton OAuth Bearer, code Google ou Client ID OAuth 2.0 — sans Firebase.
+                    Ouvrez la page de connexion Google pour lire, modifier et sauvegarder vos documents.
                   </p>
                 </div>
 
@@ -1319,21 +1363,21 @@ export default function App() {
                     className="w-full h-11 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
                   >
                     <ExternalLink className="w-4 h-4" />
-                    Connexion Google OAuth / Code (sans Firebase)
+                    Ouvrir la page de connexion Google
                   </button>
 
-                  <div className="pt-2 border-t border-slate-200 space-y-2">
-                    <label className="block text-xs font-medium text-slate-600">
-                      Ou collez directement votre jeton d’accès Google (Bearer token)
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
+                  <details className="pt-2 border-t border-slate-200">
+                    <summary className="cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-700 select-none">
+                      Options avancées (jeton d’accès manuel)
+                    </summary>
+                    <div className="mt-2.5 flex flex-col sm:flex-row gap-2">
                       <div className="relative flex-1">
                         <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
                         <input
                           type="password"
                           value={quickGoogleTokenInput}
                           onChange={(e) => setQuickGoogleTokenInput(e.target.value)}
-                          placeholder="ya29.a0..."
+                          placeholder="Coller un jeton d'accès..."
                           className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
                         />
                       </div>
@@ -1346,7 +1390,7 @@ export default function App() {
                         {isLoggingInGoogle ? 'Connexion...' : 'Connecter'}
                       </button>
                     </div>
-                  </div>
+                  </details>
                 </div>
               </div>
             ) : loadingGoogleDocs ? (
@@ -1598,6 +1642,43 @@ export default function App() {
                   {sortField === 'name' ? 'Nom' : 'Date'}
                 </button>
               </div>
+
+              {/* Unified Photo Album Filter Bar when browsing Photos */}
+              {browseView.kind === 'category' &&
+                browseView.category === 'images' &&
+                !searchQuery.trim() &&
+                photoFolderCounts.length > 0 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setPhotoFolderFilter('ALL')}
+                      className={`h-8 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                        photoFolderFilter === 'ALL'
+                          ? 'bg-purple-600 border-purple-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Toutes ({categoryStats.imagesCount})
+                    </button>
+                    {photoFolderCounts.map((folder) => {
+                      const active = photoFolderFilter === folder.name;
+                      return (
+                        <button
+                          key={folder.name}
+                          type="button"
+                          onClick={() => setPhotoFolderFilter(folder.name)}
+                          className={`h-8 px-3 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
+                            active
+                              ? 'bg-purple-600 border-purple-600 text-white font-semibold'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {folder.name} · {folder.count}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
             </div>
 
             {/* File List or Grid */}
@@ -2057,7 +2138,31 @@ export default function App() {
         ) : activeTab === 'local' ? (
           /* LOCAL TAB — Pivot Home Shortcuts */
           <section className="space-y-7">
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 pt-1">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setBrowseView({
+                    kind: 'category',
+                    category: 'images',
+                    title: 'Toutes les photos',
+                  })
+                }
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+              >
+                <div className="w-11 h-11 rounded-xl bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <ImageIcon className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Photos
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
+                    {categoryStats.imagesCount} photo{categoryStats.imagesCount > 1 ? 's' : ''}
+                  </p>
+                </div>
+              </button>
+
               <button
                 type="button"
                 onClick={() =>
@@ -2168,7 +2273,7 @@ export default function App() {
                     loadDriveDocs(googleToken);
                   }
                 }}
-                className="group col-span-2 sm:col-span-1 rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-row sm:flex-col items-center sm:items-start gap-3"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
               >
                 <div className="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
                   <Cloud className="w-5 h-5" />
@@ -2774,20 +2879,48 @@ export default function App() {
 
             {/* Device Wi-Fi Share Server Card (makes this Android device visible to other Pivot phones & PCs) */}
             {isNativeAndroidDevice() && (
-              <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <div
+                className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+                  wifiShareStatus?.error && !wifiShareStatus?.running
+                    ? 'border-amber-200 bg-amber-50/70'
+                    : 'border-emerald-200 bg-emerald-50/70'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <div
+                    className={`w-10 h-10 rounded-xl text-white flex items-center justify-center shrink-0 ${
+                      wifiShareStatus?.error && !wifiShareStatus?.running
+                        ? 'bg-amber-600'
+                        : 'bg-emerald-600'
+                    }`}
+                  >
                     <Smartphone className="w-5 h-5" />
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-emerald-950">
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={`text-sm font-semibold ${
+                        wifiShareStatus?.error && !wifiShareStatus?.running
+                          ? 'text-amber-950'
+                          : 'text-emerald-950'
+                      }`}
+                    >
                       {wifiShareStatus?.running
                         ? `Cet appareil est visible sur le Wi-Fi (${wifiShareStatus.deviceName})`
                         : 'Partage Wi-Fi de cet appareil désactivé'}
                     </p>
-                    <p className="text-xs font-mono text-emerald-800 truncate">
+                    <p
+                      className={`text-xs truncate ${
+                        wifiShareStatus?.error && !wifiShareStatus?.running
+                          ? 'text-amber-900'
+                          : 'font-mono text-emerald-800'
+                      }`}
+                    >
                       {wifiShareStatus?.running && wifiShareStatus.url
                         ? `${wifiShareStatus.url} · ${wifiShareStatus.sharedCount ?? 0} fichiers prêts à être vus / transférés`
+                        : wifiShareStatus?.running
+                        ? `Serveur actif sur le port ${wifiShareStatus.port} · activez le Wi-Fi pour obtenir une IP locale`
+                        : wifiShareStatus?.error
+                        ? wifiShareStatus.error
                         : 'Activez le partage pour que vos autres appareils trouvent ce téléphone sur le Wi-Fi'}
                     </p>
                   </div>
@@ -2805,19 +2938,30 @@ export default function App() {
                       } else {
                         const res = await startWifiShareServer(8765);
                         setWifiShareStatus(res);
-                        notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
+                        if (res.running) {
+                          notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
+                        } else {
+                          notify(
+                            res.error ||
+                              'Impossible de démarrer le partage Wi-Fi sur cet appareil.'
+                          );
+                        }
                       }
                     } finally {
                       setTogglingWifiShare(false);
                     }
                   }}
-                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors ${
+                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors disabled:opacity-60 ${
                     wifiShareStatus?.running
                       ? 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
                       : 'bg-emerald-600 text-white hover:bg-emerald-700'
                   }`}
                 >
-                  {wifiShareStatus?.running ? 'Désactiver' : 'Rendre visible'}
+                  {togglingWifiShare
+                    ? 'Activation...'
+                    : wifiShareStatus?.running
+                    ? 'Désactiver'
+                    : 'Rendre visible'}
                 </button>
               </div>
             )}

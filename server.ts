@@ -635,6 +635,136 @@ async function startServer() {
   });
 
   // ============================================================================
+  // Nextcloud Login Flow v2 (Browser-based login without WebDAV paths)
+  // ============================================================================
+  app.post('/api/cloud/nextcloud-login-v2/start', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { serverUrl?: string };
+      const rawInput = (body.serverUrl || '').trim();
+      if (!rawInput) {
+        res.status(400).json({ error: 'Adresse du serveur Nextcloud requise.' });
+        return;
+      }
+      const withScheme = /^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`;
+      const baseClean = withScheme
+        .replace(/\/remote\.php\/.*$/i, '')
+        .replace(/\/index\.php\/.*$/i, '')
+        .replace(/\/+$/, '');
+
+      const safeBase = await assertSafePublicWebDavUrl(baseClean);
+      const candidates = [
+        `${safeBase.origin}/index.php/login/v2`,
+        `${safeBase.origin}/login/v2`,
+      ];
+
+      let data: {
+        login?: string;
+        poll?: { endpoint?: string; token?: string };
+      } | null = null;
+      let lastStatus = 0;
+
+      for (const endpoint of candidates) {
+        const upstream = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'User-Agent': 'Pivot-Cloud-Client/1.0',
+            Accept: 'application/json',
+          },
+        });
+        lastStatus = upstream.status;
+        if (upstream.ok) {
+          data = (await upstream.json()) as {
+            login?: string;
+            poll?: { endpoint?: string; token?: string };
+          };
+          if (data?.login && data?.poll?.endpoint && data?.poll?.token) {
+            break;
+          }
+        }
+      }
+
+      if (!data?.login || !data?.poll?.endpoint || !data?.poll?.token) {
+        res.status(400).json({
+          error: `Ce serveur Nextcloud ne supporte pas Login Flow v2 (HTTP ${lastStatus || 404}).`,
+        });
+        return;
+      }
+
+      const safeLogin = await assertSafePublicWebDavUrl(data.login);
+      const safePoll = await assertSafePublicWebDavUrl(data.poll.endpoint);
+
+      res.json({
+        loginUrl: safeLogin.toString(),
+        pollEndpoint: safePoll.toString(),
+        pollToken: data.poll.token,
+        serverOrigin: safeBase.origin,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de démarrer la connexion Nextcloud.',
+      });
+    }
+  });
+
+  app.post('/api/cloud/nextcloud-login-v2/poll', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { pollEndpoint?: string; token?: string };
+      const pollEndpoint = (body.pollEndpoint || '').trim();
+      const token = (body.token || '').trim();
+      if (!pollEndpoint || !token) {
+        res.status(400).json({ error: 'pollEndpoint et token requis.' });
+        return;
+      }
+
+      const safePoll = await assertSafePublicWebDavUrl(pollEndpoint);
+      const upstream = await fetch(safePoll.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+          'User-Agent': 'Pivot-Cloud-Client/1.0',
+        },
+        body: new URLSearchParams({ token }).toString(),
+      });
+
+      if (upstream.status === 404) {
+        res.json({ status: 'pending' });
+        return;
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          error: `Erreur vérification Nextcloud (${upstream.status}).`,
+        });
+        return;
+      }
+
+      const payload = (await upstream.json()) as {
+        server?: string;
+        loginName?: string;
+        appPassword?: string;
+      };
+      if (!payload.server || !payload.loginName || !payload.appPassword) {
+        res.json({ status: 'pending' });
+        return;
+      }
+
+      res.json({
+        status: 'authorized',
+        server: payload.server,
+        loginName: payload.loginName,
+        appPassword: payload.appPassword,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erreur vérification Nextcloud.',
+      });
+    }
+  });
+
+  // ============================================================================
   // Vite Middleware (Dev) or Static Dist Serving (Prod)
   // ============================================================================
   if (process.env.NODE_ENV !== 'production') {

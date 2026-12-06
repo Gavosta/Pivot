@@ -1,10 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, RefreshCw, Server, Wifi, X } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  RefreshCw,
+  Server,
+  Wifi,
+  X,
+} from 'lucide-react';
 import type { NetworkConnection } from '../types/files';
 import {
   type DiscoveredLanHost,
   type LanScanProgress,
   getWifiStatus,
+  normalizeLanUrl,
   scanLocalWifiNetwork,
 } from '../services/lanWifiService';
 
@@ -21,9 +30,22 @@ const PROTOCOLS: Array<{
 }> = [
   { id: 'Wi-Fi (LAN)', label: 'Wi-Fi (LAN)', defaultPort: '8765' },
   { id: 'SMB', label: 'SMB', defaultPort: '445' },
-  { id: 'WebDAV', label: 'WebDAV', defaultPort: '443' },
+  { id: 'WebDAV', label: 'WebDAV', defaultPort: '5005' },
   { id: 'FTP', label: 'FTP', defaultPort: '21' },
   { id: 'SFTP', label: 'SFTP', defaultPort: '22' },
+];
+
+const HOME_PRESETS: Array<{
+  label: string;
+  protocol: NetworkConnection['protocol'];
+  port: string;
+  defaultName: string;
+  defaultHost?: string;
+}> = [
+  { label: 'Appareil Pivot', protocol: 'Wi-Fi (LAN)', port: '8765', defaultName: 'Téléphone Pivot' },
+  { label: 'NAS Synology / QNAP', protocol: 'WebDAV', port: '5005', defaultName: 'NAS Maison', defaultHost: 'synology.local' },
+  { label: 'Box / Freebox', protocol: 'FTP', port: '21', defaultName: 'Box Internet', defaultHost: 'mafreebox.freebox.fr' },
+  { label: 'PC / Mac', protocol: 'SMB', port: '445', defaultName: 'PC / Mac' },
 ];
 
 export const NetworkModal: React.FC<NetworkModalProps> = ({
@@ -41,6 +63,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [port, setPort] = useState(defaultPort);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [scanning, setScanning] = useState(false);
@@ -98,6 +121,32 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     setPort(String(item.port));
   };
 
+  const handleQuickConnectDiscovered = async (item: DiscoveredLanHost) => {
+    setSaving(true);
+    try {
+      await onAddConnection({
+        id: `net-${crypto.randomUUID()}`,
+        name: item.name,
+        protocol: item.protocol,
+        host: item.host,
+        port: item.port,
+        username: 'invité',
+        connected: true,
+        lastSyncedAt: Date.now(),
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleApplyPreset = (preset: (typeof HOME_PRESETS)[number]) => {
+    setProtocol(preset.protocol);
+    setPort(preset.port);
+    if (!name.trim()) setName(preset.defaultName);
+    if (!host.trim() && preset.defaultHost) setHost(preset.defaultHost);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!host.trim()) return;
@@ -109,10 +158,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           name.trim() ||
           (protocol === 'Wi-Fi (LAN)'
             ? `Wi-Fi · ${host.trim()}`
-            : `${protocol} ${host.trim()}`),
+            : `${protocol} · ${host.trim()}`),
         protocol,
         host: host.trim(),
-        port: Number.parseInt(port, 10) || 8765,
+        port: Number.parseInt(port, 10) || Number.parseInt(defaultPort, 10) || 8765,
         username: username.trim() || 'invité',
         password: password || undefined,
         connected: true,
@@ -124,9 +173,18 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     }
   };
 
+  const trimmedHost = host.trim();
+  const parsedPort = Number.parseInt(port, 10) || 80;
+  const webPortalUrl = trimmedHost
+    ? normalizeLanUrl(
+        trimmedHost,
+        protocol === 'SMB' || protocol === 'FTP' || protocol === 'SFTP' ? 80 : parsedPort
+      )
+    : null;
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
           <div className="flex items-center gap-2.5">
             {protocol === 'Wi-Fi (LAN)' ? (
@@ -136,8 +194,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             )}
             <h2 className="text-base font-semibold text-slate-900">
               {protocol === 'Wi-Fi (LAN)'
-                ? 'Connexion Réseau local (Wi-Fi)'
-                : 'Nouvel emplacement réseau'}
+                ? 'Appareils & Serveurs Wi-Fi'
+                : 'Connecter un serveur maison'}
             </h2>
           </div>
           <button
@@ -151,6 +209,99 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+          {/* Discovered Wi-Fi Devices & Home Servers */}
+          <div className="rounded-xl bg-sky-50 border border-sky-100 p-3.5 text-xs text-slate-700 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-semibold text-sky-900 truncate">
+                  {wifiStatus.connectionType}
+                  {scanProgress?.localIp ? ` · ${scanProgress.localIp}` : ''}
+                </p>
+                <p className="text-[11px] text-sky-800/80">
+                  {scanning
+                    ? `Recherche sur le Wi-Fi (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 254})...`
+                    : discovered.length > 0
+                    ? `${discovered.length} appareil(s) prêt(s) sur votre Wi-Fi`
+                    : scanProgress?.mixedContentRestricted
+                    ? 'Aperçu navigateur HTTPS : utilisez l’APK Android pour le scan Wi-Fi complet.'
+                    : 'Aucun appareil trouvé — vérifiez que les deux appareils sont sur le même Wi-Fi ou utilisez les modèles ci-dessous.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={runScan}
+                disabled={scanning}
+                className="h-9 px-3 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1.5 hover:bg-sky-100 disabled:opacity-60 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                {scanning ? 'Scan...' : 'Scanner'}
+              </button>
+            </div>
+
+            {discovered.length > 0 && (
+              <div className="space-y-2 pt-1 max-h-48 overflow-y-auto">
+                {discovered.map((item) => {
+                  const selected = host === item.host && port === String(item.port);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition-colors ${
+                        selected
+                          ? 'bg-white border-sky-500 ring-1 ring-sky-500'
+                          : 'bg-white border-sky-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectDiscovered(item)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <p className="font-semibold text-slate-900 truncate">{item.name}</p>
+                        <p className="font-mono text-[11px] text-slate-500 truncate">
+                          {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleQuickConnectDiscovered(item)}
+                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
+                      >
+                        Connecter
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Quick Home Server Presets (no need to memorize ports) */}
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Serveurs maison rapides
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {HOME_PRESETS.map((preset) => {
+                const active = protocol === preset.protocol && port === preset.port;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => handleApplyPreset(preset)}
+                    className={`h-9 px-3 rounded-xl border text-xs font-semibold text-left truncate transition-colors ${
+                      active
+                        ? 'border-sky-500 bg-sky-50 text-sky-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
             {PROTOCOLS.map((p) => (
               <button
@@ -168,114 +319,39 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             ))}
           </div>
 
-          <div className="rounded-xl bg-sky-50 border border-sky-100 p-3 text-xs text-slate-700 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <p className="font-semibold text-sky-900">
-                  {wifiStatus.connectionType}
-                  {scanProgress?.subnet ? ` · ${scanProgress.subnet}.x` : ''}
-                </p>
-                <p className="text-[11px] text-sky-800/80">
-                  {scanning
-                    ? `Recherche des appareils sur le Wi-Fi (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 0})...`
-                    : discovered.length > 0
-                    ? `${discovered.length} appareil(s) / partage(s) détecté(s)`
-                    : 'Aucun partage détecté automatiquement — saisissez l’IP ci-dessous'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={runScan}
-                disabled={scanning}
-                className="h-8 px-2.5 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1 hover:bg-sky-100 disabled:opacity-60 shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-                {scanning ? 'Scan...' : 'Scanner'}
-              </button>
-            </div>
-
-            {discovered.length > 0 && (
-              <div className="space-y-1.5 pt-1 max-h-40 overflow-y-auto">
-                {discovered.map((item) => {
-                  const selected = host === item.host && port === String(item.port);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleSelectDiscovered(item)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
-                        selected
-                          ? 'bg-white border-sky-500 ring-1 ring-sky-500'
-                          : 'bg-white/85 border-sky-200 hover:bg-white'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="font-semibold text-slate-900 truncate">{item.name}</p>
-                        <p className="font-mono text-[11px] text-slate-500 truncate">
-                          {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
-                        </p>
-                      </div>
-                      <CheckCircle2
-                        className={`w-4 h-4 shrink-0 ${
-                          selected ? 'text-sky-600' : 'text-emerald-600'
-                        }`}
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
           <div className="space-y-3">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
-                Nom de l’appareil ou partage
+                Adresse IP ou nom du serveur
               </label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={
-                  protocol === 'Wi-Fi (LAN)'
-                    ? 'Ex : Téléphone / PC Wi-Fi'
-                    : 'Ex : NAS / Serveur FTP'
-                }
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Adresse IP Wi-Fi / Hôte
-                </label>
+              <div className="flex items-center gap-2">
                 <input
                   type="text"
                   required
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
-                  placeholder="192.168.1.25"
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  placeholder="Ex : 192.168.1.25 ou synology.local"
+                  className="flex-1 h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Port
-                </label>
-                <input
-                  type="number"
-                  value={port}
-                  onChange={(e) => setPort(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
+                {webPortalUrl && (
+                  <a
+                    href={webPortalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Ouvrir la page de connexion du serveur"
+                    className="h-11 px-3 rounded-xl border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Page web
+                  </a>
+                )}
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Nom d’utilisateur (optionnel)
+                  Identifiant compte (si requis)
                 </label>
                 <input
                   type="text"
@@ -287,7 +363,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Mot de passe (optionnel)
+                  Mot de passe
                 </label>
                 <input
                   type="password"
@@ -298,6 +374,47 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                 />
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-600 hover:bg-slate-100"
+            >
+              <span>Options réseau avancées (Nom / Port {port})</span>
+              {showAdvanced ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+
+            {showAdvanced && (
+              <div className="grid grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Nom affiché dans Pivot
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Ex : NAS Maison"
+                    className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Port
+                  </label>
+                  <input
+                    type="number"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3 pt-2">
@@ -313,7 +430,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               disabled={saving || !host.trim()}
               className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50"
             >
-              {saving ? 'Connexion...' : 'Connecter via Wi-Fi'}
+              {saving ? 'Connexion...' : `Connecter (${protocol})`}
             </button>
           </div>
         </form>

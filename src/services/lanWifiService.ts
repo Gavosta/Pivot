@@ -63,14 +63,53 @@ export function getWifiStatus(): WifiStatusInfo {
   };
 }
 
+function formatNativePluginError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const lower = raw.toLowerCase();
+  if (lower.includes('not implemented') || lower.includes('unimplemented')) {
+    return 'Module Wi-Fi natif absent de cette version d’APK : installez la dernière mise à jour APK pour activer le partage Wi-Fi.';
+  }
+  return raw || fallback;
+}
+
 export async function startWifiShareServer(
   port = 8765
-): Promise<WifiShareStatusResult | null> {
-  if (!Capacitor.isNativePlatform()) return null;
+): Promise<WifiShareStatusResult> {
+  if (!Capacitor.isNativePlatform()) {
+    return {
+      running: false,
+      ip: null,
+      port,
+      url: null,
+      deviceName: 'Navigateur Web',
+      error: 'Le partage Wi-Fi de cet appareil nécessite l’application Android Pivot.',
+    };
+  }
   try {
-    return await PivotDeviceSync.startWifiShareServer({ port });
-  } catch {
-    return null;
+    const res = await PivotDeviceSync.startWifiShareServer({ port });
+    if (!res || !res.running) {
+      return {
+        running: false,
+        ip: res?.ip ?? null,
+        port: res?.port ?? port,
+        url: null,
+        deviceName: res?.deviceName || 'Cet appareil',
+        error: 'Le serveur Wi-Fi local n’a pas pu démarrer. Vérifiez que le Wi-Fi est activé.',
+      };
+    }
+    return res;
+  } catch (err) {
+    return {
+      running: false,
+      ip: null,
+      port,
+      url: null,
+      deviceName: 'Cet appareil',
+      error: formatNativePluginError(
+        err,
+        'Impossible de démarrer le partage Wi-Fi local.'
+      ),
+    };
   }
 }
 
@@ -78,8 +117,15 @@ export async function stopWifiShareServer(): Promise<WifiShareStatusResult | nul
   if (!Capacitor.isNativePlatform()) return null;
   try {
     return await PivotDeviceSync.stopWifiShareServer();
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      running: false,
+      ip: null,
+      port: 8765,
+      url: null,
+      deviceName: 'Cet appareil',
+      error: formatNativePluginError(err, 'Erreur arrêt serveur Wi-Fi.'),
+    };
   }
 }
 
@@ -328,7 +374,7 @@ export async function scanLocalWifiNetwork(options: {
   const { savedConnections = [], signal, onProgress, onFound } = options;
   const mixedContentRestricted = isLanHttpMixedContentRestricted();
 
-  // Native Android: real mDNS (NsdManager) + multi-threaded raw TCP socket scan across the Wi-Fi /24
+  // Native Android: real mDNS (NsdManager) + ARP + fast multi-threaded TCP scan across the Wi-Fi /24
   if (Capacitor.isNativePlatform()) {
     onProgress?.({
       scanned: 1,
@@ -342,34 +388,107 @@ export async function scanLocalWifiNetwork(options: {
     const foundKeys = new Set<string>();
     let nativeIp: string | null = null;
     let nativeSubnet: string | null = null;
+    let progressHandle: { remove: () => Promise<void> } | null = null;
+    let hostHandle: { remove: () => Promise<void> } | null = null;
+
+    const pushHost = (dev: {
+      id?: string;
+      host: string;
+      port: number;
+      name: string;
+      protocol: DiscoveredLanHost['protocol'];
+      latencyMs?: number;
+      corsReadable?: boolean;
+      serviceType?: string;
+    }) => {
+      const id = dev.id || `${dev.host}:${dev.port}`;
+      if (foundKeys.has(id)) return;
+      foundKeys.add(id);
+      const hostItem: DiscoveredLanHost = {
+        id,
+        host: dev.host,
+        port: dev.port,
+        name: dev.name,
+        protocol: dev.protocol,
+        latencyMs: dev.latencyMs || 10,
+        corsReadable: dev.corsReadable !== false,
+        serviceType: dev.serviceType,
+      };
+      found.push(hostItem);
+      onFound?.(hostItem);
+    };
 
     try {
-      const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 8500 });
+      progressHandle = await PivotDeviceSync.addListener('lanScanProgress', (prog) => {
+        if (signal?.aborted) return;
+        nativeIp = prog.localIp || nativeIp;
+        nativeSubnet = prog.subnet || nativeSubnet;
+        onProgress?.({
+          scanned: prog.scanned,
+          total: prog.total || 254,
+          localIp: prog.localIp ?? nativeIp,
+          subnet: prog.subnet ?? nativeSubnet,
+          mixedContentRestricted: false,
+        });
+      });
+      hostHandle = await PivotDeviceSync.addListener('lanHostFound', (dev) => {
+        if (!signal?.aborted) pushHost(dev);
+      });
+
+      const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 11000 });
       if (signal?.aborted) {
-        return { hosts: [], localIp: nativeRes.localIp, subnet: nativeRes.subnet, mixedContentRestricted: false };
+        return {
+          hosts: found,
+          localIp: nativeRes.localIp,
+          subnet: nativeRes.subnet,
+          mixedContentRestricted: false,
+        };
       }
-      nativeIp = nativeRes.localIp;
-      nativeSubnet = nativeRes.subnet;
+      nativeIp = nativeRes.localIp || nativeIp;
+      nativeSubnet = nativeRes.subnet || nativeSubnet;
 
       for (const dev of nativeRes.devices || []) {
-        const hostItem: DiscoveredLanHost = {
-          id: dev.id || `${dev.host}:${dev.port}`,
-          host: dev.host,
-          port: dev.port,
-          name: dev.name,
-          protocol: dev.protocol,
-          latencyMs: dev.latencyMs || 10,
-          corsReadable: dev.corsReadable,
-          serviceType: dev.serviceType,
-        };
-        if (!foundKeys.has(hostItem.id)) {
-          foundKeys.add(hostItem.id);
-          found.push(hostItem);
-          onFound?.(hostItem);
-        }
+        pushHost(dev);
       }
     } catch {
-      // Continue with saved-endpoint probes below
+      // Fallback: if APK doesn't yet support discoverLanDevices, run CapacitorHttp probe across common /24
+      const rtcIp = await detectLocalIpViaWebRTC(700);
+      if (rtcIp && !signal?.aborted) {
+        nativeIp = rtcIp;
+        nativeSubnet = rtcIp.split('.').slice(0, 3).join('.');
+        const ownOctet = Number.parseInt(rtcIp.split('.')[3], 10);
+        const queue: Array<{ host: string; port: number }> = [];
+        for (let o = 1; o <= 254; o += 1) {
+          if (o === ownOctet) continue;
+          queue.push({ host: `${nativeSubnet}.${o}`, port: 8765 });
+          queue.push({ host: `${nativeSubnet}.${o}`, port: 8080 });
+        }
+        let done = 0;
+        let ptr = 0;
+        const fallbackWorkers = Array.from({ length: 32 }, async () => {
+          while (ptr < queue.length && !signal?.aborted) {
+            const idx = ptr;
+            ptr += 1;
+            const target = queue[idx];
+            const hit = await probeLanEndpoint(target.host, target.port, 350, signal);
+            done += 1;
+            if (hit) pushHost(hit);
+            if (done % 16 === 0) {
+              onProgress?.({
+                scanned: Math.min(254, Math.round((done / queue.length) * 254)),
+                total: 254,
+                localIp: nativeIp,
+                subnet: nativeSubnet,
+                mixedContentRestricted: false,
+              });
+            }
+          }
+        });
+        await Promise.all(fallbackWorkers);
+      }
+    } finally {
+      await progressHandle?.remove().catch(() => {});
+      await hostHandle?.remove().catch(() => {});
     }
 
     // Also probe any saved Wi-Fi / WebDAV endpoints on custom ports/hostnames
@@ -379,11 +498,7 @@ export async function scanLocalWifiNetwork(options: {
         const key = `${conn.host}:${conn.port}`;
         if (foundKeys.has(key)) continue;
         const hit = await probeLanEndpoint(conn.host, conn.port, 1100, signal);
-        if (hit && !foundKeys.has(hit.id)) {
-          foundKeys.add(hit.id);
-          found.push(hit);
-          onFound?.(hit);
-        }
+        if (hit) pushHost(hit);
       }
     }
 

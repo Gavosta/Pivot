@@ -20,6 +20,7 @@ const permissionTags = [
   '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
   '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+  '<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />',
 ];
 
 const blockedPermissions = [
@@ -154,9 +155,15 @@ import android.content.pm.ResolveInfo;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.DhcpInfo;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
@@ -790,35 +797,36 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             JSArray files = new JSArray();
             Set<String> seenKeys = new HashSet<>();
-            int limit = 3000;
 
-            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, limit);
-            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, limit);
-            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, limit);
+            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 2500);
+            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 600);
+            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 800);
             if (Build.VERSION.SDK_INT >= 29) {
-                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, limit);
+                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 800);
             }
-            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, limit);
+            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 1200);
 
+            int safLimit = files.length() + 1000;
             try {
                 ContentResolver resolver = getContext().getContentResolver();
                 List<UriPermission> persisted = resolver.getPersistedUriPermissions();
                 for (UriPermission perm : persisted) {
-                    if (files.length() >= limit) break;
+                    if (files.length() >= safLimit) break;
                     if (!perm.isReadPermission()) continue;
                     Uri treeUri = perm.getUri();
                     String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
                     String folderName = extractFolderNameFromTreeId(rootDocId);
-                    walkSafTree(resolver, treeUri, rootDocId, folderName, files, seenKeys, 0, limit);
+                    walkSafTree(resolver, treeUri, rootDocId, folderName, files, seenKeys, 0, safLimit);
                 }
             } catch (Exception ignored) {
             }
 
             File root = Environment.getExternalStorageDirectory();
             if (root != null && root.exists()) {
-                String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
+                int walkLimit = files.length() + 1000;
+                String[] dirs = new String[] { "DCIM", "Pictures", "Download", "Documents", "Movies", "Music" };
                 for (String sub : dirs) {
-                    walkDirectory(new File(root, sub), files, seenKeys, 1, limit);
+                    walkDirectory(new File(root, sub), files, seenKeys, 1, walkLimit);
                 }
             }
 
@@ -1141,8 +1149,63 @@ public class PivotDeviceSyncPlugin extends Plugin {
     // Wi-Fi Local Share Server, mDNS/TCP LAN Discovery & Native FTP Client
     // =========================================================================
 
+    private boolean isPrivateLanIpv4(String ip) {
+        if (ip == null || ip.isEmpty()) return false;
+        if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true;
+        if (ip.startsWith("172.")) {
+            try {
+                String[] parts = ip.split("\\\\.");
+                if (parts.length == 4) {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    private String formatIntIpv4(int ipInt) {
+        if (ipInt == 0) return null;
+        return (ipInt & 0xff) + "." + ((ipInt >> 8) & 0xff) + "." + ((ipInt >> 16) & 0xff) + "." + ((ipInt >> 24) & 0xff);
+    }
+
     private String getDeviceLocalIpv4() {
         try {
+            // 1. Inspect active network LinkProperties (most reliable on Android 10-15)
+            ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    LinkProperties lp = cm.getLinkProperties(active);
+                    if (lp != null) {
+                        for (LinkAddress la : lp.getLinkAddresses()) {
+                            InetAddress addr = la.getAddress();
+                            if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                                String ip = addr.getHostAddress();
+                                if (isPrivateLanIpv4(ip)) return ip;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        try {
+            // 2. Fallback to WifiManager connection info IPv4
+            WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiInfo wifiInfo = wm.getConnectionInfo();
+                if (wifiInfo != null) {
+                    String ip = formatIntIpv4(wifiInfo.getIpAddress());
+                    if (isPrivateLanIpv4(ip)) return ip;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        try {
+            // 3. Fallback to NetworkInterface enumeration (supports Wi-Fi, Hotspot swlan0/ap0, Ethernet)
             String fallback = null;
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
@@ -1157,12 +1220,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                     String ip = addr.getHostAddress();
                     if (ip == null) continue;
-                    if (ifaceName.startsWith("wlan") || ifaceName.startsWith("eth") || ifaceName.startsWith("ap")) {
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                    if (ifaceName.startsWith("wlan") || ifaceName.startsWith("swlan")
+                        || ifaceName.startsWith("eth") || ifaceName.startsWith("ap")) {
+                        if (isPrivateLanIpv4(ip)) {
                             return ip;
                         }
                     }
-                    if (fallback == null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
+                    if (fallback == null && isPrivateLanIpv4(ip)) {
                         fallback = ip;
                     }
                 }
@@ -1185,31 +1249,32 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private void refreshSharedFileIndex() {
         JSArray files = new JSArray();
         Set<String> seenKeys = new HashSet<>();
-        int limit = 1500;
-        queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, limit);
-        queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, limit);
-        queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, limit);
+        queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 600);
+        queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 300);
+        queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 300);
         if (Build.VERSION.SDK_INT >= 29) {
-            queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, limit);
+            queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 400);
         }
-        queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, limit);
+        queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 500);
         try {
             ContentResolver resolver = getContext().getContentResolver();
             List<UriPermission> persisted = resolver.getPersistedUriPermissions();
+            int safMax = files.length() + 400;
             for (UriPermission perm : persisted) {
-                if (files.length() >= limit) break;
+                if (files.length() >= safMax) break;
                 if (!perm.isReadPermission()) continue;
                 Uri treeUri = perm.getUri();
                 String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                walkSafTree(resolver, treeUri, rootDocId, extractFolderNameFromTreeId(rootDocId), files, seenKeys, 0, limit);
+                walkSafTree(resolver, treeUri, rootDocId, extractFolderNameFromTreeId(rootDocId), files, seenKeys, 0, safMax);
             }
         } catch (Exception ignored) {
         }
         File root = Environment.getExternalStorageDirectory();
         if (root != null && root.exists()) {
+            int dirMax = files.length() + 400;
             String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
             for (String sub : dirs) {
-                walkDirectory(new File(root, sub), files, seenKeys, 1, limit);
+                walkDirectory(new File(root, sub), files, seenKeys, 1, dirMax);
             }
         }
         sharedFileIndex.clear();
@@ -1545,26 +1610,33 @@ public class PivotDeviceSyncPlugin extends Plugin {
     public void startWifiShareServer(PluginCall call) {
         int requestedPort = call.getInt("port", 8765);
         new Thread(() -> {
-            if (!wifiShareRunning) {
-                refreshSharedFileIndex();
+            if (!wifiShareRunning || wifiShareSocket == null || wifiShareSocket.isClosed()) {
                 ServerSocket bound = null;
                 int chosenPort = requestedPort;
+                Exception lastEx = null;
                 for (int p = requestedPort; p <= requestedPort + 8; p++) {
                     try {
-                        bound = new ServerSocket(p);
+                        ServerSocket ss = new ServerSocket();
+                        ss.setReuseAddress(true);
+                        ss.bind(new InetSocketAddress(p));
+                        bound = ss;
                         chosenPort = p;
                         break;
-                    } catch (Exception ignored) {
+                    } catch (Exception ex) {
+                        lastEx = ex;
                     }
                 }
                 if (bound == null) {
-                    call.reject("Impossible de démarrer le serveur de partage Wi-Fi.");
+                    call.reject("Impossible de démarrer le serveur de partage Wi-Fi"
+                        + (lastEx != null && lastEx.getMessage() != null ? " : " + lastEx.getMessage() : "."));
                     return;
                 }
                 wifiShareSocket = bound;
                 wifiSharePort = chosenPort;
                 wifiShareRunning = true;
-                wifiShareExecutor = Executors.newFixedThreadPool(6);
+                if (wifiShareExecutor == null || wifiShareExecutor.isShutdown()) {
+                    wifiShareExecutor = Executors.newFixedThreadPool(6);
+                }
 
                 final ServerSocket activeSocket = bound;
                 new Thread(() -> {
@@ -1583,23 +1655,29 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }).start();
 
-                try {
-                    NsdManager nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
-                    if (nsd != null) {
-                        NsdServiceInfo info = new NsdServiceInfo();
-                        info.setServiceName(getDeviceDisplayLabel());
-                        info.setServiceType("_pivot._tcp.");
-                        info.setPort(chosenPort);
-                        nsdRegListener = new NsdManager.RegistrationListener() {
-                            @Override public void onServiceRegistered(NsdServiceInfo s) {}
-                            @Override public void onRegistrationFailed(NsdServiceInfo s, int err) {}
-                            @Override public void onServiceUnregistered(NsdServiceInfo s) {}
-                            @Override public void onUnregistrationFailed(NsdServiceInfo s, int err) {}
-                        };
-                        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdRegListener);
+                new Thread(() -> {
+                    refreshSharedFileIndex();
+                    try {
+                        NsdManager nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
+                        if (nsd != null) {
+                            unregisterNsdService();
+                            NsdServiceInfo info = new NsdServiceInfo();
+                            info.setServiceName(getDeviceDisplayLabel());
+                            info.setServiceType("_pivot._tcp.");
+                            info.setPort(wifiSharePort);
+                            nsdRegListener = new NsdManager.RegistrationListener() {
+                                @Override public void onServiceRegistered(NsdServiceInfo s) {}
+                                @Override public void onRegistrationFailed(NsdServiceInfo s, int err) {}
+                                @Override public void onServiceUnregistered(NsdServiceInfo s) {}
+                                @Override public void onUnregistrationFailed(NsdServiceInfo s, int err) {}
+                            };
+                            nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdRegListener);
+                        }
+                    } catch (Exception ignored) {
                     }
-                } catch (Exception ignored) {
-                }
+                }).start();
+            } else if (sharedFileIndex.isEmpty()) {
+                new Thread(this::refreshSharedFileIndex).start();
             }
             call.resolve(buildWifiShareStatusObject());
         }).start();
@@ -1623,13 +1701,100 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return "Appareil Wi-Fi · " + host;
     }
 
+    private String probeHttpServerLabel(String host, int port) {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress(host, port), 350);
+            s.setSoTimeout(450);
+            OutputStream os = s.getOutputStream();
+            String req = "GET / HTTP/1.1\\r\\nHost: " + host + ":" + port + "\\r\\nAccept: application/json\\r\\nConnection: close\\r\\n\\r\\n";
+            os.write(req.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            String pivotLabel = null;
+            String serverLabel = null;
+            int count = 0;
+            while ((line = br.readLine()) != null && count < 20) {
+                count++;
+                if (line.isEmpty()) break;
+                int idx = line.indexOf(':');
+                if (idx <= 0) continue;
+                String k = line.substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String v = line.substring(idx + 1).trim();
+                if (k.equals("x-pivot-device") && !v.isEmpty()) {
+                    pivotLabel = v;
+                    break;
+                }
+                if (k.equals("server") && !v.isEmpty()) {
+                    serverLabel = v.split("/")[0].trim();
+                }
+            }
+            if (pivotLabel != null) return pivotLabel;
+            if (serverLabel != null && !serverLabel.isEmpty()) return host + " (" + serverLabel + ")";
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private List<String> readArpNeighborIps(String ownIp) {
+        List<String> ips = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/net/arp"), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] cols = line.trim().split("\\\\s+");
+                if (cols.length >= 4) {
+                    String ip = cols[0].trim();
+                    String flags = cols[2].trim();
+                    if (!ip.equals(ownIp) && isPrivateLanIpv4(ip) && !flags.equals("0x0")) {
+                        ips.add(ip);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return ips;
+    }
+
+    private void emitLanHostFound(JSObject obj) {
+        try {
+            notifyListeners("lanHostFound", obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void emitLanScanProgress(int scanned, int total, String localIp, String subnet) {
+        try {
+            JSObject prog = new JSObject();
+            prog.put("scanned", scanned);
+            prog.put("total", total);
+            prog.put("localIp", localIp);
+            prog.put("subnet", subnet);
+            prog.put("mixedContentRestricted", false);
+            notifyListeners("lanScanProgress", prog);
+        } catch (Exception ignored) {
+        }
+    }
+
     @PluginMethod
     public void discoverLanDevices(PluginCall call) {
         new Thread(() -> {
             String localIp = getDeviceLocalIpv4();
+            String gatewayIp = null;
+            try {
+                WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    DhcpInfo dhcp = wm.getDhcpInfo();
+                    if (dhcp != null && dhcp.gateway != 0) {
+                        gatewayIp = formatIntIpv4(dhcp.gateway);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            String subnetSource = isPrivateLanIpv4(localIp) ? localIp : (isPrivateLanIpv4(gatewayIp) ? gatewayIp : null);
             String subnet = null;
-            if (localIp != null) {
-                String[] parts = localIp.split("\\\\.");
+            if (subnetSource != null) {
+                String[] parts = subnetSource.split("\\\\.");
                 if (parts.length == 4) {
                     subnet = parts[0] + "." + parts[1] + "." + parts[2];
                 }
@@ -1650,13 +1815,18 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
                 if (nsd != null) {
                     final NsdManager nsdRef = nsd;
+                    final String ownIpRef = localIp;
                     String[] serviceTypes = new String[] {
                         "_pivot._tcp.",
                         "_http._tcp.",
+                        "_https._tcp.",
                         "_webdav._tcp.",
+                        "_webdavs._tcp.",
                         "_smb._tcp.",
                         "_ftp._tcp.",
-                        "_sftp-ssh._tcp."
+                        "_sftp-ssh._tcp.",
+                        "_ssh._tcp.",
+                        "_workstation._tcp."
                     };
                     for (final String sType : serviceTypes) {
                         NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
@@ -1677,12 +1847,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                             String host = hostAddr.getHostAddress();
                                             int port = resolved.getPort();
                                             if (host == null || port <= 0) return;
-                                            if (wifiShareRunning && host.equals(localIp) && port == wifiSharePort) return;
+                                            if (wifiShareRunning && host.equals(ownIpRef) && port == wifiSharePort) return;
                                             String proto = "Wi-Fi (LAN)";
-                                            if (sType.contains("_smb")) proto = "SMB";
+                                            if (sType.contains("_smb") || sType.contains("_workstation")) proto = "SMB";
                                             else if (sType.contains("_ftp")) proto = "FTP";
-                                            else if (sType.contains("_sftp")) proto = "SFTP";
-                                            else if (sType.contains("_webdav")) proto = "WebDAV";
+                                            else if (sType.contains("_sftp") || sType.contains("_ssh")) proto = "SFTP";
+                                            else if (sType.contains("_webdav") || port == 443 || port == 5005 || port == 5006) proto = "WebDAV";
                                             String key = host + ":" + port;
                                             JSObject obj = new JSObject();
                                             obj.put("id", key);
@@ -1694,6 +1864,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                             obj.put("corsReadable", true);
                                             obj.put("serviceType", sType);
                                             foundMap.put(key, obj);
+                                            emitLanHostFound(obj);
                                         }
                                     });
                                 } catch (Exception ignored) {
@@ -1710,52 +1881,105 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ignored) {
             }
 
-            // Fast parallel TCP connect scan across the actual Wi-Fi /24 subnet
+            List<String> targetIps = new ArrayList<>();
+            Set<String> seenIps = new HashSet<>();
+            for (String arpIp : readArpNeighborIps(localIp)) {
+                if (seenIps.add(arpIp)) targetIps.add(arpIp);
+            }
+            if (isPrivateLanIpv4(gatewayIp) && !gatewayIp.equals(localIp) && seenIps.add(gatewayIp)) {
+                targetIps.add(gatewayIp);
+            }
             if (subnet != null) {
-                int ownOctet = -1;
-                try {
-                    ownOctet = Integer.parseInt(localIp.split("\\\\.")[3]);
-                } catch (Exception ignored) {}
-
-                final int[] ports = new int[] { 8765, 8080, 8000, 5000, 5001, 5005, 5006, 8888, 80, 443, 445, 21, 22 };
-                ExecutorService pool = Executors.newFixedThreadPool(48);
-                CountDownLatch latch = new CountDownLatch(254);
-
                 for (int octet = 1; octet <= 254; octet++) {
-                    final int targetOctet = octet;
-                    final String host = subnet + "." + targetOctet;
-                    final boolean isSelf = (targetOctet == ownOctet);
+                    String ip = subnet + "." + octet;
+                    if (ip.equals(localIp)) continue;
+                    if (seenIps.add(ip)) targetIps.add(ip);
+                }
+            }
+
+            final int totalHosts = Math.max(1, targetIps.size());
+            emitLanScanProgress(0, totalHosts, localIp, subnet);
+
+            if (!targetIps.isEmpty()) {
+                final int[] primaryPorts = new int[] { 8765, 445, 5005, 8080, 21, 80 };
+                final int[] extraPorts = new int[] { 5000, 5001, 5006, 8000, 8888, 22, 443 };
+                ExecutorService pool = Executors.newFixedThreadPool(96);
+                CountDownLatch latch = new CountDownLatch(targetIps.size());
+                AtomicInteger completed = new AtomicInteger(0);
+                final String finalIp = localIp;
+                final String finalSubnet = subnet;
+
+                for (final String host : targetIps) {
                     pool.submit(() -> {
                         try {
-                            if (isSelf) return;
-                            for (int port : ports) {
+                            boolean hostResponded = false;
+                            for (int port : primaryPorts) {
                                 long t0 = System.currentTimeMillis();
                                 try (Socket s = new Socket()) {
-                                    s.connect(new InetSocketAddress(host, port), 240);
+                                    s.connect(new InetSocketAddress(host, port), 160);
+                                    hostResponded = true;
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     String key = host + ":" + port;
                                     if (!foundMap.containsKey(key)) {
+                                        String label = mapPortToLabel(host, port);
+                                        if (port == 8765 || port == 8080 || port == 80) {
+                                            String probed = probeHttpServerLabel(host, port);
+                                            if (probed != null) label = probed;
+                                        }
                                         JSObject obj = new JSObject();
                                         obj.put("id", key);
                                         obj.put("host", host);
                                         obj.put("port", port);
-                                        obj.put("name", mapPortToLabel(host, port));
+                                        obj.put("name", label);
                                         obj.put("protocol", mapPortToProtocol(port));
                                         obj.put("latencyMs", latency);
                                         obj.put("corsReadable", port != 445 && port != 22);
                                         foundMap.put(key, obj);
+                                        emitLanHostFound(obj);
                                     }
                                 } catch (Exception ignored) {
                                 }
                             }
+                            if (hostResponded || host.equals(gatewayIp)) {
+                                for (int port : extraPorts) {
+                                    long t0 = System.currentTimeMillis();
+                                    try (Socket s = new Socket()) {
+                                        s.connect(new InetSocketAddress(host, port), 180);
+                                        int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                        String key = host + ":" + port;
+                                        if (!foundMap.containsKey(key)) {
+                                            String label = mapPortToLabel(host, port);
+                                            if (port == 5000 || port == 8000 || port == 8888) {
+                                                String probed = probeHttpServerLabel(host, port);
+                                                if (probed != null) label = probed;
+                                            }
+                                            JSObject obj = new JSObject();
+                                            obj.put("id", key);
+                                            obj.put("host", host);
+                                            obj.put("port", port);
+                                            obj.put("name", label);
+                                            obj.put("protocol", mapPortToProtocol(port));
+                                            obj.put("latencyMs", latency);
+                                            obj.put("corsReadable", port != 22);
+                                            foundMap.put(key, obj);
+                                            emitLanHostFound(obj);
+                                        }
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            }
                         } finally {
+                            int done = completed.incrementAndGet();
+                            if (done % 12 == 0 || done == totalHosts) {
+                                emitLanScanProgress(done, totalHosts, finalIp, finalSubnet);
+                            }
                             latch.countDown();
                         }
                     });
                 }
 
                 try {
-                    latch.await(9, TimeUnit.SECONDS);
+                    latch.await(11, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
                 pool.shutdownNow();
@@ -1771,6 +1995,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
             if (multicastLock != null && multicastLock.isHeld()) {
                 try { multicastLock.release(); } catch (Exception ignored) {}
             }
+
+            emitLanScanProgress(totalHosts, totalHosts, localIp, subnet);
 
             JSArray devices = new JSArray();
             for (JSObject item : foundMap.values()) {
