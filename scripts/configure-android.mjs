@@ -22,6 +22,7 @@ const permissionTags = [
   '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
   '<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />',
+  '<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />',
   '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />',
 ];
 
@@ -1247,6 +1248,22 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return false;
     }
 
+    private boolean isTailscaleCgnatIpv4(String ip) {
+        if (ip == null || !ip.startsWith("100.")) return false;
+        try {
+            String[] parts = ip.split("\\\\.");
+            if (parts.length == 4) {
+                int second = Integer.parseInt(parts[1]);
+                return second >= 64 && second <= 127;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean isLanOrVpnIpv4(String ip) {
+        return isPrivateLanIpv4(ip) || isTailscaleCgnatIpv4(ip);
+    }
+
     private String formatIntIpv4(int ipInt) {
         if (ipInt == 0) return null;
         return (ipInt & 0xff) + "." + ((ipInt >> 8) & 0xff) + "." + ((ipInt >> 16) & 0xff) + "." + ((ipInt >> 24) & 0xff);
@@ -1928,7 +1945,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
             out.write(0); // end of name
             out.write(0); out.write(12); // QTYPE = PTR
-            out.write(0); out.write(1);  // QCLASS = IN
+            out.write(0x80); out.write(0x01);  // QCLASS = IN with QU (unicast-response) bit
         }
         return out.toByteArray();
     }
@@ -2016,6 +2033,59 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void probeTcpPort(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        int timeoutMs = call.getInt("timeoutMs", 1200);
+        if (host.isEmpty() || port <= 0) {
+            JSObject res = new JSObject();
+            res.put("reachable", false);
+            res.put("latencyMs", 0);
+            call.resolve(res);
+            return;
+        }
+        new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress(host, port), Math.max(250, Math.min(timeoutMs, 5000)));
+                int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                String resolvedName = null;
+                if (port == 445 || port == 139) {
+                    resolvedName = queryNetbiosName(host);
+                    if (resolvedName != null && !resolvedName.isEmpty()) {
+                        resolvedName = resolvedName + " (SMB) · " + host;
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("reachable", true);
+                res.put("latencyMs", latency);
+                if (resolvedName != null) res.put("name", resolvedName);
+                call.resolve(res);
+            } catch (Exception ex) {
+                JSObject res = new JSObject();
+                res.put("reachable", false);
+                res.put("latencyMs", 0);
+                call.resolve(res);
+            }
+        }).start();
+    }
+
+    private String resolveFriendlyHostName(String host) {
+        String nb = queryNetbiosName(host);
+        if (nb != null && !nb.isEmpty()) return nb;
+        try {
+            InetAddress addr = InetAddress.getByName(host);
+            String hostName = addr.getHostName();
+            if (hostName != null && !hostName.isEmpty() && !hostName.equals(host)) {
+                int dot = hostName.indexOf('.');
+                return dot > 0 ? hostName.substring(0, dot) : hostName;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    @PluginMethod
     public void discoverLanDevices(PluginCall call) {
         new Thread(() -> {
             String localIp = getDeviceLocalIpv4();
@@ -2048,21 +2118,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
             final class Recorder {
                 void add(String host, int port, String customName, String customProto, int latencyMs, String serviceType) {
-                    if (host == null || host.isEmpty() || !isPrivateLanIpv4(host)) return;
+                    if (host == null || host.isEmpty() || !isLanOrVpnIpv4(host)) return;
                     if (wifiShareRunning && host.equals(ownIpRef) && port == wifiSharePort) return;
                     if (host.equals(ownIpRef) && port == wifiSharePort) return;
                     liveIps.add(host);
                     String key = host + ":" + port;
-                    if (foundMap.containsKey(key)) return;
+                    JSObject existing = foundMap.get(key);
+                    if (existing != null) {
+                        if (customName != null && !customName.isEmpty() && !customName.equals(existing.optString("name", ""))) {
+                            existing.put("name", customName);
+                            emitLanHostFound(existing);
+                        }
+                        return;
+                    }
                     String proto = customProto != null ? customProto : mapPortToProtocol(port);
                     String label = customName;
                     if (label == null || label.isEmpty()) {
                         String nb = netbiosNames.get(host);
                         if (nb != null && (port == 445 || port == 139)) {
                             label = nb + " (SMB) · " + host;
-                        } else if (port == 8765 || port == 8080 || port == 80 || port == 5000 || port == 5001 || port == 8000 || port == 8096 || port == 8200 || port == 8888 || port == 9000) {
-                            String probed = probeHttpServerLabel(host, port);
-                            label = probed != null ? probed : (nb != null ? nb + " · " + host : mapPortToLabel(host, port));
                         } else if (nb != null) {
                             label = nb + " (" + proto + ") · " + host;
                         } else {
@@ -2096,10 +2170,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ignored) {
             }
 
-            // 1. Concurrent UDP Discovery (SSDP/UPnP + NetBIOS Broadcast + Raw UDP mDNS)
+            // 1. Concurrent UDP Discovery (SSDP/UPnP + NetBIOS Broadcast + Raw UDP mDNS + WS-Discovery)
             // Does NOT call NsdManager.discoverServices so Android 15/16 System Connectivity Resources picker never freezes the screen!
-            ExecutorService udpPool = Executors.newFixedThreadPool(3);
-            CountDownLatch udpLatch = new CountDownLatch(3);
+            ExecutorService udpPool = Executors.newFixedThreadPool(4);
+            CountDownLatch udpLatch = new CountDownLatch(4);
 
             // 1A: SSDP / UPnP M-SEARCH (discovers NAS, routers, media servers, PCs sharing media)
             udpPool.submit(() -> {
@@ -2119,7 +2193,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             DatagramPacket p = new DatagramPacket(buf, buf.length);
                             ds.receive(p);
                             String senderIp = p.getAddress().getHostAddress();
-                            if (senderIp == null || senderIp.equals(ownIpRef) || !isPrivateLanIpv4(senderIp)) continue;
+                            if (senderIp == null || senderIp.equals(ownIpRef) || !isLanOrVpnIpv4(senderIp)) continue;
                             liveIps.add(senderIp);
                             String text = new String(buf, 0, p.getLength(), StandardCharsets.UTF_8);
                             String loc = null;
@@ -2137,7 +2211,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                     URL u = new URL(loc);
                                     int up = u.getPort() > 0 ? u.getPort() : (loc.startsWith("https") ? 443 : 80);
                                     String uh = u.getHost();
-                                    if (isPrivateLanIpv4(uh) && !uh.equals(ownIpRef)) {
+                                    if (isLanOrVpnIpv4(uh) && !uh.equals(ownIpRef)) {
                                         String label = srv != null && !srv.isEmpty()
                                             ? uh + " (" + srv.split("[ /]")[0] + ")"
                                             : "Appareil UPnP · " + uh;
@@ -2179,7 +2253,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             DatagramPacket p = new DatagramPacket(buf, buf.length);
                             ds.receive(p);
                             String senderIp = p.getAddress().getHostAddress();
-                            if (senderIp == null || senderIp.equals(ownIpRef) || !isPrivateLanIpv4(senderIp)) continue;
+                            if (senderIp == null || senderIp.equals(ownIpRef) || !isLanOrVpnIpv4(senderIp)) continue;
                             liveIps.add(senderIp);
                             String nb = parseNbstatResponseName(buf, p.getLength());
                             if (nb != null && !nb.isEmpty()) {
@@ -2194,7 +2268,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             });
 
-            // 1C: Raw UDP mDNS PTR Query (224.0.0.251:5353 — finds Mac, Linux, NAS, Pivot, FTP, WebDAV without NsdManager picker)
+            // 1C: Raw UDP mDNS PTR Query with QU unicast-response bit (224.0.0.251:5353)
             udpPool.submit(() -> {
                 MulticastSocket ms = null;
                 try {
@@ -2208,7 +2282,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         "_http._tcp.local",
                         "_webdav._tcp.local",
                         "_ftp._tcp.local",
-                        "_afpovertcp._tcp.local"
+                        "_afpovertcp._tcp.local",
+                        "_workstation._tcp.local"
                     });
                     ms.send(new DatagramPacket(query, query.length, mdnsGroup, 5353));
 
@@ -2222,7 +2297,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             DatagramPacket p = new DatagramPacket(buf, buf.length);
                             ms.receive(p);
                             String senderIp = p.getAddress().getHostAddress();
-                            if (senderIp != null && !senderIp.equals(ownIpRef) && isPrivateLanIpv4(senderIp)) {
+                            if (senderIp != null && !senderIp.equals(ownIpRef) && isLanOrVpnIpv4(senderIp)) {
                                 liveIps.add(senderIp);
                             }
                             int len = p.getLength();
@@ -2248,7 +2323,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 if (pos > len) break;
                                 if (rrType == 1 && rdLen == 4) { // A record
                                     String ipStr = (buf[rdataPos] & 0xFF) + "." + (buf[rdataPos + 1] & 0xFF) + "." + (buf[rdataPos + 2] & 0xFF) + "." + (buf[rdataPos + 3] & 0xFF);
-                                    if (isPrivateLanIpv4(ipStr) && !ipStr.equals(ownIpRef)) {
+                                    if (isLanOrVpnIpv4(ipStr) && !ipStr.equals(ownIpRef)) {
                                         liveIps.add(ipStr);
                                         mdnsTargetToIp.put(rrName.toString().toLowerCase(Locale.ROOT), ipStr);
                                     }
@@ -2278,7 +2353,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             if (srvName.contains("._smb")) proto = "SMB";
                             else if (srvName.contains("._ftp")) proto = "FTP";
                             else if (srvName.contains("._webdav")) proto = "WebDAV";
-                            recorder.add(ip, srvPort, friendly + " · " + ip, proto, 10, srvName);
+                            if (!srvName.contains("._workstation")) {
+                                recorder.add(ip, srvPort, friendly + (proto != null ? " (" + proto + ")" : "") + " · " + ip, proto, 10, srvName);
+                            } else if (!netbiosNames.containsKey(ip)) {
+                                netbiosNames.put(ip, friendly);
+                            }
                         }
                     }
                 } catch (Exception ignored) {
@@ -2286,6 +2365,45 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     if (ms != null) {
                         try { ms.close(); } catch (Exception ignored) {}
                     }
+                    udpLatch.countDown();
+                }
+            });
+
+            // 1D: WS-Discovery Probe (239.255.255.250:3702 — finds Windows 10/11 PCs sharing SMB even when NetBIOS UDP 137 is firewalled)
+            udpPool.submit(() -> {
+                try (DatagramSocket ds = new DatagramSocket()) {
+                    ds.setSoTimeout(500);
+                    String msgId = "urn:uuid:" + java.util.UUID.randomUUID().toString();
+                    String wsd = "<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>"
+                        + "<soap:Envelope xmlns:soap=\\"http://www.w3.org/2003/05/soap-envelope\\" "
+                        + "xmlns:wsa=\\"http://schemas.xmlsoap.org/ws/2004/08/addressing\\" "
+                        + "xmlns:wsd=\\"http://schemas.xmlsoap.org/ws/2005/04/discovery\\">"
+                        + "<soap:Header>"
+                        + "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>"
+                        + "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action>"
+                        + "<wsa:MessageID>" + msgId + "</wsa:MessageID>"
+                        + "</soap:Header>"
+                        + "<soap:Body><wsd:Probe/></soap:Body>"
+                        + "</soap:Envelope>";
+                    byte[] payload = wsd.getBytes(StandardCharsets.UTF_8);
+                    InetAddress group = InetAddress.getByName("239.255.255.250");
+                    ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+
+                    long deadline = System.currentTimeMillis() + 1600;
+                    byte[] buf = new byte[4096];
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket p = new DatagramPacket(buf, buf.length);
+                            ds.receive(p);
+                            String senderIp = p.getAddress().getHostAddress();
+                            if (senderIp != null && !senderIp.equals(ownIpRef) && isLanOrVpnIpv4(senderIp)) {
+                                liveIps.add(senderIp);
+                            }
+                        } catch (SocketTimeoutException ignored) {
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
                     udpLatch.countDown();
                 }
             });
@@ -2325,25 +2443,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
             final int totalHosts = Math.max(1, targetIps.size());
             emitLanScanProgress(0, totalHosts, localIp, subnet);
 
-            // 3. Phase A: Fast parallel per-(host, port) sweep on top 6 file-sharing ports
+            // 3. Phase A1: Priority Fast Pass on SMB (445) & Pivot Share (8765) with moderate concurrency (32 threads) to avoid Wi-Fi driver SYN drops
             if (!targetIps.isEmpty()) {
-                final int[] primaryPorts = new int[] { 445, 8765, 2121, 21, 8080, 5005 };
-                final int totalTasks = targetIps.size() * primaryPorts.length;
-                ExecutorService poolA = Executors.newFixedThreadPool(72);
-                CountDownLatch latchA = new CountDownLatch(totalTasks);
-                AtomicInteger completedIps = new AtomicInteger(0);
-                final Map<String, AtomicInteger> perIpRemaining = new ConcurrentHashMap<>();
+                final int[] priorityPorts = new int[] { 445, 8765 };
+                final int totalTasks1 = targetIps.size() * priorityPorts.length;
+                ExecutorService poolA1 = Executors.newFixedThreadPool(32);
+                CountDownLatch latchA1 = new CountDownLatch(totalTasks1);
+                AtomicInteger completedIps1 = new AtomicInteger(0);
+                final Map<String, AtomicInteger> perIpRem1 = new ConcurrentHashMap<>();
                 for (String ip : targetIps) {
-                    perIpRemaining.put(ip, new AtomicInteger(primaryPorts.length));
+                    perIpRem1.put(ip, new AtomicInteger(priorityPorts.length));
                 }
 
                 for (final String host : targetIps) {
-                    for (final int port : primaryPorts) {
-                        poolA.submit(() -> {
+                    for (final int port : priorityPorts) {
+                        poolA1.submit(() -> {
                             try {
                                 long t0 = System.currentTimeMillis();
                                 try (Socket s = new Socket()) {
-                                    s.connect(new InetSocketAddress(host, port), 380);
+                                    s.connect(new InetSocketAddress(host, port), 550);
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     recorder.add(host, port, null, null, latency, null);
                                 } catch (java.net.ConnectException refusedEx) {
@@ -2352,30 +2470,72 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 } catch (Exception ignored) {
                                 }
                             } finally {
-                                AtomicInteger rem = perIpRemaining.get(host);
+                                AtomicInteger rem = perIpRem1.get(host);
                                 if (rem != null && rem.decrementAndGet() == 0) {
-                                    int done = completedIps.incrementAndGet();
-                                    if (done % 10 == 0 || done == totalHosts) {
-                                        emitLanScanProgress(done, totalHosts, ownIpRef, subnetRef);
+                                    int done = completedIps1.incrementAndGet();
+                                    if (done % 12 == 0 || done == totalHosts) {
+                                        emitLanScanProgress(Math.max(1, done / 2), totalHosts, ownIpRef, subnetRef);
                                     }
                                 }
-                                latchA.countDown();
+                                latchA1.countDown();
                             }
                         });
                     }
                 }
-
                 try {
-                    latchA.await(10, TimeUnit.SECONDS);
+                    latchA1.await(7, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
-                poolA.shutdownNow();
+                poolA1.shutdownNow();
+
+                // Phase A2: Secondary common file-sharing ports (FTP 2121/21, HTTP 8080, WebDAV 5005)
+                final int[] secondaryPrimaryPorts = new int[] { 2121, 21, 8080, 5005 };
+                final int totalTasks2 = targetIps.size() * secondaryPrimaryPorts.length;
+                ExecutorService poolA2 = Executors.newFixedThreadPool(36);
+                CountDownLatch latchA2 = new CountDownLatch(totalTasks2);
+                AtomicInteger completedIps2 = new AtomicInteger(0);
+                final Map<String, AtomicInteger> perIpRem2 = new ConcurrentHashMap<>();
+                for (String ip : targetIps) {
+                    perIpRem2.put(ip, new AtomicInteger(secondaryPrimaryPorts.length));
+                }
+
+                for (final String host : targetIps) {
+                    for (final int port : secondaryPrimaryPorts) {
+                        poolA2.submit(() -> {
+                            try {
+                                long t0 = System.currentTimeMillis();
+                                try (Socket s = new Socket()) {
+                                    s.connect(new InetSocketAddress(host, port), 380);
+                                    int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                    recorder.add(host, port, null, null, latency, null);
+                                } catch (java.net.ConnectException refusedEx) {
+                                    liveIps.add(host);
+                                } catch (Exception ignored) {
+                                }
+                            } finally {
+                                AtomicInteger rem = perIpRem2.get(host);
+                                if (rem != null && rem.decrementAndGet() == 0) {
+                                    int done = completedIps2.incrementAndGet();
+                                    if (done % 12 == 0 || done == totalHosts) {
+                                        emitLanScanProgress((totalHosts / 2) + (done / 2), totalHosts, ownIpRef, subnetRef);
+                                    }
+                                }
+                                latchA2.countDown();
+                            }
+                        });
+                    }
+                }
+                try {
+                    latchA2.await(7, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                poolA2.shutdownNow();
             }
 
-            try { udpLatch.await(500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            try { udpLatch.await(400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
             udpPool.shutdownNow();
 
-            // 4. Phase B: Deep-probe all live hosts (SSDP / mDNS / NetBIOS / ARP / Phase A responders)
+            // 4. Phase B: Name resolution + deep-probe all live hosts (SSDP / mDNS / NetBIOS / WSD / Phase A responders)
             if (isPrivateLanIpv4(gatewayIp) && !gatewayIp.equals(ownIpRef)) {
                 liveIps.add(gatewayIp);
             }
@@ -2383,20 +2543,22 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 final int[] secondaryPorts = new int[] {
                     139, 80, 443, 5000, 5001, 5006, 8000, 8008, 8081, 8096, 8200, 8888, 9000, 9090, 9999, 3721, 2221, 22
                 };
-                ExecutorService poolB = Executors.newFixedThreadPool(32);
+                ExecutorService poolB = Executors.newFixedThreadPool(24);
                 CountDownLatch latchB = new CountDownLatch(liveIps.size());
                 for (final String liveHost : liveIps) {
                     poolB.submit(() -> {
                         try {
-                            if (!netbiosNames.containsKey(liveHost)) {
-                                String nb = queryNetbiosName(liveHost);
-                                if (nb != null && !nb.isEmpty()) {
-                                    netbiosNames.put(liveHost, nb);
-                                    JSObject existingSmb = foundMap.get(liveHost + ":445");
-                                    if (existingSmb != null) {
-                                        existingSmb.put("name", nb + " (SMB) · " + liveHost);
-                                        emitLanHostFound(existingSmb);
-                                    }
+                            String friendly = netbiosNames.get(liveHost);
+                            if (friendly == null || friendly.isEmpty()) {
+                                friendly = resolveFriendlyHostName(liveHost);
+                                if (friendly != null && !friendly.isEmpty()) {
+                                    netbiosNames.put(liveHost, friendly);
+                                }
+                            }
+                            if (friendly != null && !friendly.isEmpty()) {
+                                JSObject existingSmb = foundMap.get(liveHost + ":445");
+                                if (existingSmb != null) {
+                                    recorder.add(liveHost, 445, friendly + " (SMB) · " + liveHost, "SMB", existingSmb.optInt("latencyMs", 10), null);
                                 }
                             }
                             for (int port : secondaryPorts) {
@@ -2405,7 +2567,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 try (Socket s = new Socket()) {
                                     s.connect(new InetSocketAddress(liveHost, port), 320);
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
-                                    recorder.add(liveHost, port, null, null, latency, null);
+                                    String label = null;
+                                    if (port == 8765 || port == 8080 || port == 80 || port == 5000 || port == 5001 || port == 8000 || port == 8096 || port == 8200 || port == 8888 || port == 9000) {
+                                        label = probeHttpServerLabel(liveHost, port);
+                                    }
+                                    recorder.add(liveHost, port, label, null, latency, null);
                                 } catch (Exception ignored) {
                                 }
                             }

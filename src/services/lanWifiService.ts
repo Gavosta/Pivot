@@ -242,11 +242,14 @@ function isOwnAppOrigin(host: string, port: number): boolean {
   return false;
 }
 
+const RAW_TCP_PORTS = new Set([445, 139, 21, 22, 2121, 3721, 2221, 9999]);
+
 export async function probeLanEndpoint(
   host: string,
   port: number,
   timeoutMs = 650,
-  outerSignal?: AbortSignal
+  outerSignal?: AbortSignal,
+  protocolHint?: DiscoveredLanHost['protocol']
 ): Promise<DiscoveredLanHost | null> {
   if (outerSignal?.aborted) return null;
   if (isOwnAppOrigin(host, port)) return null;
@@ -255,6 +258,45 @@ export async function probeLanEndpoint(
   const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
   if (Capacitor.isNativePlatform() && isLoopback) {
     return null;
+  }
+
+  const isRawTcpProtocol =
+    protocolHint === 'SMB' ||
+    protocolHint === 'FTP' ||
+    protocolHint === 'SFTP' ||
+    RAW_TCP_PORTS.has(port);
+
+  if (Capacitor.isNativePlatform() && isRawTcpProtocol) {
+    try {
+      const tcpRes = await PivotDeviceSync.probeTcpPort({
+        host,
+        port,
+        timeoutMs,
+      });
+      if (outerSignal?.aborted || !tcpRes?.reachable) return null;
+      const inferredProto: DiscoveredLanHost['protocol'] =
+        protocolHint ||
+        (port === 445 || port === 139
+          ? 'SMB'
+          : port === 22
+          ? 'SFTP'
+          : 'FTP');
+      return {
+        id: `${host}:${port}`,
+        host,
+        port,
+        name:
+          tcpRes.name ||
+          (inferredProto === 'SMB'
+            ? `PC / Mac / NAS (SMB) · ${host}`
+            : `${inferredProto} · ${host}`),
+        protocol: inferredProto,
+        latencyMs: Math.max(1, tcpRes.latencyMs || 5),
+        corsReadable: false,
+      };
+    } catch {
+      return null;
+    }
   }
 
   const baseUrl = normalizeLanUrl(host, port);
@@ -422,8 +464,6 @@ export async function scanLocalWifiNetwork(options: {
       serviceType?: string;
     }) => {
       const id = dev.id || `${dev.host}:${dev.port}`;
-      if (foundKeys.has(id)) return;
-      foundKeys.add(id);
       const hostItem: DiscoveredLanHost = {
         id,
         host: dev.host,
@@ -434,6 +474,15 @@ export async function scanLocalWifiNetwork(options: {
         corsReadable: dev.corsReadable !== false,
         serviceType: dev.serviceType,
       };
+      if (foundKeys.has(id)) {
+        const existingIdx = found.findIndex((item) => item.id === id);
+        if (existingIdx >= 0 && found[existingIdx].name !== hostItem.name) {
+          found[existingIdx] = hostItem;
+          onFound?.(hostItem);
+        }
+        return;
+      }
+      foundKeys.add(id);
       found.push(hostItem);
       onFound?.(hostItem);
     };
@@ -525,15 +574,19 @@ export async function scanLocalWifiNetwork(options: {
       await hostHandle?.remove().catch(() => {});
     }
 
-    // Also probe any saved Wi-Fi / WebDAV endpoints on custom ports/hostnames
+    // Also probe saved endpoints (including SMB, FTP, Tailscale 100.x, custom ports)
     for (const conn of savedConnections) {
       if (signal?.aborted) break;
-      if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
-        const key = `${conn.host}:${conn.port}`;
-        if (foundKeys.has(key)) continue;
-        const hit = await probeLanEndpoint(conn.host, conn.port, 1100, signal);
-        if (hit) pushHost(hit);
-      }
+      const key = `${conn.host}:${conn.port}`;
+      if (foundKeys.has(key)) continue;
+      const hit = await probeLanEndpoint(
+        conn.host,
+        conn.port,
+        1200,
+        signal,
+        conn.protocol
+      );
+      if (hit) pushHost({ ...hit, name: conn.name || hit.name });
     }
 
     onProgress?.({

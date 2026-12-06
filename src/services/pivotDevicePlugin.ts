@@ -103,6 +103,15 @@ export interface PivotDeviceSyncPlugin {
     subnet: string | null;
     devices: NativeDiscoveredDevice[];
   }>;
+  probeTcpPort(options: {
+    host: string;
+    port: number;
+    timeoutMs?: number;
+  }): Promise<{
+    reachable: boolean;
+    latencyMs: number;
+    name?: string;
+  }>;
   browseFtp(options: {
     host: string;
     port?: number;

@@ -476,7 +476,12 @@ export default function App() {
         ? networksRef.current
         : await listNetworkConnections();
     const lanSaved = currentNetworks.filter(
-      (n) => n.protocol === 'Wi-Fi (LAN)' || n.protocol === 'WebDAV'
+      (n) =>
+        n.protocol === 'Wi-Fi (LAN)' ||
+        n.protocol === 'WebDAV' ||
+        n.protocol === 'SMB' ||
+        n.protocol === 'FTP' ||
+        n.protocol === 'SFTP'
     );
     if (lanSaved.length > 0) {
       setSavedReachability((prev) => {
@@ -489,7 +494,13 @@ export default function App() {
 
       Promise.all(
         lanSaved.map(async (conn) => {
-          const hit = await probeLanEndpoint(conn.host, conn.port, 1200, ctrl.signal);
+          const hit = await probeLanEndpoint(
+            conn.host,
+            conn.port,
+            1200,
+            ctrl.signal,
+            conn.protocol
+          );
           if (!ctrl.signal.aborted) {
             setSavedReachability((prev) => ({
               ...prev,
@@ -515,9 +526,15 @@ export default function App() {
         },
         onFound: (foundHost) => {
           if (!ctrl.signal.aborted) {
-            setDiscoveredLanHosts((prev) =>
-              prev.some((item) => item.id === foundHost.id) ? prev : [...prev, foundHost]
-            );
+            setDiscoveredLanHosts((prev) => {
+              const idx = prev.findIndex((item) => item.id === foundHost.id);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = foundHost;
+                return next;
+              }
+              return [...prev, foundHost];
+            });
           }
         },
       });
@@ -3003,6 +3020,12 @@ export default function App() {
           initialProtocol={networkInitialProtocol}
           initialDiscoveredHosts={discoveredLanHosts}
           initialLocalIp={lanScanProgress?.localIp ?? null}
+          initialScanComplete={
+            lanScanProgress !== null &&
+            lanScanProgress.scanned >= lanScanProgress.total &&
+            !lanScanning
+          }
+          savedConnections={networks}
           onClose={() => setNetworkModalOpen(false)}
           onAddConnection={async (conn) => {
             await saveNetworkConnection(conn);

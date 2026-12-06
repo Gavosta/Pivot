@@ -22,6 +22,8 @@ interface NetworkModalProps {
   initialProtocol?: NetworkConnection['protocol'];
   initialDiscoveredHosts?: DiscoveredLanHost[];
   initialLocalIp?: string | null;
+  initialScanComplete?: boolean;
+  savedConnections?: NetworkConnection[];
   onClose: () => void;
   onAddConnection: (conn: NetworkConnection) => Promise<void>;
 }
@@ -90,6 +92,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   initialProtocol = 'Wi-Fi (LAN)',
   initialDiscoveredHosts = [],
   initialLocalIp = null,
+  initialScanComplete = false,
+  savedConnections = [],
   onClose,
   onAddConnection,
 }) => {
@@ -112,7 +116,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(
     initialLocalIp
       ? {
-          scanned: 254,
+          scanned: initialScanComplete ? 254 : 0,
           total: 254,
           localIp: initialLocalIp,
           subnet: initialLocalIp.split('.').slice(0, 3).join('.'),
@@ -125,42 +129,56 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const wifiStatus = getWifiStatus();
 
-  const runScan = useCallback(async () => {
-    scanAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    scanAbortRef.current = ctrl;
-    setScanning(true);
-    setDiscovered([]);
-
-    try {
-      await scanLocalWifiNetwork({
-        signal: ctrl.signal,
-        onProgress: (prog) => {
-          if (!ctrl.signal.aborted) setScanProgress(prog);
-        },
-        onFound: (foundHost) => {
-          if (!ctrl.signal.aborted) {
-            setDiscovered((prev) =>
-              prev.some((x) => x.id === foundHost.id) ? prev : [...prev, foundHost]
-            );
-          }
-        },
-      });
-    } finally {
-      if (!ctrl.signal.aborted) {
-        setScanning(false);
+  const runScan = useCallback(
+    async (clearExisting = true) => {
+      scanAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      scanAbortRef.current = ctrl;
+      setScanning(true);
+      if (clearExisting) {
+        setDiscovered([]);
       }
-    }
-  }, []);
+
+      try {
+        await scanLocalWifiNetwork({
+          savedConnections,
+          signal: ctrl.signal,
+          onProgress: (prog) => {
+            if (!ctrl.signal.aborted) setScanProgress(prog);
+          },
+          onFound: (foundHost) => {
+            if (!ctrl.signal.aborted) {
+              setDiscovered((prev) => {
+                const idx = prev.findIndex((x) => x.id === foundHost.id);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = foundHost;
+                  return next;
+                }
+                return [...prev, foundHost];
+              });
+            }
+          },
+        });
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setScanning(false);
+        }
+      }
+    },
+    [savedConnections]
+  );
 
   useEffect(() => {
-    if (initialDiscoveredHosts.length === 0) {
-      runScan();
+    if (!initialScanComplete || initialDiscoveredHosts.length === 0) {
+      runScan(initialDiscoveredHosts.length === 0);
     }
     return () => {
       scanAbortRef.current?.abort();
     };
-  }, [runScan, initialDiscoveredHosts.length]);
+    // Run once on modal open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
     setProtocol(p);
@@ -305,7 +323,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={runScan}
+                onClick={() => runScan(true)}
                 disabled={scanning}
                 className="h-9 px-3 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1.5 hover:bg-sky-100 disabled:opacity-60 shrink-0"
               >
@@ -316,7 +334,14 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
             {discovered.length > 0 && (
               <div className="space-y-2 pt-1 max-h-48 overflow-y-auto">
-                {discovered.map((item) => {
+                {[...discovered]
+                  .sort((a, b) => {
+                    const aMatch = a.protocol === protocol ? 0 : 1;
+                    const bMatch = b.protocol === protocol ? 0 : 1;
+                    if (aMatch !== bMatch) return aMatch - bMatch;
+                    return a.latencyMs - b.latencyMs;
+                  })
+                  .map((item) => {
                   const selected = host === item.host && port === String(item.port);
                   return (
                     <div
