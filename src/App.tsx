@@ -66,7 +66,6 @@ import {
   saveNetworkConnection,
   saveNewFile,
   saveSignatureProfile,
-  trashMultipleFiles,
   updateFileBlob,
 } from './services/fileStore';
 import {
@@ -202,10 +201,6 @@ export default function App() {
   } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [confirmDeleteModal, setConfirmDeleteModal] = useState<{
-    ids: string[];
-    fromTrash: boolean;
-  } | null>(null);
 
   // Automatic Local Wi-Fi (LAN) scan & device share state
   const [lanScanning, setLanScanning] = useState(false);
@@ -973,6 +968,30 @@ export default function App() {
       },
     });
   };
+
+  const handleDirectDelete = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      const res = await permanentlyDeleteMultipleFiles(ids, {
+        syncToDevice: true,
+      });
+      clearSelection();
+      await refreshData();
+      if (res.needsAllFilesAccess && isNativeAndroidDevice()) {
+        notify(
+          'Activez « Autoriser l’accès pour gérer tous les fichiers » une seule fois pour supprimer sans confirmation.'
+        );
+        void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+      } else if (res.deviceSyncFailures > 0) {
+        notify(
+          `${res.deletedCount} supprimé(s) (${res.deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
+        );
+      } else {
+        notify(`${res.deletedCount} élément(s) supprimé(s).`);
+      }
+    },
+    [clearSelection, notify, refreshData, runDeviceSync]
+  );
 
   const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
     const childCounts = new Map<string, number>();
@@ -1843,9 +1862,7 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: true })
-                                }
+                                onClick={() => void handleDirectDelete([item.id])}
                                 aria-label="Supprimer définitivement"
                                 className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
                               >
@@ -1882,9 +1899,7 @@ export default function App() {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setConfirmDeleteModal({ ids: [item.id], fromTrash: false })
-                                    }
+                                    onClick={() => void handleDirectDelete([item.id])}
                                     aria-label="Supprimer"
                                     className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                                   >
@@ -1972,9 +1987,7 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: true })
-                                }
+                                onClick={() => void handleDirectDelete([item.id])}
                                 aria-label="Supprimer définitivement"
                                 className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
                               >
@@ -2009,9 +2022,7 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: false })
-                                }
+                                onClick={() => void handleDirectDelete([item.id])}
                                 aria-label="Supprimer"
                                 className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                               >
@@ -2289,13 +2300,15 @@ export default function App() {
               </button>
             </div>
 
-            {isNativeAndroidDevice() && deviceAccessStatus && (!deviceAccessStatus.hasAllMedia || deviceAccessStatus.persistedTrees === 0) && (
+            {isNativeAndroidDevice() && deviceAccessStatus && (!deviceAccessStatus.hasAllMedia || !deviceAccessStatus.allFilesAccess || deviceAccessStatus.persistedTrees === 0) && (
               <div className="p-4 rounded-2xl border border-amber-200/80 bg-amber-50/90 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <HardDrive className="w-5 h-5 text-amber-700 shrink-0" />
                   <p className="text-xs sm:text-sm font-medium text-amber-950">
                     {!deviceAccessStatus.hasAllMedia
                       ? 'Autorisez l’accès aux photos, vidéos et musiques, et liez votre dossier Documents/Téléchargements pour voir tous vos fichiers.'
+                      : !deviceAccessStatus.allFilesAccess
+                      ? 'Activez l’accès à tous les fichiers pour supprimer vos photos et documents directement sans popup Android.'
                       : 'Liez votre dossier Documents ou Téléchargements pour voir aussi les PDF et fichiers Word créés par d’autres applications.'}
                   </p>
                 </div>
@@ -2308,6 +2321,18 @@ export default function App() {
                       className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold disabled:opacity-60"
                     >
                       Autoriser médias
+                    </button>
+                  )}
+                  {!deviceAccessStatus.allFilesAccess && (
+                    <button
+                      type="button"
+                      disabled={isSyncingDevice}
+                      onClick={() =>
+                        runDeviceSync({ requestPermission: true, openAllFilesSettings: true })
+                      }
+                      className="h-9 px-3.5 rounded-xl bg-amber-700 text-white hover:bg-amber-800 text-xs font-semibold disabled:opacity-60"
+                    >
+                      Accès tous les fichiers
                     </button>
                   )}
                   <button
@@ -2909,10 +2934,10 @@ export default function App() {
                         : 'Partage Wi-Fi de cet appareil désactivé'}
                     </p>
                     <p
-                      className={`text-xs truncate ${
+                      className={`text-xs ${
                         wifiShareStatus?.error && !wifiShareStatus?.running
                           ? 'text-amber-900'
-                          : 'font-mono text-emerald-800'
+                          : 'font-mono truncate text-emerald-800'
                       }`}
                     >
                       {wifiShareStatus?.running && wifiShareStatus.url
@@ -2925,44 +2950,58 @@ export default function App() {
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={togglingWifiShare}
-                  onClick={async () => {
-                    setTogglingWifiShare(true);
-                    try {
-                      if (wifiShareStatus?.running) {
-                        const res = await stopWifiShareServer();
-                        setWifiShareStatus(res);
-                        notify('Partage Wi-Fi local arrêté.');
-                      } else {
-                        const res = await startWifiShareServer(8765);
-                        setWifiShareStatus(res);
-                        if (res.running) {
-                          notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {wifiShareStatus?.error &&
+                    !wifiShareStatus?.running &&
+                    wifiShareStatus.error.includes('APK') && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdateModalState({ open: true, autoStart: false })}
+                        className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold transition-colors flex items-center gap-1.5"
+                      >
+                        <DownloadCloud className="w-3.5 h-3.5" />
+                        Mettre à jour l’APK
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    disabled={togglingWifiShare}
+                    onClick={async () => {
+                      setTogglingWifiShare(true);
+                      try {
+                        if (wifiShareStatus?.running) {
+                          const res = await stopWifiShareServer();
+                          setWifiShareStatus(res);
+                          notify('Partage Wi-Fi local arrêté.');
                         } else {
-                          notify(
-                            res.error ||
-                              'Impossible de démarrer le partage Wi-Fi sur cet appareil.'
-                          );
+                          const res = await startWifiShareServer(8765);
+                          setWifiShareStatus(res);
+                          if (res.running) {
+                            notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
+                          } else {
+                            notify(
+                              res.error ||
+                                'Impossible de démarrer le partage Wi-Fi sur cet appareil.'
+                            );
+                          }
                         }
+                      } finally {
+                        setTogglingWifiShare(false);
                       }
-                    } finally {
-                      setTogglingWifiShare(false);
-                    }
-                  }}
-                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors disabled:opacity-60 ${
-                    wifiShareStatus?.running
-                      ? 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  }`}
-                >
-                  {togglingWifiShare
-                    ? 'Activation...'
-                    : wifiShareStatus?.running
-                    ? 'Désactiver'
-                    : 'Rendre visible'}
-                </button>
+                    }}
+                    className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors disabled:opacity-60 ${
+                      wifiShareStatus?.running
+                        ? 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    }`}
+                  >
+                    {togglingWifiShare
+                      ? 'Activation...'
+                      : wifiShareStatus?.running
+                      ? 'Désactiver'
+                      : 'Rendre visible'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -3502,90 +3541,12 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() =>
-                setConfirmDeleteModal({
-                  ids: Array.from(selectedIds),
-                  fromTrash:
-                    browseView.kind === 'category' && browseView.category === 'trash',
-                })
-              }
+              onClick={() => void handleDirectDelete(Array.from(selectedIds))}
               className="h-9 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
               Supprimer
             </button>
-          </div>
-        </div>
-      )}
-
-      {confirmDeleteModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Supprimer {confirmDeleteModal.ids.length} élément{confirmDeleteModal.ids.length > 1 ? 's' : ''} ?
-                </h3>
-                <p className="text-xs text-slate-600 mt-1">
-                  La suppression définitive retire les fichiers de Pivot et les efface également de votre appareil mobile / dossier synchronisé.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2 pt-1">
-              <button
-                type="button"
-                onClick={async () => {
-                  const ids = confirmDeleteModal.ids;
-                  setConfirmDeleteModal(null);
-                  const res = await permanentlyDeleteMultipleFiles(ids, {
-                    syncToDevice: true,
-                  });
-                  clearSelection();
-                  await refreshData();
-                  if (res.deviceSyncFailures > 0) {
-                    notify(
-                      `${res.deletedCount} supprimé(s) (${res.deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
-                    );
-                  } else {
-                    notify(
-                      `${res.deletedCount} élément(s) supprimé(s) et synchronisé(s) avec le mobile.`
-                    );
-                  }
-                }}
-                className="w-full h-11 rounded-xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors"
-              >
-                Supprimer définitivement (+ mobile)
-              </button>
-
-              {!confirmDeleteModal.fromTrash && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const ids = confirmDeleteModal.ids;
-                    setConfirmDeleteModal(null);
-                    await trashMultipleFiles(ids);
-                    clearSelection();
-                    await refreshData();
-                    notify(`${ids.length} élément(s) déplacé(s) vers la Corbeille.`);
-                  }}
-                  className="w-full h-11 rounded-xl bg-slate-100 text-slate-800 text-sm font-medium hover:bg-slate-200 transition-colors"
-                >
-                  Déplacer dans la Corbeille Pivot
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteModal(null)}
-                className="w-full h-11 rounded-xl border border-slate-200 text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors"
-              >
-                Annuler
-              </button>
-            </div>
           </div>
         </div>
       )}

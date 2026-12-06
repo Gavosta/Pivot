@@ -684,72 +684,93 @@ export async function restoreFileEntry(id: string): Promise<void> {
   });
 }
 
-async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<boolean> {
-  if (entry.kind === 'folder') return true;
+async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<{
+  deleted: boolean;
+  needsAllFilesAccess?: boolean;
+}> {
+  if (entry.kind === 'folder') return { deleted: true };
   if (entry.source === 'android-device' && Capacitor.isNativePlatform()) {
     try {
       const res = await PivotDeviceSync.deleteDeviceFile({
         path: entry.devicePath,
         uri: entry.deviceUri,
       });
-      return Boolean(res?.deleted);
+      return {
+        deleted: Boolean(res?.deleted),
+        needsAllFilesAccess: Boolean(res?.needsAllFilesAccess),
+      };
     } catch {
-      return false;
+      return { deleted: false };
     }
   }
   if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
     if (syncRoot?.handle) {
-      return deleteFromFolderSyncHandle(syncRoot.handle, entry.relativePath);
+      return { deleted: await deleteFromFolderSyncHandle(syncRoot.handle, entry.relativePath) };
     }
   }
-  return true;
+  return { deleted: true };
 }
 
 export async function permanentlyDeleteFile(
   id: string,
   options: { syncToDevice?: boolean } = { syncToDevice: true }
-): Promise<{ deletedFromDevice: boolean }> {
+): Promise<{ deletedFromDevice: boolean; needsAllFilesAccess?: boolean }> {
   const all = await idbGetAll<FileEntry>('files');
   const target = all.find((f) => f.id === id);
   const children = all.filter((f) => f.parentId === id);
 
   let deviceDeleted = true;
+  let needsAllFilesAccess = false;
   for (const child of children) {
     const res = await permanentlyDeleteFile(child.id, options);
     if (!res.deletedFromDevice) deviceDeleted = false;
+    if (res.needsAllFilesAccess) needsAllFilesAccess = true;
   }
 
   if (target && !target.isSystem) {
     if (options.syncToDevice !== false) {
-      const ok = await deleteEntryFromPhysicalDevice(target);
-      if (!ok) deviceDeleted = false;
+      const res = await deleteEntryFromPhysicalDevice(target);
+      if (!res.deleted) deviceDeleted = false;
+      if (res.needsAllFilesAccess) needsAllFilesAccess = true;
     }
-    await idbDelete('files', id);
-    await idbDelete('blobs', id);
+    if (deviceDeleted || !needsAllFilesAccess) {
+      await idbDelete('files', id);
+      await idbDelete('blobs', id);
+    }
   }
 
-  return { deletedFromDevice: deviceDeleted };
+  return { deletedFromDevice: deviceDeleted, needsAllFilesAccess };
 }
 
 export async function permanentlyDeleteMultipleFiles(
   ids: string[],
   options: { syncToDevice?: boolean } = { syncToDevice: true }
-): Promise<{ deletedCount: number; deviceSyncFailures: number }> {
+): Promise<{
+  deletedCount: number;
+  deviceSyncFailures: number;
+  needsAllFilesAccess: boolean;
+}> {
   let deletedCount = 0;
   let deviceSyncFailures = 0;
+  let needsAllFilesAccess = false;
 
   for (const id of ids) {
     const item = await idbGetOne<FileEntry>('files', id);
     if (!item || item.isSystem) continue;
     const res = await permanentlyDeleteFile(id, options);
-    deletedCount += 1;
+    if (res.deletedFromDevice || !res.needsAllFilesAccess) {
+      deletedCount += 1;
+    }
     if (!res.deletedFromDevice) {
       deviceSyncFailures += 1;
     }
+    if (res.needsAllFilesAccess) {
+      needsAllFilesAccess = true;
+    }
   }
 
-  return { deletedCount, deviceSyncFailures };
+  return { deletedCount, deviceSyncFailures, needsAllFilesAccess };
 }
 
 export async function upsertSyncedEntries(

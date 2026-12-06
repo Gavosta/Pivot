@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -21,10 +22,10 @@ const permissionTags = [
   '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
   '<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />',
+  '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />',
 ];
 
 const blockedPermissions = [
-  'android.permission.MANAGE_EXTERNAL_STORAGE',
   'android.permission.REQUEST_INSTALL_PACKAGES',
   'android.permission.QUERY_ALL_PACKAGES',
 ];
@@ -211,6 +212,7 @@ import android.os.Looper;
 import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.webkit.MimeTypeMap;
 import androidx.activity.result.ActivityResult;
@@ -530,11 +532,19 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
+    private boolean hasAllFilesManagerAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return hasAllMediaAccess();
+    }
+
     @PluginMethod
     public void getStorageStatus(PluginCall call) {
         JSObject ret = new JSObject();
         boolean granted = hasMediaOrStorageAccess();
         boolean hasAllMedia = hasAllMediaAccess();
+        boolean allFilesAccess = hasAllFilesManagerAccess();
         int persistedTrees = getPersistedSafTreesCount();
         long totalBytes = 0L;
         long freeBytes = 0L;
@@ -544,9 +554,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
             freeBytes = stat.getAvailableBytes();
         } catch (Exception ignored) {
         }
-        ret.put("granted", granted || persistedTrees > 0);
-        ret.put("hasAllMedia", hasAllMedia);
-        ret.put("allFilesAccess", hasAllMedia || persistedTrees > 0);
+        ret.put("granted", granted || persistedTrees > 0 || allFilesAccess);
+        ret.put("hasAllMedia", hasAllMedia || allFilesAccess);
+        ret.put("allFilesAccess", allFilesAccess);
         ret.put("persistedTrees", persistedTrees);
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         ret.put("totalBytes", totalBytes);
@@ -556,7 +566,26 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     @PluginMethod
     public void requestStorageAccess(PluginCall call) {
-        if (hasAllMediaAccess()) {
+        boolean openAllFiles = Boolean.TRUE.equals(call.getBoolean("openAllFilesSettings", false));
+        if (openAllFiles && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+            try {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getContext().getPackageName())
+                );
+                startActivityForResult(call, intent, "onAllFilesAccessResult");
+                return;
+            } catch (Exception ex) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    startActivityForResult(call, fallback, "onAllFilesAccessResult");
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        if (hasAllMediaAccess() && (!openAllFiles || hasAllFilesManagerAccess())) {
             getStorageStatus(call);
             return;
         }
@@ -566,6 +595,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
         } else {
             requestPermissionForAlias("storage", call, "permissionsResultCallback");
         }
+    }
+
+    @ActivityCallback
+    private void onAllFilesAccessResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        registerDirectoryObservers();
+        scheduleDeviceChangeNotification();
+        getStorageStatus(call);
     }
 
     @PermissionCallback
@@ -1139,65 +1176,43 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String uriStr = call.getString("uri");
         new Thread(() -> {
             boolean deleted = false;
+            boolean needsAllFilesAccess = false;
             if (path != null && !path.isEmpty()) {
-                File f = new File(path);
-                if (f.exists()) {
-                    deleted = f.delete();
-                }
-            }
-            if (!deleted && uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
-                Uri parsedUri = Uri.parse(uriStr);
                 try {
-                    if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
-                        deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
-                    }
-                    if (!deleted) {
-                        int count = getContext().getContentResolver().delete(parsedUri, null, null);
-                        deleted = count > 0;
-                    }
-                } catch (SecurityException secEx) {
-                    if (Build.VERSION.SDK_INT >= 30 && getActivity() != null) {
-                        try {
-                            PendingIntent pi = MediaStore.createDeleteRequest(
-                                getContext().getContentResolver(),
-                                Collections.singletonList(parsedUri)
-                            );
-                            getActivity().startIntentSenderForResult(
-                                pi.getIntentSender(),
-                                9401,
-                                null,
-                                0,
-                                0,
-                                0
-                            );
-                            deleted = true;
-                        } catch (Exception ignored) {
-                        }
-                    } else if (Build.VERSION.SDK_INT >= 29 && secEx instanceof RecoverableSecurityException && getActivity() != null) {
-                        try {
-                            PendingIntent pi = ((RecoverableSecurityException) secEx)
-                                .getUserAction()
-                                .getActionIntent();
-                            getActivity().startIntentSenderForResult(
-                                pi.getIntentSender(),
-                                9401,
-                                null,
-                                0,
-                                0,
-                                0
-                            );
-                            deleted = true;
-                        } catch (Exception ignored) {
-                        }
+                    File f = new File(path);
+                    if (f.exists()) {
+                        deleted = f.delete();
                     }
                 } catch (Exception ignored) {
                 }
+            }
+            if (uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
+                Uri parsedUri = Uri.parse(uriStr);
+                try {
+                    if (!deleted && DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
+                        deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    int count = getContext().getContentResolver().delete(parsedUri, null, null);
+                    if (count > 0) deleted = true;
+                } catch (SecurityException secEx) {
+                    if (!deleted && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                        needsAllFilesAccess = true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (!deleted && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                needsAllFilesAccess = true;
             }
             if (path != null && !path.isEmpty()) {
                 MediaScannerConnection.scanFile(getContext(), new String[] { path }, null, null);
             }
             JSObject res = new JSObject();
             res.put("deleted", deleted);
+            res.put("needsAllFilesAccess", needsAllFilesAccess);
             call.resolve(res);
         }).start();
     }
@@ -2818,37 +2833,83 @@ public class PivotDeviceSyncPlugin extends Plugin {
 }
 `;
 
-if (fs.existsSync(mainActivityPath)) {
-  fs.mkdirSync(javaPkgDir, { recursive: true });
-  fs.writeFileSync(syncPluginPath, pivotDeviceSyncPluginJava, 'utf8');
-
-  let mainActivity = fs.readFileSync(mainActivityPath, 'utf8');
-  if (!mainActivity.includes('PivotDeviceSyncPlugin.class')) {
-    mainActivity = mainActivity.replace(
-      'super.onCreate(savedInstanceState);',
-      'registerPlugin(PivotDeviceSyncPlugin.class);\n        super.onCreate(savedInstanceState);'
-    );
-    fs.writeFileSync(mainActivityPath, mainActivity, 'utf8');
-  }
-  console.log('Installed PivotDeviceSyncPlugin in Android project.');
+if (!fs.existsSync(mainActivityPath)) {
+  throw new Error(`MainActivity.java not found at ${mainActivityPath}`);
 }
+fs.mkdirSync(javaPkgDir, { recursive: true });
+fs.writeFileSync(syncPluginPath, pivotDeviceSyncPluginJava, 'utf8');
+
+let mainActivity = fs.readFileSync(mainActivityPath, 'utf8');
+if (!mainActivity.includes('PivotDeviceSyncPlugin.class')) {
+  if (!mainActivity.includes('super.onCreate(savedInstanceState);')) {
+    throw new Error('Could not locate super.onCreate(savedInstanceState) in MainActivity.java to register PivotDeviceSyncPlugin.');
+  }
+  mainActivity = mainActivity.replace(
+    'super.onCreate(savedInstanceState);',
+    'registerPlugin(PivotDeviceSyncPlugin.class);\n        super.onCreate(savedInstanceState);'
+  );
+  fs.writeFileSync(mainActivityPath, mainActivity, 'utf8');
+}
+console.log('Installed and verified PivotDeviceSyncPlugin in Android project.');
 
 const androidResDir = path.resolve('android/app/src/main/res');
 const customIconsDir = path.resolve('scripts/android-icons');
-if (fs.existsSync(androidResDir) && fs.existsSync(customIconsDir)) {
-  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
-  for (const density of densities) {
-    const srcDir = path.join(customIconsDir, density);
-    const dstDir = path.join(androidResDir, density);
-    if (!fs.existsSync(srcDir)) continue;
+if (fs.existsSync(androidResDir)) {
+  const densities = [
+    { dir: 'mipmap-mdpi', size: 48, fgSize: 108 },
+    { dir: 'mipmap-hdpi', size: 72, fgSize: 162 },
+    { dir: 'mipmap-xhdpi', size: 96, fgSize: 216 },
+    { dir: 'mipmap-xxhdpi', size: 144, fgSize: 324 },
+    { dir: 'mipmap-xxxhdpi', size: 192, fgSize: 432 },
+  ];
+
+  // Remove Capacitor's default X vector drawables so they can never override our launcher icon
+  for (const staleRel of [
+    'drawable/ic_launcher_background.xml',
+    'drawable-v24/ic_launcher_foreground.xml',
+  ]) {
+    const stalePath = path.join(androidResDir, staleRel);
+    if (fs.existsSync(stalePath)) {
+      fs.rmSync(stalePath, { force: true });
+    }
+  }
+
+  let copiedCount = 0;
+  for (const { dir } of densities) {
+    const srcDir = path.join(customIconsDir, dir);
+    const dstDir = path.join(androidResDir, dir);
     fs.mkdirSync(dstDir, { recursive: true });
     for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
       const srcFile = path.join(srcDir, fileName);
       if (fs.existsSync(srcFile)) {
         fs.copyFileSync(srcFile, path.join(dstDir, fileName));
+        copiedCount += 1;
       }
     }
   }
+
+  if (copiedCount < densities.length * 3) {
+    const publicIcon = path.resolve('public/pivot-icon.png');
+    const rawIcon = path.resolve('public/assets/aistudio/image_da76c609_0498e661.jpg');
+    const sourceIcon = fs.existsSync(publicIcon) ? publicIcon : rawIcon;
+    if (!fs.existsSync(sourceIcon)) {
+      throw new Error('No Pivot launcher icon source found in scripts/android-icons or public/.');
+    }
+    for (const { dir, size, fgSize } of densities) {
+      const dstDir = path.join(androidResDir, dir);
+      fs.mkdirSync(dstDir, { recursive: true });
+      execSync(`convert "${sourceIcon}" -resize ${size}x${size} "${path.join(dstDir, 'ic_launcher.png')}"`);
+      execSync(`convert "${sourceIcon}" -resize ${size}x${size} "${path.join(dstDir, 'ic_launcher_round.png')}"`);
+      execSync(`convert "${sourceIcon}" -resize ${fgSize}x${fgSize} "${path.join(dstDir, 'ic_launcher_foreground.png')}"`);
+    }
+  }
+
+  const anydpiDir = path.join(androidResDir, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveXml = `<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveXml, 'utf8');
+
   const valuesDir = path.join(androidResDir, 'values');
   fs.mkdirSync(valuesDir, { recursive: true });
   fs.writeFileSync(

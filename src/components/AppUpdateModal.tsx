@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   DownloadCloud,
+  ExternalLink,
   RefreshCw,
   Sparkles,
   X,
@@ -157,6 +158,17 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                     <p className="text-[11px] font-mono text-slate-500 mt-1">
                       Paquet OTA direct : {formatBytes(result.otaAsset.size)}
                     </p>
+                  )}
+                  {result.apkAsset && (
+                    <a
+                      href={result.apkAsset.browserDownloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Télécharger l’APK complet ({formatBytes(result.apkAsset.size)})
+                    </a>
                   )}
                 </div>
               </div>

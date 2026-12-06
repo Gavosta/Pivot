@@ -90,7 +90,7 @@ export interface PivotDeviceSyncPlugin {
   deleteDeviceFile(options: {
     path?: string;
     uri?: string;
-  }): Promise<{ deleted: boolean }>;
+  }): Promise<{ deleted: boolean; needsAllFilesAccess?: boolean }>;
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;
