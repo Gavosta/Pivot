@@ -88,7 +88,11 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
           <div className="flex items-center gap-2.5">
-            <DownloadCloud className="w-5 h-5 text-sky-600" />
+            <img
+              src="/pivot-icon.png"
+              alt="Pivot"
+              className="w-7 h-7 rounded-lg shadow-xs object-cover shrink-0"
+            />
             <h2 className="text-base font-semibold text-slate-900">
               Mise à jour de Pivot
             </h2>

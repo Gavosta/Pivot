@@ -165,11 +165,11 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
             ) : (
               <>
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-white/18 border border-white/25 flex items-center justify-center shadow-xs shrink-0">
-                    <span className="font-display font-bold text-sm tracking-tight text-white">
-                      P
-                    </span>
-                  </div>
+                  <img
+                    src="/pivot-icon.png"
+                    alt="Pivot"
+                    className="w-8 h-8 rounded-xl shadow-sm ring-1 ring-white/30 object-cover shrink-0"
+                  />
                   <h1 className="font-display text-lg sm:text-xl font-bold tracking-tight whitespace-nowrap truncate">
                     Pivot
                   </h1>

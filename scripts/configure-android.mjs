@@ -2833,4 +2833,30 @@ if (fs.existsSync(mainActivityPath)) {
   console.log('Installed PivotDeviceSyncPlugin in Android project.');
 }
 
+const androidResDir = path.resolve('android/app/src/main/res');
+const customIconsDir = path.resolve('scripts/android-icons');
+if (fs.existsSync(androidResDir) && fs.existsSync(customIconsDir)) {
+  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const density of densities) {
+    const srcDir = path.join(customIconsDir, density);
+    const dstDir = path.join(androidResDir, density);
+    if (!fs.existsSync(srcDir)) continue;
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+      const srcFile = path.join(srcDir, fileName);
+      if (fs.existsSync(srcFile)) {
+        fs.copyFileSync(srcFile, path.join(dstDir, fileName));
+      }
+    }
+  }
+  const valuesDir = path.join(androidResDir, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(valuesDir, 'ic_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#6E8BAE</color>\n</resources>\n`,
+    'utf8'
+  );
+  console.log('Installed Pivot custom launcher icons for Android home screen.');
+}
+
 export {};
