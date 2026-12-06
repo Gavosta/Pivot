@@ -14,7 +14,6 @@ import {
   FileVideo,
   FolderOpen,
   FolderPlus,
-  GitBranch,
   Grid2x2,
   HardDrive,
   Image as ImageIcon,
@@ -73,6 +72,7 @@ import {
   isNativeAndroidDevice,
   launchAndroidApp,
   linkAndSyncWebDeviceFolder,
+  linkAndroidSafFolder,
   subscribeToDeviceChanges,
   syncAndroidDevice,
   syncLinkedWebFolders,
@@ -100,7 +100,6 @@ import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
-import { ApkInfoModal } from './components/ApkInfoModal';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import {
@@ -160,7 +159,6 @@ export default function App() {
     useState<NetworkConnection['protocol']>('Wi-Fi (LAN)');
   const [activeLanBrowser, setActiveLanBrowser] =
     useState<NetworkConnection | null>(null);
-  const [apkInfoOpen, setApkInfoOpen] = useState(false);
   const [updateModalState, setUpdateModalState] = useState<{
     open: boolean;
     autoStart: boolean;
@@ -177,7 +175,9 @@ export default function App() {
   const [isSyncingDevice, setIsSyncingDevice] = useState(false);
   const [deviceAccessStatus, setDeviceAccessStatus] = useState<{
     granted: boolean;
+    hasAllMedia: boolean;
     allFilesAccess: boolean;
+    persistedTrees: number;
   } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -267,7 +267,9 @@ export default function App() {
           setInstalledApps(summary.apps);
           setDeviceAccessStatus({
             granted: summary.granted,
+            hasAllMedia: summary.hasAllMedia,
             allFilesAccess: summary.allFilesAccess,
+            persistedTrees: summary.persistedTrees,
           });
           if (summary.storageStats) {
             setStorageStats(summary.storageStats);
@@ -948,7 +950,6 @@ export default function App() {
         onCreateFolder={handleCreateFolder}
         onSyncDevice={() => runDeviceSync({ requestPermission: true })}
         isSyncingDevice={isSyncingDevice}
-        onOpenApkInfo={() => setApkInfoOpen(true)}
         onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: false })}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
       />
@@ -1402,24 +1403,43 @@ export default function App() {
                     >
                       Importer
                     </button>
-                    {isNativeAndroidDevice() && !deviceAccessStatus?.granted && (
-                      <button
-                        type="button"
-                        onClick={() => runDeviceSync({ requestPermission: true })}
-                        className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
-                      >
-                        Autoriser le stockage
-                      </button>
-                    )}
-                    {!isNativeAndroidDevice() && updateCheckResult?.apkAsset?.browserDownloadUrl && (
-                      <a
-                        href={updateCheckResult.apkAsset.browserDownloadUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 inline-flex items-center"
-                      >
-                        Télécharger l’APK Android
-                      </a>
+                    {isNativeAndroidDevice() && (!deviceAccessStatus?.hasAllMedia || deviceAccessStatus?.persistedTrees === 0) && (
+                      <>
+                        {!deviceAccessStatus?.hasAllMedia && (
+                          <button
+                            type="button"
+                            onClick={() => runDeviceSync({ requestPermission: true })}
+                            className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+                          >
+                            Autoriser photos &amp; audio
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setIsSyncingDevice(true);
+                            try {
+                              const summary = await linkAndroidSafFolder();
+                              setInstalledApps(summary.apps);
+                              setDeviceAccessStatus({
+                                granted: summary.granted,
+                                hasAllMedia: summary.hasAllMedia,
+                                allFilesAccess: summary.allFilesAccess,
+                                persistedTrees: summary.persistedTrees,
+                              });
+                              await refreshData();
+                              notify(summary.message);
+                            } catch (err) {
+                              if (err instanceof Error) notify(err.message);
+                            } finally {
+                              setIsSyncingDevice(false);
+                            }
+                          }}
+                          className="h-9 px-4 rounded-xl border border-sky-200 bg-sky-50 text-sky-800 text-xs font-semibold hover:bg-sky-100"
+                        >
+                          Lier dossier Documents / Téléchargements
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1933,21 +1953,52 @@ export default function App() {
               </button>
             </div>
 
-            {isNativeAndroidDevice() && deviceAccessStatus && !deviceAccessStatus.granted && (
+            {isNativeAndroidDevice() && deviceAccessStatus && (!deviceAccessStatus.hasAllMedia || deviceAccessStatus.persistedTrees === 0) && (
               <div className="p-3.5 rounded-2xl border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <HardDrive className="w-5 h-5 text-amber-700 shrink-0" />
                   <p className="text-xs sm:text-sm font-medium text-amber-950">
-                    Autorisez l’accès aux fichiers pour afficher automatiquement vos photos, vidéos et documents du mobile.
+                    {!deviceAccessStatus.hasAllMedia
+                      ? 'Autorisez l’accès aux photos, vidéos et musiques, et liez votre dossier Documents/Téléchargements pour voir tous vos fichiers.'
+                      : 'Liez votre dossier Documents ou Téléchargements pour voir aussi les PDF et fichiers Word créés par d’autres applications.'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => runDeviceSync({ requestPermission: true })}
-                  className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
-                >
-                  Autoriser
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!deviceAccessStatus.hasAllMedia && (
+                    <button
+                      type="button"
+                      onClick={() => runDeviceSync({ requestPermission: true })}
+                      className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold"
+                    >
+                      Autoriser médias
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setIsSyncingDevice(true);
+                      try {
+                        const summary = await linkAndroidSafFolder();
+                        setInstalledApps(summary.apps);
+                        setDeviceAccessStatus({
+                          granted: summary.granted,
+                          hasAllMedia: summary.hasAllMedia,
+                          allFilesAccess: summary.allFilesAccess,
+                          persistedTrees: summary.persistedTrees,
+                        });
+                        await refreshData();
+                        notify(summary.message);
+                      } catch (err) {
+                        if (err instanceof Error) notify(err.message);
+                      } finally {
+                        setIsSyncingDevice(false);
+                      }
+                    }}
+                    className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold"
+                  >
+                    Lier un dossier
+                  </button>
+                </div>
               </div>
             )}
 
@@ -2495,39 +2546,6 @@ export default function App() {
               })}
             </div>
 
-            {/* GitHub Release & APK CI/CD Summary Card */}
-            <div className="p-5 rounded-2xl border border-slate-200 bg-slate-50/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-start gap-3.5">
-                <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-                  <GitBranch className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Build APK Pivot &amp; GitHub Release automatique
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-1 max-w-xl">
-                    Chaque push sur GitHub déclenche la compilation Capacitor Android et publie une nouvelle Release avec le fichier <code className="font-mono bg-white px-1 rounded">.apk</code> prêt à installer.
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setUpdateModalState({ open: true, autoStart: true })}
-                  className="h-10 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5"
-                >
-                  <DownloadCloud className="w-4 h-4" />
-                  Mettre à jour
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setApkInfoOpen(true)}
-                  className="h-10 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
-                >
-                  Voir la configuration
-                </button>
-              </div>
-            </div>
           </section>
         )}
       </main>
@@ -2575,13 +2593,6 @@ export default function App() {
             notify(`${name} importé via Wi-Fi dans Téléchargements.`);
             await handleOpenFile(saved);
           }}
-        />
-      )}
-
-      {apkInfoOpen && (
-        <ApkInfoModal
-          onClose={() => setApkInfoOpen(false)}
-          onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: true })}
         />
       )}
 

@@ -6,7 +6,6 @@ import {
   MoreVertical,
   RefreshCw,
   Search,
-  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
@@ -26,7 +25,6 @@ interface CxHeroHeaderProps {
   onCreateFolder: () => void;
   onSyncDevice: () => void;
   isSyncingDevice?: boolean;
-  onOpenApkInfo: () => void;
   onOpenAppUpdate: () => void;
   hasUpdateAvailable?: boolean;
 }
@@ -44,7 +42,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
   onCreateFolder,
   onSyncDevice,
   isSyncingDevice = false,
-  onOpenApkInfo,
   onOpenAppUpdate,
   hasUpdateAvailable = false,
 }) => {
@@ -243,17 +240,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
                         {hasUpdateAvailable && (
                           <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                         )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenApkInfo();
-                        }}
-                        className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                      >
-                        <Sparkles className="w-4 h-4 text-emerald-600" />
-                        Build APK &amp; GitHub Release
                       </button>
                     </div>
                   </>

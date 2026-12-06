@@ -23,7 +23,9 @@ import {
 export interface MobileSyncSummary {
   supported: boolean;
   granted: boolean;
+  hasAllMedia: boolean;
   allFilesAccess: boolean;
+  persistedTrees: number;
   filesSynced: number;
   appsCount: number;
   apps: InstalledAppEntry[];
@@ -120,7 +122,9 @@ export async function syncAndroidDevice(options: {
     return {
       supported: false,
       granted: webResult.syncedRoots > 0,
+      hasAllMedia: webResult.syncedRoots > 0,
       allFilesAccess: false,
+      persistedTrees: webResult.syncedRoots,
       filesSynced: webResult.filesSynced,
       appsCount: 0,
       apps: [],
@@ -133,7 +137,11 @@ export async function syncAndroidDevice(options: {
   }
 
   let status = await PivotDeviceSync.getStorageStatus();
-  if (options.requestPermission || !status.granted || options.openAllFilesSettings) {
+  if (options.requestPermission && !(status.hasAllMedia ?? status.granted)) {
+    status = await PivotDeviceSync.requestStorageAccess({
+      openAllFilesSettings: Boolean(options.openAllFilesSettings),
+    });
+  } else if (!status.granted) {
     status = await PivotDeviceSync.requestStorageAccess({
       openAllFilesSettings: Boolean(options.openAllFilesSettings),
     });
@@ -185,15 +193,26 @@ export async function syncAndroidDevice(options: {
   return {
     supported: true,
     granted: status.granted,
+    hasAllMedia: Boolean(status.hasAllMedia ?? status.granted),
     allFilesAccess: status.allFilesAccess,
+    persistedTrees: status.persistedTrees ?? 0,
     filesSynced: mappedEntries.length,
     appsCount: apps.length,
     apps,
     storageStats,
     message: status.granted
       ? `${mappedEntries.length} fichier(s) et ${apps.length} application(s) synchronisés avec le mobile.`
-      : 'Autorisation de stockage requise pour lire tous les fichiers du mobile.',
+      : 'Autorisation de stockage requise pour lire vos photos, musiques et documents.',
   };
+}
+
+export async function linkAndroidSafFolder(): Promise<MobileSyncSummary> {
+  if (!Capacitor.isNativePlatform()) {
+    await linkAndSyncWebDeviceFolder();
+    return syncAndroidDevice();
+  }
+  await PivotDeviceSync.pickDeviceFolder();
+  return syncAndroidDevice({ requestPermission: false });
 }
 
 async function collectFilesFromDirectoryHandle(

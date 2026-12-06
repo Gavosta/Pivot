@@ -466,6 +466,9 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
 
 export function getNativeMediaUrl(entry: FileEntry): string | null {
   if (!Capacitor.isNativePlatform()) return null;
+  if (entry.deviceUri && entry.deviceUri.startsWith('content://')) {
+    return Capacitor.convertFileSrc(entry.deviceUri);
+  }
   if (entry.devicePath) {
     return Capacitor.convertFileSrc(entry.devicePath);
   }

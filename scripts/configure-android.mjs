@@ -15,6 +15,7 @@ const permissionTags = [
   '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
   '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
   '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
+  '<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />',
   '<uses-permission android:name="android.permission.INTERNET" />',
   '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
   '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
@@ -117,8 +118,8 @@ if (fs.existsSync(buildGradlePath)) {
 
 if (fs.existsSync(proguardRulesPath)) {
   let rules = fs.readFileSync(proguardRulesPath, 'utf8');
-  if (!rules.includes('com.pivot.explorateur')) {
-    rules += `\n# Keep Pivot native Capacitor plugin\n-keep class com.pivot.explorateur.** { *; }\n-keepclassmembers class * extends com.getcapacitor.Plugin {\n    @com.getcapacitor.PluginMethod <methods>;\n}\n`;
+  if (!rules.includes('ActivityCallback')) {
+    rules += `\n# Keep Pivot native Capacitor plugin and callbacks\n-keep class com.pivot.explorateur.** { *; }\n-keepclassmembers class * extends com.getcapacitor.Plugin {\n    @com.getcapacitor.PluginMethod <methods>;\n    @com.getcapacitor.annotation.PermissionCallback <methods>;\n    @com.getcapacitor.annotation.ActivityCallback <methods>;\n}\n`;
     fs.writeFileSync(proguardRulesPath, rules, 'utf8');
     console.log('Configured proguard-rules.pro for PivotDeviceSyncPlugin.');
   }
@@ -127,12 +128,14 @@ if (fs.existsSync(proguardRulesPath)) {
 const pivotDeviceSyncPluginJava = `package com.pivot.explorateur;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.PendingIntent;
 import android.app.RecoverableSecurityException;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.UriPermission;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -146,15 +149,18 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.MimeTypeMap;
+import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
@@ -249,17 +255,48 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private boolean hasMediaOrStorageAccess() {
         if (Build.VERSION.SDK_INT >= 33) {
-            return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            boolean hasAny = ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
                 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
                 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            if (!hasAny && Build.VERSION.SDK_INT >= 34) {
+                hasAny = ContextCompat.checkSelfPermission(
+                    getContext(),
+                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                ) == PackageManager.PERMISSION_GRANTED;
+            }
+            return hasAny;
         }
         return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAllMediaAccess() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        }
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private int getPersistedSafTreesCount() {
+        try {
+            List<UriPermission> perms = getContext().getContentResolver().getPersistedUriPermissions();
+            int count = 0;
+            for (UriPermission perm : perms) {
+                if (perm.isReadPermission()) count++;
+            }
+            return count;
+        } catch (Exception ignored) {
+            return 0;
+        }
     }
 
     @PluginMethod
     public void getStorageStatus(PluginCall call) {
         JSObject ret = new JSObject();
         boolean granted = hasMediaOrStorageAccess();
+        boolean hasAllMedia = hasAllMediaAccess();
+        int persistedTrees = getPersistedSafTreesCount();
         long totalBytes = 0L;
         long freeBytes = 0L;
         try {
@@ -268,8 +305,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
             freeBytes = stat.getAvailableBytes();
         } catch (Exception ignored) {
         }
-        ret.put("granted", granted);
-        ret.put("allFilesAccess", granted);
+        ret.put("granted", granted || persistedTrees > 0);
+        ret.put("hasAllMedia", hasAllMedia);
+        ret.put("allFilesAccess", hasAllMedia || persistedTrees > 0);
+        ret.put("persistedTrees", persistedTrees);
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         ret.put("totalBytes", totalBytes);
         ret.put("freeBytes", freeBytes);
@@ -278,7 +317,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     @PluginMethod
     public void requestStorageAccess(PluginCall call) {
-        if (hasMediaOrStorageAccess()) {
+        if (hasAllMediaAccess()) {
             getStorageStatus(call);
             return;
         }
@@ -294,6 +333,51 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private void permissionsResultCallback(PluginCall call) {
         if (call == null) return;
         getStorageStatus(call);
+    }
+
+    @PluginMethod
+    public void pickDeviceFolder(PluginCall call) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PREFIX_GRANT_URI_PERMISSION
+        );
+        startActivityForResult(call, intent, "onFolderPicked");
+    }
+
+    @ActivityCallback
+    private void onFolderPicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        JSObject ret = new JSObject();
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            ret.put("picked", false);
+            ret.put("persistedTrees", getPersistedSafTreesCount());
+            call.resolve(ret);
+            return;
+        }
+        Uri treeUri = result.getData().getData();
+        int takeFlags = result.getData().getFlags()
+            & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (takeFlags == 0) {
+            takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        }
+        try {
+            getContext().getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
+        } catch (Exception ex) {
+            try {
+                getContext().getContentResolver().takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+            } catch (Exception ignored) {
+            }
+        }
+        ret.put("picked", true);
+        ret.put("uri", treeUri.toString());
+        ret.put("persistedTrees", getPersistedSafTreesCount());
+        call.resolve(ret);
     }
 
     private String detectKind(String name, String mime) {
@@ -316,43 +400,53 @@ public class PivotDeviceSyncPlugin extends Plugin {
         Uri collection,
         String forcedKind,
         JSArray out,
-        Set<String> seenPaths,
+        Set<String> seenKeys,
         int limit
     ) {
         ContentResolver resolver = getContext().getContentResolver();
-        String[] projection = new String[] {
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.DATA,
-            MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.MIME_TYPE,
-            MediaStore.MediaColumns.DATE_MODIFIED
-        };
+        String[] projection = Build.VERSION.SDK_INT >= 29
+            ? new String[] {
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATE_MODIFIED
+            }
+            : new String[] {
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATE_MODIFIED
+            };
         String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
         try (Cursor cursor = resolver.query(collection, projection, null, null, sortOrder)) {
             if (cursor == null) return;
             int idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID);
             int nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
             int dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+            int relCol = Build.VERSION.SDK_INT >= 29
+                ? cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                : -1;
             int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
             int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
             int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
 
             while (cursor.moveToNext() && out.length() < limit) {
                 String path = dataCol >= 0 ? cursor.getString(dataCol) : null;
+                String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
                 if ((name == null || name.isEmpty()) && path != null) {
                     name = new File(path).getName();
                 }
-                if (name == null || name.isEmpty()) continue;
+                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
 
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
                 String kind = forcedKind != null ? forcedKind : detectKind(name, mime);
                 if (kind == null) continue;
-
-                String dedupKey = path != null ? path : (collection.toString() + "/" + (idCol >= 0 ? cursor.getLong(idCol) : name));
-                if (seenPaths.contains(dedupKey)) continue;
-                seenPaths.add(dedupKey);
 
                 long id = idCol >= 0 ? cursor.getLong(idCol) : 0L;
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
@@ -360,12 +454,27 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 Uri itemUri = id > 0 ? ContentUris.withAppendedId(collection, id) : null;
 
                 String parentFolder = "Stockage mobile";
-                if (path != null) {
+                if (path != null && !path.isEmpty()) {
                     File parent = new File(path).getParentFile();
                     if (parent != null && parent.getName() != null && !parent.getName().isEmpty()) {
                         parentFolder = parent.getName();
                     }
+                } else if (relPath != null && !relPath.isEmpty()) {
+                    String cleanRel = relPath.replaceAll("/+$", "");
+                    int lastSlash = cleanRel.lastIndexOf('/');
+                    String seg = lastSlash >= 0 ? cleanRel.substring(lastSlash + 1) : cleanRel;
+                    if (!seg.isEmpty()) {
+                        parentFolder = seg;
+                    }
                 }
+
+                String dedupKey = (path != null && !path.isEmpty())
+                    ? path
+                    : (itemUri != null ? itemUri.toString() : (collection.toString() + "/" + name + ":" + size));
+                String softKey = "meta:" + parentFolder.toLowerCase(Locale.ROOT) + "/" + name.toLowerCase(Locale.ROOT) + ":" + size;
+                if (seenKeys.contains(dedupKey) || seenKeys.contains(softKey)) continue;
+                seenKeys.add(dedupKey);
+                seenKeys.add(softKey);
 
                 JSObject obj = new JSObject();
                 obj.put("id", "device-" + dedupKey.hashCode() + "-" + name);
@@ -374,7 +483,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 obj.put("uri", itemUri != null ? itemUri.toString() : "");
                 obj.put("kind", kind);
                 obj.put("size", size);
-                obj.put("mimeType", mime != null ? mime : "application/octet-stream");
+                obj.put("mimeType", (mime != null && !mime.isEmpty()) ? mime : guessMimeType(name));
                 obj.put("modifiedAt", modSec > 0 ? modSec * 1000L : System.currentTimeMillis());
                 obj.put("parentFolder", parentFolder);
                 out.put(obj);
@@ -384,7 +493,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
-    private void walkDirectory(File dir, JSArray out, Set<String> seenPaths, int depth, int limit) {
+    private void walkDirectory(File dir, JSArray out, Set<String> seenKeys, int depth, int limit) {
         if (dir == null || !dir.exists() || !dir.isDirectory() || depth > 5 || out.length() >= limit) return;
         File[] children = dir.listFiles();
         if (children == null) return;
@@ -394,13 +503,17 @@ public class PivotDeviceSyncPlugin extends Plugin {
             if (fname.startsWith(".")) continue;
             if (child.isDirectory()) {
                 if (fname.equals("Android") && depth == 1) continue;
-                walkDirectory(child, out, seenPaths, depth + 1, limit);
+                walkDirectory(child, out, seenKeys, depth + 1, limit);
             } else if (child.isFile()) {
                 String path = child.getAbsolutePath();
-                if (seenPaths.contains(path)) continue;
                 String kind = detectKind(fname, "");
                 if (kind == null) continue;
-                seenPaths.add(path);
+                long size = child.length();
+                String parentName = dir.getName();
+                String softKey = "meta:" + parentName.toLowerCase(Locale.ROOT) + "/" + fname.toLowerCase(Locale.ROOT) + ":" + size;
+                if (seenKeys.contains(path) || seenKeys.contains(softKey)) continue;
+                seenKeys.add(path);
+                seenKeys.add(softKey);
 
                 JSObject obj = new JSObject();
                 obj.put("id", "device-" + path.hashCode() + "-" + fname);
@@ -408,12 +521,89 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 obj.put("path", path);
                 obj.put("uri", Uri.fromFile(child).toString());
                 obj.put("kind", kind);
-                obj.put("size", child.length());
-                obj.put("mimeType", "application/octet-stream");
+                obj.put("size", size);
+                obj.put("mimeType", guessMimeType(fname));
                 obj.put("modifiedAt", child.lastModified());
-                obj.put("parentFolder", dir.getName());
+                obj.put("parentFolder", parentName);
                 out.put(obj);
             }
+        }
+    }
+
+    private String extractFolderNameFromTreeId(String treeDocId) {
+        if (treeDocId == null || treeDocId.isEmpty()) return "Dossier lié";
+        int colon = treeDocId.lastIndexOf(':');
+        String afterColon = colon >= 0 ? treeDocId.substring(colon + 1) : treeDocId;
+        int slash = afterColon.lastIndexOf('/');
+        String clean = slash >= 0 ? afterColon.substring(slash + 1) : afterColon;
+        return clean.isEmpty() ? "Stockage lié" : clean;
+    }
+
+    private void walkSafTree(
+        ContentResolver resolver,
+        Uri treeUri,
+        String parentDocumentId,
+        String folderName,
+        JSArray out,
+        Set<String> seenKeys,
+        int depth,
+        int limit
+    ) {
+        if (depth > 5 || out.length() >= limit || parentDocumentId == null) return;
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId);
+        String[] projection = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        };
+        try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+            if (cursor == null) return;
+            int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            int sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+            int modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+
+            while (cursor.moveToNext() && out.length() < limit) {
+                String docId = idCol >= 0 ? cursor.getString(idCol) : null;
+                String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                if (docId == null || name == null || name.isEmpty() || name.startsWith(".")) continue;
+
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (name.equals("Android") && depth == 0) continue;
+                    walkSafTree(resolver, treeUri, docId, name, out, seenKeys, depth + 1, limit);
+                    continue;
+                }
+
+                String kind = detectKind(name, mime);
+                if (kind == null) continue;
+
+                long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
+                long modifiedAt = modCol >= 0 ? cursor.getLong(modCol) : System.currentTimeMillis();
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                String dedupKey = docUri.toString();
+                String softKey = "meta:" + folderName.toLowerCase(Locale.ROOT) + "/" + name.toLowerCase(Locale.ROOT) + ":" + size;
+                if (seenKeys.contains(dedupKey) || seenKeys.contains(softKey)) continue;
+                seenKeys.add(dedupKey);
+                seenKeys.add(softKey);
+
+                JSObject obj = new JSObject();
+                obj.put("id", "device-" + dedupKey.hashCode() + "-" + name);
+                obj.put("name", name);
+                obj.put("path", "");
+                obj.put("uri", docUri.toString());
+                obj.put("kind", kind);
+                obj.put("size", size);
+                obj.put("mimeType", (mime != null && !mime.isEmpty()) ? mime : guessMimeType(name));
+                obj.put("modifiedAt", modifiedAt > 0 ? modifiedAt : System.currentTimeMillis());
+                obj.put("parentFolder", folderName);
+                out.put(obj);
+            }
+        } catch (Exception ignored) {
+            // Skip inaccessible SAF subtree
         }
     }
 
@@ -421,29 +611,43 @@ public class PivotDeviceSyncPlugin extends Plugin {
     public void scanDeviceFiles(PluginCall call) {
         new Thread(() -> {
             JSArray files = new JSArray();
-            Set<String> seenPaths = new HashSet<>();
-            int limit = 2500;
+            Set<String> seenKeys = new HashSet<>();
+            int limit = 3000;
 
-            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenPaths, limit);
-            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenPaths, limit);
-            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenPaths, limit);
+            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, limit);
+            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, limit);
+            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, limit);
             if (Build.VERSION.SDK_INT >= 29) {
-                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenPaths, limit);
+                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, limit);
             }
-            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenPaths, limit);
+            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, limit);
+
+            try {
+                ContentResolver resolver = getContext().getContentResolver();
+                List<UriPermission> persisted = resolver.getPersistedUriPermissions();
+                for (UriPermission perm : persisted) {
+                    if (files.length() >= limit) break;
+                    if (!perm.isReadPermission()) continue;
+                    Uri treeUri = perm.getUri();
+                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                    String folderName = extractFolderNameFromTreeId(rootDocId);
+                    walkSafTree(resolver, treeUri, rootDocId, folderName, files, seenKeys, 0, limit);
+                }
+            } catch (Exception ignored) {
+            }
 
             File root = Environment.getExternalStorageDirectory();
             if (root != null && root.exists()) {
                 String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
                 for (String sub : dirs) {
-                    walkDirectory(new File(root, sub), files, seenPaths, 1, limit);
+                    walkDirectory(new File(root, sub), files, seenKeys, 1, limit);
                 }
             }
 
             JSObject res = new JSObject();
             res.put("files", files);
             res.put("total", files.length());
-            res.put("allFilesAccess", hasMediaOrStorageAccess());
+            res.put("allFilesAccess", hasAllMediaAccess() || getPersistedSafTreesCount() > 0);
             call.resolve(res);
         }).start();
     }
@@ -542,7 +746,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             try {
                 InputStream is = null;
-                if (path != null && !path.isEmpty()) {
+                if (uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
+                    try {
+                        is = getContext().getContentResolver().openInputStream(Uri.parse(uriStr));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (is == null && path != null && !path.isEmpty()) {
                     File f = new File(path);
                     if (f.exists() && f.canRead()) {
                         is = new FileInputStream(f);
@@ -695,8 +905,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
             if (!deleted && uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
                 Uri parsedUri = Uri.parse(uriStr);
                 try {
-                    int count = getContext().getContentResolver().delete(parsedUri, null, null);
-                    deleted = count > 0;
+                    if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
+                        deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                    }
+                    if (!deleted) {
+                        int count = getContext().getContentResolver().delete(parsedUri, null, null);
+                        deleted = count > 0;
+                    }
                 } catch (SecurityException secEx) {
                     if (Build.VERSION.SDK_INT >= 30 && getActivity() != null) {
                         try {

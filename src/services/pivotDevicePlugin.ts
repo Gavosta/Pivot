@@ -3,7 +3,9 @@ import type { InstalledAppEntry } from '../types/files';
 
 export interface DeviceStorageStatusResult {
   granted: boolean;
+  hasAllMedia?: boolean;
   allFilesAccess: boolean;
+  persistedTrees?: number;
   sdkInt: number;
   totalBytes?: number;
   freeBytes?: number;
@@ -34,6 +36,11 @@ export interface PivotDeviceSyncPlugin {
   requestStorageAccess(options?: {
     openAllFilesSettings?: boolean;
   }): Promise<DeviceStorageStatusResult>;
+  pickDeviceFolder(): Promise<{
+    picked: boolean;
+    uri?: string;
+    persistedTrees?: number;
+  }>;
   scanDeviceFiles(): Promise<{
     files: ScannedDeviceFile[];
     total: number;

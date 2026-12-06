@@ -1,4 +1,4 @@
-import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, WebView } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { uint8ToBase64 } from './fileStore';
 import { extractZipArchive } from './zipExtractor';
@@ -8,13 +8,13 @@ const OTA_TAG_KEY = 'pivot_ota_installed_tag';
 const OTA_BUILD_KEY = 'pivot_ota_installed_build_id';
 const OTA_BUNDLE_DIR = 'ota-bundles';
 
-interface WebViewPlugin {
+interface WebViewCompat {
   setServerBasePath(options: { path: string }): Promise<void>;
   getServerBasePath(): Promise<{ path: string }>;
   persistServerBasePath(): Promise<void>;
 }
 
-const CapacitorWebView = registerPlugin<WebViewPlugin>('WebView');
+const CapacitorWebView = WebView as unknown as WebViewCompat;
 
 export interface CurrentAppVersionInfo {
   version: string;

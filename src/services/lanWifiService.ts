@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { NetworkConnection } from '../types/files';
 
 export interface LanRemoteItem {
@@ -150,9 +150,50 @@ export async function probeLanEndpoint(
   if (outerSignal?.aborted) return null;
   if (isOwnAppOrigin(host, port)) return null;
 
+  const normalizedHost = host.trim().toLowerCase();
+  const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
+  if (Capacitor.isNativePlatform() && isLoopback) {
+    return null;
+  }
+
   const baseUrl = normalizeLanUrl(host, port);
   const targetUrl = `${baseUrl}/`;
   const start = performance.now();
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await CapacitorHttp.request({
+        url: targetUrl,
+        method: 'GET',
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
+        responseType: 'text',
+      });
+      if (outerSignal?.aborted) return null;
+      if (res.status >= 200 && res.status < 500) {
+        const latencyMs = Math.max(1, Math.round(performance.now() - start));
+        const headers = res.headers || {};
+        const davHeader = headers.dav || headers.DAV;
+        const serverHeader = (headers.server || headers.Server)?.trim();
+        const protocol: DiscoveredLanHost['protocol'] =
+          davHeader || res.status === 207 ? 'WebDAV' : 'Wi-Fi (LAN)';
+        return {
+          id: `${host}:${port}`,
+          host,
+          port,
+          name: serverHeader
+            ? `${host} (${serverHeader.split('/')[0]})`
+            : `Partage Wi-Fi · ${host}`,
+          protocol,
+          latencyMs,
+          corsReadable: true,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -178,7 +219,7 @@ export async function probeLanEndpoint(
       port,
       name: serverHeader
         ? `${host} (${serverHeader.split('/')[0]})`
-        : host === 'localhost' || host === '127.0.0.1'
+        : isLoopback
         ? `Serveur local (${host}:${port})`
         : `Partage Wi-Fi · ${host}`,
       protocol,
@@ -186,7 +227,7 @@ export async function probeLanEndpoint(
       corsReadable: true,
     };
   } catch (err) {
-    if (controller.signal.aborted || outerSignal?.aborted) {
+    if (controller.signal.aborted || outerSignal?.aborted || isLoopback) {
       return null;
     }
 
@@ -212,10 +253,7 @@ export async function probeLanEndpoint(
           id: `${host}:${port}`,
           host,
           port,
-          name:
-            host === 'localhost' || host === '127.0.0.1'
-              ? `Serveur local (${host}:${port})`
-              : `Appareil Wi-Fi · ${host}`,
+          name: `Appareil Wi-Fi · ${host}`,
           protocol: port === 5005 || port === 443 ? 'WebDAV' : 'Wi-Fi (LAN)',
           latencyMs,
           corsReadable: false,
@@ -275,11 +313,13 @@ export async function scanLocalWifiNetwork(options: {
     }
   }
 
-  // 2. Localhost & common mDNS hostnames
-  const localPorts = [8080, 8000, 5000, 8888, 5005, 8081, 3001, 80];
-  for (const port of localPorts) {
-    addTarget('127.0.0.1', port, 420);
-    addTarget('localhost', port, 420);
+  // 2. Localhost (browser only, excluding port 80) & common mDNS hostnames
+  if (!Capacitor.isNativePlatform()) {
+    const localPorts = [8080, 8000, 5000, 8888, 5005, 8081, 3001];
+    for (const port of localPorts) {
+      addTarget('127.0.0.1', port, 420);
+      addTarget('localhost', port, 420);
+    }
   }
 
   const mdnsHosts = [
@@ -394,68 +434,43 @@ export async function scanLocalWifiNetwork(options: {
   };
 }
 
-export async function browseWifiLanShare(
-  host: string,
-  port: number,
-  subPath = ''
-): Promise<LanRemoteItem[]> {
-  const baseUrl = normalizeLanUrl(host, port);
-  const targetUrl = subPath
-    ? `${baseUrl}/${subPath.replace(/^\/+/, '')}`
-    : `${baseUrl}/`;
+function parseWebDavXml(xmlText: string, targetUrl: string): LanRemoteItem[] | null {
+  const parser = new DOMParser();
+  const xml = parser.parseFromString(xmlText, 'application/xml');
+  const responses = Array.from(xml.getElementsByTagNameNS('*', 'response'));
+  if (responses.length === 0) return null;
 
-  // Try WebDAV PROPFIND first, then fallback to standard HTTP directory index
-  try {
-    const propRes = await fetch(targetUrl, {
-      method: 'PROPFIND',
-      headers: { Depth: '1' },
+  const items: LanRemoteItem[] = [];
+  for (const resp of responses) {
+    const href = resp.getElementsByTagNameNS('*', 'href')[0]?.textContent?.trim() || '';
+    if (!href) continue;
+    const resolved = new URL(href, targetUrl);
+    if (resolved.pathname === new URL(targetUrl).pathname) continue;
+
+    const isDir =
+      resp.getElementsByTagNameNS('*', 'collection').length > 0 || href.endsWith('/');
+    const rawSize =
+      resp.getElementsByTagNameNS('*', 'getcontentlength')[0]?.textContent;
+    const segments = resolved.pathname.split('/').filter(Boolean);
+    const name = decodeURIComponent(segments[segments.length - 1] || href);
+
+    items.push({
+      name,
+      url: resolved.toString(),
+      isDirectory: isDir,
+      size: rawSize ? Number.parseInt(rawSize, 10) : undefined,
     });
-    if (propRes.ok || propRes.status === 207) {
-      const xmlText = await propRes.text();
-      const parser = new DOMParser();
-      const xml = parser.parseFromString(xmlText, 'application/xml');
-      const responses = Array.from(xml.getElementsByTagNameNS('*', 'response'));
-      if (responses.length > 0) {
-        const items: LanRemoteItem[] = [];
-        for (const resp of responses) {
-          const href =
-            resp.getElementsByTagNameNS('*', 'href')[0]?.textContent?.trim() || '';
-          if (!href) continue;
-          const resolved = new URL(href, targetUrl);
-          if (resolved.pathname === new URL(targetUrl).pathname) continue;
-
-          const isDir =
-            resp.getElementsByTagNameNS('*', 'collection').length > 0 ||
-            href.endsWith('/');
-          const rawSize =
-            resp.getElementsByTagNameNS('*', 'getcontentlength')[0]?.textContent;
-          const segments = resolved.pathname.split('/').filter(Boolean);
-          const name = decodeURIComponent(segments[segments.length - 1] || href);
-
-          items.push({
-            name,
-            url: resolved.toString(),
-            isDirectory: isDir,
-            size: rawSize ? Number.parseInt(rawSize, 10) : undefined,
-          });
-        }
-        return items;
-      }
-    }
-  } catch {
-    // Fallback to standard HTTP GET index
   }
+  return items;
+}
 
-  const res = await fetch(targetUrl);
-  if (!res.ok) {
-    throw new Error(
-      `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
-    );
-  }
-
-  const contentType = res.headers.get('content-type') || '';
+function parseDirectoryListing(
+  bodyText: string,
+  contentType: string,
+  targetUrl: string
+): LanRemoteItem[] {
   if (contentType.includes('application/json')) {
-    const json = (await res.json()) as Array<{
+    const json = JSON.parse(bodyText) as Array<{
       name?: string;
       url?: string;
       isDirectory?: boolean;
@@ -473,9 +488,8 @@ export async function browseWifiLanShare(
     }
   }
 
-  const html = await res.text();
   const parser = new DOMParser();
-  const doc = parser.parseFromString(html, 'text/html');
+  const doc = parser.parseFromString(bodyText, 'text/html');
   const links = Array.from(doc.querySelectorAll('a[href]'));
   const items: LanRemoteItem[] = [];
 
@@ -494,10 +508,103 @@ export async function browseWifiLanShare(
   return items;
 }
 
+export async function browseWifiLanShare(
+  host: string,
+  port: number,
+  subPath = ''
+): Promise<LanRemoteItem[]> {
+  const baseUrl = normalizeLanUrl(host, port);
+  const targetUrl = subPath
+    ? `${baseUrl}/${subPath.replace(/^\/+/, '')}`
+    : `${baseUrl}/`;
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const propRes = await CapacitorHttp.request({
+        url: targetUrl,
+        method: 'PROPFIND',
+        headers: { Depth: '1' },
+        responseType: 'text',
+      });
+      if (propRes.status >= 200 && propRes.status < 300 && typeof propRes.data === 'string') {
+        const parsed = parseWebDavXml(propRes.data, targetUrl);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // Fallback to native HTTP GET
+    }
+
+    const res = await CapacitorHttp.get({
+      url: targetUrl,
+      responseType: 'text',
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(
+        `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
+      );
+    }
+    const headers = res.headers || {};
+    const ct = headers['content-type'] || headers['Content-Type'] || '';
+    const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+    return parseDirectoryListing(text, ct, targetUrl);
+  }
+
+  // Try WebDAV PROPFIND first, then fallback to standard HTTP directory index
+  try {
+    const propRes = await fetch(targetUrl, {
+      method: 'PROPFIND',
+      headers: { Depth: '1' },
+    });
+    if (propRes.ok || propRes.status === 207) {
+      const xmlText = await propRes.text();
+      const parsed = parseWebDavXml(xmlText, targetUrl);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // Fallback to standard HTTP GET index
+  }
+
+  const res = await fetch(targetUrl);
+  if (!res.ok) {
+    throw new Error(
+      `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
+    );
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  const bodyText = await res.text();
+  return parseDirectoryListing(bodyText, contentType, targetUrl);
+}
+
 export async function fetchWifiLanFileBytes(url: string): Promise<{
   bytes: Uint8Array;
   mimeType: string;
 }> {
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.get({
+      url,
+      responseType: 'arraybuffer',
+    });
+    if (res.status < 200 || res.status >= 300 || !res.data) {
+      throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
+    }
+    const headers = res.headers || {};
+    const mimeType =
+      headers['content-type'] || headers['Content-Type'] || 'application/octet-stream';
+    if (typeof res.data === 'string') {
+      const bin = atob(res.data.replace(/^data:[^;]+;base64,/, ''));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return { bytes: out, mimeType };
+    }
+    return {
+      bytes: new Uint8Array(res.data as ArrayBuffer),
+      mimeType,
+    };
+  }
+
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
