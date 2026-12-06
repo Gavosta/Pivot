@@ -199,6 +199,7 @@ import android.net.DhcpInfo;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -235,12 +236,16 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -303,6 +308,12 @@ import javax.net.ssl.SSLSocketFactory;
             strings = {
                 Manifest.permission.READ_EXTERNAL_STORAGE,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE
+            }
+        ),
+        @Permission(
+            alias = "wifi",
+            strings = {
+                Manifest.permission.NEARBY_WIFI_DEVICES
             }
         )
     }
@@ -1243,9 +1254,28 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private String getDeviceLocalIpv4() {
         try {
-            // 1. Inspect active network LinkProperties (most reliable on Android 10-15)
+            // 1. Inspect Wi-Fi / Ethernet networks first, then active network LinkProperties
             ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                Network[] allNets = cm.getAllNetworks();
+                if (allNets != null) {
+                    for (Network net : allNets) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+                            LinkProperties lp = cm.getLinkProperties(net);
+                            if (lp != null) {
+                                for (LinkAddress la : lp.getLinkAddresses()) {
+                                    InetAddress addr = la.getAddress();
+                                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                                        String ip = addr.getHostAddress();
+                                        if (isPrivateLanIpv4(ip)) return ip;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Network active = cm.getActiveNetwork();
                 if (active != null) {
                     LinkProperties lp = cm.getLinkProperties(active);
@@ -1756,8 +1786,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private String mapPortToProtocol(int port) {
-        if (port == 445) return "SMB";
-        if (port == 21) return "FTP";
+        if (port == 445 || port == 139) return "SMB";
+        if (port == 21 || port == 2121 || port == 3721 || port == 2221 || port == 9999) return "FTP";
         if (port == 22) return "SFTP";
         if (port == 5005 || port == 5006 || port == 443) return "WebDAV";
         return "Wi-Fi (LAN)";
@@ -1765,18 +1795,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private String mapPortToLabel(String host, int port) {
         if (port == 8765) return "Appareil Pivot · " + host;
-        if (port == 445) return "PC / Mac / NAS (SMB) · " + host;
+        if (port == 445 || port == 139) return "PC / Mac / NAS (SMB) · " + host;
+        if (port == 2121 || port == 3721 || port == 2221 || port == 9999) return "Partage mobile (FTP) · " + host;
         if (port == 21) return "Serveur FTP · " + host;
         if (port == 22) return "Serveur SFTP / SSH · " + host;
         if (port == 5000 || port == 5001) return "NAS / Serveur local · " + host;
         if (port == 5005 || port == 5006) return "Partage WebDAV · " + host;
+        if (port == 8096 || port == 8200 || port == 32400) return "Serveur média · " + host;
         return "Appareil Wi-Fi · " + host;
     }
 
     private String probeHttpServerLabel(String host, int port) {
         try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(host, port), 350);
-            s.setSoTimeout(450);
+            s.connect(new InetSocketAddress(host, port), 450);
+            s.setSoTimeout(550);
             OutputStream os = s.getOutputStream();
             String req = "GET / HTTP/1.1\\r\\nHost: " + host + ":" + port + "\\r\\nAccept: application/json\\r\\nConnection: close\\r\\n\\r\\n";
             os.write(req.getBytes(StandardCharsets.UTF_8));
@@ -1791,7 +1823,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if (line.isEmpty()) break;
                 int idx = line.indexOf(':');
                 if (idx <= 0) continue;
-                String k = line.substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String k = line.substring(0, idx).trim().toLower(Locale.ROOT);
                 String v = line.substring(idx + 1).trim();
                 if (k.equals("x-pivot-device") && !v.isEmpty()) {
                     pivotLabel = v;
@@ -1806,6 +1838,126 @@ public class PivotDeviceSyncPlugin extends Plugin {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private byte[] buildNbstatQueryPacket() {
+        byte[] pkt = new byte[50];
+        pkt[0] = (byte) 0x82;
+        pkt[1] = (byte) 0x28;
+        pkt[5] = 0x01; // 1 question
+        pkt[12] = 0x20; // encoded length 32
+        // '*' (0x2A) encoded as 'C','K', followed by 15 spaces/zeros encoded as 'A','A'
+        pkt[13] = 'C';
+        pkt[14] = 'K';
+        for (int i = 15; i < 45; i++) {
+            pkt[i] = 'A';
+        }
+        pkt[45] = 0x00;
+        pkt[46] = 0x00;
+        pkt[47] = 0x21; // NBSTAT
+        pkt[48] = 0x00;
+        pkt[49] = 0x01; // IN
+        return pkt;
+    }
+
+    private String parseNbstatResponseName(byte[] buf, int len) {
+        if (len < 57) return null;
+        int answerStart = 12;
+        while (answerStart < len && buf[answerStart] != 0) {
+            int labelLen = buf[answerStart] & 0xFF;
+            if ((labelLen & 0xC0) == 0xC0) {
+                answerStart += 2;
+                break;
+            }
+            answerStart += 1 + labelLen;
+        }
+        if (answerStart < len && buf[answerStart] == 0) {
+            answerStart += 1;
+        }
+        int numNamesPos = answerStart + 10; // TYPE(2)+CLASS(2)+TTL(4)+RDLENGTH(2)
+        if (numNamesPos >= len) return null;
+        int numNames = buf[numNamesPos] & 0xFF;
+        int entryPos = numNamesPos + 1;
+        String fallback = null;
+        for (int i = 0; i < numNames && entryPos + 18 <= len; i++) {
+            String rawName = new String(buf, entryPos, 15, StandardCharsets.US_ASCII).trim();
+            int suffix = buf[entryPos + 15] & 0xFF;
+            int flags = ((buf[entryPos + 16] & 0xFF) << 8) | (buf[entryPos + 17] & 0xFF);
+            boolean isGroup = (flags & 0x8000) != 0;
+            if (!isGroup && !rawName.isEmpty() && !rawName.startsWith("__")) {
+                if (suffix == 0x20) {
+                    return rawName;
+                }
+                if (fallback == null && suffix == 0x00) {
+                    fallback = rawName;
+                }
+            }
+            entryPos += 18;
+        }
+        return fallback;
+    }
+
+    private String queryNetbiosName(String ip) {
+        try (DatagramSocket ds = new DatagramSocket()) {
+            ds.setSoTimeout(300);
+            byte[] q = buildNbstatQueryPacket();
+            ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
+            byte[] buf = new byte[1024];
+            DatagramPacket resp = new DatagramPacket(buf, buf.length);
+            ds.receive(resp);
+            return parseNbstatResponseName(buf, resp.getLength());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private byte[] buildMdnsPtrQuery(String[] names) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(0); out.write(0); // Transaction ID
+        out.write(0); out.write(0); // Standard query
+        out.write((names.length >> 8) & 0xFF); out.write(names.length & 0xFF); // QDCOUNT
+        out.write(0); out.write(0); // ANCOUNT
+        out.write(0); out.write(0); // NSCOUNT
+        out.write(0); out.write(0); // ARCOUNT
+        for (String name : names) {
+            for (String part : name.split("\\\\.")) {
+                if (part.isEmpty()) continue;
+                byte[] b = part.getBytes(StandardCharsets.UTF_8);
+                out.write(b.length & 0x3F);
+                out.write(b);
+            }
+            out.write(0); // end of name
+            out.write(0); out.write(12); // QTYPE = PTR
+            out.write(0); out.write(1);  // QCLASS = IN
+        }
+        return out.toByteArray();
+    }
+
+    private int readDnsName(byte[] buf, int len, int offset, StringBuilder outName) {
+        int pos = offset;
+        int jumpedEnd = -1;
+        int hops = 0;
+        while (pos < len && hops < 24) {
+            hops++;
+            int b = buf[pos] & 0xFF;
+            if (b == 0) {
+                pos += 1;
+                break;
+            }
+            if ((b & 0xC0) == 0xC0) {
+                if (pos + 1 >= len) return len;
+                int ptr = ((b & 0x3F) << 8) | (buf[pos + 1] & 0xFF);
+                if (jumpedEnd == -1) jumpedEnd = pos + 2;
+                pos = ptr;
+                continue;
+            }
+            pos += 1;
+            if (pos + b > len) break;
+            if (outName.length() > 0) outName.append('.');
+            outName.append(new String(buf, pos, b, StandardCharsets.UTF_8));
+            pos += b;
+        }
+        return jumpedEnd != -1 ? jumpedEnd : pos;
     }
 
     private List<String> readArpNeighborIps(String ownIp) {
@@ -1848,6 +2000,22 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getLocalNetworkInfo(PluginCall call) {
+        String localIp = getDeviceLocalIpv4();
+        String subnet = null;
+        if (isPrivateLanIpv4(localIp)) {
+            String[] parts = localIp.split("\\\\.");
+            if (parts.length == 4) {
+                subnet = parts[0] + "." + parts[1] + "." + parts[2];
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("localIp", localIp);
+        res.put("subnet", subnet);
+        call.resolve(res);
+    }
+
+    @PluginMethod
     public void discoverLanDevices(PluginCall call) {
         new Thread(() -> {
             String localIp = getDeviceLocalIpv4();
@@ -1872,87 +2040,257 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             }
 
-            Map<String, JSObject> foundMap = new ConcurrentHashMap<>();
-            WifiManager.MulticastLock multicastLock = null;
-            NsdManager nsd = null;
-            List<NsdManager.DiscoveryListener> activeListeners = new ArrayList<>();
+            final Map<String, JSObject> foundMap = new ConcurrentHashMap<>();
+            final Set<String> liveIps = ConcurrentHashMap.newKeySet();
+            final Map<String, String> netbiosNames = new ConcurrentHashMap<>();
+            final String ownIpRef = localIp;
+            final String subnetRef = subnet;
 
+            final class Recorder {
+                void add(String host, int port, String customName, String customProto, int latencyMs, String serviceType) {
+                    if (host == null || host.isEmpty() || !isPrivateLanIpv4(host)) return;
+                    if (wifiShareRunning && host.equals(ownIpRef) && port == wifiSharePort) return;
+                    if (host.equals(ownIpRef) && port == wifiSharePort) return;
+                    liveIps.add(host);
+                    String key = host + ":" + port;
+                    if (foundMap.containsKey(key)) return;
+                    String proto = customProto != null ? customProto : mapPortToProtocol(port);
+                    String label = customName;
+                    if (label == null || label.isEmpty()) {
+                        String nb = netbiosNames.get(host);
+                        if (nb != null && (port == 445 || port == 139)) {
+                            label = nb + " (SMB) · " + host;
+                        } else if (port == 8765 || port == 8080 || port == 80 || port == 5000 || port == 5001 || port == 8000 || port == 8096 || port == 8200 || port == 8888 || port == 9000) {
+                            String probed = probeHttpServerLabel(host, port);
+                            label = probed != null ? probed : (nb != null ? nb + " · " + host : mapPortToLabel(host, port));
+                        } else if (nb != null) {
+                            label = nb + " (" + proto + ") · " + host;
+                        } else {
+                            label = mapPortToLabel(host, port);
+                        }
+                    }
+                    JSObject obj = new JSObject();
+                    obj.put("id", key);
+                    obj.put("host", host);
+                    obj.put("port", port);
+                    obj.put("name", label);
+                    obj.put("protocol", proto);
+                    obj.put("latencyMs", Math.max(1, latencyMs));
+                    obj.put("corsReadable", port != 445 && port != 139 && port != 22 && port != 21 && port != 2121 && port != 3721 && port != 2221 && port != 9999);
+                    if (serviceType != null) obj.put("serviceType", serviceType);
+                    if (foundMap.putIfAbsent(key, obj) == null) {
+                        emitLanHostFound(obj);
+                    }
+                }
+            }
+            final Recorder recorder = new Recorder();
+
+            WifiManager.MulticastLock multicastLock = null;
             try {
                 WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
                 if (wm != null) {
-                    multicastLock = wm.createMulticastLock("PivotNsdLock");
+                    multicastLock = wm.createMulticastLock("PivotLanLock");
                     multicastLock.setReferenceCounted(false);
                     multicastLock.acquire();
-                }
-                nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
-                if (nsd != null) {
-                    final NsdManager nsdRef = nsd;
-                    final String ownIpRef = localIp;
-                    String[] serviceTypes = new String[] {
-                        "_pivot._tcp.",
-                        "_http._tcp.",
-                        "_https._tcp.",
-                        "_webdav._tcp.",
-                        "_webdavs._tcp.",
-                        "_smb._tcp.",
-                        "_ftp._tcp.",
-                        "_sftp-ssh._tcp.",
-                        "_ssh._tcp.",
-                        "_workstation._tcp."
-                    };
-                    for (final String sType : serviceTypes) {
-                        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
-                            @Override public void onDiscoveryStarted(String regType) {}
-                            @Override public void onDiscoveryStopped(String serviceType) {}
-                            @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
-                            @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
-                            @Override public void onServiceLost(NsdServiceInfo service) {}
-                            @Override
-                            public void onServiceFound(NsdServiceInfo service) {
-                                try {
-                                    nsdRef.resolveService(service, new NsdManager.ResolveListener() {
-                                        @Override public void onResolveFailed(NsdServiceInfo s, int err) {}
-                                        @Override
-                                        public void onServiceResolved(NsdServiceInfo resolved) {
-                                            InetAddress hostAddr = resolved.getHost();
-                                            if (hostAddr == null) return;
-                                            String host = hostAddr.getHostAddress();
-                                            int port = resolved.getPort();
-                                            if (host == null || port <= 0) return;
-                                            if (wifiShareRunning && host.equals(ownIpRef) && port == wifiSharePort) return;
-                                            String proto = "Wi-Fi (LAN)";
-                                            if (sType.contains("_smb") || sType.contains("_workstation")) proto = "SMB";
-                                            else if (sType.contains("_ftp")) proto = "FTP";
-                                            else if (sType.contains("_sftp") || sType.contains("_ssh")) proto = "SFTP";
-                                            else if (sType.contains("_webdav") || port == 443 || port == 5005 || port == 5006) proto = "WebDAV";
-                                            String key = host + ":" + port;
-                                            JSObject obj = new JSObject();
-                                            obj.put("id", key);
-                                            obj.put("host", host);
-                                            obj.put("port", port);
-                                            obj.put("name", resolved.getServiceName() != null ? resolved.getServiceName() : mapPortToLabel(host, port));
-                                            obj.put("protocol", proto);
-                                            obj.put("latencyMs", 8);
-                                            obj.put("corsReadable", true);
-                                            obj.put("serviceType", sType);
-                                            foundMap.put(key, obj);
-                                            emitLanHostFound(obj);
-                                        }
-                                    });
-                                } catch (Exception ignored) {
-                                }
-                            }
-                        };
-                        try {
-                            nsd.discoverServices(sType, NsdManager.PROTOCOL_DNS_SD, listener);
-                            activeListeners.add(listener);
-                        } catch (Exception ignored) {
-                        }
-                    }
                 }
             } catch (Exception ignored) {
             }
 
+            // 1. Concurrent UDP Discovery (SSDP/UPnP + NetBIOS Broadcast + Raw UDP mDNS)
+            // Does NOT call NsdManager.discoverServices so Android 15/16 System Connectivity Resources picker never freezes the screen!
+            ExecutorService udpPool = Executors.newFixedThreadPool(3);
+            CountDownLatch udpLatch = new CountDownLatch(3);
+
+            // 1A: SSDP / UPnP M-SEARCH (discovers NAS, routers, media servers, PCs sharing media)
+            udpPool.submit(() -> {
+                try (DatagramSocket ds = new DatagramSocket()) {
+                    ds.setSoTimeout(500);
+                    String msearch = "M-SEARCH * HTTP/1.1\\r\\nHOST: 239.255.255.250:1900\\r\\nMAN: \\"ssdp:discover\\"\\r\\nMX: 2\\r\\nST: ssdp:all\\r\\n\\r\\n";
+                    byte[] payload = msearch.getBytes(StandardCharsets.UTF_8);
+                    InetAddress group = InetAddress.getByName("239.255.255.250");
+                    ds.send(new DatagramPacket(payload, payload.length, group, 1900));
+                    Thread.sleep(150);
+                    ds.send(new DatagramPacket(payload, payload.length, group, 1900));
+
+                    long deadline = System.currentTimeMillis() + 1800;
+                    byte[] buf = new byte[2048];
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket p = new DatagramPacket(buf, buf.length);
+                            ds.receive(p);
+                            String senderIp = p.getAddress().getHostAddress();
+                            if (senderIp == null || senderIp.equals(ownIpRef) || !isPrivateLanIpv4(senderIp)) continue;
+                            liveIps.add(senderIp);
+                            String text = new String(buf, 0, p.getLength(), StandardCharsets.UTF_8);
+                            String loc = null;
+                            String srv = null;
+                            for (String ln : text.split("\\\\r?\\\\n")) {
+                                int c = ln.indexOf(':');
+                                if (c <= 0) continue;
+                                String k = ln.substring(0, c).trim().toLowerCase(Locale.ROOT);
+                                String v = ln.substring(c + 1).trim();
+                                if (k.equals("location")) loc = v;
+                                else if (k.equals("server")) srv = v;
+                            }
+                            if (loc != null && loc.startsWith("http")) {
+                                try {
+                                    URL u = new URL(loc);
+                                    int up = u.getPort() > 0 ? u.getPort() : (loc.startsWith("https") ? 443 : 80);
+                                    String uh = u.getHost();
+                                    if (isPrivateLanIpv4(uh) && !uh.equals(ownIpRef)) {
+                                        String label = srv != null && !srv.isEmpty()
+                                            ? uh + " (" + srv.split("[ /]")[0] + ")"
+                                            : "Appareil UPnP · " + uh;
+                                        if (up == 80 || up == 443 || up == 5000 || up == 5001 || up == 8080 || up == 8000 || up == 8096 || up == 8200 || up == 9000) {
+                                            recorder.add(uh, up, label, null, 15, "_upnp._tcp");
+                                        }
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        } catch (SocketTimeoutException ignored) {
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    udpLatch.countDown();
+                }
+            });
+
+            // 1B: NetBIOS Broadcast Name Query (discovers Windows PCs, Macs & Samba NAS on UDP 137)
+            udpPool.submit(() -> {
+                try (DatagramSocket ds = new DatagramSocket()) {
+                    ds.setBroadcast(true);
+                    ds.setSoTimeout(450);
+                    byte[] q = buildNbstatQueryPacket();
+                    if (subnetRef != null) {
+                        try {
+                            ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(subnetRef + ".255"), 137));
+                        } catch (Exception ignored) {}
+                    }
+                    try {
+                        ds.send(new DatagramPacket(q, q.length, InetAddress.getByName("255.255.255.255"), 137));
+                    } catch (Exception ignored) {}
+
+                    long deadline = System.currentTimeMillis() + 1600;
+                    byte[] buf = new byte[1024];
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket p = new DatagramPacket(buf, buf.length);
+                            ds.receive(p);
+                            String senderIp = p.getAddress().getHostAddress();
+                            if (senderIp == null || senderIp.equals(ownIpRef) || !isPrivateLanIpv4(senderIp)) continue;
+                            liveIps.add(senderIp);
+                            String nb = parseNbstatResponseName(buf, p.getLength());
+                            if (nb != null && !nb.isEmpty()) {
+                                netbiosNames.put(senderIp, nb);
+                            }
+                        } catch (SocketTimeoutException ignored) {
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    udpLatch.countDown();
+                }
+            });
+
+            // 1C: Raw UDP mDNS PTR Query (224.0.0.251:5353 — finds Mac, Linux, NAS, Pivot, FTP, WebDAV without NsdManager picker)
+            udpPool.submit(() -> {
+                MulticastSocket ms = null;
+                try {
+                    ms = new MulticastSocket();
+                    ms.setTimeToLive(255);
+                    ms.setSoTimeout(500);
+                    InetAddress mdnsGroup = InetAddress.getByName("224.0.0.251");
+                    byte[] query = buildMdnsPtrQuery(new String[] {
+                        "_pivot._tcp.local",
+                        "_smb._tcp.local",
+                        "_http._tcp.local",
+                        "_webdav._tcp.local",
+                        "_ftp._tcp.local",
+                        "_afpovertcp._tcp.local"
+                    });
+                    ms.send(new DatagramPacket(query, query.length, mdnsGroup, 5353));
+
+                    long deadline = System.currentTimeMillis() + 1800;
+                    byte[] buf = new byte[4096];
+                    Map<String, String> mdnsTargetToIp = new HashMap<>();
+                    List<String[]> mdnsSrvs = new ArrayList<>(); // [serviceName, target, port]
+
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket p = new DatagramPacket(buf, buf.length);
+                            ms.receive(p);
+                            String senderIp = p.getAddress().getHostAddress();
+                            if (senderIp != null && !senderIp.equals(ownIpRef) && isPrivateLanIpv4(senderIp)) {
+                                liveIps.add(senderIp);
+                            }
+                            int len = p.getLength();
+                            if (len < 12) continue;
+                            int qdCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+                            int anCount = ((buf[6] & 0xFF) << 8) | (buf[7] & 0xFF);
+                            int nsCount = ((buf[8] & 0xFF) << 8) | (buf[9] & 0xFF);
+                            int arCount = ((buf[10] & 0xFF) << 8) | (buf[11] & 0xFF);
+                            int pos = 12;
+                            for (int i = 0; i < qdCount && pos < len; i++) {
+                                StringBuilder tmp = new StringBuilder();
+                                pos = readDnsName(buf, len, pos, tmp) + 4;
+                            }
+                            int totalRr = anCount + nsCount + arCount;
+                            for (int i = 0; i < totalRr && pos + 10 <= len; i++) {
+                                StringBuilder rrName = new StringBuilder();
+                                pos = readDnsName(buf, len, pos, rrName);
+                                if (pos + 10 > len) break;
+                                int rrType = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
+                                int rdLen = ((buf[pos + 8] & 0xFF) << 8) | (buf[pos + 9] & 0xFF);
+                                int rdataPos = pos + 10;
+                                pos = rdataPos + rdLen;
+                                if (pos > len) break;
+                                if (rrType == 1 && rdLen == 4) { // A record
+                                    String ipStr = (buf[rdataPos] & 0xFF) + "." + (buf[rdataPos + 1] & 0xFF) + "." + (buf[rdataPos + 2] & 0xFF) + "." + (buf[rdataPos + 3] & 0xFF);
+                                    if (isPrivateLanIpv4(ipStr) && !ipStr.equals(ownIpRef)) {
+                                        liveIps.add(ipStr);
+                                        mdnsTargetToIp.put(rrName.toString().toLowerCase(Locale.ROOT), ipStr);
+                                    }
+                                } else if (rrType == 33 && rdLen > 6) { // SRV record
+                                    int srvPort = ((buf[rdataPos + 4] & 0xFF) << 8) | (buf[rdataPos + 5] & 0xFF);
+                                    StringBuilder target = new StringBuilder();
+                                    readDnsName(buf, len, rdataPos + 6, target);
+                                    if (srvPort > 0) {
+                                        mdnsSrvs.add(new String[] { rrName.toString(), target.toString().toLowerCase(Locale.ROOT), String.valueOf(srvPort) });
+                                    }
+                                }
+                            }
+                        } catch (SocketTimeoutException ignored) {
+                        }
+                    }
+
+                    for (String[] srv : mdnsSrvs) {
+                        String srvName = srv[0];
+                        String target = srv[1];
+                        int srvPort = Integer.parseInt(srv[2]);
+                        String ip = mdnsTargetToIp.get(target);
+                        if (ip != null && !ip.equals(ownIpRef)) {
+                            String friendly = srvName;
+                            int dotTcp = srvName.indexOf("._");
+                            if (dotTcp > 0) friendly = srvName.substring(0, dotTcp);
+                            String proto = null;
+                            if (srvName.contains("._smb")) proto = "SMB";
+                            else if (srvName.contains("._ftp")) proto = "FTP";
+                            else if (srvName.contains("._webdav")) proto = "WebDAV";
+                            recorder.add(ip, srvPort, friendly + " · " + ip, proto, 10, srvName);
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (ms != null) {
+                        try { ms.close(); } catch (Exception ignored) {}
+                    }
+                    udpLatch.countDown();
+                }
+            });
+
+            // 2. Build prioritized target IP list
             List<String> targetIps = new ArrayList<>();
             Set<String> seenIps = new HashSet<>();
             for (String arpIp : readArpNeighborIps(localIp)) {
@@ -1969,102 +2307,120 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             }
 
+            // Wait briefly (up to 900ms) for instant UDP hits so those IPs get scanned first
+            try { udpLatch.await(900, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+
+            // Reorder targetIps so UDP-discovered live IPs come first
+            if (!liveIps.isEmpty()) {
+                List<String> ordered = new ArrayList<>(targetIps.size());
+                for (String ip : targetIps) {
+                    if (liveIps.contains(ip)) ordered.add(ip);
+                }
+                for (String ip : targetIps) {
+                    if (!liveIps.contains(ip)) ordered.add(ip);
+                }
+                targetIps = ordered;
+            }
+
             final int totalHosts = Math.max(1, targetIps.size());
             emitLanScanProgress(0, totalHosts, localIp, subnet);
 
+            // 3. Phase A: Fast parallel per-(host, port) sweep on top 6 file-sharing ports
             if (!targetIps.isEmpty()) {
-                final int[] primaryPorts = new int[] { 8765, 445, 5005, 8080, 21, 80 };
-                final int[] extraPorts = new int[] { 5000, 5001, 5006, 8000, 8888, 22, 443 };
-                ExecutorService pool = Executors.newFixedThreadPool(96);
-                CountDownLatch latch = new CountDownLatch(targetIps.size());
-                AtomicInteger completed = new AtomicInteger(0);
-                final String finalIp = localIp;
-                final String finalSubnet = subnet;
-                final String finalGatewayIp = gatewayIp;
+                final int[] primaryPorts = new int[] { 445, 8765, 2121, 21, 8080, 5005 };
+                final int totalTasks = targetIps.size() * primaryPorts.length;
+                ExecutorService poolA = Executors.newFixedThreadPool(72);
+                CountDownLatch latchA = new CountDownLatch(totalTasks);
+                AtomicInteger completedIps = new AtomicInteger(0);
+                final Map<String, AtomicInteger> perIpRemaining = new ConcurrentHashMap<>();
+                for (String ip : targetIps) {
+                    perIpRemaining.put(ip, new AtomicInteger(primaryPorts.length));
+                }
 
                 for (final String host : targetIps) {
-                    pool.submit(() -> {
-                        try {
-                            boolean hostResponded = false;
-                            for (int port : primaryPorts) {
+                    for (final int port : primaryPorts) {
+                        poolA.submit(() -> {
+                            try {
                                 long t0 = System.currentTimeMillis();
                                 try (Socket s = new Socket()) {
-                                    s.connect(new InetSocketAddress(host, port), 160);
-                                    hostResponded = true;
+                                    s.connect(new InetSocketAddress(host, port), 380);
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
-                                    String key = host + ":" + port;
-                                    if (!foundMap.containsKey(key)) {
-                                        String label = mapPortToLabel(host, port);
-                                        if (port == 8765 || port == 8080 || port == 80) {
-                                            String probed = probeHttpServerLabel(host, port);
-                                            if (probed != null) label = probed;
-                                        }
-                                        JSObject obj = new JSObject();
-                                        obj.put("id", key);
-                                        obj.put("host", host);
-                                        obj.put("port", port);
-                                        obj.put("name", label);
-                                        obj.put("protocol", mapPortToProtocol(port));
-                                        obj.put("latencyMs", latency);
-                                        obj.put("corsReadable", port != 445 && port != 22);
-                                        foundMap.put(key, obj);
-                                        emitLanHostFound(obj);
-                                    }
+                                    recorder.add(host, port, null, null, latency, null);
+                                } catch (java.net.ConnectException refusedEx) {
+                                    // Connection actively refused (TCP RST) => host is alive on Wi-Fi!
+                                    liveIps.add(host);
                                 } catch (Exception ignored) {
                                 }
-                            }
-                            if (hostResponded || host.equals(finalGatewayIp)) {
-                                for (int port : extraPorts) {
-                                    long t0 = System.currentTimeMillis();
-                                    try (Socket s = new Socket()) {
-                                        s.connect(new InetSocketAddress(host, port), 180);
-                                        int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
-                                        String key = host + ":" + port;
-                                        if (!foundMap.containsKey(key)) {
-                                            String label = mapPortToLabel(host, port);
-                                            if (port == 5000 || port == 8000 || port == 8888) {
-                                                String probed = probeHttpServerLabel(host, port);
-                                                if (probed != null) label = probed;
-                                            }
-                                            JSObject obj = new JSObject();
-                                            obj.put("id", key);
-                                            obj.put("host", host);
-                                            obj.put("port", port);
-                                            obj.put("name", label);
-                                            obj.put("protocol", mapPortToProtocol(port));
-                                            obj.put("latencyMs", latency);
-                                            obj.put("corsReadable", port != 22);
-                                            foundMap.put(key, obj);
-                                            emitLanHostFound(obj);
-                                        }
-                                    } catch (Exception ignored) {
+                            } finally {
+                                AtomicInteger rem = perIpRemaining.get(host);
+                                if (rem != null && rem.decrementAndGet() == 0) {
+                                    int done = completedIps.incrementAndGet();
+                                    if (done % 10 == 0 || done == totalHosts) {
+                                        emitLanScanProgress(done, totalHosts, ownIpRef, subnetRef);
                                     }
                                 }
+                                latchA.countDown();
                             }
-                        } finally {
-                            int done = completed.incrementAndGet();
-                            if (done % 12 == 0 || done == totalHosts) {
-                                emitLanScanProgress(done, totalHosts, finalIp, finalSubnet);
-                            }
-                            latch.countDown();
-                        }
-                    });
+                        });
+                    }
                 }
 
                 try {
-                    latch.await(11, TimeUnit.SECONDS);
+                    latchA.await(10, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
-                pool.shutdownNow();
-            } else {
-                try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
+                poolA.shutdownNow();
             }
 
-            if (nsd != null) {
-                for (NsdManager.DiscoveryListener l : activeListeners) {
-                    try { nsd.stopServiceDiscovery(l); } catch (Exception ignored) {}
-                }
+            try { udpLatch.await(500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            udpPool.shutdownNow();
+
+            // 4. Phase B: Deep-probe all live hosts (SSDP / mDNS / NetBIOS / ARP / Phase A responders)
+            if (isPrivateLanIpv4(gatewayIp) && !gatewayIp.equals(ownIpRef)) {
+                liveIps.add(gatewayIp);
             }
+            if (!liveIps.isEmpty()) {
+                final int[] secondaryPorts = new int[] {
+                    139, 80, 443, 5000, 5001, 5006, 8000, 8008, 8081, 8096, 8200, 8888, 9000, 9090, 9999, 3721, 2221, 22
+                };
+                ExecutorService poolB = Executors.newFixedThreadPool(32);
+                CountDownLatch latchB = new CountDownLatch(liveIps.size());
+                for (final String liveHost : liveIps) {
+                    poolB.submit(() -> {
+                        try {
+                            if (!netbiosNames.containsKey(liveHost)) {
+                                String nb = queryNetbiosName(liveHost);
+                                if (nb != null && !nb.isEmpty()) {
+                                    netbiosNames.put(liveHost, nb);
+                                    JSObject existingSmb = foundMap.get(liveHost + ":445");
+                                    if (existingSmb != null) {
+                                        existingSmb.put("name", nb + " (SMB) · " + liveHost);
+                                        emitLanHostFound(existingSmb);
+                                    }
+                                }
+                            }
+                            for (int port : secondaryPorts) {
+                                if (port == 139 && foundMap.containsKey(liveHost + ":445")) continue;
+                                long t0 = System.currentTimeMillis();
+                                try (Socket s = new Socket()) {
+                                    s.connect(new InetSocketAddress(liveHost, port), 320);
+                                    int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                    recorder.add(liveHost, port, null, null, latency, null);
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        } finally {
+                            latchB.countDown();
+                        }
+                    });
+                }
+                try {
+                    latchB.await(4, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                poolB.shutdownNow();
+            }
+
             if (multicastLock != null && multicastLock.isHeld()) {
                 try { multicastLock.release(); } catch (Exception ignored) {}
             }

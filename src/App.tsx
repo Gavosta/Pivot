@@ -34,8 +34,6 @@ import {
   Wifi,
 } from 'lucide-react';
 import type {
-  CloudAccount,
-  CloudProviderId,
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
@@ -94,12 +92,6 @@ import {
   setGoogleSession,
   uploadDocxToGoogleDrive,
 } from './services/googleWorkspace';
-import {
-  deleteCloudAccount,
-  getCloudProviderMeta,
-  listCloudAccounts,
-  saveCloudAccount,
-} from './services/cloudStorageService';
 import { CxHeroHeader } from './components/CxHeroHeader';
 import { CleanerModal } from './components/CleanerModal';
 import { PdfEditorModal } from './components/PdfEditorModal';
@@ -108,12 +100,11 @@ import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
-import { CloudConnectModal } from './components/CloudConnectModal';
-import { CloudBrowserModal } from './components/CloudBrowserModal';
-import { AppUpdateModal } from './components/AppUpdateModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import {
   type UpdateCheckResult,
+  type UpdateProgressEvent,
+  applyOneClickAppUpdate,
   checkForAppUpdate,
 } from './services/appUpdateService';
 import {
@@ -173,10 +164,8 @@ export default function App() {
     useState<NetworkConnection['protocol']>('Wi-Fi (LAN)');
   const [activeLanBrowser, setActiveLanBrowser] =
     useState<NetworkConnection | null>(null);
-  const [updateModalState, setUpdateModalState] = useState<{
-    open: boolean;
-    autoStart: boolean;
-  }>({ open: false, autoStart: false });
+  const [isUpdatingApp, setIsUpdatingApp] = useState(false);
+  const [appUpdateProgress, setAppUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
@@ -213,17 +202,6 @@ export default function App() {
   const [togglingWifiShare, setTogglingWifiShare] = useState(false);
   const lanScanAbortRef = useRef<AbortController | null>(null);
   const networksRef = useRef<NetworkConnection[]>([]);
-
-  // Cloud Services (OneDrive, Google Drive, Nextcloud, Dropbox, kDrive, pCloud, Koofr, WebDAV)
-  const [cloudAccounts, setCloudAccounts] = useState<CloudAccount[]>(() =>
-    listCloudAccounts()
-  );
-  const [cloudConnectTarget, setCloudConnectTarget] = useState<{
-    provider: CloudProviderId;
-    reconnectAccount?: CloudAccount;
-  } | null>(null);
-  const [activeCloudBrowser, setActiveCloudBrowser] =
-    useState<CloudAccount | null>(null);
 
   // Google Workspace Auth & Drive Docs state (Option 2: OAuth 2.0 / Code / Bearer — zero Firebase)
   const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(null);
@@ -274,6 +252,37 @@ export default function App() {
     setStatusMessage(msg);
     setTimeout(() => setStatusMessage(null), 3200);
   }, []);
+
+  const handleInstantAppUpdate = useCallback(async () => {
+    if (isUpdatingApp) return;
+    setIsUpdatingApp(true);
+    setAppUpdateProgress({
+      stage: 'checking',
+      percent: 8,
+      message: 'Vérification de la mise à jour...',
+    });
+    try {
+      const latest = await checkForAppUpdate();
+      setUpdateCheckResult(latest);
+      if (!latest.hasUpdate) {
+        notify(`Pivot est déjà à jour (${latest.latestVersionLabel}).`);
+        setIsUpdatingApp(false);
+        setAppUpdateProgress(null);
+        return;
+      }
+      await applyOneClickAppUpdate(latest, (ev) => {
+        setAppUpdateProgress(ev);
+      });
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'La mise à jour n’a pas pu être appliquée.'
+      );
+      setIsUpdatingApp(false);
+      setAppUpdateProgress(null);
+    }
+  }, [isUpdatingApp, notify]);
 
   const refreshData = useCallback(async () => {
     const [allFiles, allSigs, allNets] = await Promise.all([
@@ -521,7 +530,6 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
-      setCloudAccounts(listCloudAccounts());
       if (isNativeAndroidDevice()) {
         getWifiShareStatus().then(async (status) => {
           if (status?.running) {
@@ -553,20 +561,6 @@ export default function App() {
         setNeedsGoogleAuth(true);
       }
     );
-
-    if (!getGoogleAccessToken()) {
-      const savedGoogleAcc = listCloudAccounts().find(
-        (acc) => acc.provider === 'google-drive' && Boolean(acc.accessToken)
-      );
-      if (savedGoogleAcc?.accessToken) {
-        setGoogleSession(savedGoogleAcc.accessToken, {
-          email: savedGoogleAcc.email || savedGoogleAcc.name,
-          displayName: savedGoogleAcc.name,
-        }).catch(() => {
-          // Ignore invalid cached token until user connects
-        });
-      }
-    }
 
     return () => unsubscribe();
   }, []);
@@ -602,24 +596,6 @@ export default function App() {
       setGoogleToken(session.accessToken);
       setNeedsGoogleAuth(false);
       setQuickGoogleTokenInput('');
-
-      const existingAcc = listCloudAccounts().find(
-        (acc) => acc.provider === 'google-drive'
-      );
-      const nextAcc: CloudAccount = {
-        id: existingAcc?.id || `cloud-${crypto.randomUUID()}`,
-        provider: 'google-drive',
-        name:
-          existingAcc?.name ||
-          (session.user.displayName
-            ? `Google Drive · ${session.user.displayName}`
-            : 'Google Drive'),
-        accessToken: session.accessToken,
-        email: session.user.email || existingAcc?.email,
-        createdAt: existingAcc?.createdAt || Date.now(),
-        lastSyncedAt: Date.now(),
-      };
-      setCloudAccounts(saveCloudAccount(nextAcc));
       await loadDriveDocs(session.accessToken);
       notify('Connecté à Google Docs & Drive.');
       return true;
@@ -918,8 +894,14 @@ export default function App() {
       onConfirm: async (val) => {
         const activeTok = getGoogleAccessToken() || googleToken;
         if (!activeTok) {
-          setCloudConnectTarget({ provider: 'google-drive' });
-          notify('Connectez votre compte Google Drive (jeton Bearer, code ou OAuth).');
+          setNeedsGoogleAuth(true);
+          setActiveTab('local');
+          setBrowseView({
+            kind: 'category',
+            category: 'google_docs',
+            title: 'Google Docs',
+          });
+          notify('Connectez votre compte Google pour créer un Google Doc.');
           return;
         }
         const initialHtml = `<h1>${val.trim() || 'Document Pivot'}</h1><p>Créé depuis Pivot.</p>`;
@@ -1235,29 +1217,49 @@ export default function App() {
         onCreateBlankDoc={handleCreateBlankWordDoc}
         onImportFiles={() => fileInputRef.current?.click()}
         onCreateFolder={handleCreateFolder}
-        onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: false })}
+        onOpenAppUpdate={() => void handleInstantAppUpdate()}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
+        isUpdatingApp={isUpdatingApp}
       />
 
-      {updateCheckResult?.hasUpdate && (
+      {isUpdatingApp && appUpdateProgress ? (
+        <div className="bg-sky-50 border-b border-sky-200 px-4 py-2.5">
+          <div className="max-w-6xl mx-auto space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
+              <span className="font-medium text-sky-950 truncate">
+                {appUpdateProgress.message}
+              </span>
+              <span className="font-mono font-semibold text-sky-700 tabular-nums shrink-0">
+                {appUpdateProgress.percent}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-sky-100 overflow-hidden">
+              <div
+                className="h-full bg-sky-600 transition-all duration-200"
+                style={{ width: `${appUpdateProgress.percent}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      ) : updateCheckResult?.hasUpdate ? (
         <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <DownloadCloud className="w-4 h-4 text-emerald-700 shrink-0" />
               <p className="text-xs sm:text-sm font-medium text-emerald-950 truncate">
-                Mise à jour disponible ({updateCheckResult.latestVersionLabel}) — sans retélécharger l’application.
+                Mise à jour disponible ({updateCheckResult.latestVersionLabel}) — installation directe sans APK.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => setUpdateModalState({ open: true, autoStart: true })}
+              onClick={() => void handleInstantAppUpdate()}
               className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-xs font-semibold shrink-0 transition-colors"
             >
               Mettre à jour maintenant
             </button>
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -1376,40 +1378,26 @@ export default function App() {
                 )}
 
                 <div className="space-y-3 text-left">
-                  <button
-                    type="button"
-                    onClick={() => setCloudConnectTarget({ provider: 'google-drive' })}
-                    className="w-full h-11 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
-                  >
-                    <ExternalLink className="w-4 h-4" />
-                    Ouvrir la page de connexion Google
-                  </button>
-
-                  <details className="pt-2 border-t border-slate-200">
-                    <summary className="cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-700 select-none">
-                      Options avancées (jeton d’accès manuel)
-                    </summary>
-                    <div className="mt-2.5 flex flex-col sm:flex-row gap-2">
-                      <div className="relative flex-1">
-                        <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                        <input
-                          type="password"
-                          value={quickGoogleTokenInput}
-                          onChange={(e) => setQuickGoogleTokenInput(e.target.value)}
-                          placeholder="Coller un jeton d'accès..."
-                          className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isLoggingInGoogle || !quickGoogleTokenInput.trim()}
-                        onClick={() => handleQuickGoogleTokenConnect(quickGoogleTokenInput)}
-                        className="h-11 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 shrink-0"
-                      >
-                        {isLoggingInGoogle ? 'Connexion...' : 'Connecter'}
-                      </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
+                      <input
+                        type="password"
+                        value={quickGoogleTokenInput}
+                        onChange={(e) => setQuickGoogleTokenInput(e.target.value)}
+                        placeholder="Coller un jeton d'accès OAuth Google..."
+                        className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
                     </div>
-                  </details>
+                    <button
+                      type="button"
+                      disabled={isLoggingInGoogle || !quickGoogleTokenInput.trim()}
+                      onClick={() => handleQuickGoogleTokenConnect(quickGoogleTokenInput)}
+                      className="h-11 px-4 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 disabled:opacity-50 shrink-0"
+                    >
+                      {isLoggingInGoogle ? 'Connexion...' : 'Connecter'}
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : loadingGoogleDocs ? (
@@ -2610,17 +2598,19 @@ export default function App() {
         ) : (
           /* RÉSEAU TAB */
           <section className="space-y-6 pt-1">
-            {/* Cloud & Wi-Fi Local Shortcuts */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 pb-2">
+            {/* Wi-Fi & Local Server Shortcuts */}
+            <div className="grid grid-cols-2 gap-3 pb-1">
               <button
                 type="button"
                 onClick={() => {
+                  lanScanAbortRef.current?.abort();
+                  setLanScanning(false);
                   setNetworkInitialProtocol('Wi-Fi (LAN)');
                   setNetworkModalOpen(true);
                 }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex items-center gap-3"
               >
-                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
                   <Wifi className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
@@ -2634,115 +2624,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  const existing = cloudAccounts.find((a) => a.provider === 'google-drive');
-                  if (existing) {
-                    setActiveCloudBrowser(existing);
-                  } else {
-                    setCloudConnectTarget({ provider: 'google-drive' });
-                  }
-                }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
-              >
-                <div className="w-11 h-11 rounded-xl bg-[#2563EB] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    Google Drive
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    {cloudAccounts.some((a) => a.provider === 'google-drive') ? (
-                      <span className="text-emerald-600 font-medium">Connecté</span>
-                    ) : (
-                      'Configurer'
-                    )}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const existing = cloudAccounts.find((a) => a.provider === 'onedrive');
-                  if (existing) {
-                    setActiveCloudBrowser(existing);
-                  } else {
-                    setCloudConnectTarget({ provider: 'onedrive' });
-                  }
-                }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
-              >
-                <div className="w-11 h-11 rounded-xl bg-[#0078D4] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    OneDrive
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    {cloudAccounts.some((a) => a.provider === 'onedrive') ? (
-                      <span className="text-emerald-600 font-medium">Connecté</span>
-                    ) : (
-                      'Microsoft 365'
-                    )}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const existing = cloudAccounts.find((a) => a.provider === 'nextcloud');
-                  if (existing) {
-                    setActiveCloudBrowser(existing);
-                  } else {
-                    setCloudConnectTarget({ provider: 'nextcloud' });
-                  }
-                }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
-              >
-                <div className="w-11 h-11 rounded-xl bg-[#0082C9] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    Nextcloud
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    {cloudAccounts.some((a) => a.provider === 'nextcloud') ? (
-                      <span className="text-emerald-600 font-medium">Connecté</span>
-                    ) : (
-                      'Cloud privé'
-                    )}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setCloudConnectTarget({ provider: 'dropbox' })}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-emerald-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
-              >
-                <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    Autres Clouds
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">Dropbox, kDrive...</p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
+                  lanScanAbortRef.current?.abort();
+                  setLanScanning(false);
                   setNetworkInitialProtocol('SMB');
                   setNetworkModalOpen(true);
                 }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex items-center gap-3"
               >
-                <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
                   <Server className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
@@ -2754,114 +2643,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* Connected Cloud Services Section */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Services Cloud (OneDrive, Google Drive, Nextcloud &amp; WebDAV)
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Parcourez, ouvrez, envoyez et supprimez vos fichiers Cloud directement depuis Pivot.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setCloudConnectTarget({ provider: 'onedrive' })}
-                  className="h-9 px-3.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Ajouter un Cloud
-                </button>
-              </div>
-
-              {cloudAccounts.length === 0 ? (
-                <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs sm:text-sm text-slate-600">
-                    Aucun compte Cloud connecté. Ajoutez Microsoft OneDrive, Google Drive, Nextcloud, Dropbox, kDrive, pCloud ou Koofr.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setCloudConnectTarget({ provider: 'onedrive' })}
-                      className="h-8 px-3 rounded-lg bg-[#0078D4] text-white text-xs font-semibold hover:opacity-95"
-                    >
-                      OneDrive
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCloudConnectTarget({ provider: 'google-drive' })}
-                      className="h-8 px-3 rounded-lg bg-[#2563EB] text-white text-xs font-semibold hover:opacity-95"
-                    >
-                      Google Drive
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCloudConnectTarget({ provider: 'nextcloud' })}
-                      className="h-8 px-3 rounded-lg bg-[#0082C9] text-white text-xs font-semibold hover:opacity-95"
-                    >
-                      Nextcloud
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {cloudAccounts.map((acc) => {
-                    const meta = getCloudProviderMeta(acc.provider);
-                    return (
-                      <div
-                        key={acc.id}
-                        className="p-4 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-3"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className="w-11 h-11 rounded-xl text-white flex items-center justify-center shrink-0"
-                            style={{ backgroundColor: meta.color }}
-                          >
-                            <Cloud className="w-5 h-5" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {acc.name}
-                            </p>
-                            <p className="text-xs text-slate-500 truncate">
-                              {meta.label}
-                              {acc.email
-                                ? ` · ${acc.email}`
-                                : acc.username
-                                ? ` · ${acc.username}`
-                                : ''}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setActiveCloudBrowser(acc)}
-                            className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold"
-                          >
-                            Parcourir
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCloudAccounts(deleteCloudAccount(acc.id));
-                              notify(`${acc.name} retiré.`);
-                            }}
-                            aria-label="Supprimer le compte Cloud"
-                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
                   Appareils Wi-Fi &amp; emplacements réseau
@@ -2869,7 +2651,7 @@ export default function App() {
                 <p className="text-xs text-slate-500 mt-0.5">
                   Statut : {getWifiStatus().connectionType}
                   {lanScanProgress?.localIp ? ` · IP locale ${lanScanProgress.localIp}` : ''}
-                  {' '}— Détection mDNS &amp; scan Wi-Fi local (Pivot, PC/Mac SMB, FTP, WebDAV).
+                  {' '}— Détection mDNS, UPnP, NetBIOS &amp; scan Wi-Fi local (Pivot, PC/Mac SMB, FTP, WebDAV).
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -2891,6 +2673,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    lanScanAbortRef.current?.abort();
+                    setLanScanning(false);
                     setNetworkInitialProtocol('Wi-Fi (LAN)');
                     setNetworkModalOpen(true);
                   }}
@@ -2951,18 +2735,6 @@ export default function App() {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {wifiShareStatus?.error &&
-                    !wifiShareStatus?.running &&
-                    wifiShareStatus.error.includes('APK') && (
-                      <button
-                        type="button"
-                        onClick={() => setUpdateModalState({ open: true, autoStart: false })}
-                        className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold transition-colors flex items-center gap-1.5"
-                      >
-                        <DownloadCloud className="w-3.5 h-3.5" />
-                        Mettre à jour l’APK
-                      </button>
-                    )}
                   <button
                     type="button"
                     disabled={togglingWifiShare}
@@ -3229,6 +3001,8 @@ export default function App() {
       {networkModalOpen && (
         <NetworkModal
           initialProtocol={networkInitialProtocol}
+          initialDiscoveredHosts={discoveredLanHosts}
+          initialLocalIp={lanScanProgress?.localIp ?? null}
           onClose={() => setNetworkModalOpen(false)}
           onAddConnection={async (conn) => {
             await saveNetworkConnection(conn);
@@ -3242,64 +3016,6 @@ export default function App() {
             ) {
               setActiveLanBrowser(conn);
             }
-          }}
-        />
-      )}
-
-      {cloudConnectTarget && (
-        <CloudConnectModal
-          initialProvider={cloudConnectTarget.provider}
-          reconnectAccount={cloudConnectTarget.reconnectAccount}
-          existingGoogleToken={googleToken || getGoogleAccessToken()}
-          existingGoogleEmail={googleUser?.email}
-          onGoogleSessionCreated={(session) => {
-            setGoogleSession(session.accessToken, {
-              email: session.email,
-              displayName: session.displayName,
-            }).catch(() => {});
-            if (isGoogleDocsView) {
-              loadDriveDocs(session.accessToken);
-            }
-          }}
-          onClose={() => setCloudConnectTarget(null)}
-          onSaveAccount={(acc) => {
-            setCloudAccounts(saveCloudAccount(acc));
-            if (acc.provider === 'google-drive' && acc.accessToken) {
-              setGoogleSession(acc.accessToken, {
-                email: acc.email || acc.name,
-                displayName: acc.name,
-              }).catch(() => {});
-            }
-            notify(`${acc.name} connecté.`);
-            setActiveCloudBrowser(acc);
-          }}
-        />
-      )}
-
-      {activeCloudBrowser && (
-        <CloudBrowserModal
-          account={activeCloudBrowser}
-          onClose={() => setActiveCloudBrowser(null)}
-          onAccountUpdated={(updated) => {
-            setCloudAccounts(saveCloudAccount(updated));
-            setActiveCloudBrowser(updated);
-          }}
-          onRequestReconnect={(acc) => {
-            setCloudConnectTarget({
-              provider: acc.provider,
-              reconnectAccount: acc,
-            });
-          }}
-          onImportRemoteFile={async (name, bytes, mimeType) => {
-            const saved = await saveNewFile({
-              name,
-              parentId: ROOT_IDS.DOWNLOADS,
-              mimeType,
-              data: bytes,
-            });
-            await refreshData();
-            notify(`${name} importé depuis ${activeCloudBrowser.name}.`);
-            await handleOpenFile(saved);
           }}
         />
       )}
@@ -3326,15 +3042,6 @@ export default function App() {
             notify(`${name} importé via Wi-Fi dans Téléchargements.`);
             await handleOpenFile(saved);
           }}
-        />
-      )}
-
-      {updateModalState.open && (
-        <AppUpdateModal
-          initialCheckResult={updateCheckResult}
-          autoStart={updateModalState.autoStart}
-          onUpdateStateChange={(res) => setUpdateCheckResult(res)}
-          onClose={() => setUpdateModalState({ open: false, autoStart: false })}
         />
       )}
 
@@ -3412,8 +3119,14 @@ export default function App() {
           hasGoogleToken={Boolean(googleToken || getGoogleAccessToken())}
           onClose={() => setActiveDoc(null)}
           onRequestGoogleSignIn={async () => {
-            setCloudConnectTarget({ provider: 'google-drive' });
-            notify('Connectez votre compte Google Drive (jeton Bearer, code ou OAuth).');
+            setActiveDoc(null);
+            setActiveTab('local');
+            setBrowseView({
+              kind: 'category',
+              category: 'google_docs',
+              title: 'Google Docs',
+            });
+            notify('Connectez votre compte Google dans Google Docs.');
             return false;
           }}
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {

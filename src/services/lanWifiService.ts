@@ -455,7 +455,7 @@ export async function scanLocalWifiNetwork(options: {
         if (!signal?.aborted) pushHost(dev);
       });
 
-      const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 11000 });
+      const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 14500 });
       if (signal?.aborted) {
         return {
           hosts: found,
@@ -471,17 +471,31 @@ export async function scanLocalWifiNetwork(options: {
         pushHost(dev);
       }
     } catch {
-      // Fallback: if APK doesn't yet support discoverLanDevices, run CapacitorHttp probe across common /24
-      const rtcIp = await detectLocalIpViaWebRTC(700);
-      if (rtcIp && !signal?.aborted) {
-        nativeIp = rtcIp;
-        nativeSubnet = rtcIp.split('.').slice(0, 3).join('.');
-        const ownOctet = Number.parseInt(rtcIp.split('.')[3], 10);
+      // Fallback: if APK doesn't yet support discoverLanDevices, get IP natively (never WebRTC on Android)
+      let fallbackIp: string | null = null;
+      try {
+        const netInfo = await PivotDeviceSync.getLocalNetworkInfo();
+        fallbackIp = netInfo?.localIp || null;
+      } catch {
+        try {
+          const shareStatus = await PivotDeviceSync.getWifiShareStatus();
+          fallbackIp = shareStatus?.ip || null;
+        } catch {
+          fallbackIp = null;
+        }
+      }
+
+      if (fallbackIp && !signal?.aborted) {
+        nativeIp = fallbackIp;
+        nativeSubnet = fallbackIp.split('.').slice(0, 3).join('.');
+        const ownOctet = Number.parseInt(fallbackIp.split('.')[3], 10);
         const queue: Array<{ host: string; port: number }> = [];
         for (let o = 1; o <= 254; o += 1) {
           if (o === ownOctet) continue;
           queue.push({ host: `${nativeSubnet}.${o}`, port: 8765 });
           queue.push({ host: `${nativeSubnet}.${o}`, port: 8080 });
+          queue.push({ host: `${nativeSubnet}.${o}`, port: 5005 });
+          queue.push({ host: `${nativeSubnet}.${o}`, port: 80 });
         }
         let done = 0;
         let ptr = 0;

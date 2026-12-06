@@ -332,17 +332,48 @@ async function clearBrowserCachesAndWorkers(): Promise<void> {
   }
 }
 
+async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
+  let targetUrl = initialUrl;
+  for (let hop = 0; hop < 4; hop += 1) {
+    const res = await CapacitorHttp.get({
+      url: targetUrl,
+      headers: {
+        Accept: 'application/octet-stream, */*',
+      },
+      responseType: 'arraybuffer',
+    });
+
+    if (
+      (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) &&
+      res.headers
+    ) {
+      const nextLoc = res.headers.location || res.headers.Location;
+      if (nextLoc) {
+        targetUrl = nextLoc;
+        continue;
+      }
+    }
+
+    if (res.status < 200 || res.status >= 300 || !res.data) {
+      throw new Error(`Échec du téléchargement OTA (HTTP ${res.status}).`);
+    }
+
+    return typeof res.data === 'string'
+      ? base64ToUint8(res.data)
+      : new Uint8Array(res.data as ArrayBuffer);
+  }
+  throw new Error('Trop de redirections lors du téléchargement OTA.');
+}
+
 export async function applyOneClickAppUpdate(
   checkResult: UpdateCheckResult,
   onProgress?: (ev: UpdateProgressEvent) => void
 ): Promise<void> {
-  // Native Android OTA flow using Capacitor WebView.setServerBasePath + Filesystem
+  // Native Android OTA flow using Capacitor WebView.setServerBasePath + Filesystem (no APK download)
   if (Capacitor.isNativePlatform()) {
-    if (!checkResult.otaAsset) {
-      throw new Error(
-        'Aucun paquet OTA trouvé dans cette Release. Relancez un build GitHub pour inclure pivot-web-bundle.zip.'
-      );
-    }
+    const otaUrl =
+      checkResult.otaAsset?.browserDownloadUrl ||
+      `https://github.com/${GITHUB_REPO}/releases/latest/download/pivot-web-bundle.zip`;
 
     const targetTag =
       checkResult.latestTag?.replace(/[^a-zA-Z0-9._-]/g, '_') || `ota-${Date.now()}`;
@@ -353,19 +384,7 @@ export async function applyOneClickAppUpdate(
       message: 'Téléchargement de la mise à jour en cours...',
     });
 
-    const downloadRes = await CapacitorHttp.get({
-      url: checkResult.otaAsset.browserDownloadUrl,
-      responseType: 'arraybuffer',
-    });
-
-    if (downloadRes.status < 200 || downloadRes.status >= 300 || !downloadRes.data) {
-      throw new Error(`Échec du téléchargement OTA (HTTP ${downloadRes.status}).`);
-    }
-
-    const zipBytes =
-      typeof downloadRes.data === 'string'
-        ? base64ToUint8(downloadRes.data)
-        : new Uint8Array(downloadRes.data as ArrayBuffer);
+    const zipBytes = await downloadOtaZipBytes(otaUrl);
 
     onProgress?.({
       stage: 'extracting',
@@ -412,9 +431,13 @@ export async function applyOneClickAppUpdate(
       try {
         const parsed = JSON.parse(new TextDecoder().decode(versionEntry.bytes)) as {
           buildId?: string;
+          releaseTag?: string;
         };
         if (parsed.buildId) {
           localStorage.setItem(OTA_BUILD_KEY, parsed.buildId);
+        }
+        if (parsed.releaseTag && !checkResult.latestTag) {
+          localStorage.setItem(OTA_TAG_KEY, parsed.releaseTag);
         }
       } catch {
         // Ignore version.json parse issues
@@ -435,6 +458,10 @@ export async function applyOneClickAppUpdate(
       percent: 100,
       message: 'Mise à jour installée ! Redémarrage...',
     });
+
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 350);
     return;
   }
 

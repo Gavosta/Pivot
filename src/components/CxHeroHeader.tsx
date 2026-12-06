@@ -25,6 +25,7 @@ interface CxHeroHeaderProps {
   onCreateFolder: () => void;
   onOpenAppUpdate: () => void;
   hasUpdateAvailable?: boolean;
+  isUpdatingApp?: boolean;
 }
 
 export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
@@ -41,6 +42,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
     onCreateFolder,
     onOpenAppUpdate,
     hasUpdateAvailable = false,
+    isUpdatingApp = false,
   }) => {
     const [heroSlide, setHeroSlide] = useState<0 | 1>(0);
     const [menuOpen, setMenuOpen] = useState(false);
@@ -178,13 +180,14 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 <div className="flex items-center gap-1 shrink-0 relative">
                   <button
                     type="button"
+                    disabled={isUpdatingApp}
                     onClick={onOpenAppUpdate}
                     aria-label="Mettre à jour l'application"
                     title="Mettre à jour l'application"
-                    className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors"
+                    className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors disabled:opacity-60"
                   >
-                    <DownloadCloud className="w-5 h-5" />
-                    {hasUpdateAvailable && (
+                    <DownloadCloud className={`w-5 h-5 ${isUpdatingApp ? 'animate-pulse' : ''}`} />
+                    {hasUpdateAvailable && !isUpdatingApp && (
                       <span className="absolute top-2.5 right-2.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0284C7]" />
                     )}
                   </button>
@@ -259,17 +262,18 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                         <div className="my-1 border-t border-slate-100" />
                         <button
                           type="button"
+                          disabled={isUpdatingApp}
                           onClick={() => {
                             setMenuOpen(false);
                             onOpenAppUpdate();
                           }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
+                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors disabled:opacity-60"
                         >
                           <span className="flex items-center gap-3">
                             <DownloadCloud className="w-4 h-4 text-sky-600" />
-                            Mettre à jour l’application
+                            {isUpdatingApp ? 'Mise à jour en cours...' : 'Mettre à jour l’application'}
                           </span>
-                          {hasUpdateAvailable && (
+                          {hasUpdateAvailable && !isUpdatingApp && (
                             <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                           )}
                         </button>

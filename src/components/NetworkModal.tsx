@@ -20,6 +20,8 @@ import {
 
 interface NetworkModalProps {
   initialProtocol?: NetworkConnection['protocol'];
+  initialDiscoveredHosts?: DiscoveredLanHost[];
+  initialLocalIp?: string | null;
   onClose: () => void;
   onAddConnection: (conn: NetworkConnection) => Promise<void>;
 }
@@ -86,6 +88,8 @@ const HOME_PRESETS: Array<{
 
 export const NetworkModal: React.FC<NetworkModalProps> = ({
   initialProtocol = 'Wi-Fi (LAN)',
+  initialDiscoveredHosts = [],
+  initialLocalIp = null,
   onClose,
   onAddConnection,
 }) => {
@@ -105,8 +109,18 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   const [scanning, setScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(null);
-  const [discovered, setDiscovered] = useState<DiscoveredLanHost[]>([]);
+  const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(
+    initialLocalIp
+      ? {
+          scanned: 254,
+          total: 254,
+          localIp: initialLocalIp,
+          subnet: initialLocalIp.split('.').slice(0, 3).join('.'),
+          mixedContentRestricted: false,
+        }
+      : null
+  );
+  const [discovered, setDiscovered] = useState<DiscoveredLanHost[]>(initialDiscoveredHosts);
   const scanAbortRef = useRef<AbortController | null>(null);
 
   const wifiStatus = getWifiStatus();
@@ -140,11 +154,13 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   }, []);
 
   useEffect(() => {
-    runScan();
+    if (initialDiscoveredHosts.length === 0) {
+      runScan();
+    }
     return () => {
       scanAbortRef.current?.abort();
     };
-  }, [runScan]);
+  }, [runScan, initialDiscoveredHosts.length]);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
     setProtocol(p);

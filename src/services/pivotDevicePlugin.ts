@@ -94,6 +94,10 @@ export interface PivotDeviceSyncPlugin {
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;
+  getLocalNetworkInfo(): Promise<{
+    localIp: string | null;
+    subnet: string | null;
+  }>;
   discoverLanDevices(options?: { timeoutMs?: number }): Promise<{
     localIp: string | null;
     subnet: string | null;
