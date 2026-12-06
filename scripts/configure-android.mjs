@@ -121,6 +121,36 @@ if (fs.existsSync(buildGradlePath)) {
     );
   }
 
+  if (!gradle.includes('com.hierynomus:smbj')) {
+    gradle = gradle.replace(
+      /dependencies\s*\{/,
+      `dependencies {
+    implementation 'com.hierynomus:smbj:0.14.0'
+    implementation 'com.rapid7.client:dcerpc:0.12.13'
+    implementation 'org.slf4j:slf4j-nop:1.7.36'`
+    );
+  }
+
+  if (!gradle.includes('META-INF/NOTICE.md')) {
+    gradle = gradle.replace(
+      /android\s*\{/,
+      `android {
+    packagingOptions {
+        resources {
+            excludes += [
+                'META-INF/NOTICE.md',
+                'META-INF/LICENSE.md',
+                'META-INF/LICENSE.txt',
+                'META-INF/NOTICE.txt',
+                'META-INF/DEPENDENCIES',
+                'META-INF/INDEX.LIST',
+                'META-INF/io.netty.versions.properties'
+            ]
+        }
+    }`
+    );
+  }
+
   fs.writeFileSync(buildGradlePath, gradle, 'utf8');
   console.log(`Configured build.gradle versionCode=${runNumber}, versionName=1.0.${runNumber}`);
 }
@@ -129,9 +159,12 @@ if (fs.existsSync(proguardRulesPath)) {
   let rules = fs.readFileSync(proguardRulesPath, 'utf8');
   if (!rules.includes('ActivityCallback')) {
     rules += `\n# Keep Pivot native Capacitor plugin and callbacks\n-keep class com.pivot.explorateur.** { *; }\n-keepclassmembers class * extends com.getcapacitor.Plugin {\n    @com.getcapacitor.PluginMethod <methods>;\n    @com.getcapacitor.annotation.PermissionCallback <methods>;\n    @com.getcapacitor.annotation.ActivityCallback <methods>;\n}\n`;
-    fs.writeFileSync(proguardRulesPath, rules, 'utf8');
-    console.log('Configured proguard-rules.pro for PivotDeviceSyncPlugin.');
   }
+  if (!rules.includes('com.hierynomus')) {
+    rules += `\n# Keep SMBJ & DCE-RPC classes\n-keep class com.hierynomus.** { *; }\n-keep class com.rapid7.** { *; }\n-keep class org.bouncycastle.** { *; }\n-keep class org.slf4j.** { *; }\n-dontwarn org.ietf.jgss.**\n-dontwarn javax.naming.**\n-dontwarn javax.security.**\n`;
+  }
+  fs.writeFileSync(proguardRulesPath, rules, 'utf8');
+  console.log('Configured proguard-rules.pro for PivotDeviceSyncPlugin & SMBJ.');
 }
 
 const pivotDeviceSyncPluginJava = `package com.pivot.explorateur;
@@ -223,6 +256,25 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import com.hierynomus.msdtyp.AccessMask;
+import com.hierynomus.msfscc.FileAttributes;
+import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
+import com.hierynomus.mssmb2.SMB2CreateDisposition;
+import com.hierynomus.mssmb2.SMB2CreateOptions;
+import com.hierynomus.mssmb2.SMB2ShareAccess;
+import com.hierynomus.smbj.SMBClient;
+import com.hierynomus.smbj.SmbConfig;
+import com.hierynomus.smbj.auth.AuthenticationContext;
+import com.hierynomus.smbj.connection.Connection;
+import com.hierynomus.smbj.session.Session;
+import com.hierynomus.smbj.share.DiskShare;
+import com.hierynomus.smbj.share.Share;
+import com.rapid7.client.dcerpc.mssrvs.ServerService;
+import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo0;
+import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo1;
+import com.rapid7.client.dcerpc.transport.RPCTransport;
+import com.rapid7.client.dcerpc.transport.SMBTransportFactories;
+import java.util.EnumSet;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -2037,15 +2089,16 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return new InetSocketAddress(ip, port);
     }
 
-    private Socket connectAndLoginFtp(String host, int port, String user, String pass, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
+    private Socket connectAndLoginFtp(String host, int port, String user, String pass, boolean anonymous, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
         Socket ctrl = new Socket();
         ctrl.connect(new InetSocketAddress(host, port), 5000);
         ctrl.setSoTimeout(10000);
         BufferedReader reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
         OutputStream ctrlOut = ctrl.getOutputStream();
         readFtpResponse(reader);
-        String u = (user == null || user.isEmpty() || user.equals("invité")) ? "anonymous" : user;
-        String p = (pass == null || pass.isEmpty()) ? "pivot@local" : pass;
+        boolean isAnon = anonymous || user == null || user.isEmpty() || user.equals("invité") || user.equals("anonymous");
+        String u = isAnon ? "anonymous" : user;
+        String p = (isAnon || pass == null || pass.isEmpty()) ? "pivot@local" : pass;
         ctrlOut.write(("USER " + u + "\\r\\n").getBytes(StandardCharsets.UTF_8));
         ctrlOut.flush();
         String uResp = readFtpResponse(reader);
@@ -2055,7 +2108,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             String pResp = readFtpResponse(reader);
             if (!pResp.startsWith("230") && !pResp.startsWith("200")) {
                 ctrl.close();
-                throw new Exception("Authentification FTP refusée : " + pResp);
+                throw new Exception("AUTH_REQUIRED: Authentification FTP refusée : " + pResp);
             }
         }
         ctrlOut.write("TYPE I\\r\\n".getBytes(StandardCharsets.UTF_8));
@@ -2072,13 +2125,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
         int port = call.getInt("port", 21);
         String user = call.getString("username", "anonymous");
         String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
         String path = call.getString("path", "/");
         new Thread(() -> {
             Socket ctrl = null;
             try {
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
-                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, rArr, oArr);
                 BufferedReader reader = rArr[0];
                 OutputStream ctrlOut = oArr[0];
                 if (path != null && !path.isEmpty() && !path.equals("/")) {
@@ -2132,13 +2186,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
         int port = call.getInt("port", 21);
         String user = call.getString("username", "anonymous");
         String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
         String path = call.getString("path", "");
         new Thread(() -> {
             Socket ctrl = null;
             try {
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
-                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, rArr, oArr);
                 InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
                 try (Socket dataSock = new Socket()) {
                     dataSock.connect(dataAddr, 5000);
@@ -2176,6 +2231,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         int port = call.getInt("port", 21);
         String user = call.getString("username", "anonymous");
         String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
         String path = call.getString("path", "");
         String dataBase64 = call.getString("dataBase64", "");
         new Thread(() -> {
@@ -2184,7 +2240,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
-                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, rArr, oArr);
                 InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
                 try (Socket dataSock = new Socket()) {
                     dataSock.connect(dataAddr, 5000);
@@ -2464,6 +2520,293 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject("Erreur WebDAV mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    // =========================================================================
+    // Native SMB2/SMB3 Client (via SMBJ + Rapid7 DCE-RPC)
+    // =========================================================================
+
+    private Session connectAndAuthSmb(
+        Connection conn,
+        String user,
+        String pass,
+        boolean anonymous
+    ) throws Exception {
+        String cleanUser = user == null ? "" : user.trim();
+        String cleanPass = pass == null ? "" : pass;
+        boolean useAnon = anonymous || cleanUser.isEmpty() || cleanUser.equals("invité") || cleanUser.equals("anonymous");
+        if (useAnon) {
+            try {
+                return conn.authenticate(AuthenticationContext.anonymous());
+            } catch (Exception anonEx) {
+                try {
+                    return conn.authenticate(AuthenticationContext.guest());
+                } catch (Exception guestEx) {
+                    throw new Exception("AUTH_REQUIRED: Ce partage SMB refuse la connexion anonyme. Saisissez un identifiant et un mot de passe ci-dessus.");
+                }
+            }
+        }
+
+        String domain = "";
+        String account = cleanUser;
+        int bs = cleanUser.indexOf('\\\\');
+        if (bs > 0) {
+            domain = cleanUser.substring(0, bs);
+            account = cleanUser.substring(bs + 1);
+        } else {
+            int at = cleanUser.indexOf('@');
+            if (at > 0) {
+                account = cleanUser.substring(0, at);
+                domain = cleanUser.substring(at + 1);
+            }
+        }
+        try {
+            return conn.authenticate(new AuthenticationContext(account, cleanPass.toCharArray(), domain));
+        } catch (Exception ex) {
+            throw new Exception("AUTH_REQUIRED: Identifiant ou mot de passe SMB refusé (" + ex.getMessage() + ").");
+        }
+    }
+
+    @PluginMethod
+    public void browseSmb(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawPath = call.getString("path", "/");
+        String explicitShare = call.getString("shareName", "");
+
+        if (host.isEmpty()) {
+            call.reject("Adresse IP SMB requise.");
+            return;
+        }
+
+        new Thread(() -> {
+            SmbConfig config = SmbConfig.builder()
+                .withTimeout(10, TimeUnit.SECONDS)
+                .withSoTimeout(15, TimeUnit.SECONDS)
+                .build();
+            try (SMBClient client = new SMBClient(config);
+                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
+
+                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+                String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
+                if (cleanPath.isEmpty() && explicitShare != null && !explicitShare.trim().isEmpty()) {
+                    cleanPath = explicitShare.trim().replaceAll("^/+|/+$", "");
+                }
+
+                JSArray items = new JSArray();
+                if (cleanPath.isEmpty()) {
+                    List<String> shareNames = new ArrayList<>();
+                    try {
+                        RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
+                        ServerService serverService = new ServerService(transport);
+                        try {
+                            List<NetShareInfo1> shares1 = serverService.getShares1();
+                            for (NetShareInfo1 sh : shares1) {
+                                String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
+                                if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
+                                    shareNames.add(sName);
+                                }
+                            }
+                        } catch (Exception lvl1Ex) {
+                            List<NetShareInfo0> shares0 = serverService.getShares0();
+                            for (NetShareInfo0 sh : shares0) {
+                                String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
+                                if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
+                                    shareNames.add(sName);
+                                }
+                            }
+                        }
+                    } catch (Exception rpcEx) {
+                        // Fallback: probe standard share names if IPC$ enumeration is restricted
+                        String[] commonShares = new String[] { "Public", "Shared", "Share", "Documents", "Downloads", "Users", "Media", "Videos", "Music" };
+                        for (String cand : commonShares) {
+                            try (Share testShare = session.connectShare(cand)) {
+                                if (testShare instanceof DiskShare) {
+                                    shareNames.add(cand);
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+
+                    for (String sName : shareNames) {
+                        JSObject obj = new JSObject();
+                        obj.put("name", sName);
+                        obj.put("path", "/" + sName);
+                        obj.put("isDirectory", true);
+                        obj.put("isShare", true);
+                        items.put(obj);
+                    }
+
+                    JSObject res = new JSObject();
+                    res.put("items", items);
+                    if (items.length() == 0) {
+                        res.put("shareListingWarning", "Ce serveur SMB masque la liste automatique des partages. Saisissez le nom du partage (ex : Public, Users) ou vos identifiants ci-dessus.");
+                    }
+                    call.resolve(res);
+                    return;
+                }
+
+                String[] parts = cleanPath.split("/", 2);
+                String shareName = parts[0];
+                String relDir = parts.length > 1 ? parts[1].replace('/', '\\\\') : "";
+
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Le partage « " + shareName + " » n'est pas un dossier de fichiers.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    for (FileIdBothDirectoryInformation info : diskShare.list(relDir)) {
+                        String fname = info.getFileName();
+                        if (fname == null || fname.equals(".") || fname.equals("..")) continue;
+                        boolean isDir = (info.getFileAttributes() & 0x10L) != 0;
+                        long size = info.getEndOfFile();
+                        String itemPath = "/" + shareName + (relDir.isEmpty() ? "" : "/" + relDir.replace('\\\\', '/')) + "/" + fname;
+
+                        JSObject obj = new JSObject();
+                        obj.put("name", fname);
+                        obj.put("path", itemPath);
+                        obj.put("isDirectory", isDir);
+                        obj.put("size", size);
+                        items.put(obj);
+                    }
+                }
+
+                JSObject res = new JSObject();
+                res.put("items", items);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(ex.getMessage() != null ? ex.getMessage() : "Erreur connexion SMB.");
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void downloadSmbFile(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawPath = call.getString("path", "");
+
+        String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
+        String[] parts = cleanPath.split("/", 2);
+        if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+            call.reject("Chemin de fichier SMB invalide.");
+            return;
+        }
+        String shareName = parts[0];
+        String relFile = parts[1].replace('/', '\\\\');
+
+        new Thread(() -> {
+            SmbConfig config = SmbConfig.builder()
+                .withTimeout(10, TimeUnit.SECONDS)
+                .withSoTimeout(20, TimeUnit.SECONDS)
+                .build();
+            try (SMBClient client = new SMBClient(config);
+                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
+
+                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Partage SMB invalide.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
+                        relFile,
+                        EnumSet.of(AccessMask.GENERIC_READ),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        EnumSet.of(SMB2CreateOptions.FILE_SEQUENTIAL_ONLY)
+                    );
+                         InputStream is = smbFile.getInputStream()) {
+                        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[16384];
+                        int n;
+                        long total = 0;
+                        while ((n = is.read(chunk)) != -1) {
+                            total += n;
+                            if (total > 50L * 1024L * 1024L) {
+                                call.reject("Fichier SMB trop volumineux (> 50 Mo).");
+                                return;
+                            }
+                            buf.write(chunk, 0, n);
+                        }
+                        byte[] data = buf.toByteArray();
+                        JSObject res = new JSObject();
+                        res.put("dataBase64", Base64.encodeToString(data, Base64.NO_WRAP));
+                        res.put("size", data.length);
+                        call.resolve(res);
+                    }
+                }
+            } catch (Exception ex) {
+                call.reject("Erreur téléchargement SMB : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void uploadSmbFile(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawPath = call.getString("path", "");
+        String dataBase64 = call.getString("dataBase64", "");
+
+        String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
+        String[] parts = cleanPath.split("/", 2);
+        if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+            call.reject("Ouvrez un dossier SMB avant d'envoyer un fichier.");
+            return;
+        }
+        String shareName = parts[0];
+        String relFile = parts[1].replace('/', '\\\\');
+
+        new Thread(() -> {
+            SmbConfig config = SmbConfig.builder()
+                .withTimeout(10, TimeUnit.SECONDS)
+                .withSoTimeout(20, TimeUnit.SECONDS)
+                .build();
+            try (SMBClient client = new SMBClient(config);
+                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
+
+                byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Partage SMB invalide.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
+                        relFile,
+                        EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null
+                    );
+                         OutputStream os = smbFile.getOutputStream()) {
+                        os.write(bytes);
+                        os.flush();
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("uploaded", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur envoi SMB : " + ex.getMessage());
             }
         }).start();
     }

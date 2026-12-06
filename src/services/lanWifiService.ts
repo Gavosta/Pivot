@@ -11,6 +11,8 @@ export interface LanRemoteItem {
   isDirectory: boolean;
   size?: number;
   ftpPath?: string;
+  smbPath?: string;
+  isShare?: boolean;
 }
 
 export interface WifiStatusInfo {
@@ -150,6 +152,24 @@ export function normalizeLanUrl(host: string, port: number): string {
       ? ''
       : `:${port}`;
   return `${protocol}://${cleanHost}${portSuffix}`;
+}
+
+export function formatConnectionAddress(
+  conn: Pick<NetworkConnection, 'protocol' | 'host' | 'port'>,
+  subPath = ''
+): string {
+  const cleanSub = subPath.replace(/^\/+/, '');
+  if (conn.protocol === 'SMB') {
+    const portSuffix = conn.port && conn.port !== 445 ? `:${conn.port}` : ':445';
+    return `smb://${conn.host}${portSuffix}/${cleanSub}`;
+  }
+  if (conn.protocol === 'FTP') {
+    return `ftp://${conn.host}:${conn.port || 21}/${cleanSub}`;
+  }
+  if (conn.protocol === 'SFTP') {
+    return `sftp://${conn.host}:${conn.port || 22}/${cleanSub}`;
+  }
+  return `${normalizeLanUrl(conn.host, conn.port)}${cleanSub ? `/${cleanSub}` : ''}`;
 }
 
 function isPrivateIpv4(ip: string): boolean {
@@ -739,9 +759,18 @@ function parseDirectoryListing(
 
 function buildBasicAuthHeaders(
   username?: string,
-  password?: string
+  password?: string,
+  anonymous?: boolean
 ): Record<string, string> {
-  if (!username || username === 'invité' || !password) return {};
+  if (
+    anonymous ||
+    !username ||
+    username === 'invité' ||
+    username === 'anonymous' ||
+    !password
+  ) {
+    return {};
+  }
   const raw = `${username}:${password}`;
   const bytes = new TextEncoder().encode(raw);
   let bin = '';
@@ -756,12 +785,13 @@ export async function browseWifiLanShare(
   port: number,
   subPath = '',
   username?: string,
-  password?: string
+  password?: string,
+  anonymous?: boolean
 ): Promise<LanRemoteItem[]> {
   const baseUrl = normalizeLanUrl(host, port);
   const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
   const targetUrl = cleanSub ? `${baseUrl}/${cleanSub}/` : `${baseUrl}/`;
-  const authHeaders = buildBasicAuthHeaders(username, password);
+  const authHeaders = buildBasicAuthHeaders(username, password, anonymous);
 
   if (Capacitor.isNativePlatform()) {
     try {
@@ -836,12 +866,17 @@ export async function browseFtpShare(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('Le protocole FTP direct nécessite l’application Android Pivot.');
   }
+  const isAnon =
+    Boolean(connection.anonymous) ||
+    !connection.username ||
+    connection.username === 'invité';
   const ftpPath = subPath ? `/${subPath.replace(/^\/+/, '')}` : '/';
   const res = await PivotDeviceSync.browseFtp({
     host: connection.host,
     port: connection.port || 21,
-    username: connection.username || 'anonymous',
-    password: connection.password || '',
+    username: isAnon ? 'anonymous' : connection.username,
+    password: isAnon ? '' : connection.password || '',
+    anonymous: isAnon,
     path: ftpPath,
   });
   return (res.items || []).map((item) => ({
@@ -860,11 +895,76 @@ export async function downloadFtpShareBytes(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('Le téléchargement FTP nécessite l’application Android Pivot.');
   }
+  const isAnon =
+    Boolean(connection.anonymous) ||
+    !connection.username ||
+    connection.username === 'invité';
   const res = await PivotDeviceSync.downloadFtpFile({
     host: connection.host,
     port: connection.port || 21,
-    username: connection.username || 'anonymous',
-    password: connection.password || '',
+    username: isAnon ? 'anonymous' : connection.username,
+    password: isAnon ? '' : connection.password || '',
+    anonymous: isAnon,
+    path: remotePath,
+  });
+  const bin = atob(res.dataBase64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return { bytes: out, mimeType: 'application/octet-stream' };
+}
+
+export async function browseSmbShare(
+  connection: NetworkConnection,
+  subPath = ''
+): Promise<{ items: LanRemoteItem[]; shareListingWarning?: string }> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error(
+      `Le parcours SMB (${formatConnectionAddress(connection)}) fonctionne nativement dans l’application Android Pivot (APK). Dans un navigateur web, ouvrez ce partage depuis l’APK Android ou activez WebDAV / HTTP sur cet appareil.`
+    );
+  }
+  const isAnon = Boolean(connection.anonymous);
+  const effectiveSub =
+    subPath ||
+    (connection.shareName ? connection.shareName.replace(/^\/+|\/+$/g, '') : '');
+  const smbPath = effectiveSub ? `/${effectiveSub.replace(/^\/+/, '')}` : '/';
+  const res = await PivotDeviceSync.browseSmb({
+    host: connection.host,
+    port: connection.port || 445,
+    username: isAnon ? '' : connection.username || '',
+    password: isAnon ? '' : connection.password || '',
+    anonymous: isAnon,
+    path: smbPath,
+    shareName: connection.shareName,
+  });
+  return {
+    items: (res.items || []).map((item) => ({
+      name: item.name,
+      url: `smb://${connection.host}:${connection.port || 445}${item.path}`,
+      isDirectory: item.isDirectory,
+      size: item.size,
+      smbPath: item.path,
+      isShare: item.isShare,
+    })),
+    shareListingWarning: res.shareListingWarning,
+  };
+}
+
+export async function downloadSmbShareBytes(
+  connection: NetworkConnection,
+  remotePath: string
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le téléchargement SMB nécessite l’application Android Pivot.');
+  }
+  const isAnon = Boolean(connection.anonymous);
+  const res = await PivotDeviceSync.downloadSmbFile({
+    host: connection.host,
+    port: connection.port || 445,
+    username: isAnon ? '' : connection.username || '',
+    password: isAnon ? '' : connection.password || '',
+    anonymous: isAnon,
     path: remotePath,
   });
   const bin = atob(res.dataBase64);
@@ -878,12 +978,13 @@ export async function downloadFtpShareBytes(
 export async function fetchWifiLanFileBytes(
   url: string,
   username?: string,
-  password?: string
+  password?: string,
+  anonymous?: boolean
 ): Promise<{
   bytes: Uint8Array;
   mimeType: string;
 }> {
-  const authHeaders = buildBasicAuthHeaders(username, password);
+  const authHeaders = buildBasicAuthHeaders(username, password, anonymous);
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
@@ -928,10 +1029,39 @@ export async function uploadWifiLanFile(
   bytes: Uint8Array,
   mimeType = 'application/octet-stream'
 ): Promise<void> {
+  if (connection.protocol === 'SMB') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('L’envoi SMB nécessite l’application Android Pivot.');
+    }
+    const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+    if (!cleanSub) {
+      throw new Error('Ouvrez d’abord un dossier ou partage SMB avant d’envoyer un fichier.');
+    }
+    const isAnon = Boolean(connection.anonymous);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    await PivotDeviceSync.uploadSmbFile({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: `/${cleanSub}/${fileName}`,
+      dataBase64: btoa(bin),
+    });
+    return;
+  }
+
   if (connection.protocol === 'FTP') {
     if (!Capacitor.isNativePlatform()) {
       throw new Error('L’envoi FTP nécessite l’application Android Pivot.');
     }
+    const isAnon =
+      Boolean(connection.anonymous) ||
+      !connection.username ||
+      connection.username === 'invité';
     const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
     let bin = '';
     for (let i = 0; i < bytes.length; i += 1) {
@@ -940,8 +1070,9 @@ export async function uploadWifiLanFile(
     await PivotDeviceSync.uploadFtpFile({
       host: connection.host,
       port: connection.port || 21,
-      username: connection.username || 'anonymous',
-      password: connection.password || '',
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
       path: `${prefix}/${fileName}`,
       dataBase64: btoa(bin),
     });
@@ -949,7 +1080,11 @@ export async function uploadWifiLanFile(
   }
 
   const baseUrl = normalizeLanUrl(connection.host, connection.port);
-  const authHeaders = buildBasicAuthHeaders(connection.username, connection.password);
+  const authHeaders = buildBasicAuthHeaders(
+    connection.username,
+    connection.password,
+    connection.anonymous
+  );
 
   const isWebDav = connection.protocol === 'WebDAV';
   const cleanSub = subPath.replace(/^\/+|\/+$/g, '');

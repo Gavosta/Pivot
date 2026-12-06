@@ -5,6 +5,7 @@ import {
   ExternalLink,
   RefreshCw,
   Server,
+  UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
@@ -41,11 +42,46 @@ const HOME_PRESETS: Array<{
   port: string;
   defaultName: string;
   defaultHost?: string;
+  anonymous?: boolean;
 }> = [
-  { label: 'Appareil Pivot', protocol: 'Wi-Fi (LAN)', port: '8765', defaultName: 'Téléphone Pivot' },
-  { label: 'NAS Synology / QNAP', protocol: 'WebDAV', port: '5005', defaultName: 'NAS Maison', defaultHost: 'synology.local' },
-  { label: 'Box / Freebox', protocol: 'FTP', port: '21', defaultName: 'Box Internet', defaultHost: 'mafreebox.freebox.fr' },
-  { label: 'PC / Mac', protocol: 'SMB', port: '445', defaultName: 'PC / Mac' },
+  {
+    label: 'Localhost (anonyme)',
+    protocol: 'Wi-Fi (LAN)',
+    port: '8765',
+    defaultName: 'Localhost',
+    defaultHost: '127.0.0.1',
+    anonymous: true,
+  },
+  {
+    label: 'Appareil Pivot',
+    protocol: 'Wi-Fi (LAN)',
+    port: '8765',
+    defaultName: 'Téléphone Pivot',
+    anonymous: true,
+  },
+  {
+    label: 'PC / Mac (SMB)',
+    protocol: 'SMB',
+    port: '445',
+    defaultName: 'PC / Mac',
+    anonymous: true,
+  },
+  {
+    label: 'NAS Synology / QNAP',
+    protocol: 'WebDAV',
+    port: '5005',
+    defaultName: 'NAS Maison',
+    defaultHost: 'synology.local',
+    anonymous: false,
+  },
+  {
+    label: 'Box / Freebox',
+    protocol: 'FTP',
+    port: '21',
+    defaultName: 'Box Internet',
+    defaultHost: 'mafreebox.freebox.fr',
+    anonymous: true,
+  },
 ];
 
 export const NetworkModal: React.FC<NetworkModalProps> = ({
@@ -61,8 +97,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     useState<NetworkConnection['protocol']>(initialProtocol);
   const [host, setHost] = useState('');
   const [port, setPort] = useState(defaultPort);
+  const [anonymous, setAnonymous] = useState(true);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [shareName, setShareName] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -130,7 +168,9 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         protocol: item.protocol,
         host: item.host,
         port: item.port,
-        username: 'invité',
+        username: anonymous ? 'anonymous' : username.trim() || 'anonymous',
+        password: anonymous ? undefined : password || undefined,
+        anonymous,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -143,8 +183,21 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const handleApplyPreset = (preset: (typeof HOME_PRESETS)[number]) => {
     setProtocol(preset.protocol);
     setPort(preset.port);
-    if (!name.trim()) setName(preset.defaultName);
-    if (!host.trim() && preset.defaultHost) setHost(preset.defaultHost);
+    setName(preset.defaultName);
+    if (preset.defaultHost) {
+      setHost(preset.defaultHost);
+    }
+    if (typeof preset.anonymous === 'boolean') {
+      setAnonymous(preset.anonymous);
+    }
+  };
+
+  const handleHostChange = (val: string) => {
+    setHost(val);
+    const lower = val.trim().toLowerCase();
+    if (lower === 'localhost' || lower === '127.0.0.1') {
+      setAnonymous(true);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -152,18 +205,25 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     if (!host.trim()) return;
     setSaving(true);
     try {
+      const cleanHost = host.trim();
+      const isAnon = anonymous || (!username.trim() && !password);
       await onAddConnection({
         id: `net-${crypto.randomUUID()}`,
         name:
           name.trim() ||
-          (protocol === 'Wi-Fi (LAN)'
-            ? `Wi-Fi · ${host.trim()}`
-            : `${protocol} · ${host.trim()}`),
+          (cleanHost === 'localhost' || cleanHost === '127.0.0.1'
+            ? `Localhost · ${cleanHost}`
+            : protocol === 'Wi-Fi (LAN)'
+            ? `Wi-Fi · ${cleanHost}`
+            : `${protocol} · ${cleanHost}`),
         protocol,
-        host: host.trim(),
+        host: cleanHost,
         port: Number.parseInt(port, 10) || Number.parseInt(defaultPort, 10) || 8765,
-        username: username.trim() || 'invité',
-        password: password || undefined,
+        username: isAnon ? 'anonymous' : username.trim(),
+        password: isAnon ? undefined : password || undefined,
+        anonymous: isAnon,
+        shareName:
+          protocol === 'SMB' && shareName.trim() ? shareName.trim() : undefined,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -174,13 +234,13 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   };
 
   const trimmedHost = host.trim();
+  const isLocalhostHost =
+    trimmedHost.toLowerCase() === 'localhost' || trimmedHost === '127.0.0.1';
   const parsedPort = Number.parseInt(port, 10) || 80;
-  const webPortalUrl = trimmedHost
-    ? normalizeLanUrl(
-        trimmedHost,
-        protocol === 'SMB' || protocol === 'FTP' || protocol === 'SFTP' ? 80 : parsedPort
-      )
-    : null;
+  const webPortalUrl =
+    trimmedHost && protocol !== 'SMB' && protocol !== 'FTP' && protocol !== 'SFTP'
+      ? normalizeLanUrl(trimmedHost, parsedPort)
+      : null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -276,14 +336,17 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             )}
           </div>
 
-          {/* Quick Home Server Presets (no need to memorize ports) */}
+          {/* Quick Home Server Presets */}
           <div className="space-y-1.5">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Serveurs maison rapides
+              Serveurs maison &amp; localhost rapides
             </p>
             <div className="grid grid-cols-2 gap-2">
               {HOME_PRESETS.map((preset) => {
-                const active = protocol === preset.protocol && port === preset.port;
+                const active =
+                  protocol === preset.protocol &&
+                  port === preset.port &&
+                  (!preset.defaultHost || host === preset.defaultHost);
                 return (
                   <button
                     key={preset.label}
@@ -321,16 +384,31 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
-                Adresse IP ou nom du serveur
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-600">
+                  Adresse IP ou nom du serveur
+                </label>
+                {!isLocalhostHost && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHost('localhost');
+                      setAnonymous(true);
+                      if (!name.trim()) setName('Localhost');
+                    }}
+                    className="text-[11px] font-semibold text-sky-600 hover:text-sky-700"
+                  >
+                    Utiliser localhost
+                  </button>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   required
                   value={host}
-                  onChange={(e) => setHost(e.target.value)}
-                  placeholder="Ex : 192.168.1.25 ou synology.local"
+                  onChange={(e) => handleHostChange(e.target.value)}
+                  placeholder="Ex : 192.168.1.25, localhost ou synology.local"
                   className="flex-1 h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
                 {webPortalUrl && (
@@ -348,32 +426,80 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {protocol === 'SMB' && (
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Identifiant compte (si requis)
+                  Dossier partagé SMB (optionnel)
                 </label>
                 <input
                   type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="invité"
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  value={shareName}
+                  onChange={(e) => setShareName(e.target.value)}
+                  placeholder="Laisser vide pour lister tous les partages (ex : Public)"
+                  className="w-full h-10 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Mot de passe
-                </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
+            )}
+
+            {/* Anonymous connection toggle (especially for localhost, LAN, SMB & FTP) */}
+            <label className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer select-none">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    anonymous
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  <UserCheck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900">
+                    Connexion anonyme {isLocalhostHost ? '(localhost)' : ''}
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {anonymous
+                      ? 'Accès invité sans identifiant ni mot de passe'
+                      : 'Utiliser un identifiant et mot de passe'}
+                  </p>
+                </div>
               </div>
-            </div>
+              <input
+                type="checkbox"
+                checked={anonymous}
+                onChange={(e) => setAnonymous(e.target.checked)}
+                className="w-4 h-4 accent-sky-600 rounded shrink-0"
+              />
+            </label>
+
+            {!anonymous && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Identifiant compte
+                  </label>
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="Ex : admin ou WORKGROUP\\user"
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Mot de passe
+                  </label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+              </div>
+            )}
 
             <button
               type="button"

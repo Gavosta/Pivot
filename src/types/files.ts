@@ -132,6 +132,8 @@ export interface NetworkConnection {
   port: number;
   username: string;
   password?: string;
+  anonymous?: boolean;
+  shareName?: string;
   connected: boolean;
   lastSyncedAt?: number;
 }

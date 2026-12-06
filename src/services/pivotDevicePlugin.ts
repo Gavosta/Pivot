@@ -104,6 +104,7 @@ export interface PivotDeviceSyncPlugin {
     port?: number;
     username?: string;
     password?: string;
+    anonymous?: boolean;
     path?: string;
   }): Promise<{
     items: Array<{
@@ -118,6 +119,7 @@ export interface PivotDeviceSyncPlugin {
     port?: number;
     username?: string;
     password?: string;
+    anonymous?: boolean;
     path: string;
   }): Promise<{ dataBase64: string; size: number }>;
   uploadFtpFile(options: {
@@ -125,6 +127,42 @@ export interface PivotDeviceSyncPlugin {
     port?: number;
     username?: string;
     password?: string;
+    anonymous?: boolean;
+    path: string;
+    dataBase64: string;
+  }): Promise<{ uploaded: boolean }>;
+  browseSmb(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path?: string;
+    shareName?: string;
+  }): Promise<{
+    items: Array<{
+      name: string;
+      path: string;
+      isDirectory: boolean;
+      size?: number;
+      isShare?: boolean;
+    }>;
+    shareListingWarning?: string;
+  }>;
+  downloadSmbFile(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path: string;
+  }): Promise<{ dataBase64: string; size: number }>;
+  uploadSmbFile(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
     path: string;
     dataBase64: string;
   }): Promise<{ uploaded: boolean }>;

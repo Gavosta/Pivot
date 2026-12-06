@@ -3023,7 +3023,8 @@ export default function App() {
                       protocol: item.protocol,
                       host: item.host,
                       port: item.port,
-                      username: 'invité',
+                      username: 'anonymous',
+                      anonymous: true,
                       connected: true,
                       lastSyncedAt: Date.now(),
                     };
@@ -3100,6 +3101,7 @@ export default function App() {
                       </p>
                       <p className="text-xs text-slate-500 font-mono truncate">
                         {conn.protocol} · {conn.host}:{conn.port}
+                        {conn.anonymous ? ' · Anonyme' : ''}
                       </p>
                       {live && (
                         <p
@@ -3196,7 +3198,8 @@ export default function App() {
             if (
               conn.protocol === 'Wi-Fi (LAN)' ||
               conn.protocol === 'WebDAV' ||
-              conn.protocol === 'FTP'
+              conn.protocol === 'FTP' ||
+              conn.protocol === 'SMB'
             ) {
               setActiveLanBrowser(conn);
             }
@@ -3266,6 +3269,13 @@ export default function App() {
         <WifiLanBrowserModal
           connection={activeLanBrowser}
           onClose={() => setActiveLanBrowser(null)}
+          onUpdateConnection={async (updated) => {
+            setActiveLanBrowser(updated);
+            if (!updated.id.startsWith('discovered-')) {
+              await saveNetworkConnection(updated);
+              await refreshData();
+            }
+          }}
           onImportRemoteFile={async (name, bytes, mimeType) => {
             const saved = await saveNewFile({
               name,
