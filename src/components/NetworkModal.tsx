@@ -1,7 +1,12 @@
-import React, { useState } from 'react';
-import { Server, Wifi, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, RefreshCw, Server, Wifi, X } from 'lucide-react';
 import type { NetworkConnection } from '../types/files';
-import { getWifiStatus } from '../services/lanWifiService';
+import {
+  type DiscoveredLanHost,
+  type LanScanProgress,
+  getWifiStatus,
+  scanLocalWifiNetwork,
+} from '../services/lanWifiService';
 
 interface NetworkModalProps {
   initialProtocol?: NetworkConnection['protocol'];
@@ -37,12 +42,64 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [username, setUsername] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(null);
+  const [discovered, setDiscovered] = useState<DiscoveredLanHost[]>([]);
+  const scanAbortRef = useRef<AbortController | null>(null);
+
   const wifiStatus = getWifiStatus();
+
+  const runScan = useCallback(async () => {
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    setScanning(true);
+    setDiscovered([]);
+
+    try {
+      await scanLocalWifiNetwork({
+        signal: ctrl.signal,
+        onProgress: (prog) => {
+          if (!ctrl.signal.aborted) setScanProgress(prog);
+        },
+        onFound: (foundHost) => {
+          if (!ctrl.signal.aborted) {
+            setDiscovered((prev) =>
+              prev.some((x) => x.id === foundHost.id) ? prev : [...prev, foundHost]
+            );
+          }
+        },
+      });
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setScanning(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (protocol === 'Wi-Fi (LAN)' || protocol === 'WebDAV') {
+      runScan();
+    } else {
+      scanAbortRef.current?.abort();
+      setScanning(false);
+    }
+    return () => {
+      scanAbortRef.current?.abort();
+    };
+  }, [protocol, runScan]);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
     setProtocol(p);
     const match = PROTOCOLS.find((item) => item.id === p);
     if (match) setPort(match.defaultPort);
+  };
+
+  const handleSelectDiscovered = (item: DiscoveredLanHost) => {
+    setProtocol(item.protocol);
+    setName(item.name);
+    setHost(item.host);
+    setPort(String(item.port));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -72,8 +129,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
           <div className="flex items-center gap-2.5">
             {protocol === 'Wi-Fi (LAN)' ? (
               <Wifi className="w-5 h-5 text-sky-600" />
@@ -96,7 +153,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
             {PROTOCOLS.map((p) => (
               <button
@@ -114,15 +171,64 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             ))}
           </div>
 
-          {protocol === 'Wi-Fi (LAN)' && (
-            <div className="rounded-xl bg-sky-50 border border-sky-100 p-3 text-xs text-slate-700 space-y-1">
-              <p className="font-semibold text-sky-900">
-                {wifiStatus.connectionType}
-                {wifiStatus.effectiveType ? ` · ${wifiStatus.effectiveType.toUpperCase()}` : ''}
-              </p>
-              <p>
-                Connectez-vous à un PC, Mac, NAS ou autre téléphone partageant des fichiers sur le même réseau Wi-Fi (ex. serveur local HTTP/WebDAV <code className="font-mono bg-white px-1 rounded">192.168.1.25</code>).
-              </p>
+          {(protocol === 'Wi-Fi (LAN)' || protocol === 'WebDAV') && (
+            <div className="rounded-xl bg-sky-50 border border-sky-100 p-3 text-xs text-slate-700 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-sky-900">
+                    {wifiStatus.connectionType}
+                    {scanProgress?.subnet ? ` · ${scanProgress.subnet}.x` : ''}
+                  </p>
+                  <p className="text-[11px] text-sky-800/80">
+                    {scanning
+                      ? `Recherche sur le réseau local (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 0})...`
+                      : discovered.length > 0
+                      ? `${discovered.length} connexion(s) locale(s) détectée(s)`
+                      : 'Aucun partage détecté automatiquement — saisissez l’IP ci-dessous'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={runScan}
+                  disabled={scanning}
+                  className="h-8 px-2.5 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1 hover:bg-sky-100 disabled:opacity-60 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                  {scanning ? 'Scan...' : 'Scanner'}
+                </button>
+              </div>
+
+              {discovered.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  {discovered.map((item) => {
+                    const selected = host === item.host && port === String(item.port);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleSelectDiscovered(item)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                          selected
+                            ? 'bg-white border-sky-500 ring-1 ring-sky-500'
+                            : 'bg-white/85 border-sky-200 hover:bg-white'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">{item.name}</p>
+                          <p className="font-mono text-[11px] text-slate-500 truncate">
+                            {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                          </p>
+                        </div>
+                        <CheckCircle2
+                          className={`w-4 h-4 shrink-0 ${
+                            selected ? 'text-sky-600' : 'text-emerald-600'
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

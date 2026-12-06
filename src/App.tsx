@@ -84,7 +84,13 @@ import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
 import { ApkInfoModal } from './components/ApkInfoModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
-import { getWifiStatus } from './services/lanWifiService';
+import {
+  type DiscoveredLanHost,
+  type LanScanProgress,
+  getWifiStatus,
+  probeLanEndpoint,
+  scanLocalWifiNetwork,
+} from './services/lanWifiService';
 
 type BrowseView =
   | { kind: 'home' }
@@ -135,6 +141,16 @@ export default function App() {
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  // Automatic Local Wi-Fi (LAN) scan state
+  const [lanScanning, setLanScanning] = useState(false);
+  const [lanScanProgress, setLanScanProgress] = useState<LanScanProgress | null>(null);
+  const [discoveredLanHosts, setDiscoveredLanHosts] = useState<DiscoveredLanHost[]>([]);
+  const [savedReachability, setSavedReachability] = useState<
+    Record<string, { checking: boolean; reachable: boolean | null; latencyMs?: number }>
+  >({});
+  const lanScanAbortRef = useRef<AbortController | null>(null);
+  const networksRef = useRef<NetworkConnection[]>([]);
 
   // Google Workspace Auth & Drive Docs state
   const [googleUser, setGoogleUser] = useState<User | null>(null);
@@ -192,6 +208,87 @@ export default function App() {
   useEffect(() => {
     refreshData();
   }, [refreshData]);
+
+  useEffect(() => {
+    networksRef.current = networks;
+  }, [networks]);
+
+  const runLocalWifiScan = useCallback(async () => {
+    lanScanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    lanScanAbortRef.current = ctrl;
+
+    setLanScanning(true);
+    setDiscoveredLanHosts([]);
+
+    const currentNetworks =
+      networksRef.current.length > 0
+        ? networksRef.current
+        : await listNetworkConnections();
+    const lanSaved = currentNetworks.filter(
+      (n) => n.protocol === 'Wi-Fi (LAN)' || n.protocol === 'WebDAV'
+    );
+    if (lanSaved.length > 0) {
+      setSavedReachability((prev) => {
+        const next = { ...prev };
+        for (const conn of lanSaved) {
+          next[conn.id] = { checking: true, reachable: prev[conn.id]?.reachable ?? null };
+        }
+        return next;
+      });
+
+      Promise.all(
+        lanSaved.map(async (conn) => {
+          const hit = await probeLanEndpoint(conn.host, conn.port, 1200, ctrl.signal);
+          if (!ctrl.signal.aborted) {
+            setSavedReachability((prev) => ({
+              ...prev,
+              [conn.id]: {
+                checking: false,
+                reachable: Boolean(hit),
+                latencyMs: hit?.latencyMs,
+              },
+            }));
+          }
+        })
+      );
+    }
+
+    try {
+      await scanLocalWifiNetwork({
+        savedConnections: currentNetworks,
+        signal: ctrl.signal,
+        onProgress: (progress) => {
+          if (!ctrl.signal.aborted) {
+            setLanScanProgress(progress);
+          }
+        },
+        onFound: (foundHost) => {
+          if (!ctrl.signal.aborted) {
+            setDiscoveredLanHosts((prev) =>
+              prev.some((item) => item.id === foundHost.id) ? prev : [...prev, foundHost]
+            );
+          }
+        },
+      });
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setLanScanning(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'network' && browseView.kind === 'home') {
+      runLocalWifiScan();
+    } else {
+      lanScanAbortRef.current?.abort();
+      setLanScanning(false);
+    }
+    return () => {
+      lanScanAbortRef.current?.abort();
+    };
+  }, [activeTab, browseView.kind, runLocalWifiScan]);
 
   useEffect(() => {
     const unsubscribe = initGoogleAuth(
@@ -1687,24 +1784,157 @@ export default function App() {
                   Connexions Wi-Fi &amp; emplacements réseau
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Statut : {getWifiStatus().connectionType} — Connectez un PC, NAS ou partage local via Wi-Fi.
+                  Statut : {getWifiStatus().connectionType}
+                  {lanScanProgress?.localIp ? ` · IP locale ${lanScanProgress.localIp}` : ''}
+                  {' '}— Recherche automatique des partages sur le réseau local.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setNetworkInitialProtocol('Wi-Fi (LAN)');
-                  setNetworkModalOpen(true);
-                }}
-                className="h-10 px-3.5 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-medium flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                Connecter via Wi-Fi
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (lanScanning) {
+                      lanScanAbortRef.current?.abort();
+                      setLanScanning(false);
+                    } else {
+                      runLocalWifiScan();
+                    }
+                  }}
+                  className="h-10 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs sm:text-sm font-medium flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-4 h-4 ${lanScanning ? 'animate-spin text-sky-600' : ''}`} />
+                  {lanScanning ? 'Arrêter' : 'Rechercher'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNetworkInitialProtocol('Wi-Fi (LAN)');
+                    setNetworkModalOpen(true);
+                  }}
+                  className="h-10 px-3.5 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-medium flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  Connecter via Wi-Fi
+                </button>
+              </div>
+            </div>
+
+            {/* Automatic Local Wi-Fi Discovery Panel */}
+            <div className="p-4 rounded-2xl border border-sky-100 bg-sky-50/60 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-600 flex items-center justify-center shrink-0">
+                    <Wifi className={`w-4 h-4 ${lanScanning ? 'animate-pulse' : ''}`} />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900">
+                      {lanScanning
+                        ? 'Recherche automatique sur le réseau local...'
+                        : discoveredLanHosts.length > 0
+                        ? `${discoveredLanHosts.length} connexion(s) locale(s) détectée(s)`
+                        : 'Scan réseau local terminé'}
+                    </p>
+                    <p className="text-xs text-slate-600 truncate">
+                      {lanScanProgress
+                        ? `${lanScanProgress.subnet ? `Sous-réseau ${lanScanProgress.subnet}.x · ` : ''}${lanScanProgress.scanned}/${lanScanProgress.total} adresses vérifiées`
+                        : 'Analyse des appareils HTTP / WebDAV sur votre Wi-Fi'}
+                    </p>
+                  </div>
+                </div>
+                {lanScanning && lanScanProgress && lanScanProgress.total > 0 && (
+                  <span className="text-xs font-mono font-semibold text-sky-700 tabular-nums shrink-0">
+                    {Math.round((lanScanProgress.scanned / lanScanProgress.total) * 100)}%
+                  </span>
+                )}
+              </div>
+
+              {lanScanning && lanScanProgress && lanScanProgress.total > 0 && (
+                <div className="h-1.5 w-full rounded-full bg-sky-100 overflow-hidden">
+                  <div
+                    className="h-full bg-sky-500 transition-all duration-200"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((lanScanProgress.scanned / lanScanProgress.total) * 100)
+                      )}%`,
+                    }}
+                  />
+                </div>
+              )}
+
+              {discoveredLanHosts.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {discoveredLanHosts.map((item) => {
+                    const alreadySaved = networks.some(
+                      (n) =>
+                        n.host.toLowerCase() === item.host.toLowerCase() &&
+                        n.port === item.port
+                    );
+                    const tempConn: NetworkConnection = {
+                      id: `discovered-${item.id}`,
+                      name: item.name,
+                      protocol: item.protocol,
+                      host: item.host,
+                      port: item.port,
+                      username: 'invité',
+                      connected: true,
+                      lastSyncedAt: Date.now(),
+                    };
+                    return (
+                      <div
+                        key={item.id}
+                        className="p-3 rounded-xl bg-white border border-sky-200/80 flex items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 truncate">
+                            {item.name}
+                          </p>
+                          <p className="text-xs font-mono text-slate-500 truncate">
+                            {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveLanBrowser(tempConn)}
+                            className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                          >
+                            Parcourir
+                          </button>
+                          {!alreadySaved && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await saveNetworkConnection({
+                                  ...tempConn,
+                                  id: `net-${crypto.randomUUID()}`,
+                                });
+                                await refreshData();
+                                notify(`${item.name} enregistré dans Réseau`);
+                              }}
+                              className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                            >
+                              Enregistrer
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : !lanScanning ? (
+                <p className="text-xs text-slate-600">
+                  {lanScanProgress?.mixedContentRestricted
+                    ? 'Aucun partage HTTPS ou localhost détecté depuis ce navigateur (les serveurs HTTP locaux 192.168.x.x nécessitent l’APK Android ou une connexion manuelle).'
+                    : 'Aucun serveur HTTP/WebDAV actif détecté sur le réseau local pour le moment. Vérifiez que le partage Wi-Fi est activé sur votre PC ou NAS.'}
+                </p>
+              ) : null}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {networks.map((conn) => (
+              {networks.map((conn) => {
+                const live = savedReachability[conn.id];
+                return (
                 <div
                   key={conn.id}
                   className="p-4 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-3"
@@ -1724,6 +1954,23 @@ export default function App() {
                       <p className="text-xs text-slate-500 font-mono truncate">
                         {conn.protocol} · {conn.host}:{conn.port}
                       </p>
+                      {live && (
+                        <p
+                          className={`text-[11px] font-medium mt-0.5 ${
+                            live.checking
+                              ? 'text-slate-400'
+                              : live.reachable
+                              ? 'text-emerald-600'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {live.checking
+                            ? 'Vérification locale...'
+                            : live.reachable
+                            ? `Disponible en local (${live.latencyMs ?? 1} ms)`
+                            : 'Non joignable sur le réseau local'}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -1770,7 +2017,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* GitHub Release & APK CI/CD Summary Card */}

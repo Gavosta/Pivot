@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import type { NetworkConnection } from '../types/files';
+
 export interface LanRemoteItem {
   name: string;
   url: string;
@@ -9,6 +12,29 @@ export interface WifiStatusInfo {
   online: boolean;
   connectionType: string;
   effectiveType?: string;
+}
+
+export interface DiscoveredLanHost {
+  id: string;
+  host: string;
+  port: number;
+  name: string;
+  protocol: 'Wi-Fi (LAN)' | 'WebDAV';
+  latencyMs: number;
+  corsReadable: boolean;
+}
+
+export interface LanScanProgress {
+  scanned: number;
+  total: number;
+  localIp: string | null;
+  subnet: string | null;
+  mixedContentRestricted: boolean;
+}
+
+export function isLanHttpMixedContentRestricted(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.protocol === 'https:' && !Capacitor.isNativePlatform();
 }
 
 export function getWifiStatus(): WifiStatusInfo {
@@ -43,6 +69,329 @@ export function normalizeLanUrl(host: string, port: number): string {
       ? ''
       : `:${port}`;
   return `${protocol}://${cleanHost}${portSuffix}`;
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  return false;
+}
+
+export async function detectLocalIpViaWebRTC(timeoutMs = 850): Promise<string | null> {
+  if (typeof RTCPeerConnection === 'undefined') return null;
+
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let pc: RTCPeerConnection | null = null;
+
+    const finish = (ip: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        pc?.close();
+      } catch {
+        // Ignore cleanup errors
+      }
+      resolve(ip);
+    };
+
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.createDataChannel('lan-probe');
+      pc.onicecandidate = (event) => {
+        const cand = event.candidate?.candidate;
+        if (!cand) return;
+        const match = cand.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+        if (match && isPrivateIpv4(match[1])) {
+          finish(match[1]);
+        }
+      };
+      pc.createOffer()
+        .then((offer) => pc?.setLocalDescription(offer))
+        .catch(() => finish(null));
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function isOwnAppOrigin(host: string, port: number): boolean {
+  if (typeof window === 'undefined') return false;
+  const currentHost = window.location.hostname;
+  const currentPort =
+    Number.parseInt(window.location.port, 10) ||
+    (window.location.protocol === 'https:' ? 443 : 80);
+  const normalizedHost = host.trim().toLowerCase();
+  const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
+  const currentIsLoopback = currentHost === 'localhost' || currentHost === '127.0.0.1';
+  if (normalizedHost === currentHost.toLowerCase() && port === currentPort) {
+    return true;
+  }
+  if (isLoopback && currentIsLoopback && port === currentPort) {
+    return true;
+  }
+  return false;
+}
+
+export async function probeLanEndpoint(
+  host: string,
+  port: number,
+  timeoutMs = 650,
+  outerSignal?: AbortSignal
+): Promise<DiscoveredLanHost | null> {
+  if (outerSignal?.aborted) return null;
+  if (isOwnAppOrigin(host, port)) return null;
+
+  const baseUrl = normalizeLanUrl(host, port);
+  const targetUrl = `${baseUrl}/`;
+  const start = performance.now();
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  try {
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const davHeader = res.headers.get('dav');
+    const serverHeader = res.headers.get('server')?.trim();
+    const protocol: DiscoveredLanHost['protocol'] =
+      davHeader || res.status === 207 ? 'WebDAV' : 'Wi-Fi (LAN)';
+
+    return {
+      id: `${host}:${port}`,
+      host,
+      port,
+      name: serverHeader
+        ? `${host} (${serverHeader.split('/')[0]})`
+        : host === 'localhost' || host === '127.0.0.1'
+        ? `Serveur local (${host}:${port})`
+        : `Partage Wi-Fi · ${host}`,
+      protocol,
+      latencyMs,
+      corsReadable: true,
+    };
+  } catch (err) {
+    if (controller.signal.aborted || outerSignal?.aborted) {
+      return null;
+    }
+
+    // If CORS blocked reading the response before timeout, check via no-cors probe
+    // to confirm whether a local HTTP server is actively listening on this IP/port.
+    if (err instanceof TypeError) {
+      const elapsed = performance.now() - start;
+      const remaining = Math.max(180, timeoutMs - elapsed);
+      const fallbackCtrl = new AbortController();
+      const fbTimer = window.setTimeout(() => fallbackCtrl.abort(), remaining);
+      const onFbAbort = () => fallbackCtrl.abort();
+      outerSignal?.addEventListener('abort', onFbAbort, { once: true });
+
+      try {
+        await fetch(targetUrl, {
+          method: 'GET',
+          mode: 'no-cors',
+          cache: 'no-store',
+          signal: fallbackCtrl.signal,
+        });
+        const latencyMs = Math.max(1, Math.round(performance.now() - start));
+        return {
+          id: `${host}:${port}`,
+          host,
+          port,
+          name:
+            host === 'localhost' || host === '127.0.0.1'
+              ? `Serveur local (${host}:${port})`
+              : `Appareil Wi-Fi · ${host}`,
+          protocol: port === 5005 || port === 443 ? 'WebDAV' : 'Wi-Fi (LAN)',
+          latencyMs,
+          corsReadable: false,
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(fbTimer);
+        outerSignal?.removeEventListener('abort', onFbAbort);
+      }
+    }
+
+    return null;
+  } finally {
+    clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+export async function scanLocalWifiNetwork(options: {
+  savedConnections?: NetworkConnection[];
+  signal?: AbortSignal;
+  onProgress?: (progress: LanScanProgress) => void;
+  onFound?: (host: DiscoveredLanHost) => void;
+}): Promise<{
+  hosts: DiscoveredLanHost[];
+  localIp: string | null;
+  subnet: string | null;
+  mixedContentRestricted: boolean;
+}> {
+  const { savedConnections = [], signal, onProgress, onFound } = options;
+  const mixedContentRestricted = isLanHttpMixedContentRestricted();
+
+  const localIp = await detectLocalIpViaWebRTC();
+  if (signal?.aborted) {
+    return { hosts: [], localIp, subnet: null, mixedContentRestricted };
+  }
+
+  const subnet = localIp ? localIp.split('.').slice(0, 3).join('.') : null;
+
+  const targets: Array<{ host: string; port: number; timeoutMs: number }> = [];
+  const seenKeys = new Set<string>();
+
+  const addTarget = (host: string, port: number, timeoutMs = 520) => {
+    const clean = host.trim();
+    if (!clean) return;
+    const key = `${clean.toLowerCase()}:${port}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    targets.push({ host: clean, port, timeoutMs });
+  };
+
+  // 1. Saved Wi-Fi / WebDAV connections first
+  for (const conn of savedConnections) {
+    if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
+      addTarget(conn.host, conn.port, 1100);
+    }
+  }
+
+  // 2. Localhost & common mDNS hostnames
+  const localPorts = [8080, 8000, 5000, 8888, 5005, 8081, 3001, 80];
+  for (const port of localPorts) {
+    addTarget('127.0.0.1', port, 420);
+    addTarget('localhost', port, 420);
+  }
+
+  const mdnsHosts = [
+    'nas.local',
+    'synology.local',
+    'diskstation.local',
+    'freebox.local',
+    'raspberrypi.local',
+  ];
+  for (const mdns of mdnsHosts) {
+    addTarget(mdns, 8080, 650);
+    addTarget(mdns, 5005, 650);
+    addTarget(mdns, 80, 650);
+  }
+
+  // 3. Subnet sweep (skip full HTTP LAN IP sweep only if browser enforces HTTPS mixed-content blocking,
+  //    or still run on localhost/HTTPS; on Android Capacitor or HTTP, sweep the full local subnet)
+  if (!mixedContentRestricted) {
+    const lanPorts = [8080, 8000, 5000, 8888, 80];
+    if (subnet) {
+      // Prioritize gateway & lower/common DHCP range first, then the rest of /24
+      const ownOctet = localIp ? Number.parseInt(localIp.split('.')[3], 10) : -1;
+      for (let octet = 1; octet <= 254; octet += 1) {
+        if (octet === ownOctet) continue;
+        const ip = `${subnet}.${octet}`;
+        for (const port of [8080, 8000, 5000]) {
+          addTarget(ip, port, 420);
+        }
+      }
+      // Extra ports on gateway & first 20 hosts
+      for (let octet = 1; octet <= 20; octet += 1) {
+        if (octet === ownOctet) continue;
+        for (const port of [8888, 80, 5005]) {
+          addTarget(`${subnet}.${octet}`, port, 450);
+        }
+      }
+    } else {
+      const commonSubnets = ['192.168.1', '192.168.0', '10.0.0'];
+      for (const s of commonSubnets) {
+        for (let octet = 1; octet <= 35; octet += 1) {
+          for (const port of lanPorts.slice(0, 3)) {
+            addTarget(`${s}.${octet}`, port, 380);
+          }
+        }
+        for (let octet = 100; octet <= 115; octet += 1) {
+          addTarget(`${s}.${octet}`, 8080, 380);
+          addTarget(`${s}.${octet}`, 8000, 380);
+        }
+      }
+    }
+  } else {
+    // In HTTPS browser tabs, probe HTTPS LAN endpoints on gateway/mDNS too
+    const httpsSubnets = subnet ? [subnet] : ['192.168.1', '192.168.0'];
+    for (const s of httpsSubnets) {
+      for (const octet of [1, 2, 10, 20, 25, 50, 100]) {
+        addTarget(`${s}.${octet}`, 443, 550);
+      }
+    }
+  }
+
+  const total = targets.length;
+  let scanned = 0;
+  const found: DiscoveredLanHost[] = [];
+  const foundKeys = new Set<string>();
+
+  onProgress?.({
+    scanned: 0,
+    total,
+    localIp,
+    subnet,
+    mixedContentRestricted,
+  });
+
+  const concurrency = mixedContentRestricted ? 10 : 28;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < targets.length && !signal?.aborted) {
+      const idx = cursor;
+      cursor += 1;
+      const t = targets[idx];
+      const hit = await probeLanEndpoint(t.host, t.port, t.timeoutMs, signal);
+      scanned += 1;
+
+      if (hit && !foundKeys.has(hit.id)) {
+        foundKeys.add(hit.id);
+        found.push(hit);
+        onFound?.(hit);
+      }
+
+      if (scanned % 8 === 0 || scanned === total || hit) {
+        onProgress?.({
+          scanned,
+          total,
+          localIp,
+          subnet,
+          mixedContentRestricted,
+        });
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, targets.length) }, () => worker())
+  );
+
+  return {
+    hosts: found,
+    localIp,
+    subnet,
+    mixedContentRestricted,
+  };
 }
 
 export async function browseWifiLanShare(
