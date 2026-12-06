@@ -1823,7 +1823,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if (line.isEmpty()) break;
                 int idx = line.indexOf(':');
                 if (idx <= 0) continue;
-                String k = line.substring(0, idx).trim().toLower(Locale.ROOT);
+                String k = line.substring(0, idx).trim().toLowerCase(Locale.ROOT);
                 String v = line.substring(idx + 1).trim();
                 if (k.equals("x-pivot-device") && !v.isEmpty()) {
                     pivotLabel = v;
