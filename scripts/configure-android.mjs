@@ -1908,6 +1908,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 AtomicInteger completed = new AtomicInteger(0);
                 final String finalIp = localIp;
                 final String finalSubnet = subnet;
+                final String finalGatewayIp = gatewayIp;
 
                 for (final String host : targetIps) {
                     pool.submit(() -> {
@@ -1940,7 +1941,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 } catch (Exception ignored) {
                                 }
                             }
-                            if (hostResponded || host.equals(gatewayIp)) {
+                            if (hostResponded || host.equals(finalGatewayIp)) {
                                 for (int port : extraPorts) {
                                     long t0 = System.currentTimeMillis();
                                     try (Socket s = new Socket()) {
