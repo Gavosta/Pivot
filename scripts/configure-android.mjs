@@ -121,6 +121,10 @@ if (fs.existsSync(buildGradlePath)) {
     );
   }
 
+  gradle = gradle.replace(/minifyEnabled\s+true/g, 'minifyEnabled false');
+  gradle = gradle.replace(/isMinifyEnabled\s*=\s*true/g, 'isMinifyEnabled = false');
+  gradle = gradle.replace(/shrinkResources\s+true/g, 'shrinkResources false');
+
   if (!gradle.includes('com.hierynomus:smbj')) {
     gradle = gradle.replace(
       /dependencies\s*\{/,
@@ -135,7 +139,7 @@ if (fs.existsSync(buildGradlePath)) {
     gradle = gradle.replace(
       /android\s*\{/,
       `android {
-    packagingOptions {
+    packaging {
         resources {
             excludes += [
                 'META-INF/NOTICE.md',
@@ -144,7 +148,8 @@ if (fs.existsSync(buildGradlePath)) {
                 'META-INF/NOTICE.txt',
                 'META-INF/DEPENDENCIES',
                 'META-INF/INDEX.LIST',
-                'META-INF/io.netty.versions.properties'
+                'META-INF/io.netty.versions.properties',
+                'META-INF/versions/9/OSGI-INF/MANIFEST.MF'
             ]
         }
     }`
@@ -160,8 +165,8 @@ if (fs.existsSync(proguardRulesPath)) {
   if (!rules.includes('ActivityCallback')) {
     rules += `\n# Keep Pivot native Capacitor plugin and callbacks\n-keep class com.pivot.explorateur.** { *; }\n-keepclassmembers class * extends com.getcapacitor.Plugin {\n    @com.getcapacitor.PluginMethod <methods>;\n    @com.getcapacitor.annotation.PermissionCallback <methods>;\n    @com.getcapacitor.annotation.ActivityCallback <methods>;\n}\n`;
   }
-  if (!rules.includes('com.hierynomus')) {
-    rules += `\n# Keep SMBJ & DCE-RPC classes\n-keep class com.hierynomus.** { *; }\n-keep class com.rapid7.** { *; }\n-keep class org.bouncycastle.** { *; }\n-keep class org.slf4j.** { *; }\n-dontwarn org.ietf.jgss.**\n-dontwarn javax.naming.**\n-dontwarn javax.security.**\n`;
+  if (!rules.includes('net.engio.mbassy')) {
+    rules += `\n# Keep SMBJ, DCE-RPC, MBassador & BouncyCastle classes\n-keep class com.hierynomus.** { *; }\n-keep class com.rapid7.** { *; }\n-keep class org.bouncycastle.** { *; }\n-keep class net.engio.mbassy.** { *; }\n-keep class org.slf4j.** { *; }\n-keepclassmembers class * {\n    @net.engio.mbassy.listener.Handler <methods>;\n}\n-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod\n-dontwarn com.hierynomus.**\n-dontwarn com.rapid7.**\n-dontwarn org.bouncycastle.**\n-dontwarn net.engio.mbassy.**\n-dontwarn org.slf4j.**\n-dontwarn org.ietf.jgss.**\n-dontwarn javax.naming.**\n-dontwarn javax.security.**\n-dontwarn javax.annotation.**\n-dontwarn javax.el.**\n-dontwarn java.lang.management.**\n-dontwarn java.beans.**\n-dontwarn java.awt.**\n-dontwarn sun.misc.**\n-dontwarn org.conscrypt.**\n-dontwarn org.openjsse.**\n`;
   }
   fs.writeFileSync(proguardRulesPath, rules, 'utf8');
   console.log('Configured proguard-rules.pro for PivotDeviceSyncPlugin & SMBJ.');

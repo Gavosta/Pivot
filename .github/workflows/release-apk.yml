@@ -122,7 +122,7 @@ jobs:
 
       - name: Build signed Android Release APK
         working-directory: android
-        run: ./gradlew assembleRelease
+        run: ./gradlew assembleRelease --stacktrace
 
       - name: Verify signed Release APK & package OTA web bundle
         run: |
