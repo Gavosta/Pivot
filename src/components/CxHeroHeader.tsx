@@ -4,17 +4,19 @@ import {
   FilePlus2,
   FolderPlus,
   MoreVertical,
+  RefreshCw,
   Search,
   Sparkles,
   Upload,
   X,
 } from 'lucide-react';
-import type { FileEntry, SavedSignature } from '../types/files';
+import type { DeviceStorageStats, FileEntry, SavedSignature } from '../types/files';
 import { formatBytes } from '../services/fileStore';
 
 interface CxHeroHeaderProps {
   files: FileEntry[];
   signatures: SavedSignature[];
+  storageStats?: DeviceStorageStats | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   onOpenCleaner: () => void;
@@ -22,6 +24,8 @@ interface CxHeroHeaderProps {
   onCreateBlankDoc: () => void;
   onImportFiles: () => void;
   onCreateFolder: () => void;
+  onSyncDevice: () => void;
+  isSyncingDevice?: boolean;
   onOpenApkInfo: () => void;
   onOpenAppUpdate: () => void;
   hasUpdateAvailable?: boolean;
@@ -30,6 +34,7 @@ interface CxHeroHeaderProps {
 export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
   files,
   signatures,
+  storageStats,
   searchQuery,
   onSearchChange,
   onOpenCleaner,
@@ -37,6 +42,8 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
   onCreateBlankDoc,
   onImportFiles,
   onCreateFolder,
+  onSyncDevice,
+  isSyncingDevice = false,
   onOpenApkInfo,
   onOpenAppUpdate,
   hasUpdateAvailable = false,
@@ -61,11 +68,24 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
     .reduce((acc, f) => acc + f.size, 0);
   const totalUserBytes = activeFiles.reduce((acc, f) => acc + f.size, 0);
 
-  // Realistic Android device storage baseline (83 Go system + user files out of 256 Go)
-  const baseUsedGo = 83;
-  const totalGo = 256;
-  const usedGo = baseUsedGo + totalUserBytes / (1024 * 1024 * 1024);
-  const percent = Math.min(99, Math.max(1, Math.round((usedGo / totalGo) * 100)));
+  let usedBytes = totalUserBytes;
+  let totalCapacityBytes = 0;
+  if (storageStats && storageStats.source === 'android' && storageStats.totalBytes > 0) {
+    totalCapacityBytes = storageStats.totalBytes;
+    usedBytes = Math.max(totalUserBytes, storageStats.totalBytes - storageStats.freeBytes);
+  } else if (storageStats && storageStats.totalBytes > 0) {
+    totalCapacityBytes = storageStats.totalBytes;
+  }
+
+  const percent =
+    totalCapacityBytes > 0
+      ? Math.min(
+          99,
+          usedBytes > 0 ? Math.max(1, Math.round((usedBytes / totalCapacityBytes) * 100)) : 0
+        )
+      : totalUserBytes > 0
+      ? 100
+      : 0;
 
   const radius = 56;
   const circumference = 2 * Math.PI * radius;
@@ -106,6 +126,16 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
               </h1>
 
               <div className="flex items-center gap-1 shrink-0 relative">
+                <button
+                  type="button"
+                  onClick={onSyncDevice}
+                  disabled={isSyncingDevice}
+                  aria-label="Synchroniser avec le mobile"
+                  title="Synchroniser avec le mobile"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-5 h-5 ${isSyncingDevice ? 'animate-spin' : ''}`} />
+                </button>
                 <button
                   type="button"
                   onClick={onOpenAppUpdate}
@@ -186,6 +216,17 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
                         <FolderPlus className="w-4 h-4 text-amber-600" />
                         Nouveau dossier
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onSyncDevice();
+                        }}
+                        className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                      >
+                        <RefreshCw className={`w-4 h-4 text-sky-600 ${isSyncingDevice ? 'animate-spin' : ''}`} />
+                        Synchroniser le mobile
+                      </button>
                       <div className="my-1 border-t border-slate-100" />
                       <button
                         type="button"
@@ -258,8 +299,10 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = ({
                     <span className="text-xs font-medium text-white/95 mt-0.5">
                       Stockage principal
                     </span>
-                    <span className="text-[11px] text-white/85 tabular-nums mt-0.5">
-                      {usedGo.toFixed(usedGo > 83.1 ? 1 : 0).replace('.', ',')} Go / {totalGo} Go
+                    <span className="text-[11px] text-white/85 tabular-nums mt-0.5 truncate max-w-[116px]">
+                      {totalCapacityBytes > 0
+                        ? `${formatBytes(usedBytes)} / ${formatBytes(totalCapacityBytes)}`
+                        : `${formatBytes(totalUserBytes)} (${activeFiles.length})`}
                     </span>
                   </div>
                 </div>

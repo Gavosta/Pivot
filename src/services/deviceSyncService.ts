@@ -1,0 +1,394 @@
+import { Capacitor } from '@capacitor/core';
+import type {
+  DeviceStorageStats,
+  FileEntry,
+  FileKind,
+  InstalledAppEntry,
+  SyncRootRecord,
+} from '../types/files';
+import {
+  ROOT_IDS,
+  deleteSyncRoot,
+  detectKindFromFilename,
+  listSyncRoots,
+  saveSyncRoot,
+  upsertSyncedEntries,
+} from './fileStore';
+import {
+  type DeviceStorageStatusResult,
+  PivotDeviceSync,
+  type ScannedDeviceFile,
+} from './pivotDevicePlugin';
+
+export interface MobileSyncSummary {
+  supported: boolean;
+  granted: boolean;
+  allFilesAccess: boolean;
+  filesSynced: number;
+  appsCount: number;
+  apps: InstalledAppEntry[];
+  storageStats: DeviceStorageStats | null;
+  message: string;
+}
+
+function mapScannedFileToParentId(item: ScannedDeviceFile): string {
+  const folderLower = (item.parentFolder || '').toLowerCase();
+  const pathLower = (item.path || '').toLowerCase();
+
+  if (item.kind === 'apk') return ROOT_IDS.APPS;
+  if (pathLower.includes('/download') || folderLower === 'download' || folderLower === 'downloads') {
+    return ROOT_IDS.DOWNLOADS;
+  }
+  if (item.kind === 'image') return ROOT_IDS.DCIM;
+  if (item.kind === 'video') return ROOT_IDS.VIDEOS;
+  if (item.kind === 'audio') return ROOT_IDS.MUSIC;
+  return ROOT_IDS.DOCUMENTS;
+}
+
+function mapFolderKindToParentId(kind: FileKind, relPath: string): string {
+  const lower = relPath.toLowerCase();
+  if (kind === 'apk') return ROOT_IDS.APPS;
+  if (lower.includes('download')) return ROOT_IDS.DOWNLOADS;
+  if (kind === 'image') return ROOT_IDS.DCIM;
+  if (kind === 'video') return ROOT_IDS.VIDEOS;
+  if (kind === 'audio') return ROOT_IDS.MUSIC;
+  return ROOT_IDS.DOCUMENTS;
+}
+
+export function isNativeAndroidDevice(): boolean {
+  return Capacitor.isNativePlatform();
+}
+
+export async function getRealStorageStats(files: FileEntry[]): Promise<DeviceStorageStats> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const status = await PivotDeviceSync.getStorageStatus();
+      if (status.totalBytes && status.totalBytes > 0) {
+        return {
+          totalBytes: status.totalBytes,
+          freeBytes: status.freeBytes ?? 0,
+          source: 'android',
+        };
+      }
+    } catch {
+      // Fall back below
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+    try {
+      const est = await navigator.storage.estimate();
+      if (est.quota && est.quota > 0) {
+        const used = est.usage ?? 0;
+        return {
+          totalBytes: est.quota,
+          freeBytes: Math.max(0, est.quota - used),
+          source: 'browser',
+        };
+      }
+    } catch {
+      // Ignore estimate errors
+    }
+  }
+
+  const totalFilesBytes = files
+    .filter((f) => !f.trashed && f.kind !== 'folder')
+    .reduce((acc, f) => acc + f.size, 0);
+
+  return {
+    totalBytes: totalFilesBytes,
+    freeBytes: 0,
+    source: 'files',
+  };
+}
+
+export async function getNativeStorageStatus(): Promise<DeviceStorageStatusResult | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await PivotDeviceSync.getStorageStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function syncAndroidDevice(options: {
+  requestPermission?: boolean;
+  openAllFilesSettings?: boolean;
+} = {}): Promise<MobileSyncSummary> {
+  if (!Capacitor.isNativePlatform()) {
+    const webResult = await syncLinkedWebFolders();
+    return {
+      supported: false,
+      granted: webResult.syncedRoots > 0,
+      allFilesAccess: false,
+      filesSynced: webResult.filesSynced,
+      appsCount: 0,
+      apps: [],
+      storageStats: null,
+      message:
+        webResult.syncedRoots > 0
+          ? `${webResult.filesSynced} fichier(s) synchronisé(s) depuis votre dossier lié.`
+          : 'Liez un dossier de votre appareil pour synchroniser vos vidéos, photos et documents.',
+    };
+  }
+
+  let status = await PivotDeviceSync.getStorageStatus();
+  if (options.requestPermission || !status.granted || options.openAllFilesSettings) {
+    status = await PivotDeviceSync.requestStorageAccess({
+      openAllFilesSettings: Boolean(options.openAllFilesSettings),
+    });
+  }
+
+  const [scanRes, appsRes] = await Promise.all([
+    PivotDeviceSync.scanDeviceFiles().catch(() => ({
+      files: [] as ScannedDeviceFile[],
+      total: 0,
+      allFilesAccess: status.allFilesAccess,
+    })),
+    PivotDeviceSync.listInstalledApps().catch(() => ({
+      apps: [] as InstalledAppEntry[],
+    })),
+  ]);
+
+  const now = Date.now();
+  const mappedEntries: FileEntry[] = (scanRes.files || []).map((item) => ({
+    id: item.id,
+    name: item.name,
+    parentId: mapScannedFileToParentId(item),
+    kind: item.kind,
+    size: item.size || 0,
+    mimeType: item.mimeType || 'application/octet-stream',
+    createdAt: item.modifiedAt || now,
+    modifiedAt: item.modifiedAt || now,
+    trashed: false,
+    source: 'android-device',
+    devicePath: item.path,
+    deviceUri: item.uri,
+    parentFolderName: item.parentFolder,
+  }));
+
+  await upsertSyncedEntries(mappedEntries, undefined, 'android-device');
+
+  const apps = [...(appsRes.apps || [])].sort((a, b) =>
+    a.name.localeCompare(b.name, 'fr')
+  );
+
+  const storageStats: DeviceStorageStats | null =
+    status.totalBytes && status.totalBytes > 0
+      ? {
+          totalBytes: status.totalBytes,
+          freeBytes: status.freeBytes ?? 0,
+          source: 'android',
+        }
+      : null;
+
+  return {
+    supported: true,
+    granted: status.granted,
+    allFilesAccess: status.allFilesAccess,
+    filesSynced: mappedEntries.length,
+    appsCount: apps.length,
+    apps,
+    storageStats,
+    message: status.granted
+      ? `${mappedEntries.length} fichier(s) et ${apps.length} application(s) synchronisés avec le mobile.`
+      : 'Autorisation de stockage requise pour lire tous les fichiers du mobile.',
+  };
+}
+
+async function collectFilesFromDirectoryHandle(
+  dirHandle: FileSystemDirectoryHandle,
+  syncRootId: string,
+  prefix = '',
+  depth = 0,
+  limit = 1000
+): Promise<Array<{ entry: FileEntry; blob?: Uint8Array }>> {
+  const results: Array<{ entry: FileEntry; blob?: Uint8Array }> = [];
+  if (depth > 5) return results;
+
+  for await (const [name, handle] of (
+    dirHandle as unknown as AsyncIterable<[string, FileSystemHandle]>
+  )) {
+    if (results.length >= limit) break;
+    if (name.startsWith('.')) continue;
+
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    if (handle.kind === 'directory') {
+      const nested = await collectFilesFromDirectoryHandle(
+        handle as FileSystemDirectoryHandle,
+        syncRootId,
+        relPath,
+        depth + 1,
+        limit - results.length
+      );
+      results.push(...nested);
+    } else if (handle.kind === 'file') {
+      try {
+        const file = await (handle as FileSystemFileHandle).getFile();
+        const kind = detectKindFromFilename(file.name, file.type);
+        const entryId = `foldersync-${syncRootId}-${relPath}`;
+        let smallBlob: Uint8Array | undefined;
+        if (file.size <= 3 * 1024 * 1024) {
+          smallBlob = new Uint8Array(await file.arrayBuffer());
+        }
+        results.push({
+          entry: {
+            id: entryId,
+            name: file.name,
+            parentId: mapFolderKindToParentId(kind, relPath),
+            kind,
+            size: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            createdAt: file.lastModified || Date.now(),
+            modifiedAt: file.lastModified || Date.now(),
+            trashed: false,
+            source: 'folder-sync',
+            syncRootId,
+            relativePath: relPath,
+            parentFolderName: prefix || dirHandle.name,
+          },
+          blob: smallBlob,
+        });
+      } catch {
+        // Skip unreadable file
+      }
+    }
+  }
+  return results;
+}
+
+export async function linkAndSyncWebDeviceFolder(): Promise<{
+  linked: boolean;
+  folderName?: string;
+  filesSynced: number;
+}> {
+  const win = window as unknown as {
+    showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+  };
+  if (typeof win.showDirectoryPicker !== 'function') {
+    throw new Error('Sélection de dossier non prise en charge sur ce navigateur.');
+  }
+
+  const handle = await win.showDirectoryPicker({ mode: 'readwrite' });
+  const existingRoots = await listSyncRoots();
+  const existingSame = existingRoots.find((r) => r.name === handle.name);
+  const rootId = existingSame?.id || `sync-${crypto.randomUUID()}`;
+
+  const collected = await collectFilesFromDirectoryHandle(handle, rootId);
+  const entries = collected.map((c) => c.entry);
+  const blobs = new Map<string, Uint8Array>();
+  for (const item of collected) {
+    if (item.blob) blobs.set(item.entry.id, item.blob);
+  }
+
+  await saveSyncRoot({
+    id: rootId,
+    name: handle.name,
+    handle,
+    lastSyncedAt: Date.now(),
+    fileCount: entries.length,
+  });
+
+  await upsertSyncedEntries(entries, blobs, { syncRootId: rootId });
+
+  return {
+    linked: true,
+    folderName: handle.name,
+    filesSynced: entries.length,
+  };
+}
+
+export async function syncLinkedWebFolders(): Promise<{
+  syncedRoots: number;
+  filesSynced: number;
+}> {
+  const roots = await listSyncRoots();
+  if (roots.length === 0) {
+    return { syncedRoots: 0, filesSynced: 0 };
+  }
+
+  let totalFiles = 0;
+  let syncedCount = 0;
+
+  for (const root of roots) {
+    try {
+      const perm = await (
+        root.handle as unknown as {
+          queryPermission?: (opts: { mode: string }) => Promise<string>;
+        }
+      ).queryPermission?.({ mode: 'readwrite' });
+
+      if (perm !== 'granted') {
+        continue;
+      }
+
+      const collected = await collectFilesFromDirectoryHandle(root.handle, root.id);
+      const entries = collected.map((c) => c.entry);
+      const blobs = new Map<string, Uint8Array>();
+      for (const item of collected) {
+        if (item.blob) blobs.set(item.entry.id, item.blob);
+      }
+
+      await upsertSyncedEntries(entries, blobs, { syncRootId: root.id });
+      await saveSyncRoot({
+        ...root,
+        lastSyncedAt: Date.now(),
+        fileCount: entries.length,
+      });
+
+      totalFiles += entries.length;
+      syncedCount += 1;
+    } catch {
+      // Skip roots whose permission expired
+    }
+  }
+
+  return { syncedRoots: syncedCount, filesSynced: totalFiles };
+}
+
+export async function getLinkedWebFolders(): Promise<SyncRootRecord[]> {
+  return listSyncRoots();
+}
+
+export async function unlinkWebFolder(id: string): Promise<void> {
+  await deleteSyncRoot(id);
+}
+
+export async function launchAndroidApp(packageName: string): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  await PivotDeviceSync.launchApp({ packageName });
+}
+
+export async function uninstallAndroidApp(packageName: string): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  await PivotDeviceSync.uninstallApp({ packageName });
+}
+
+export async function subscribeToDeviceChanges(
+  onChange: () => void
+): Promise<() => void> {
+  let listenerHandle: { remove: () => Promise<void> } | null = null;
+  if (Capacitor.isNativePlatform()) {
+    try {
+      listenerHandle = await PivotDeviceSync.addListener(
+        'deviceFilesChanged',
+        () => {
+          onChange();
+        }
+      );
+    } catch {
+      // Ignore if native listener unavailable
+    }
+  }
+
+  const intervalId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      onChange();
+    }
+  }, 15000);
+
+  return () => {
+    window.clearInterval(intervalId);
+    listenerHandle?.remove().catch(() => {});
+  };
+}

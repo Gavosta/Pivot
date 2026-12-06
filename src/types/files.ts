@@ -24,6 +24,37 @@ export interface FileEntry {
   isCache?: boolean;
   apkPackage?: string;
   apkVersion?: string;
+  source?: 'local' | 'android-device' | 'folder-sync';
+  devicePath?: string;
+  deviceUri?: string;
+  syncRootId?: string;
+  relativePath?: string;
+  parentFolderName?: string;
+}
+
+export interface InstalledAppEntry {
+  packageName: string;
+  name: string;
+  versionName: string;
+  versionCode: number;
+  size: number;
+  isSystem: boolean;
+  lastUpdateTime: number;
+  canLaunch: boolean;
+}
+
+export interface SyncRootRecord {
+  id: string;
+  name: string;
+  handle: FileSystemDirectoryHandle;
+  lastSyncedAt: number;
+  fileCount: number;
+}
+
+export interface DeviceStorageStats {
+  totalBytes: number;
+  freeBytes: number;
+  source: 'android' | 'browser' | 'files';
 }
 
 export interface SavedSignature {

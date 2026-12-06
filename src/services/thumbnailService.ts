@@ -1,7 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { FileEntry } from '../types/files';
-import { getFileBlob } from './fileStore';
+import { getFileBlob, getNativeMediaUrl } from './fileStore';
 import { parseWordDocumentToHtml } from './docEngine';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -51,27 +51,24 @@ async function generatePdfThumbnail(bytes: Uint8Array): Promise<ThumbnailData | 
   }
 }
 
-async function generateVideoThumbnail(
-  bytes: Uint8Array,
-  mimeType: string
+async function generateVideoThumbnailFromUrl(
+  videoUrl: string,
+  revokeOnDone: boolean
 ): Promise<ThumbnailData | null> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: mimeType || 'video/mp4' });
-  const objectUrl = URL.createObjectURL(blob);
-
   return new Promise<ThumbnailData | null>((resolve) => {
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
     video.playsInline = true;
-    video.src = objectUrl;
+    video.src = videoUrl;
 
     let settled = false;
     const cleanup = (result: ThumbnailData | null) => {
       if (settled) return;
       settled = true;
-      URL.revokeObjectURL(objectUrl);
+      if (revokeOnDone) {
+        URL.revokeObjectURL(videoUrl);
+      }
       video.removeAttribute('src');
       video.load();
       resolve(result);
@@ -122,6 +119,17 @@ async function generateVideoThumbnail(
       cleanup(null);
     };
   });
+}
+
+async function generateVideoThumbnail(
+  bytes: Uint8Array,
+  mimeType: string
+): Promise<ThumbnailData | null> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: mimeType || 'video/mp4' });
+  const objectUrl = URL.createObjectURL(blob);
+  return generateVideoThumbnailFromUrl(objectUrl, true);
 }
 
 async function generateWordSnippet(
@@ -190,6 +198,20 @@ export async function getOrCreateThumbnail(
   if (existingPromise) return existingPromise;
 
   const task = (async (): Promise<ThumbnailData | null> => {
+    const nativeUrl = getNativeMediaUrl(entry);
+    if (nativeUrl && entry.kind === 'image') {
+      const result: ThumbnailData = { kind: 'image-url', url: nativeUrl };
+      cache.set(key, result);
+      return result;
+    }
+    if (nativeUrl && entry.kind === 'video') {
+      const result = await generateVideoThumbnailFromUrl(nativeUrl, false);
+      if (result) {
+        cache.set(key, result);
+        return result;
+      }
+    }
+
     const bytes = await getFileBlob(entry.id);
     if (!bytes || bytes.byteLength === 0) return null;
 

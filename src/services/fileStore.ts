@@ -6,18 +6,30 @@ import type {
   FileKind,
   NetworkConnection,
   SavedSignature,
+  SyncRootRecord,
 } from '../types/files';
-import {
-  createBlankDocumentPdf,
-  createOrderFormPdf,
-  createServiceContractPdf,
-} from './pdfTemplates';
-
-import { createSampleWordDocument } from './docEngine';
+import { PivotDeviceSync } from './pivotDevicePlugin';
 
 const DB_NAME = 'pivot_explorateur_db';
-const DB_VERSION = 1;
-const SEEDED_KEY = 'pivot_seeded_v1';
+const DB_VERSION = 2;
+const FOLDERS_INIT_KEY = 'pivot_folders_init_v2';
+const DEMO_PURGED_KEY = 'pivot_demo_purged_v2';
+
+const LEGACY_DEMO_FILE_IDS = [
+  'file-audio-demo',
+  'file-word-docx',
+  'file-contract-pdf',
+  'file-order-pdf',
+  'file-attestation-pdf',
+  'file-notes-txt',
+  'file-scan-1',
+  'file-scan-2',
+  'file-apk-1',
+  'file-cache-1',
+  'root-cache',
+];
+
+const LEGACY_DEMO_NETWORK_IDS = ['net-local-nas', 'net-ftp-docs'];
 
 export const ROOT_IDS = {
   PRIMARY: 'root-primary',
@@ -27,7 +39,6 @@ export const ROOT_IDS = {
   MUSIC: 'root-music',
   VIDEOS: 'root-videos',
   APPS: 'root-apps',
-  CACHE: 'root-cache',
 } as const;
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -47,6 +58,9 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('networks')) {
         db.createObjectStore('networks', { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains('syncRoots')) {
+        db.createObjectStore('syncRoots', { keyPath: 'id' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -61,6 +75,18 @@ function idbGetAll<T>(storeName: string): Promise<T[]> {
         const store = tx.objectStore(storeName);
         const req = store.getAll();
         req.onsuccess = () => resolve(req.result as T[]);
+        req.onerror = () => reject(req.error);
+      })
+  );
+}
+
+function idbGetOne<T>(storeName: string, key: string): Promise<T | null> {
+  return openDatabase().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).get(key);
+        req.onsuccess = () => resolve((req.result as T) ?? null);
         req.onerror = () => reject(req.error);
       })
   );
@@ -92,6 +118,22 @@ function idbPut<T>(storeName: string, value: T, key?: string): Promise<void> {
         const store = tx.objectStore(storeName);
         if (key !== undefined) store.put(value, key);
         else store.put(value);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+}
+
+function idbPutBatch<T>(storeName: string, values: T[]): Promise<void> {
+  if (values.length === 0) return Promise.resolve();
+  return openDatabase().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        for (const val of values) {
+          store.put(val);
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       })
@@ -131,7 +173,7 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
   if (/\.(mp3|wav|ogg|m4a|flac|aac)$/.test(lower) || mimeType.startsWith('audio/')) {
     return 'audio';
   }
-  if (/\.(mp4|mkv|webm|mov|avi)$/.test(lower) || mimeType.startsWith('video/')) {
+  if (/\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(lower) || mimeType.startsWith('video/')) {
     return 'video';
   }
   if (/\.(zip|rar|7z|tar|gz)$/.test(lower)) return 'archive';
@@ -159,110 +201,134 @@ export function formatDateRelative(ts: number): string {
   return d.toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-async function createSampleImageBytes(title: string, bg: string): Promise<Uint8Array> {
-  const canvas = document.createElement('canvas');
-  canvas.width = 900;
-  canvas.height = 600;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, 900, 600);
-    grad.addColorStop(0, bg);
-    grad.addColorStop(1, '#0f172a');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 900, 600);
-
-    ctx.fillStyle = 'rgba(255,255,255,0.14)';
-    ctx.beginPath();
-    ctx.arc(720, 140, 180, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 42px sans-serif';
-    ctx.fillText(title, 64, 300);
-    ctx.font = '24px sans-serif';
-    ctx.fillStyle = 'rgba(255,255,255,0.8)';
-    ctx.fillText('Stockage local · Pivot', 64, 350);
+export function base64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
   }
-  const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-  if (!blob) return new Uint8Array(0);
-  return new Uint8Array(await blob.arrayBuffer());
+  return out;
 }
 
-function createSampleAudioBytes(): Uint8Array {
-  const sampleRate = 22050;
-  const durationSec = 4;
-  const numSamples = sampleRate * durationSec;
-  const dataSize = numSamples * 2;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
+export function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
 
-  const writeStr = (offset: number, s: string) => {
-    for (let i = 0; i < s.length; i += 1) {
-      view.setUint8(offset + i, s.charCodeAt(i));
+async function resolveFolderSyncFileHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string
+): Promise<FileSystemFileHandle | null> {
+  const parts = relativePath.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  let dir: FileSystemDirectoryHandle = rootHandle;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    dir = await dir.getDirectoryHandle(parts[i]);
+  }
+  return dir.getFileHandle(parts[parts.length - 1]);
+}
+
+async function writeToFolderSyncHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  bytes: Uint8Array
+): Promise<boolean> {
+  try {
+    const perm = await (
+      rootHandle as unknown as {
+        queryPermission?: (opts: { mode: string }) => Promise<string>;
+        requestPermission?: (opts: { mode: string }) => Promise<string>;
+      }
+    ).queryPermission?.({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      const req = await (
+        rootHandle as unknown as {
+          requestPermission?: (opts: { mode: string }) => Promise<string>;
+        }
+      ).requestPermission?.({ mode: 'readwrite' });
+      if (req !== 'granted') return false;
     }
-  };
 
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  // Gentle 4-note harmonic chime sequence (C5, E5, G5, B5)
-  const notes = [523.25, 659.25, 783.99, 987.77];
-  for (let i = 0; i < numSamples; i += 1) {
-    const t = i / sampleRate;
-    const noteIdx = Math.min(notes.length - 1, Math.floor(t));
-    const localT = t - noteIdx;
-    const freq = notes[noteIdx];
-    const env = Math.sin(Math.min(1, localT * 14) * (Math.PI / 2)) * Math.exp(-localT * 2.2);
-    const sample =
-      (Math.sin(2 * Math.PI * freq * t) * 0.65 +
-        Math.sin(2 * Math.PI * (freq * 0.5) * t) * 0.35) *
-      env *
-      0.32;
-    view.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, sample * 32767)), true);
+    const parts = relativePath.split('/').filter(Boolean);
+    if (parts.length === 0) return false;
+    let dir: FileSystemDirectoryHandle = rootHandle;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      dir = await dir.getDirectoryHandle(parts[i], { create: true });
+    }
+    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+    const writable = await fh.createWritable();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await writable.write(copy);
+    await writable.close();
+    return true;
+  } catch {
+    return false;
   }
-
-  return new Uint8Array(buffer);
 }
 
-const AUDIO_SEEDED_KEY = 'pivot_seeded_audio_v1';
+async function deleteFromFolderSyncHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string
+): Promise<boolean> {
+  try {
+    const perm = await (
+      rootHandle as unknown as {
+        queryPermission?: (opts: { mode: string }) => Promise<string>;
+        requestPermission?: (opts: { mode: string }) => Promise<string>;
+      }
+    ).queryPermission?.({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      const req = await (
+        rootHandle as unknown as {
+          requestPermission?: (opts: { mode: string }) => Promise<string>;
+        }
+      ).requestPermission?.({ mode: 'readwrite' });
+      if (req !== 'granted') return false;
+    }
 
-export async function ensureSeeded(): Promise<void> {
+    const parts = relativePath.split('/').filter(Boolean);
+    if (parts.length === 0) return false;
+    let dir: FileSystemDirectoryHandle = rootHandle;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      dir = await dir.getDirectoryHandle(parts[i]);
+    }
+    await dir.removeEntry(parts[parts.length - 1]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function purgeLegacyDemoData(): Promise<void> {
+  if (localStorage.getItem(DEMO_PURGED_KEY)) return;
+
+  for (const demoId of LEGACY_DEMO_FILE_IDS) {
+    await idbDelete('files', demoId).catch(() => {});
+    await idbDelete('blobs', demoId).catch(() => {});
+  }
+  for (const netId of LEGACY_DEMO_NETWORK_IDS) {
+    await idbDelete('networks', netId).catch(() => {});
+  }
+
+  localStorage.removeItem('pivot_seeded_v1');
+  localStorage.removeItem('pivot_seeded_audio_v1');
+  localStorage.setItem(DEMO_PURGED_KEY, '1');
+}
+
+export async function ensureSystemFolders(): Promise<void> {
+  await purgeLegacyDemoData();
+
   const existing = await idbGetAll<FileEntry>('files');
-  if (localStorage.getItem(SEEDED_KEY) && existing.length > 0) {
-    if (!localStorage.getItem(AUDIO_SEEDED_KEY) && !existing.some((f) => f.kind === 'audio')) {
-      const audioBytes = createSampleAudioBytes();
-      const now = Date.now();
-      const audioEntry: FileEntry = {
-        id: 'file-audio-demo',
-        name: 'Memo_Audio_Reunion.wav',
-        parentId: ROOT_IDS.MUSIC,
-        kind: 'audio',
-        size: audioBytes.byteLength,
-        mimeType: 'audio/wav',
-        createdAt: now - 3600000 * 2,
-        modifiedAt: now - 3600000 * 2,
-        trashed: false,
-      };
-      await idbPut('files', audioEntry);
-      await idbPut('blobs', audioBytes, audioEntry.id);
-    }
-    localStorage.setItem(AUDIO_SEEDED_KEY, '1');
-    return;
-  }
-
+  const existingIds = new Set(existing.map((f) => f.id));
   const now = Date.now();
-  const folders: FileEntry[] = [
+
+  const systemFolders: FileEntry[] = [
     {
       id: ROOT_IDS.DOCUMENTS,
       name: 'Documents',
@@ -270,8 +336,8 @@ export async function ensureSeeded(): Promise<void> {
       kind: 'folder',
       size: 0,
       mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 14,
-      modifiedAt: now - 3600000 * 2,
+      createdAt: now,
+      modifiedAt: now,
       trashed: false,
       isSystem: true,
     },
@@ -282,20 +348,32 @@ export async function ensureSeeded(): Promise<void> {
       kind: 'folder',
       size: 0,
       mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 20,
-      modifiedAt: now - 3600000 * 5,
+      createdAt: now,
+      modifiedAt: now,
       trashed: false,
       isSystem: true,
     },
     {
       id: ROOT_IDS.DCIM,
-      name: 'DCIM & Photos',
+      name: 'Photos & DCIM',
       parentId: ROOT_IDS.PRIMARY,
       kind: 'folder',
       size: 0,
       mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 30,
-      modifiedAt: now - 86400000,
+      createdAt: now,
+      modifiedAt: now,
+      trashed: false,
+      isSystem: true,
+    },
+    {
+      id: ROOT_IDS.VIDEOS,
+      name: 'Vidéos',
+      parentId: ROOT_IDS.PRIMARY,
+      kind: 'folder',
+      size: 0,
+      mimeType: 'inode/directory',
+      createdAt: now,
+      modifiedAt: now,
       trashed: false,
       isSystem: true,
     },
@@ -306,8 +384,8 @@ export async function ensureSeeded(): Promise<void> {
       kind: 'folder',
       size: 0,
       mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 25,
-      modifiedAt: now - 86400000 * 3,
+      createdAt: now,
+      modifiedAt: now,
       trashed: false,
       isSystem: true,
     },
@@ -318,247 +396,103 @@ export async function ensureSeeded(): Promise<void> {
       kind: 'folder',
       size: 0,
       mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 10,
-      modifiedAt: now - 3600000 * 8,
+      createdAt: now,
+      modifiedAt: now,
       trashed: false,
       isSystem: true,
     },
-    {
-      id: ROOT_IDS.CACHE,
-      name: 'Android / Cache',
-      parentId: ROOT_IDS.PRIMARY,
-      kind: 'folder',
-      size: 0,
-      mimeType: 'inode/directory',
-      createdAt: now - 86400000 * 12,
-      modifiedAt: now - 3600000 * 12,
-      trashed: false,
-      isSystem: true,
-      isCache: true,
-    },
   ];
 
-  for (const f of folders) {
-    await idbPut('files', f);
+  const missing = systemFolders.filter((folder) => !existingIds.has(folder.id));
+  if (missing.length > 0) {
+    await idbPutBatch('files', missing);
   }
-
-  // Generate real PDF & Word (.docx) documents
-  const contractBytes = await createServiceContractPdf();
-  const orderBytes = await createOrderFormPdf();
-  const attestationBytes = await createBlankDocumentPdf('Attestation sur l’honneur — Formulaire vierge');
-  const wordBytes = await createSampleWordDocument();
-
-  const encoder = new TextEncoder();
-  const notesBytes = encoder.encode(
-    'Liste de vérification Pivot :\n1. Ouvrir Contrat_de_Prestation_2026.pdf pour remplir et signer\n2. Éditer Compte_Rendu_Projet.docx dans le lecteur Word\n3. Connecter Google Docs / Drive pour modifier vos documents en ligne\n'
-  );
-  const imgBytes = await createSampleImageBytes('Scan Facture Bureau', '#26A6DF');
-  const img2Bytes = await createSampleImageBytes('Justificatif Identité', '#4F46E5');
-  const audioBytes = createSampleAudioBytes();
-  const apkStubBytes = encoder.encode('PK\x03\x04Pivot-Android-Package');
-  const cacheStubBytes = new Uint8Array(1024 * 640); // 640 Ko cleanable cache
-
-  const filesWithBlobs: Array<{ entry: FileEntry; data: Uint8Array }> = [
-    {
-      entry: {
-        id: 'file-audio-demo',
-        name: 'Memo_Audio_Reunion.wav',
-        parentId: ROOT_IDS.MUSIC,
-        kind: 'audio',
-        size: audioBytes.byteLength,
-        mimeType: 'audio/wav',
-        createdAt: now - 3600000 * 2,
-        modifiedAt: now - 3600000 * 2,
-        trashed: false,
-      },
-      data: audioBytes,
-    },
-    {
-      entry: {
-        id: 'file-word-docx',
-        name: 'Compte_Rendu_Projet.docx',
-        parentId: ROOT_IDS.DOCUMENTS,
-        kind: 'word',
-        size: wordBytes.byteLength,
-        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        createdAt: now - 3600000 * 3,
-        modifiedAt: now - 3600000 * 1,
-        trashed: false,
-      },
-      data: wordBytes,
-    },
-    {
-      entry: {
-        id: 'file-contract-pdf',
-        name: 'Contrat_de_Prestation_2026.pdf',
-        parentId: ROOT_IDS.DOCUMENTS,
-        kind: 'pdf',
-        size: contractBytes.byteLength,
-        mimeType: 'application/pdf',
-        createdAt: now - 3600000 * 4,
-        modifiedAt: now - 3600000 * 2,
-        trashed: false,
-      },
-      data: contractBytes,
-    },
-    {
-      entry: {
-        id: 'file-order-pdf',
-        name: 'Bon_de_Commande_Materiel.pdf',
-        parentId: ROOT_IDS.DOCUMENTS,
-        kind: 'pdf',
-        size: orderBytes.byteLength,
-        mimeType: 'application/pdf',
-        createdAt: now - 86400000 * 2,
-        modifiedAt: now - 3600000 * 16,
-        trashed: false,
-      },
-      data: orderBytes,
-    },
-    {
-      entry: {
-        id: 'file-attestation-pdf',
-        name: 'Attestation_Libre_A_Signer.pdf',
-        parentId: ROOT_IDS.DOWNLOADS,
-        kind: 'pdf',
-        size: attestationBytes.byteLength,
-        mimeType: 'application/pdf',
-        createdAt: now - 3600000 * 6,
-        modifiedAt: now - 3600000 * 6,
-        trashed: false,
-      },
-      data: attestationBytes,
-    },
-    {
-      entry: {
-        id: 'file-notes-txt',
-        name: 'Notes_Procedures_Signature.txt',
-        parentId: ROOT_IDS.DOCUMENTS,
-        kind: 'document',
-        size: notesBytes.byteLength,
-        mimeType: 'text/plain',
-        createdAt: now - 86400000 * 5,
-        modifiedAt: now - 86400000 * 2,
-        trashed: false,
-      },
-      data: notesBytes,
-    },
-    {
-      entry: {
-        id: 'file-scan-1',
-        name: 'Scan_Facture_Bureau.png',
-        parentId: ROOT_IDS.DCIM,
-        kind: 'image',
-        size: imgBytes.byteLength,
-        mimeType: 'image/png',
-        createdAt: now - 86400000 * 3,
-        modifiedAt: now - 86400000 * 3,
-        trashed: false,
-      },
-      data: imgBytes,
-    },
-    {
-      entry: {
-        id: 'file-scan-2',
-        name: 'Piece_Justificative.png',
-        parentId: ROOT_IDS.DCIM,
-        kind: 'image',
-        size: img2Bytes.byteLength,
-        mimeType: 'image/png',
-        createdAt: now - 3600000 * 10,
-        modifiedAt: now - 3600000 * 10,
-        trashed: false,
-      },
-      data: img2Bytes,
-    },
-    {
-      entry: {
-        id: 'file-apk-1',
-        name: 'Pivot-v1.0.apk',
-        parentId: ROOT_IDS.APPS,
-        kind: 'apk',
-        size: 14_820_000,
-        mimeType: 'application/vnd.android.package-archive',
-        createdAt: now - 3600000 * 1,
-        modifiedAt: now - 3600000 * 1,
-        trashed: false,
-        apkPackage: 'com.pivot.explorateur',
-        apkVersion: '1.0.0',
-      },
-      data: apkStubBytes,
-    },
-    {
-      entry: {
-        id: 'file-cache-1',
-        name: 'thumbnails_cache.tmp',
-        parentId: ROOT_IDS.CACHE,
-        kind: 'archive',
-        size: cacheStubBytes.byteLength,
-        mimeType: 'application/octet-stream',
-        createdAt: now - 86400000 * 7,
-        modifiedAt: now - 86400000 * 7,
-        trashed: false,
-        isCache: true,
-      },
-      data: cacheStubBytes,
-    },
-  ];
-
-  for (const item of filesWithBlobs) {
-    await idbPut('files', item.entry);
-    await idbPut('blobs', item.data, item.entry.id);
-  }
-
-  // Seed default network entries
-  const defaultNetworks: NetworkConnection[] = [
-    {
-      id: 'net-local-nas',
-      name: 'Serveur NAS Bureau',
-      protocol: 'SMB',
-      host: '192.168.1.45',
-      port: 445,
-      username: 'admin',
-      connected: false,
-    },
-    {
-      id: 'net-ftp-docs',
-      name: 'Dépôt FTP Contrats',
-      protocol: 'FTP',
-      host: 'ftp.cabinet-docs.local',
-      port: 21,
-      username: 'gestionnaire',
-      connected: false,
-    },
-  ];
-
-  for (const net of defaultNetworks) {
-    await idbPut('networks', net);
-  }
-
-  localStorage.setItem(SEEDED_KEY, '1');
+  localStorage.setItem(FOLDERS_INIT_KEY, '1');
 }
 
 export async function listAllFiles(): Promise<FileEntry[]> {
-  await ensureSeeded();
+  await ensureSystemFolders();
   return idbGetAll<FileEntry>('files');
 }
 
 export async function getFileBlob(id: string): Promise<Uint8Array | null> {
-  return idbGetBlob(id);
+  const cached = await idbGetBlob(id);
+  if (cached && cached.byteLength > 0) {
+    return cached;
+  }
+
+  const entry = await idbGetOne<FileEntry>('files', id);
+  if (!entry) return null;
+
+  if (entry.source === 'android-device' && Capacitor.isNativePlatform()) {
+    try {
+      const res = await PivotDeviceSync.readDeviceFile({
+        path: entry.devicePath,
+        uri: entry.deviceUri,
+      });
+      if (res?.dataBase64) {
+        const bytes = base64ToUint8(res.dataBase64);
+        if (bytes.byteLength <= 6 * 1024 * 1024) {
+          await idbPut('blobs', bytes, entry.id).catch(() => {});
+        }
+        return bytes;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+    const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+    if (syncRoot?.handle) {
+      try {
+        const fh = await resolveFolderSyncFileHandle(syncRoot.handle, entry.relativePath);
+        if (fh) {
+          const file = await fh.getFile();
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          if (bytes.byteLength <= 6 * 1024 * 1024) {
+            await idbPut('blobs', bytes, entry.id).catch(() => {});
+          }
+          return bytes;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
 }
 
-export async function saveNewFile(
-  params: {
-    name: string;
-    parentId: string;
-    mimeType?: string;
-    kind?: FileKind;
-    data: Uint8Array;
+export function getNativeMediaUrl(entry: FileEntry): string | null {
+  if (!Capacitor.isNativePlatform()) return null;
+  if (entry.devicePath) {
+    return Capacitor.convertFileSrc(entry.devicePath);
   }
-): Promise<FileEntry> {
+  if (entry.deviceUri && entry.deviceUri.startsWith('file://')) {
+    return Capacitor.convertFileSrc(entry.deviceUri);
+  }
+  return null;
+}
+
+function resolveAndroidSubfolder(parentId: string, kind: FileKind): string {
+  if (parentId === ROOT_IDS.DOWNLOADS) return 'Download';
+  if (parentId === ROOT_IDS.DCIM || kind === 'image') return 'Pictures/Pivot';
+  if (parentId === ROOT_IDS.VIDEOS || kind === 'video') return 'Movies/Pivot';
+  if (parentId === ROOT_IDS.MUSIC || kind === 'audio') return 'Music/Pivot';
+  return 'Documents/Pivot';
+}
+
+export async function saveNewFile(params: {
+  name: string;
+  parentId: string;
+  mimeType?: string;
+  kind?: FileKind;
+  data: Uint8Array;
+}): Promise<FileEntry> {
   const now = Date.now();
   const kind = params.kind || detectKindFromFilename(params.name, params.mimeType);
-  const entry: FileEntry = {
+  let entry: FileEntry = {
     id: `file-${crypto.randomUUID()}`,
     name: params.name,
     parentId: params.parentId,
@@ -568,55 +502,116 @@ export async function saveNewFile(
     createdAt: now,
     modifiedAt: now,
     trashed: false,
+    source: 'local',
   };
-  await idbPut('files', entry);
-  await idbPut('blobs', params.data, entry.id);
 
-  // If running on native Android APK via Capacitor, also mirror saved PDFs & Word docs into Android Documents
-  if (Capacitor.isNativePlatform() && (kind === 'pdf' || kind === 'word')) {
+  // Sync addition to real Android mobile storage
+  if (Capacitor.isNativePlatform()) {
     try {
-      const base64 = uint8ToBase64(params.data);
-      await Filesystem.writeFile({
-        path: `Pivot/${params.name}`,
-        data: base64,
-        directory: Directory.Documents,
-        recursive: true,
+      const folder = resolveAndroidSubfolder(params.parentId, kind);
+      const written = await PivotDeviceSync.writeDeviceFile({
+        folder,
+        name: params.name,
+        dataBase64: uint8ToBase64(params.data),
       });
+      if (written?.path) {
+        entry = {
+          ...entry,
+          source: 'android-device',
+          devicePath: written.path,
+          deviceUri: written.uri,
+          modifiedAt: written.modifiedAt || now,
+        };
+      }
     } catch {
-      // Permission might not yet be granted; IndexedDB remains authoritative fallback
+      // Fall back to Capacitor Filesystem if custom plugin write unavailable
+      if (kind === 'pdf' || kind === 'word' || kind === 'document') {
+        try {
+          await Filesystem.writeFile({
+            path: `Pivot/${params.name}`,
+            data: uint8ToBase64(params.data),
+            directory: Directory.Documents,
+            recursive: true,
+          });
+        } catch {
+          // Ignore if permission not granted
+        }
+      }
+    }
+  } else {
+    // Web: if parentId belongs to a synced folder (or user has linked a mobile folder), write directly to it
+    const allFiles = await idbGetAll<FileEntry>('files');
+    const parentEntry = allFiles.find((f) => f.id === params.parentId);
+    const syncRoots = await idbGetAll<SyncRootRecord>('syncRoots');
+    const targetSyncRoot = parentEntry?.syncRootId
+      ? syncRoots.find((r) => r.id === parentEntry.syncRootId)
+      : syncRoots[0];
+
+    if (targetSyncRoot?.handle) {
+      const relPrefix = parentEntry?.relativePath ? `${parentEntry.relativePath}/` : '';
+      const relPath = `${relPrefix}${params.name}`;
+      const ok = await writeToFolderSyncHandle(targetSyncRoot.handle, relPath, params.data);
+      if (ok) {
+        entry = {
+          ...entry,
+          source: 'folder-sync',
+          syncRootId: targetSyncRoot.id,
+          relativePath: relPath,
+        };
+      }
     }
   }
 
+  await idbPut('files', entry);
+  await idbPut('blobs', params.data, entry.id);
   return entry;
 }
 
-export async function updateFileBlob(id: string, data: Uint8Array, newName?: string): Promise<FileEntry | null> {
-  const all = await idbGetAll<FileEntry>('files');
-  const target = all.find((f) => f.id === id);
+export async function updateFileBlob(
+  id: string,
+  data: Uint8Array,
+  newName?: string
+): Promise<FileEntry | null> {
+  const target = await idbGetOne<FileEntry>('files', id);
   if (!target) return null;
 
-  const updated: FileEntry = {
+  const updatedName = newName || target.name;
+  let updated: FileEntry = {
     ...target,
-    name: newName || target.name,
+    name: updatedName,
     size: data.byteLength,
     modifiedAt: Date.now(),
   };
-  await idbPut('files', updated);
-  await idbPut('blobs', data, id);
 
-  if (Capacitor.isNativePlatform() && (updated.kind === 'pdf' || updated.kind === 'word')) {
+  if (Capacitor.isNativePlatform()) {
     try {
-      await Filesystem.writeFile({
-        path: `Pivot/${updated.name}`,
-        data: uint8ToBase64(data),
-        directory: Directory.Documents,
-        recursive: true,
+      const written = await PivotDeviceSync.writeDeviceFile({
+        path: target.devicePath,
+        folder: resolveAndroidSubfolder(target.parentId || ROOT_IDS.DOCUMENTS, target.kind),
+        name: updatedName,
+        dataBase64: uint8ToBase64(data),
       });
+      if (written?.path) {
+        updated = {
+          ...updated,
+          source: 'android-device',
+          devicePath: written.path,
+          deviceUri: written.uri,
+          modifiedAt: written.modifiedAt || updated.modifiedAt,
+        };
+      }
     } catch {
-      // Ignore if native storage permission declined
+      // Ignore if native permission declined
+    }
+  } else if (target.source === 'folder-sync' && target.syncRootId && target.relativePath) {
+    const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', target.syncRootId);
+    if (syncRoot?.handle) {
+      await writeToFolderSyncHandle(syncRoot.handle, target.relativePath, data);
     }
   }
 
+  await idbPut('files', updated);
+  await idbPut('blobs', data, id);
   return updated;
 }
 
@@ -632,14 +627,14 @@ export async function createFolder(name: string, parentId: string): Promise<File
     createdAt: now,
     modifiedAt: now,
     trashed: false,
+    source: 'local',
   };
   await idbPut('files', folder);
   return folder;
 }
 
 export async function renameFileEntry(id: string, newName: string): Promise<void> {
-  const all = await idbGetAll<FileEntry>('files');
-  const item = all.find((f) => f.id === id);
+  const item = await idbGetOne<FileEntry>('files', id);
   if (!item || !newName.trim()) return;
   await idbPut('files', {
     ...item,
@@ -649,8 +644,7 @@ export async function renameFileEntry(id: string, newName: string): Promise<void
 }
 
 export async function moveFileEntry(id: string, newParentId: string): Promise<void> {
-  const all = await idbGetAll<FileEntry>('files');
-  const item = all.find((f) => f.id === id);
+  const item = await idbGetOne<FileEntry>('files', id);
   if (!item || item.id === newParentId) return;
   await idbPut('files', {
     ...item,
@@ -660,8 +654,7 @@ export async function moveFileEntry(id: string, newParentId: string): Promise<vo
 }
 
 export async function trashFileEntry(id: string): Promise<void> {
-  const all = await idbGetAll<FileEntry>('files');
-  const item = all.find((f) => f.id === id);
+  const item = await idbGetOne<FileEntry>('files', id);
   if (!item) return;
   await idbPut('files', {
     ...item,
@@ -671,9 +664,14 @@ export async function trashFileEntry(id: string): Promise<void> {
   });
 }
 
+export async function trashMultipleFiles(ids: string[]): Promise<void> {
+  for (const id of ids) {
+    await trashFileEntry(id);
+  }
+}
+
 export async function restoreFileEntry(id: string): Promise<void> {
-  const all = await idbGetAll<FileEntry>('files');
-  const item = all.find((f) => f.id === id);
+  const item = await idbGetOne<FileEntry>('files', id);
   if (!item) return;
   await idbPut('files', {
     ...item,
@@ -683,14 +681,118 @@ export async function restoreFileEntry(id: string): Promise<void> {
   });
 }
 
-export async function permanentlyDeleteFile(id: string): Promise<void> {
-  const all = await idbGetAll<FileEntry>('files');
-  const children = all.filter((f) => f.parentId === id);
-  for (const child of children) {
-    await permanentlyDeleteFile(child.id);
+async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<boolean> {
+  if (entry.kind === 'folder') return true;
+  if (entry.source === 'android-device' && Capacitor.isNativePlatform()) {
+    try {
+      const res = await PivotDeviceSync.deleteDeviceFile({
+        path: entry.devicePath,
+        uri: entry.deviceUri,
+      });
+      return Boolean(res?.deleted);
+    } catch {
+      return false;
+    }
   }
-  await idbDelete('files', id);
-  await idbDelete('blobs', id);
+  if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+    const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+    if (syncRoot?.handle) {
+      return deleteFromFolderSyncHandle(syncRoot.handle, entry.relativePath);
+    }
+  }
+  return true;
+}
+
+export async function permanentlyDeleteFile(
+  id: string,
+  options: { syncToDevice?: boolean } = { syncToDevice: true }
+): Promise<{ deletedFromDevice: boolean }> {
+  const all = await idbGetAll<FileEntry>('files');
+  const target = all.find((f) => f.id === id);
+  const children = all.filter((f) => f.parentId === id);
+
+  let deviceDeleted = true;
+  for (const child of children) {
+    const res = await permanentlyDeleteFile(child.id, options);
+    if (!res.deletedFromDevice) deviceDeleted = false;
+  }
+
+  if (target && !target.isSystem) {
+    if (options.syncToDevice !== false) {
+      const ok = await deleteEntryFromPhysicalDevice(target);
+      if (!ok) deviceDeleted = false;
+    }
+    await idbDelete('files', id);
+    await idbDelete('blobs', id);
+  }
+
+  return { deletedFromDevice: deviceDeleted };
+}
+
+export async function permanentlyDeleteMultipleFiles(
+  ids: string[],
+  options: { syncToDevice?: boolean } = { syncToDevice: true }
+): Promise<{ deletedCount: number; deviceSyncFailures: number }> {
+  let deletedCount = 0;
+  let deviceSyncFailures = 0;
+
+  for (const id of ids) {
+    const item = await idbGetOne<FileEntry>('files', id);
+    if (!item || item.isSystem) continue;
+    const res = await permanentlyDeleteFile(id, options);
+    deletedCount += 1;
+    if (!res.deletedFromDevice) {
+      deviceSyncFailures += 1;
+    }
+  }
+
+  return { deletedCount, deviceSyncFailures };
+}
+
+export async function upsertSyncedEntries(
+  entries: FileEntry[],
+  blobsById?: Map<string, Uint8Array>,
+  sourceToReconcile?: 'android-device' | { syncRootId: string }
+): Promise<void> {
+  const existing = await idbGetAll<FileEntry>('files');
+  const existingById = new Map(existing.map((f) => [f.id, f]));
+
+  const toPut: FileEntry[] = [];
+  for (const entry of entries) {
+    const prev = existingById.get(entry.id);
+    toPut.push({
+      ...entry,
+      createdAt: prev?.createdAt ?? entry.createdAt,
+      trashed: prev?.trashed ?? false,
+      originalParentId: prev?.originalParentId ?? entry.originalParentId,
+    });
+  }
+
+  if (toPut.length > 0) {
+    await idbPutBatch('files', toPut);
+  }
+
+  if (blobsById && blobsById.size > 0) {
+    for (const [id, data] of blobsById.entries()) {
+      await idbPut('blobs', data, id);
+    }
+  }
+
+  if (sourceToReconcile) {
+    const validIds = new Set(entries.map((e) => e.id));
+    for (const prev of existing) {
+      if (prev.isSystem) continue;
+      const matchesSource =
+        sourceToReconcile === 'android-device'
+          ? prev.source === 'android-device'
+          : prev.source === 'folder-sync' && prev.syncRootId === sourceToReconcile.syncRootId;
+
+      if (matchesSource && !validIds.has(prev.id)) {
+        await idbDelete('files', prev.id);
+        await idbDelete('blobs', prev.id);
+      }
+    }
+  }
 }
 
 export async function cleanStorageItems(options: {
@@ -703,13 +805,32 @@ export async function cleanStorageItems(options: {
   for (const item of all) {
     if (options.cleanCache && item.isCache && item.kind !== 'folder') {
       freedBytes += item.size;
-      await permanentlyDeleteFile(item.id);
-    } else if (options.emptyTrash && item.trashed) {
+      await permanentlyDeleteFile(item.id, { syncToDevice: false });
+    } else if (options.emptyTrash && item.trashed && !item.isSystem) {
       freedBytes += item.size;
-      await permanentlyDeleteFile(item.id);
+      await permanentlyDeleteFile(item.id, { syncToDevice: true });
     }
   }
   return freedBytes;
+}
+
+export async function listSyncRoots(): Promise<SyncRootRecord[]> {
+  return idbGetAll<SyncRootRecord>('syncRoots');
+}
+
+export async function saveSyncRoot(record: SyncRootRecord): Promise<void> {
+  await idbPut('syncRoots', record);
+}
+
+export async function deleteSyncRoot(id: string): Promise<void> {
+  const all = await idbGetAll<FileEntry>('files');
+  for (const f of all) {
+    if (f.source === 'folder-sync' && f.syncRootId === id) {
+      await idbDelete('files', f.id);
+      await idbDelete('blobs', f.id);
+    }
+  }
+  await idbDelete('syncRoots', id);
 }
 
 export async function listSavedSignatures(): Promise<SavedSignature[]> {
@@ -725,7 +846,7 @@ export async function deleteSignatureProfile(id: string): Promise<void> {
 }
 
 export async function listNetworkConnections(): Promise<NetworkConnection[]> {
-  await ensureSeeded();
+  await ensureSystemFolders();
   return idbGetAll<NetworkConnection>('networks');
 }
 
@@ -735,16 +856,6 @@ export async function saveNetworkConnection(conn: NetworkConnection): Promise<vo
 
 export async function deleteNetworkConnection(id: string): Promise<void> {
   await idbDelete('networks', id);
-}
-
-export function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
 }
 
 export async function downloadOrShareFile(entry: FileEntry, bytes: Uint8Array): Promise<void> {

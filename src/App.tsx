@@ -3,10 +3,12 @@ import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
   ArrowUpDown,
+  CheckSquare,
   Clock,
   Cloud,
   Download,
   DownloadCloud,
+  ExternalLink,
   FilePlus2,
   FileText,
   FileVideo,
@@ -14,6 +16,7 @@ import {
   FolderPlus,
   GitBranch,
   Grid2x2,
+  HardDrive,
   Image as ImageIcon,
   List,
   LogOut,
@@ -26,14 +29,17 @@ import {
   RotateCcw,
   Server,
   Smartphone,
+  Square,
   Trash2,
   Upload,
   Wifi,
 } from 'lucide-react';
 import type {
+  DeviceStorageStats,
   ExplorerTab,
   FileEntry,
   GoogleDriveDocItem,
+  InstalledAppEntry,
   NetworkConnection,
   SavedSignature,
   SortDirection,
@@ -49,18 +55,29 @@ import {
   formatBytes,
   formatDateRelative,
   getFileBlob,
+  getNativeMediaUrl,
   listAllFiles,
   listNetworkConnections,
   listSavedSignatures,
-  permanentlyDeleteFile,
+  permanentlyDeleteMultipleFiles,
   renameFileEntry,
   restoreFileEntry,
   saveNetworkConnection,
   saveNewFile,
   saveSignatureProfile,
-  trashFileEntry,
+  trashMultipleFiles,
   updateFileBlob,
 } from './services/fileStore';
+import {
+  getRealStorageStats,
+  isNativeAndroidDevice,
+  launchAndroidApp,
+  linkAndSyncWebDeviceFolder,
+  subscribeToDeviceChanges,
+  syncAndroidDevice,
+  syncLinkedWebFolders,
+  uninstallAndroidApp,
+} from './services/deviceSyncService';
 import { createBlankDocumentPdf } from './services/pdfTemplates';
 import { htmlToDocxBytes, parseWordDocumentToHtml } from './services/docEngine';
 import {
@@ -153,6 +170,22 @@ export default function App() {
   const [promptInput, setPromptInput] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  // Mobile device sync, multi-selection & installed apps state
+  const [storageStats, setStorageStats] = useState<DeviceStorageStats | null>(null);
+  const [installedApps, setInstalledApps] = useState<InstalledAppEntry[]>([]);
+  const [showSystemApps, setShowSystemApps] = useState(false);
+  const [isSyncingDevice, setIsSyncingDevice] = useState(false);
+  const [deviceAccessStatus, setDeviceAccessStatus] = useState<{
+    granted: boolean;
+    allFilesAccess: boolean;
+  } | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmDeleteModal, setConfirmDeleteModal] = useState<{
+    ids: string[];
+    fromTrash: boolean;
+  } | null>(null);
+
   // Automatic Local Wi-Fi (LAN) scan state
   const [lanScanning, setLanScanning] = useState(false);
   const [lanScanProgress, setLanScanProgress] = useState<LanScanProgress | null>(null);
@@ -201,7 +234,7 @@ export default function App() {
 
   const notify = useCallback((msg: string) => {
     setStatusMessage(msg);
-    setTimeout(() => setStatusMessage(null), 2800);
+    setTimeout(() => setStatusMessage(null), 3200);
   }, []);
 
   const refreshData = useCallback(async () => {
@@ -213,12 +246,92 @@ export default function App() {
     setFiles(allFiles);
     setSignatures(allSigs);
     setNetworks(allNets);
+    const stats = await getRealStorageStats(allFiles);
+    setStorageStats(stats);
     setLoading(false);
   }, []);
 
+  const runDeviceSync = useCallback(
+    async (opts: {
+      requestPermission?: boolean;
+      openAllFilesSettings?: boolean;
+      silent?: boolean;
+    } = {}) => {
+      setIsSyncingDevice(true);
+      try {
+        if (isNativeAndroidDevice()) {
+          const summary = await syncAndroidDevice({
+            requestPermission: opts.requestPermission,
+            openAllFilesSettings: opts.openAllFilesSettings,
+          });
+          setInstalledApps(summary.apps);
+          setDeviceAccessStatus({
+            granted: summary.granted,
+            allFilesAccess: summary.allFilesAccess,
+          });
+          if (summary.storageStats) {
+            setStorageStats(summary.storageStats);
+          }
+          await refreshData();
+          if (!opts.silent) {
+            notify(summary.message);
+          }
+        } else {
+          const webRes = await syncLinkedWebFolders();
+          await refreshData();
+          if (!opts.silent) {
+            if (webRes.syncedRoots > 0) {
+              notify(`${webRes.filesSynced} fichier(s) synchronisé(s) avec le dossier local.`);
+            } else {
+              try {
+                const linked = await linkAndSyncWebDeviceFolder();
+                await refreshData();
+                if (linked.linked) {
+                  notify(`${linked.filesSynced} fichier(s) synchronisé(s) depuis ${linked.folderName}.`);
+                }
+              } catch (err) {
+                if (err instanceof Error && err.name !== 'AbortError') {
+                  notify(err.message);
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        setIsSyncingDevice(false);
+      }
+    },
+    [notify, refreshData]
+  );
+
   useEffect(() => {
-    refreshData();
-  }, [refreshData]);
+    refreshData().then(() => {
+      runDeviceSync({
+        requestPermission: isNativeAndroidDevice(),
+        silent: true,
+      });
+    });
+
+    let cleanupSub: (() => void) | null = null;
+    subscribeToDeviceChanges(() => {
+      runDeviceSync({ silent: true });
+    }).then((unsub) => {
+      cleanupSub = unsub;
+    });
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        runDeviceSync({ silent: true });
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      cleanupSub?.();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [refreshData, runDeviceSync]);
 
   useEffect(() => {
     let cancelled = false;
@@ -389,14 +502,39 @@ export default function App() {
     return ROOT_IDS.DOCUMENTS;
   }, [browseView]);
 
-  const handleOpenFile = async (entry: FileEntry) => {
+  const clearSelection = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  useEffect(() => {
+    clearSelection();
+  }, [activeTab, browseView, searchQuery, clearSelection]);
+
+  const toggleSelectItem = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleOpenFile = useCallback(async (entry: FileEntry) => {
     if (entry.kind === 'folder') {
       setBrowseView({ kind: 'folder', folderId: entry.id, title: entry.name });
       return;
     }
-    const bytes = await getFileBlob(entry.id);
+    let bytes = await getFileBlob(entry.id);
+    if (
+      !bytes &&
+      getNativeMediaUrl(entry) &&
+      (entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'audio')
+    ) {
+      bytes = new Uint8Array(0);
+    }
     if (!bytes) {
-      notify('Contenu du fichier introuvable.');
+      notify('Contenu du fichier introuvable sur l’appareil.');
       return;
     }
     if (entry.kind === 'pdf') {
@@ -415,7 +553,7 @@ export default function App() {
     } else {
       setActivePreview({ entry, bytes });
     }
-  };
+  }, [notify]);
 
   const clearHoldTimer = useCallback(() => {
     if (holdTimerRef.current !== null) {
@@ -430,7 +568,7 @@ export default function App() {
 
   const getMediaHoldProps = useCallback(
     (entry: FileEntry) => {
-      if (!isHoldPreviewable(entry)) {
+      if (!isHoldPreviewable(entry) || selectionMode) {
         return {};
       }
       return {
@@ -442,7 +580,6 @@ export default function App() {
           holdStartPosRef.current = { x: e.clientX, y: e.clientY };
           preloadedHoldBytesRef.current = null;
 
-          // Preload blob immediately so preview opens instantaneously at 320ms
           getFileBlob(entry.id).then((b) => {
             if (b) preloadedHoldBytesRef.current = { id: entry.id, bytes: b };
           });
@@ -450,10 +587,13 @@ export default function App() {
           holdTimerRef.current = window.setTimeout(async () => {
             holdTimerRef.current = null;
             holdTriggeredRef.current = true;
-            const cached =
+            let cached =
               preloadedHoldBytesRef.current?.id === entry.id
                 ? preloadedHoldBytesRef.current.bytes
                 : await getFileBlob(entry.id);
+            if (!cached && getNativeMediaUrl(entry)) {
+              cached = new Uint8Array(0);
+            }
             if (cached) {
               setHoldPreview({ entry, bytes: cached });
             }
@@ -477,7 +617,7 @@ export default function App() {
         },
       };
     },
-    [clearHoldTimer]
+    [clearHoldTimer, selectionMode]
   );
 
   const handleItemClick = useCallback(
@@ -486,9 +626,15 @@ export default function App() {
         holdTriggeredRef.current = false;
         return;
       }
+      if (selectionMode) {
+        if (!entry.isSystem) {
+          toggleSelectItem(entry.id);
+        }
+        return;
+      }
       handleOpenFile(entry);
     },
-    [handleOpenFile]
+    [handleOpenFile, selectionMode, toggleSelectItem]
   );
 
   const handleOpenGoogleDriveItem = async (item: GoogleDriveDocItem) => {
@@ -676,37 +822,22 @@ export default function App() {
   };
 
   const handleMountLocalDeviceFolder = async () => {
-    const win = window as unknown as {
-      showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
-    };
-    if (typeof win.showDirectoryPicker === 'function') {
-      try {
-        const dirHandle = await win.showDirectoryPicker();
-        const folder = await createFolder(dirHandle.name, ROOT_IDS.PRIMARY);
-        let imported = 0;
-        for await (const [, handle] of (dirHandle as unknown as AsyncIterable<
-          [string, FileSystemHandle]
-        >)) {
-          if (handle.kind === 'file' && imported < 25) {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            const buf = await file.arrayBuffer();
-            await saveNewFile({
-              name: file.name,
-              parentId: folder.id,
-              mimeType: file.type,
-              data: new Uint8Array(buf),
-            });
-            imported += 1;
-          }
-        }
-        await refreshData();
+    try {
+      const res = await linkAndSyncWebDeviceFolder();
+      await refreshData();
+      if (res.linked) {
         setActiveTab('local');
-        setBrowseView({ kind: 'folder', folderId: folder.id, title: folder.name });
-        notify(`${imported} fichier(s) monté(s) depuis ${dirHandle.name}.`);
-      } catch {
-        // User cancelled folder picker
+        setBrowseView({
+          kind: 'folder',
+          folderId: ROOT_IDS.PRIMARY,
+          title: 'Stockage principal',
+        });
+        notify(
+          `${res.filesSynced} fichier(s) synchronisé(s) avec le dossier ${res.folderName}.`
+        );
       }
-    } else {
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
       fileInputRef.current?.click();
     }
   };
@@ -807,6 +938,7 @@ export default function App() {
       <CxHeroHeader
         files={files}
         signatures={signatures}
+        storageStats={storageStats}
         searchQuery={searchQuery}
         onSearchChange={(q) => setSearchQuery(q)}
         onOpenCleaner={() => setCleanerOpen(true)}
@@ -814,6 +946,8 @@ export default function App() {
         onCreateBlankDoc={handleCreateBlankWordDoc}
         onImportFiles={() => fileInputRef.current?.click()}
         onCreateFolder={handleCreateFolder}
+        onSyncDevice={() => runDeviceSync({ requestPermission: true })}
+        isSyncingDevice={isSyncingDevice}
         onOpenApkInfo={() => setApkInfoOpen(true)}
         onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: false })}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
@@ -1156,6 +1290,56 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() => runDeviceSync({ requestPermission: true })}
+                  disabled={isSyncingDevice}
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDevice ? 'animate-spin text-sky-600' : ''}`} />
+                  Sync mobile
+                </button>
+
+                {displayedItems.some((i) => !i.isSystem) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectionMode) {
+                        clearSelection();
+                      } else {
+                        setSelectionMode(true);
+                      }
+                    }}
+                    className={`h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                      selectionMode
+                        ? 'bg-sky-600 border-sky-600 text-white'
+                        : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    {selectionMode ? 'Terminer' : 'Sélectionner'}
+                  </button>
+                )}
+
+                {selectionMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const selectable = displayedItems.filter((i) => !i.isSystem).map((i) => i.id);
+                      if (selectedIds.size >= selectable.length) {
+                        setSelectedIds(new Set());
+                      } else {
+                        setSelectedIds(new Set(selectable));
+                      }
+                    }}
+                    className="h-10 px-3 rounded-xl bg-slate-100 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap"
+                  >
+                    {selectedIds.size >= displayedItems.filter((i) => !i.isSystem).length
+                      ? 'Tout désél.'
+                      : 'Tout sél.'}
+                  </button>
+                )}
+
+                <button
+                  type="button"
                   onClick={() =>
                     toggleSort(sortField === 'modifiedAt' ? 'name' : 'modifiedAt')
                   }
@@ -1199,15 +1383,47 @@ export default function App() {
 
             {/* File List or Grid */}
             {displayedItems.length === 0 ? (
-              <div className="py-16 text-center space-y-3 bg-slate-50 rounded-2xl border border-slate-100">
-                <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
-                <p className="text-sm font-medium text-slate-700">
-                  Aucun fichier ici pour le moment
-                </p>
-                <p className="text-xs text-slate-500">
-                  Importez un PDF, un document Word (.doc / .docx) ou créez un document.
-                </p>
-              </div>
+              !(browseView.kind === 'category' && browseView.category === 'apps') && (
+                <div className="py-16 text-center space-y-3 bg-slate-50 rounded-2xl border border-slate-100 px-4">
+                  <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
+                  <p className="text-sm font-medium text-slate-700">
+                    Aucun fichier ici pour le moment
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    {isNativeAndroidDevice()
+                      ? 'Vos photos, vidéos et documents apparaissent automatiquement dès que l’accès au stockage est autorisé.'
+                      : 'Importez vos fichiers ou ouvrez l’APK Android Pivot pour accéder automatiquement à tout le stockage du téléphone.'}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
+                    >
+                      Importer
+                    </button>
+                    {isNativeAndroidDevice() && !deviceAccessStatus?.granted && (
+                      <button
+                        type="button"
+                        onClick={() => runDeviceSync({ requestPermission: true })}
+                        className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+                      >
+                        Autoriser le stockage
+                      </button>
+                    )}
+                    {!isNativeAndroidDevice() && updateCheckResult?.apkAsset?.browserDownloadUrl && (
+                      <a
+                        href={updateCheckResult.apkAsset.browserDownloadUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="h-9 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 inline-flex items-center"
+                      >
+                        Télécharger l’APK Android
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-100 rounded-2xl bg-white overflow-hidden">
                 {displayedItems.map((item) => {
@@ -1215,11 +1431,28 @@ export default function App() {
                     item.kind === 'folder'
                       ? files.filter((f) => !f.trashed && f.parentId === item.id).length
                       : 0;
+                  const isSelected = selectedIds.has(item.id);
                   return (
                     <div
                       key={item.id}
-                      className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50/80 transition-colors min-h-[62px]"
+                      className={`flex items-center justify-between gap-3 px-4 py-3 transition-colors min-h-[62px] ${
+                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                      }`}
                     >
+                      {selectionMode && !item.isSystem && (
+                        <button
+                          type="button"
+                          onClick={() => toggleSelectItem(item.id)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-5 h-5" />
+                          ) : (
+                            <Square className="w-5 h-5 text-slate-300" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleItemClick(item)}
@@ -1240,103 +1473,112 @@ export default function App() {
                               : formatBytes(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
+                            {(item.source === 'android-device' || item.source === 'folder-sync') && (
+                              <>
+                                <span className="mx-1.5">·</span>
+                                <span className="text-sky-600 font-medium">
+                                  {item.parentFolderName || 'Mobile'}
+                                </span>
+                              </>
+                            )}
                           </p>
                         </div>
                       </button>
 
                       {/* Row Actions */}
-                      <div className="flex items-center gap-1 shrink-0">
-                        {item.kind === 'pdf' && !item.trashed && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenFile(item)}
-                            className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                          >
-                            <PenTool className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Lire / Signer</span>
-                          </button>
-                        )}
-
-                        {item.kind === 'word' && !item.trashed && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenFile(item)}
-                            className="h-9 px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Lire / Éditer</span>
-                          </button>
-                        )}
-
-                        {item.trashed ? (
-                          <>
+                      {!selectionMode && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {item.kind === 'pdf' && !item.trashed && (
                             <button
                               type="button"
-                              onClick={async () => {
-                                await restoreFileEntry(item.id);
-                                await refreshData();
-                                notify('Fichier restauré.');
-                              }}
-                              aria-label="Restaurer"
-                              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                              onClick={() => handleOpenFile(item)}
+                              className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                             >
-                              <RotateCcw className="w-4 h-4" />
+                              <PenTool className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Lire / Signer</span>
                             </button>
+                          )}
+
+                          {item.kind === 'word' && !item.trashed && (
                             <button
                               type="button"
-                              onClick={async () => {
-                                await permanentlyDeleteFile(item.id);
-                                await refreshData();
-                                notify('Supprimé définitivement.');
-                              }}
-                              aria-label="Supprimer définitivement"
-                              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
+                              onClick={() => handleOpenFile(item)}
+                              className="h-9 px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Lire / Éditer</span>
                             </button>
-                          </>
-                        ) : (
-                          <>
-                            {item.kind !== 'folder' && (
+                          )}
+
+                          {item.trashed ? (
+                            <>
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const b = await getFileBlob(item.id);
-                                  if (b) await downloadOrShareFile(item, b);
+                                  await restoreFileEntry(item.id);
+                                  await refreshData();
+                                  notify('Fichier restauré.');
                                 }}
-                                aria-label="Télécharger ou partager"
-                                className="min-w-[40px] min-h-[40px] hidden sm:flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                                aria-label="Restaurer"
+                                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
                               >
-                                <Download className="w-4 h-4" />
+                                <RotateCcw className="w-4 h-4" />
                               </button>
-                            )}
-                            {!item.isSystem && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRenameEntry(item)}
-                                  aria-label="Renommer"
-                                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                                >
-                                  <Pencil className="w-4 h-4" />
-                                </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: true })
+                                }
+                                aria-label="Supprimer définitivement"
+                                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {item.kind !== 'folder' && (
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await trashFileEntry(item.id);
-                                    await refreshData();
-                                    notify('Déplacé vers la Corbeille.');
+                                    let b = await getFileBlob(item.id);
+                                    if (!b && getNativeMediaUrl(item)) {
+                                      b = new Uint8Array(0);
+                                    }
+                                    if (b) await downloadOrShareFile(item, b);
                                   }}
-                                  aria-label="Mettre à la corbeille"
-                                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                  aria-label="Télécharger ou partager"
+                                  className="min-w-[40px] min-h-[40px] hidden sm:flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
                                 >
-                                  <Trash2 className="w-4 h-4" />
+                                  <Download className="w-4 h-4" />
                                 </button>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
+                              )}
+                              {!item.isSystem && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRenameEntry(item)}
+                                    aria-label="Renommer"
+                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDeleteModal({ ids: [item.id], fromTrash: false })
+                                    }
+                                    aria-label="Supprimer"
+                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1348,11 +1590,31 @@ export default function App() {
                     item.kind === 'folder'
                       ? files.filter((f) => !f.trashed && f.parentId === item.id).length
                       : 0;
+                  const isSelected = selectedIds.has(item.id);
                   return (
                     <div
                       key={item.id}
-                      className="group rounded-2xl border border-slate-200 bg-white hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                      className={`group relative rounded-2xl border bg-white transition-all flex flex-col overflow-hidden ${
+                        isSelected
+                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                          : 'border-slate-200 hover:border-sky-300 hover:shadow-sm'
+                      }`}
                     >
+                      {selectionMode && !item.isSystem && (
+                        <button
+                          type="button"
+                          onClick={() => toggleSelectItem(item.id)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="absolute top-3 left-3 z-10 w-7 h-7 rounded-lg bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4 text-sky-600" />
+                          ) : (
+                            <Square className="w-4 h-4 text-slate-400" />
+                          )}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => handleItemClick(item)}
@@ -1377,7 +1639,7 @@ export default function App() {
                         </div>
                       </button>
 
-                      {!item.isSystem && (
+                      {!item.isSystem && !selectionMode && (
                         <div className="flex items-center justify-end gap-1 px-2.5 pb-2 pt-0.5 border-t border-slate-50">
                           {item.trashed ? (
                             <>
@@ -1395,11 +1657,9 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  await permanentlyDeleteFile(item.id);
-                                  await refreshData();
-                                  notify('Supprimé définitivement.');
-                                }}
+                                onClick={() =>
+                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: true })
+                                }
                                 aria-label="Supprimer définitivement"
                                 className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
                               >
@@ -1412,7 +1672,10 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    const b = await getFileBlob(item.id);
+                                    let b = await getFileBlob(item.id);
+                                    if (!b && getNativeMediaUrl(item)) {
+                                      b = new Uint8Array(0);
+                                    }
                                     if (b) await downloadOrShareFile(item, b);
                                   }}
                                   aria-label="Télécharger"
@@ -1431,11 +1694,9 @@ export default function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  await trashFileEntry(item.id);
-                                  await refreshData();
-                                  notify('Déplacé vers la Corbeille.');
-                                }}
+                                onClick={() =>
+                                  setConfirmDeleteModal({ ids: [item.id], fromTrash: false })
+                                }
                                 aria-label="Supprimer"
                                 className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                               >
@@ -1448,6 +1709,105 @@ export default function App() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Installed Mobile Applications Panel */}
+            {browseView.kind === 'category' && browseView.category === 'apps' && (
+              <div className="pt-4 border-t border-slate-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Applications installées sur le mobile ({installedApps.filter((a) => showSystemApps || !a.isSystem).length})
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Ouvrez ou désinstallez les applications directement depuis votre appareil.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {installedApps.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSystemApps((v) => !v)}
+                        className="h-9 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {showSystemApps ? 'Masquer système' : 'Inclure système'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => runDeviceSync({ requestPermission: true })}
+                      className="h-9 px-3 rounded-xl bg-lime-600 text-white text-xs font-semibold hover:bg-lime-700 flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDevice ? 'animate-spin' : ''}`} />
+                      Actualiser
+                    </button>
+                  </div>
+                </div>
+
+                {installedApps.length === 0 ? (
+                  <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-600 space-y-2">
+                    <p className="font-medium text-slate-800">
+                      {isNativeAndroidDevice()
+                        ? 'Aucune application détectée pour le moment.'
+                        : 'La liste complète des applications installées est disponible automatiquement dans l’APK Android Pivot.'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {isNativeAndroidDevice()
+                        ? 'Appuyez sur Actualiser pour scanner les applications installées sur ce téléphone.'
+                        : 'Les fichiers installateurs .apk présents dans vos dossiers synchronisés apparaissent ci-dessus et peuvent être sélectionnés ou supprimés.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl bg-white overflow-hidden">
+                    {installedApps
+                      .filter((a) => showSystemApps || !a.isSystem)
+                      .map((app) => (
+                        <div
+                          key={app.packageName}
+                          className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50/70"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-10 h-10 rounded-xl bg-lime-100 text-lime-700 flex items-center justify-center shrink-0">
+                              <Package className="w-5 h-5" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">
+                                {app.name}
+                              </p>
+                              <p className="text-xs text-slate-500 font-mono truncate">
+                                {app.packageName} · v{app.versionName || '1.0'}
+                                {app.size > 0 ? ` · ${formatBytes(app.size)}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {app.canLaunch && (
+                              <button
+                                type="button"
+                                onClick={() => launchAndroidApp(app.packageName)}
+                                className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                Ouvrir
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await uninstallAndroidApp(app.packageName);
+                                notify(`Désinstallation demandée pour ${app.name}.`);
+                              }}
+                              className="h-9 px-3 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-semibold flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Désinstaller</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1573,6 +1933,24 @@ export default function App() {
               </button>
             </div>
 
+            {isNativeAndroidDevice() && deviceAccessStatus && !deviceAccessStatus.granted && (
+              <div className="p-3.5 rounded-2xl border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <HardDrive className="w-5 h-5 text-amber-700 shrink-0" />
+                  <p className="text-xs sm:text-sm font-medium text-amber-950">
+                    Autorisez l’accès aux fichiers pour afficher automatiquement vos photos, vidéos et documents du mobile.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => runDeviceSync({ requestPermission: true, openAllFilesSettings: true })}
+                  className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
+                >
+                  Autoriser
+                </button>
+              </div>
+            )}
+
             {/* Quick Access with Live Visual Thumbnails (Photos, PDFs, Word, Videos) */}
             <div className="pt-4 border-t border-slate-100 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1580,6 +1958,21 @@ export default function App() {
                   Aperçus récents (Photos, Documents &amp; Vidéos)
                 </h2>
                 <div className="flex items-center gap-3">
+                  {files.some((f) => !f.trashed && f.kind !== 'folder') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectionMode) clearSelection();
+                        else setSelectionMode(true);
+                      }}
+                      className={`text-xs font-semibold flex items-center gap-1 ${
+                        selectionMode ? 'text-sky-700' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" />
+                      {selectionMode ? 'Terminer' : 'Sélectionner'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleCreateBlankWordDoc}
@@ -1597,8 +1990,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                {files
+              {(() => {
+                const recentPreviewItems = files
                   .filter(
                     (f) =>
                       !f.trashed &&
@@ -1609,30 +2002,62 @@ export default function App() {
                         f.kind === 'audio')
                   )
                   .sort((a, b) => b.modifiedAt - a.modifiedAt)
-                  .slice(0, 8)
-                  .map((docItem) => (
-                    <button
-                      key={docItem.id}
-                      type="button"
-                      onClick={() => handleItemClick(docItem)}
-                      {...getMediaHoldProps(docItem)}
-                      style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
-                      className={`p-2.5 rounded-2xl border border-slate-200 bg-white hover:border-sky-300 hover:shadow-sm transition-all text-left flex flex-col gap-2.5 ${
-                        isHoldPreviewable(docItem) ? 'select-none' : ''
-                      }`}
-                    >
-                      <FileThumbnail entry={docItem} variant="tile" />
-                      <div className="min-w-0 px-1">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {docItem.name}
-                        </p>
-                        <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                          {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
-                        </p>
-                      </div>
-                    </button>
-                  ))}
-              </div>
+                  .slice(0, 12);
+
+                if (recentPreviewItems.length === 0) {
+                  return (
+                    <div className="py-12 px-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 text-center space-y-2">
+                      <p className="text-sm font-medium text-slate-700">
+                        Aucun fichier affiché pour le moment
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Synchronisez votre mobile ou importez vos photos, vidéos, PDF et documents Word.
+                      </p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                    {recentPreviewItems.map((docItem) => {
+                      const isSelected = selectedIds.has(docItem.id);
+                      return (
+                        <button
+                          key={docItem.id}
+                          type="button"
+                          onClick={() => handleItemClick(docItem)}
+                          {...getMediaHoldProps(docItem)}
+                          style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
+                          className={`relative p-2.5 rounded-2xl border bg-white transition-all text-left flex flex-col gap-2.5 ${
+                            isSelected
+                              ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                              : 'border-slate-200 hover:border-sky-300 hover:shadow-sm'
+                          } ${isHoldPreviewable(docItem) ? 'select-none' : ''}`}
+                        >
+                          {selectionMode && (
+                            <span className="absolute top-3.5 left-3.5 z-10 w-6 h-6 rounded-lg bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
+                              {isSelected ? (
+                                <CheckSquare className="w-4 h-4 text-sky-600" />
+                              ) : (
+                                <Square className="w-4 h-4 text-slate-400" />
+                              )}
+                            </span>
+                          )}
+                          <FileThumbnail entry={docItem} variant="tile" />
+                          <div className="min-w-0 px-1">
+                            <p className="text-sm font-medium text-slate-900 truncate">
+                              {docItem.name}
+                            </p>
+                            <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                              {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           </section>
         ) : activeTab === 'library' ? (
@@ -2347,6 +2772,111 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {selectedIds.size > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs sm:text-sm font-semibold tabular-nums">
+              {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''} sélectionné{selectedIds.size > 1 ? 's' : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+            >
+              Annuler
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setConfirmDeleteModal({
+                  ids: Array.from(selectedIds),
+                  fromTrash:
+                    browseView.kind === 'category' && browseView.category === 'trash',
+                })
+              }
+              className="h-9 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Supprimer
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Supprimer {confirmDeleteModal.ids.length} élément{confirmDeleteModal.ids.length > 1 ? 's' : ''} ?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  La suppression définitive retire les fichiers de Pivot et les efface également de votre appareil mobile / dossier synchronisé.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const ids = confirmDeleteModal.ids;
+                  setConfirmDeleteModal(null);
+                  const res = await permanentlyDeleteMultipleFiles(ids, {
+                    syncToDevice: true,
+                  });
+                  clearSelection();
+                  await refreshData();
+                  if (res.deviceSyncFailures > 0) {
+                    notify(
+                      `${res.deletedCount} supprimé(s) (${res.deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
+                    );
+                  } else {
+                    notify(
+                      `${res.deletedCount} élément(s) supprimé(s) et synchronisé(s) avec le mobile.`
+                    );
+                  }
+                }}
+                className="w-full h-11 rounded-xl bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700 transition-colors"
+              >
+                Supprimer définitivement (+ mobile)
+              </button>
+
+              {!confirmDeleteModal.fromTrash && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ids = confirmDeleteModal.ids;
+                    setConfirmDeleteModal(null);
+                    await trashMultipleFiles(ids);
+                    clearSelection();
+                    await refreshData();
+                    notify(`${ids.length} élément(s) déplacé(s) vers la Corbeille.`);
+                  }}
+                  className="w-full h-11 rounded-xl bg-slate-100 text-slate-800 text-sm font-medium hover:bg-slate-200 transition-colors"
+                >
+                  Déplacer dans la Corbeille Pivot
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteModal(null)}
+                className="w-full h-11 rounded-xl border border-slate-200 text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors"
+              >
+                Annuler
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { FileVideo, Image as ImageIcon, Music, Volume2, VolumeX } from 'lucide-react';
 import type { FileEntry } from '../types/files';
-import { formatBytes } from '../services/fileStore';
+import { formatBytes, getNativeMediaUrl } from '../services/fileStore';
 
 interface HoldPreviewOverlayProps {
   entry: FileEntry;
@@ -30,6 +30,11 @@ export const HoldPreviewOverlay: React.FC<HoldPreviewOverlayProps> = ({
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
   useEffect(() => {
+    const nativeUrl = getNativeMediaUrl(entry);
+    if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'video')) {
+      setObjectUrl(nativeUrl);
+      return;
+    }
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     const fallbackMime =

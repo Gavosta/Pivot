@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, Package, Save, X } from 'lucide-react';
 import type { FileEntry } from '../types/files';
-import { formatBytes, formatDateRelative } from '../services/fileStore';
+import { formatBytes, formatDateRelative, getNativeMediaUrl } from '../services/fileStore';
 
 interface FilePreviewModalProps {
   entry: FileEntry;
@@ -25,12 +25,20 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   useEffect(() => {
     if (entry.kind === 'image' || entry.kind === 'audio' || entry.kind === 'video') {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy.buffer], { type: entry.mimeType });
-      const url = URL.createObjectURL(blob);
-      setObjectUrl(url);
-      return () => URL.revokeObjectURL(url);
+      const nativeUrl = getNativeMediaUrl(entry);
+      if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'video')) {
+        setObjectUrl(nativeUrl);
+        return;
+      }
+      if (bytes.byteLength > 0) {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const blob = new Blob([copy.buffer], { type: entry.mimeType });
+        const url = URL.createObjectURL(blob);
+        setObjectUrl(url);
+        return () => URL.revokeObjectURL(url);
+      }
+      return;
     }
 
     if (entry.kind === 'document') {
