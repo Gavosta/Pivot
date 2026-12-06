@@ -1,11 +1,15 @@
 import React from 'react';
-import { CheckCircle2, GitBranch, Package, Smartphone, X } from 'lucide-react';
+import { CheckCircle2, DownloadCloud, GitBranch, Package, Smartphone, X } from 'lucide-react';
 
 interface ApkInfoModalProps {
   onClose: () => void;
+  onOpenAppUpdate?: () => void;
 }
 
-export const ApkInfoModal: React.FC<ApkInfoModalProps> = ({ onClose }) => {
+export const ApkInfoModal: React.FC<ApkInfoModalProps> = ({
+  onClose,
+  onOpenAppUpdate,
+}) => {
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
@@ -34,7 +38,7 @@ export const ApkInfoModal: React.FC<ApkInfoModalProps> = ({ onClose }) => {
                 Pipeline GitHub Actions configuré
               </p>
               <p className="text-xs text-slate-600 mt-1">
-                À chaque <code className="font-mono bg-white px-1 py-0.5 rounded">git push</code> (ajout ou mise à jour de fichier sur <code className="font-mono bg-white px-1 py-0.5 rounded">main</code> / <code className="font-mono bg-white px-1 py-0.5 rounded">master</code>), GitHub compile automatiquement l’APK Android et publie une nouvelle Release.
+                À chaque <code className="font-mono bg-white px-1 py-0.5 rounded">git push</code> (ajout ou mise à jour de fichier sur <code className="font-mono bg-white px-1 py-0.5 rounded">main</code> / <code className="font-mono bg-white px-1 py-0.5 rounded">master</code>), GitHub compile automatiquement l’APK Android et publie une nouvelle Release avec le paquet de mise à jour OTA.
               </p>
             </div>
           </div>
@@ -65,13 +69,28 @@ export const ApkInfoModal: React.FC<ApkInfoModalProps> = ({ onClose }) => {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-full h-11 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
-          >
-            Fermer
-          </button>
+          <div className="flex items-center gap-3">
+            {onOpenAppUpdate && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAppUpdate();
+                }}
+                className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 transition-colors flex items-center justify-center gap-2"
+              >
+                <DownloadCloud className="w-4 h-4" />
+                Mettre à jour
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 h-11 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
+            >
+              Fermer
+            </button>
+          </div>
         </div>
       </div>
     </div>

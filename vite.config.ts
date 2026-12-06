@@ -5,10 +5,51 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const pkgPath = path.resolve(__dirname, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+  const buildTime = new Date().toISOString();
+  const appVersion =
+    process.env.VITE_APP_VERSION || (pkg.version && pkg.version !== '0.0.0' ? pkg.version : '1.0.0');
+  const buildId = process.env.VITE_APP_BUILD_ID || `build-${Date.now()}`;
+  const releaseTag = process.env.VITE_APP_RELEASE_TAG || '';
+  const versionManifest = {
+    version: appVersion,
+    buildId,
+    buildTime,
+    releaseTag,
+  };
+
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_BUILD_ID__: JSON.stringify(buildId),
+      __APP_BUILD_TIME__: JSON.stringify(buildTime),
+      __APP_RELEASE_TAG__: JSON.stringify(releaseTag),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'app-version-manifest',
+        configureServer(server) {
+          server.middlewares.use('/version.json', (_req, res) => {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(JSON.stringify(versionManifest));
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.join(distDir, 'version.json'),
+              JSON.stringify(versionManifest, null, 2),
+              'utf8'
+            );
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

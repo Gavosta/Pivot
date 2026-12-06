@@ -6,6 +6,7 @@ import {
   Clock,
   Cloud,
   Download,
+  DownloadCloud,
   FilePlus2,
   FileText,
   FileVideo,
@@ -83,7 +84,12 @@ import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
 import { ApkInfoModal } from './components/ApkInfoModal';
+import { AppUpdateModal } from './components/AppUpdateModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
+import {
+  type UpdateCheckResult,
+  checkForAppUpdate,
+} from './services/appUpdateService';
 import {
   type DiscoveredLanHost,
   type LanScanProgress,
@@ -138,6 +144,11 @@ export default function App() {
   const [activeLanBrowser, setActiveLanBrowser] =
     useState<NetworkConnection | null>(null);
   const [apkInfoOpen, setApkInfoOpen] = useState(false);
+  const [updateModalState, setUpdateModalState] = useState<{
+    open: boolean;
+    autoStart: boolean;
+  }>({ open: false, autoStart: false });
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -208,6 +219,22 @@ export default function App() {
   useEffect(() => {
     refreshData();
   }, [refreshData]);
+
+  useEffect(() => {
+    let cancelled = false;
+    checkForAppUpdate()
+      .then((res) => {
+        if (!cancelled) {
+          setUpdateCheckResult(res);
+        }
+      })
+      .catch(() => {
+        // Ignore silent update check errors when offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     networksRef.current = networks;
@@ -788,7 +815,29 @@ export default function App() {
         onImportFiles={() => fileInputRef.current?.click()}
         onCreateFolder={handleCreateFolder}
         onOpenApkInfo={() => setApkInfoOpen(true)}
+        onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: false })}
+        hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
       />
+
+      {updateCheckResult?.hasUpdate && (
+        <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5">
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <DownloadCloud className="w-4 h-4 text-emerald-700 shrink-0" />
+              <p className="text-xs sm:text-sm font-medium text-emerald-950 truncate">
+                Mise à jour disponible ({updateCheckResult.latestVersionLabel}) — sans retélécharger l’application.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUpdateModalState({ open: true, autoStart: true })}
+              className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-xs font-semibold shrink-0 transition-colors"
+            >
+              Mettre à jour maintenant
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
       <nav className="sticky top-0 z-20 bg-white border-b border-slate-200">
@@ -2036,13 +2085,23 @@ export default function App() {
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setApkInfoOpen(true)}
-                className="h-10 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 shrink-0"
-              >
-                Voir la configuration
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setUpdateModalState({ open: true, autoStart: true })}
+                  className="h-10 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5"
+                >
+                  <DownloadCloud className="w-4 h-4" />
+                  Mettre à jour
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setApkInfoOpen(true)}
+                  className="h-10 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                >
+                  Voir la configuration
+                </button>
+              </div>
             </div>
           </section>
         )}
@@ -2094,7 +2153,21 @@ export default function App() {
         />
       )}
 
-      {apkInfoOpen && <ApkInfoModal onClose={() => setApkInfoOpen(false)} />}
+      {apkInfoOpen && (
+        <ApkInfoModal
+          onClose={() => setApkInfoOpen(false)}
+          onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: true })}
+        />
+      )}
+
+      {updateModalState.open && (
+        <AppUpdateModal
+          initialCheckResult={updateCheckResult}
+          autoStart={updateModalState.autoStart}
+          onUpdateStateChange={(res) => setUpdateCheckResult(res)}
+          onClose={() => setUpdateModalState({ open: false, autoStart: false })}
+        />
+      )}
 
       {holdPreview && (
         <HoldPreviewOverlay

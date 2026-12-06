@@ -57,7 +57,14 @@ jobs:
           fi
 
       - name: Build web bundle
-        run: npm run build
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          VERSION_TAG="v1.0.${{ github.run_number }}-${SHORT_SHA}"
+          echo "RELEASE_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
+          VITE_APP_VERSION="1.0.${{ github.run_number }}" \
+          VITE_APP_BUILD_ID="${{ github.sha }}" \
+          VITE_APP_RELEASE_TAG="${VERSION_TAG}" \
+          npm run build
 
       - name: Ensure Capacitor Android project is synced & configured
         run: |
@@ -74,12 +81,13 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug assembleRelease
 
-      - name: Prepare APK artifacts
+      - name: Prepare APK & OTA web bundle artifacts
         run: |
           mkdir -p release-apks
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          VERSION_TAG="v1.0.${{ github.run_number }}-${SHORT_SHA}"
-          echo "RELEASE_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
+          VERSION_TAG="${{ env.RELEASE_TAG }}"
+
+          # Package compiled web bundle for 1-click in-app OTA updates without re-downloading APK
+          (cd dist && zip -qr ../release-apks/pivot-web-bundle.zip .)
 
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
           RELEASE_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -109,7 +117,7 @@ jobs:
           COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
           echo "COMMIT_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
 
-      - name: Create GitHub Release with APK
+      - name: Create GitHub Release with APK & OTA bundle
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -119,6 +127,7 @@ jobs:
 
             - **Dernier commit** : `${{ env.COMMIT_MSG }}` (`${{ github.sha }}`)
             - **Fichier principal à installer sur Android** : `Pivot-${{ env.RELEASE_TAG }}.apk`
+            - **Mise à jour OTA intégrée** : `pivot-web-bundle.zip` (permet la mise à jour en 1 clic directement depuis l'application)
 
             ### Fonctionnalités incluses
             - Explorateur de fichiers Android (Stockage local, Bibliothèque, Réseau, Corbeille, Nettoyeur)
@@ -131,5 +140,6 @@ jobs:
           generate_release_notes: true
           files: |
             release-apks/*.apk
+            release-apks/pivot-web-bundle.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

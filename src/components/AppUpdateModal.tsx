@@ -1,0 +1,214 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  DownloadCloud,
+  RefreshCw,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  applyOneClickAppUpdate,
+  checkForAppUpdate,
+  getCurrentAppInfo,
+} from '../services/appUpdateService';
+import { formatBytes } from '../services/fileStore';
+
+interface AppUpdateModalProps {
+  initialCheckResult?: UpdateCheckResult | null;
+  autoStart?: boolean;
+  onUpdateStateChange?: (result: UpdateCheckResult) => void;
+  onClose: () => void;
+}
+
+export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
+  initialCheckResult = null,
+  autoStart = false,
+  onUpdateStateChange,
+  onClose,
+}) => {
+  const current = getCurrentAppInfo();
+  const [checking, setChecking] = useState(!initialCheckResult);
+  const [result, setResult] = useState<UpdateCheckResult | null>(initialCheckResult);
+  const [updating, setUpdating] = useState(false);
+  const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const runCheck = useCallback(async () => {
+    setChecking(true);
+    setError(null);
+    try {
+      const res = await checkForAppUpdate();
+      setResult(res);
+      onUpdateStateChange?.(res);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de vérifier les mises à jour pour le moment.'
+      );
+    } finally {
+      setChecking(false);
+    }
+  }, [onUpdateStateChange]);
+
+  const handleLaunchUpdate = useCallback(async () => {
+    setUpdating(true);
+    setError(null);
+    try {
+      const target = result || (await checkForAppUpdate());
+      await applyOneClickAppUpdate(target, (ev) => setProgress(ev));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'La mise à jour n’a pas pu être appliquée.'
+      );
+      setUpdating(false);
+    }
+  }, [result]);
+
+  useEffect(() => {
+    if (!initialCheckResult) {
+      runCheck();
+    }
+  }, [initialCheckResult, runCheck]);
+
+  useEffect(() => {
+    if (autoStart && !checking && !updating && !error) {
+      if (!current.isNative || result?.otaAsset) {
+        handleLaunchUpdate();
+      }
+    }
+  }, [autoStart, checking, updating, error, current.isNative, result?.otaAsset, handleLaunchUpdate]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+          <div className="flex items-center gap-2.5">
+            <DownloadCloud className="w-5 h-5 text-sky-600" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Mise à jour de Pivot
+            </h2>
+          </div>
+          <button
+            type="button"
+            disabled={updating}
+            onClick={onClose}
+            aria-label="Fermer"
+            className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Version installée</p>
+              <p className="text-sm font-semibold text-slate-900 font-mono">
+                {current.releaseTag || `v${current.version}`}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={checking || updating}
+              onClick={runCheck}
+              className="h-9 px-3 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
+              Vérifier
+            </button>
+          </div>
+
+          {checking ? (
+            <div className="py-6 text-center text-sm text-slate-500 flex flex-col items-center gap-2">
+              <RefreshCw className="w-6 h-6 text-sky-600 animate-spin" />
+              Recherche de mise à jour en cours...
+            </div>
+          ) : result ? (
+            <div
+              className={`rounded-xl border p-4 space-y-2 ${
+                result.hasUpdate
+                  ? 'bg-sky-50 border-sky-200'
+                  : 'bg-emerald-50 border-emerald-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {result.hasUpdate ? (
+                  <Sparkles className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
+                ) : (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-900">
+                    {result.hasUpdate
+                      ? `Mise à jour disponible : ${result.latestVersionLabel}`
+                      : `Version la plus récente (${result.latestVersionLabel})`}
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">{result.statusMessage}</p>
+                  {result.otaAsset && (
+                    <p className="text-[11px] font-mono text-slate-500 mt-1">
+                      Paquet OTA direct : {formatBytes(result.otaAsset.size)}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {updating && progress && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-sky-800">{progress.message}</span>
+                <span className="font-mono font-semibold text-sky-700 tabular-nums">
+                  {progress.percent}%
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className="h-full bg-sky-600 transition-all duration-200"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              {error}
+            </div>
+          )}
+
+          <div className="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              disabled={updating}
+              onClick={onClose}
+              className="flex-1 h-11 rounded-xl border border-slate-200 text-slate-700 text-sm font-medium hover:bg-slate-50 disabled:opacity-40"
+            >
+              Fermer
+            </button>
+            <button
+              type="button"
+              disabled={checking || updating || (current.isNative && !result?.otaAsset)}
+              onClick={handleLaunchUpdate}
+              className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
+            >
+              <DownloadCloud className="w-4 h-4" />
+              {updating
+                ? 'Mise à jour...'
+                : result?.hasUpdate
+                ? 'Mettre à jour'
+                : current.isNative
+                ? 'Réappliquer OTA'
+                : 'Mettre à jour'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
