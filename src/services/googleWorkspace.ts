@@ -1,80 +1,96 @@
-import { initializeApp } from 'firebase/app';
-import {
-  GoogleAuthProvider,
-  type User,
-  getAuth,
-  onAuthStateChanged,
-  signInWithPopup,
-} from 'firebase/auth';
 import type { GoogleDriveDocItem } from '../types/files';
 
 export const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
   'https://www.googleapis.com/auth/documents',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.readonly',
 ];
 
-const firebaseConfig = __FIREBASE_CONFIG__;
-const hasFirebaseConfig = Boolean(firebaseConfig?.apiKey && firebaseConfig?.projectId);
-const app = hasFirebaseConfig ? initializeApp(firebaseConfig) : null;
-const auth = app ? getAuth(app) : null;
-
-const provider = new GoogleAuthProvider();
-for (const scope of WORKSPACE_SCOPES) {
-  provider.addScope(scope);
+export interface GoogleSessionUser {
+  email?: string;
+  displayName?: string;
 }
 
-let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedUser: GoogleSessionUser | null = null;
+
+type AuthListener = {
+  onSuccess?: (user: GoogleSessionUser, token: string) => void;
+  onFailure?: () => void;
+};
+
+const authListeners = new Set<AuthListener>();
 
 export const initGoogleAuth = (
-  onAuthSuccess?: (user: User, token: string) => void,
+  onAuthSuccess?: (user: GoogleSessionUser, token: string) => void,
   onAuthFailure?: () => void
 ) => {
-  if (!auth) {
+  const entry: AuthListener = { onSuccess: onAuthSuccess, onFailure: onAuthFailure };
+  authListeners.add(entry);
+
+  if (cachedAccessToken && cachedUser) {
+    onAuthSuccess?.(cachedUser, cachedAccessToken);
+  } else {
     onAuthFailure?.();
-    return () => {};
   }
-  return onAuthStateChanged(auth, async (user: User | null) => {
-    if (user && cachedAccessToken) {
-      onAuthSuccess?.(user, cachedAccessToken);
-    } else if (!isSigningIn) {
-      if (!user) cachedAccessToken = null;
-      onAuthFailure?.();
-    }
-  });
+
+  return () => {
+    authListeners.delete(entry);
+  };
 };
 
-export const googleSignIn = async (): Promise<{
-  user: User;
-  accessToken: string;
-} | null> => {
-  if (!auth) {
-    throw new Error(
-      'Authentification Google non configurée sur cette compilation (ajoutez les secrets VITE_FIREBASE_* sur GitHub).'
-    );
-  }
-  try {
-    isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error("Impossible d'obtenir le jeton d'accès Google.");
+export async function fetchGoogleDriveProfile(
+  accessToken: string
+): Promise<GoogleSessionUser> {
+  const res = await fetch(
+    'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
+  );
+  if (res.status === 401) {
+    throw new Error('Jeton Google refusé ou expiré (401).');
   }
-};
+  if (!res.ok) {
+    return {};
+  }
+  const json = (await res.json()) as {
+    user?: { emailAddress?: string; displayName?: string };
+  };
+  return {
+    email: json.user?.emailAddress,
+    displayName: json.user?.displayName,
+  };
+}
+
+export async function setGoogleSession(
+  accessToken: string,
+  knownUser?: GoogleSessionUser
+): Promise<{ user: GoogleSessionUser; accessToken: string }> {
+  const cleanToken = accessToken.trim();
+  if (!cleanToken) {
+    throw new Error('Jeton d’accès OAuth Google requis.');
+  }
+  const profile =
+    knownUser && (knownUser.email || knownUser.displayName)
+      ? knownUser
+      : await fetchGoogleDriveProfile(cleanToken);
+  cachedAccessToken = cleanToken;
+  cachedUser = profile;
+  for (const listener of authListeners) {
+    listener.onSuccess?.(profile, cleanToken);
+  }
+  return { user: profile, accessToken: cleanToken };
+}
 
 export const getGoogleAccessToken = (): string | null => cachedAccessToken;
+export const getGoogleSessionUser = (): GoogleSessionUser | null => cachedUser;
 
 export const googleLogout = async (): Promise<void> => {
-  if (auth) {
-    await auth.signOut();
-  }
   cachedAccessToken = null;
+  cachedUser = null;
+  for (const listener of authListeners) {
+    listener.onFailure?.();
+  }
 };
 
 export async function listGoogleDriveDocuments(

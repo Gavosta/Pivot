@@ -1,11 +1,16 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { NetworkConnection } from '../types/files';
+import {
+  PivotDeviceSync,
+  type WifiShareStatusResult,
+} from './pivotDevicePlugin';
 
 export interface LanRemoteItem {
   name: string;
   url: string;
   isDirectory: boolean;
   size?: number;
+  ftpPath?: string;
 }
 
 export interface WifiStatusInfo {
@@ -19,9 +24,10 @@ export interface DiscoveredLanHost {
   host: string;
   port: number;
   name: string;
-  protocol: 'Wi-Fi (LAN)' | 'WebDAV';
+  protocol: 'Wi-Fi (LAN)' | 'WebDAV' | 'SMB' | 'FTP' | 'SFTP';
   latencyMs: number;
   corsReadable: boolean;
+  serviceType?: string;
 }
 
 export interface LanScanProgress {
@@ -55,6 +61,35 @@ export function getWifiStatus(): WifiStatusInfo {
     connectionType,
     effectiveType,
   };
+}
+
+export async function startWifiShareServer(
+  port = 8765
+): Promise<WifiShareStatusResult | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await PivotDeviceSync.startWifiShareServer({ port });
+  } catch {
+    return null;
+  }
+}
+
+export async function stopWifiShareServer(): Promise<WifiShareStatusResult | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await PivotDeviceSync.stopWifiShareServer();
+  } catch {
+    return null;
+  }
+}
+
+export async function getWifiShareStatus(): Promise<WifiShareStatusResult | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    return await PivotDeviceSync.getWifiShareStatus();
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeLanUrl(host: string, port: number): string {
@@ -165,6 +200,7 @@ export async function probeLanEndpoint(
       const res = await CapacitorHttp.request({
         url: targetUrl,
         method: 'GET',
+        headers: { Accept: 'application/json, text/html, */*' },
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
         responseType: 'text',
@@ -174,6 +210,7 @@ export async function probeLanEndpoint(
         const latencyMs = Math.max(1, Math.round(performance.now() - start));
         const headers = res.headers || {};
         const davHeader = headers.dav || headers.DAV;
+        const pivotHeader = headers['x-pivot-device'] || headers['X-Pivot-Device'];
         const serverHeader = (headers.server || headers.Server)?.trim();
         const protocol: DiscoveredLanHost['protocol'] =
           davHeader || res.status === 207 ? 'WebDAV' : 'Wi-Fi (LAN)';
@@ -181,7 +218,9 @@ export async function probeLanEndpoint(
           id: `${host}:${port}`,
           host,
           port,
-          name: serverHeader
+          name: pivotHeader
+            ? pivotHeader
+            : serverHeader
             ? `${host} (${serverHeader.split('/')[0]})`
             : `Partage Wi-Fi · ${host}`,
           protocol,
@@ -205,10 +244,12 @@ export async function probeLanEndpoint(
       method: 'GET',
       mode: 'cors',
       cache: 'no-store',
+      headers: { Accept: 'application/json, text/html, */*' },
       signal: controller.signal,
     });
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
     const davHeader = res.headers.get('dav');
+    const pivotHeader = res.headers.get('x-pivot-device')?.trim();
     const serverHeader = res.headers.get('server')?.trim();
     const protocol: DiscoveredLanHost['protocol'] =
       davHeader || res.status === 207 ? 'WebDAV' : 'Wi-Fi (LAN)';
@@ -217,7 +258,9 @@ export async function probeLanEndpoint(
       id: `${host}:${port}`,
       host,
       port,
-      name: serverHeader
+      name: pivotHeader
+        ? pivotHeader
+        : serverHeader
         ? `${host} (${serverHeader.split('/')[0]})`
         : isLoopback
         ? `Serveur local (${host}:${port})`
@@ -231,8 +274,6 @@ export async function probeLanEndpoint(
       return null;
     }
 
-    // If CORS blocked reading the response before timeout, check via no-cors probe
-    // to confirm whether a local HTTP server is actively listening on this IP/port.
     if (err instanceof TypeError) {
       const elapsed = performance.now() - start;
       const remaining = Math.max(180, timeoutMs - elapsed);
@@ -287,6 +328,82 @@ export async function scanLocalWifiNetwork(options: {
   const { savedConnections = [], signal, onProgress, onFound } = options;
   const mixedContentRestricted = isLanHttpMixedContentRestricted();
 
+  // Native Android: real mDNS (NsdManager) + multi-threaded raw TCP socket scan across the Wi-Fi /24
+  if (Capacitor.isNativePlatform()) {
+    onProgress?.({
+      scanned: 1,
+      total: 254,
+      localIp: null,
+      subnet: null,
+      mixedContentRestricted: false,
+    });
+
+    const found: DiscoveredLanHost[] = [];
+    const foundKeys = new Set<string>();
+    let nativeIp: string | null = null;
+    let nativeSubnet: string | null = null;
+
+    try {
+      const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 8500 });
+      if (signal?.aborted) {
+        return { hosts: [], localIp: nativeRes.localIp, subnet: nativeRes.subnet, mixedContentRestricted: false };
+      }
+      nativeIp = nativeRes.localIp;
+      nativeSubnet = nativeRes.subnet;
+
+      for (const dev of nativeRes.devices || []) {
+        const hostItem: DiscoveredLanHost = {
+          id: dev.id || `${dev.host}:${dev.port}`,
+          host: dev.host,
+          port: dev.port,
+          name: dev.name,
+          protocol: dev.protocol,
+          latencyMs: dev.latencyMs || 10,
+          corsReadable: dev.corsReadable,
+          serviceType: dev.serviceType,
+        };
+        if (!foundKeys.has(hostItem.id)) {
+          foundKeys.add(hostItem.id);
+          found.push(hostItem);
+          onFound?.(hostItem);
+        }
+      }
+    } catch {
+      // Continue with saved-endpoint probes below
+    }
+
+    // Also probe any saved Wi-Fi / WebDAV endpoints on custom ports/hostnames
+    for (const conn of savedConnections) {
+      if (signal?.aborted) break;
+      if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
+        const key = `${conn.host}:${conn.port}`;
+        if (foundKeys.has(key)) continue;
+        const hit = await probeLanEndpoint(conn.host, conn.port, 1100, signal);
+        if (hit && !foundKeys.has(hit.id)) {
+          foundKeys.add(hit.id);
+          found.push(hit);
+          onFound?.(hit);
+        }
+      }
+    }
+
+    onProgress?.({
+      scanned: 254,
+      total: 254,
+      localIp: nativeIp,
+      subnet: nativeSubnet,
+      mixedContentRestricted: false,
+    });
+
+    return {
+      hosts: found,
+      localIp: nativeIp,
+      subnet: nativeSubnet,
+      mixedContentRestricted: false,
+    };
+  }
+
+  // Browser fallback scan
   const localIp = await detectLocalIpViaWebRTC();
   if (signal?.aborted) {
     return { hosts: [], localIp, subnet: null, mixedContentRestricted };
@@ -306,20 +423,16 @@ export async function scanLocalWifiNetwork(options: {
     targets.push({ host: clean, port, timeoutMs });
   };
 
-  // 1. Saved Wi-Fi / WebDAV connections first
   for (const conn of savedConnections) {
     if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
       addTarget(conn.host, conn.port, 1100);
     }
   }
 
-  // 2. Localhost (browser only, excluding port 80) & common mDNS hostnames
-  if (!Capacitor.isNativePlatform()) {
-    const localPorts = [8080, 8000, 5000, 8888, 5005, 8081, 3001];
-    for (const port of localPorts) {
-      addTarget('127.0.0.1', port, 420);
-      addTarget('localhost', port, 420);
-    }
+  const localPorts = [8765, 8080, 8000, 5000, 8888, 5005, 8081, 3001];
+  for (const port of localPorts) {
+    addTarget('127.0.0.1', port, 420);
+    addTarget('localhost', port, 420);
   }
 
   const mdnsHosts = [
@@ -330,48 +443,44 @@ export async function scanLocalWifiNetwork(options: {
     'raspberrypi.local',
   ];
   for (const mdns of mdnsHosts) {
+    addTarget(mdns, 8765, 650);
     addTarget(mdns, 8080, 650);
     addTarget(mdns, 5005, 650);
     addTarget(mdns, 80, 650);
   }
 
-  // 3. Subnet sweep (skip full HTTP LAN IP sweep only if browser enforces HTTPS mixed-content blocking,
-  //    or still run on localhost/HTTPS; on Android Capacitor or HTTP, sweep the full local subnet)
   if (!mixedContentRestricted) {
-    const lanPorts = [8080, 8000, 5000, 8888, 80];
+    const lanPorts = [8765, 8080, 8000, 5000, 8888, 80];
     if (subnet) {
-      // Prioritize gateway & lower/common DHCP range first, then the rest of /24
       const ownOctet = localIp ? Number.parseInt(localIp.split('.')[3], 10) : -1;
       for (let octet = 1; octet <= 254; octet += 1) {
         if (octet === ownOctet) continue;
         const ip = `${subnet}.${octet}`;
-        for (const port of [8080, 8000, 5000]) {
-          addTarget(ip, port, 420);
+        for (const port of [8765, 8080, 8000, 5000]) {
+          addTarget(ip, port, 400);
         }
       }
-      // Extra ports on gateway & first 20 hosts
       for (let octet = 1; octet <= 20; octet += 1) {
         if (octet === ownOctet) continue;
         for (const port of [8888, 80, 5005]) {
-          addTarget(`${subnet}.${octet}`, port, 450);
+          addTarget(`${subnet}.${octet}`, port, 420);
         }
       }
     } else {
       const commonSubnets = ['192.168.1', '192.168.0', '10.0.0'];
       for (const s of commonSubnets) {
         for (let octet = 1; octet <= 35; octet += 1) {
-          for (const port of lanPorts.slice(0, 3)) {
-            addTarget(`${s}.${octet}`, port, 380);
+          for (const port of lanPorts.slice(0, 4)) {
+            addTarget(`${s}.${octet}`, port, 360);
           }
         }
         for (let octet = 100; octet <= 115; octet += 1) {
-          addTarget(`${s}.${octet}`, 8080, 380);
-          addTarget(`${s}.${octet}`, 8000, 380);
+          addTarget(`${s}.${octet}`, 8765, 360);
+          addTarget(`${s}.${octet}`, 8080, 360);
         }
       }
     }
   } else {
-    // In HTTPS browser tabs, probe HTTPS LAN endpoints on gateway/mDNS too
     const httpsSubnets = subnet ? [subnet] : ['192.168.1', '192.168.0'];
     for (const s of httpsSubnets) {
       for (const octet of [1, 2, 10, 20, 25, 50, 100]) {
@@ -469,22 +578,27 @@ function parseDirectoryListing(
   contentType: string,
   targetUrl: string
 ): LanRemoteItem[] {
-  if (contentType.includes('application/json')) {
-    const json = JSON.parse(bodyText) as Array<{
-      name?: string;
-      url?: string;
-      isDirectory?: boolean;
-      size?: number;
-    }>;
-    if (Array.isArray(json)) {
-      return json
-        .filter((x) => x.name)
-        .map((x) => ({
-          name: String(x.name),
-          url: x.url ? new URL(x.url, targetUrl).toString() : `${targetUrl}${x.name}`,
-          isDirectory: Boolean(x.isDirectory),
-          size: x.size,
-        }));
+  const trimmed = bodyText.trim();
+  if (contentType.includes('application/json') || trimmed.startsWith('[')) {
+    try {
+      const json = JSON.parse(trimmed) as Array<{
+        name?: string;
+        url?: string;
+        isDirectory?: boolean;
+        size?: number;
+      }>;
+      if (Array.isArray(json)) {
+        return json
+          .filter((x) => x.name)
+          .map((x) => ({
+            name: String(x.name),
+            url: x.url ? new URL(x.url, targetUrl).toString() : `${targetUrl}${x.name}`,
+            isDirectory: Boolean(x.isDirectory),
+            size: x.size,
+          }));
+      }
+    } catch {
+      // Fallback to HTML directory parser
     }
   }
 
@@ -508,22 +622,38 @@ function parseDirectoryListing(
   return items;
 }
 
+function buildBasicAuthHeaders(
+  username?: string,
+  password?: string
+): Record<string, string> {
+  if (!username || username === 'invité' || !password) return {};
+  const raw = `${username}:${password}`;
+  const bytes = new TextEncoder().encode(raw);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return { Authorization: `Basic ${btoa(bin)}` };
+}
+
 export async function browseWifiLanShare(
   host: string,
   port: number,
-  subPath = ''
+  subPath = '',
+  username?: string,
+  password?: string
 ): Promise<LanRemoteItem[]> {
   const baseUrl = normalizeLanUrl(host, port);
-  const targetUrl = subPath
-    ? `${baseUrl}/${subPath.replace(/^\/+/, '')}`
-    : `${baseUrl}/`;
+  const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+  const targetUrl = cleanSub ? `${baseUrl}/${cleanSub}/` : `${baseUrl}/`;
+  const authHeaders = buildBasicAuthHeaders(username, password);
 
   if (Capacitor.isNativePlatform()) {
     try {
       const propRes = await CapacitorHttp.request({
         url: targetUrl,
         method: 'PROPFIND',
-        headers: { Depth: '1' },
+        headers: { Depth: '1', ...authHeaders },
         responseType: 'text',
       });
       if (propRes.status >= 200 && propRes.status < 300 && typeof propRes.data === 'string') {
@@ -536,6 +666,10 @@ export async function browseWifiLanShare(
 
     const res = await CapacitorHttp.get({
       url: targetUrl,
+      headers: {
+        Accept: 'application/json, text/html, */*',
+        ...authHeaders,
+      },
       responseType: 'text',
     });
     if (res.status < 200 || res.status >= 300) {
@@ -549,11 +683,10 @@ export async function browseWifiLanShare(
     return parseDirectoryListing(text, ct, targetUrl);
   }
 
-  // Try WebDAV PROPFIND first, then fallback to standard HTTP directory index
   try {
     const propRes = await fetch(targetUrl, {
       method: 'PROPFIND',
-      headers: { Depth: '1' },
+      headers: { Depth: '1', ...authHeaders },
     });
     if (propRes.ok || propRes.status === 207) {
       const xmlText = await propRes.text();
@@ -564,7 +697,12 @@ export async function browseWifiLanShare(
     // Fallback to standard HTTP GET index
   }
 
-  const res = await fetch(targetUrl);
+  const res = await fetch(targetUrl, {
+    headers: {
+      Accept: 'application/json, text/html, */*',
+      ...authHeaders,
+    },
+  });
   if (!res.ok) {
     throw new Error(
       `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
@@ -576,13 +714,65 @@ export async function browseWifiLanShare(
   return parseDirectoryListing(bodyText, contentType, targetUrl);
 }
 
-export async function fetchWifiLanFileBytes(url: string): Promise<{
+export async function browseFtpShare(
+  connection: NetworkConnection,
+  subPath = ''
+): Promise<LanRemoteItem[]> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le protocole FTP direct nécessite l’application Android Pivot.');
+  }
+  const ftpPath = subPath ? `/${subPath.replace(/^\/+/, '')}` : '/';
+  const res = await PivotDeviceSync.browseFtp({
+    host: connection.host,
+    port: connection.port || 21,
+    username: connection.username || 'anonymous',
+    password: connection.password || '',
+    path: ftpPath,
+  });
+  return (res.items || []).map((item) => ({
+    name: item.name,
+    url: `ftp://${connection.host}:${connection.port}${item.path}`,
+    isDirectory: item.isDirectory,
+    size: item.size,
+    ftpPath: item.path,
+  }));
+}
+
+export async function downloadFtpShareBytes(
+  connection: NetworkConnection,
+  remotePath: string
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le téléchargement FTP nécessite l’application Android Pivot.');
+  }
+  const res = await PivotDeviceSync.downloadFtpFile({
+    host: connection.host,
+    port: connection.port || 21,
+    username: connection.username || 'anonymous',
+    password: connection.password || '',
+    path: remotePath,
+  });
+  const bin = atob(res.dataBase64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return { bytes: out, mimeType: 'application/octet-stream' };
+}
+
+export async function fetchWifiLanFileBytes(
+  url: string,
+  username?: string,
+  password?: string
+): Promise<{
   bytes: Uint8Array;
   mimeType: string;
 }> {
+  const authHeaders = buildBasicAuthHeaders(username, password);
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
+      headers: authHeaders,
       responseType: 'arraybuffer',
     });
     if (res.status < 200 || res.status >= 300 || !res.data) {
@@ -605,7 +795,7 @@ export async function fetchWifiLanFileBytes(url: string): Promise<{
     };
   }
 
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: authHeaders });
   if (!res.ok) {
     throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
   }
@@ -614,4 +804,76 @@ export async function fetchWifiLanFileBytes(url: string): Promise<{
     bytes: new Uint8Array(await res.arrayBuffer()),
     mimeType,
   };
+}
+
+export async function uploadWifiLanFile(
+  connection: NetworkConnection,
+  subPath: string,
+  fileName: string,
+  bytes: Uint8Array,
+  mimeType = 'application/octet-stream'
+): Promise<void> {
+  if (connection.protocol === 'FTP') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('L’envoi FTP nécessite l’application Android Pivot.');
+    }
+    const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    await PivotDeviceSync.uploadFtpFile({
+      host: connection.host,
+      port: connection.port || 21,
+      username: connection.username || 'anonymous',
+      password: connection.password || '',
+      path: `${prefix}/${fileName}`,
+      dataBase64: btoa(bin),
+    });
+    return;
+  }
+
+  const baseUrl = normalizeLanUrl(connection.host, connection.port);
+  const authHeaders = buildBasicAuthHeaders(connection.username, connection.password);
+
+  const isWebDav = connection.protocol === 'WebDAV';
+  const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+  const targetUrl = isWebDav
+    ? `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(fileName)}`
+    : `${baseUrl}/upload?name=${encodeURIComponent(fileName)}`;
+
+  if (Capacitor.isNativePlatform()) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    const res = await CapacitorHttp.request({
+      url: targetUrl,
+      method: isWebDav ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': mimeType,
+        'X-File-Name': encodeURIComponent(fileName),
+        ...authHeaders,
+      },
+      data: btoa(bin),
+      responseType: 'text',
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Envoi Wi-Fi refusé (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
+  const res = await fetch(targetUrl, {
+    method: isWebDav ? 'PUT' : 'POST',
+    headers: {
+      'Content-Type': mimeType,
+      'X-File-Name': encodeURIComponent(fileName),
+      ...authHeaders,
+    },
+    body: new Blob([new Uint8Array(bytes)]),
+  });
+  if (!res.ok) {
+    throw new Error(`Envoi Wi-Fi refusé (HTTP ${res.status}).`);
+  }
 }

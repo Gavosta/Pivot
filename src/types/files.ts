@@ -131,6 +131,7 @@ export interface NetworkConnection {
   host: string;
   port: number;
   username: string;
+  password?: string;
   connected: boolean;
   lastSyncedAt?: number;
 }
@@ -145,7 +146,47 @@ export interface GoogleDriveDocItem {
   kind: 'google-doc' | 'docx' | 'doc' | 'other';
 }
 
+export type CloudProviderId =
+  | 'google-drive'
+  | 'onedrive'
+  | 'nextcloud'
+  | 'dropbox'
+  | 'kdrive'
+  | 'pcloud'
+  | 'koofr'
+  | 'webdav';
+
+export interface CloudAccount {
+  id: string;
+  provider: CloudProviderId;
+  name: string;
+  serverUrl?: string;
+  username?: string;
+  password?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  clientId?: string;
+  region?: string;
+  expiresAt?: number;
+  email?: string;
+  createdAt: number;
+  lastSyncedAt?: number;
+}
+
+export interface CloudRemoteItem {
+  id: string;
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size?: number;
+  mimeType?: string;
+  modifiedTime?: string;
+  downloadUrl?: string;
+  webUrl?: string;
+}
+
 export type ExplorerTab = 'local' | 'library' | 'network';
 
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';
+

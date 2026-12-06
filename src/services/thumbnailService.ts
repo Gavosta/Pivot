@@ -13,26 +13,83 @@ export interface ThumbnailData {
   lines?: string[];
 }
 
+const MAX_CACHE_ENTRIES = 160;
+const MAX_CONCURRENT_HEAVY = 3;
+
 const cache = new Map<string, ThumbnailData>();
 const inflight = new Map<string, Promise<ThumbnailData | null>>();
 
+let activeHeavyTasks = 0;
+const heavyQueue: Array<() => void> = [];
+
+function runWithSemaphore<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeHeavyTasks += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          activeHeavyTasks = Math.max(0, activeHeavyTasks - 1);
+          const next = heavyQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeHeavyTasks < MAX_CONCURRENT_HEAVY) {
+      start();
+    } else {
+      heavyQueue.push(start);
+    }
+  });
+}
+
 function getCacheKey(entry: FileEntry): string {
   return `${entry.id}:${entry.modifiedAt}`;
+}
+
+function setCachedThumbnail(key: string, value: ThumbnailData): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = cache.get(oldestKey);
+    cache.delete(oldestKey);
+    if (evicted?.url && evicted.url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(evicted.url);
+      } catch {
+        // Ignore invalid blob URL cleanup
+      }
+    }
+  }
+}
+
+export function getCachedThumbnailSync(entry: FileEntry): ThumbnailData | null {
+  const key = getCacheKey(entry);
+  const hit = cache.get(key);
+  if (!hit) return null;
+  // Refresh LRU recency
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
 }
 
 async function generatePdfThumbnail(bytes: Uint8Array): Promise<ThumbnailData | null> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const loadingTask = pdfjsLib.getDocument({ data: copy });
+  const canvas = document.createElement('canvas');
   try {
     const proxy = await loadingTask.promise;
     const page = await proxy.getPage(1);
     const baseVp = page.getViewport({ scale: 1 });
-    const targetWidth = 320;
+    const targetWidth = 280;
     const scale = targetWidth / baseVp.width;
     const viewport = page.getViewport({ scale });
 
-    const canvas = document.createElement('canvas');
     canvas.width = Math.max(120, Math.floor(viewport.width));
     canvas.height = Math.max(160, Math.floor(viewport.height));
 
@@ -42,11 +99,13 @@ async function generatePdfThumbnail(bytes: Uint8Array): Promise<ThumbnailData | 
       annotationMode: pdfjsLib.AnnotationMode.ENABLE,
     }).promise;
 
-    const url = canvas.toDataURL('image/jpeg', 0.82);
+    const url = canvas.toDataURL('image/jpeg', 0.8);
     return { kind: 'image-url', url };
   } catch {
     return null;
   } finally {
+    canvas.width = 0;
+    canvas.height = 0;
     loadingTask.destroy().catch(() => {});
   }
 }
@@ -91,14 +150,14 @@ async function generateVideoThumbnailFromUrl(
 
     video.onseeked = () => {
       clearTimeout(timeout);
+      const canvas = document.createElement('canvas');
       try {
-        const w = Math.max(160, Math.min(400, video.videoWidth || 320));
+        const w = Math.max(160, Math.min(360, video.videoWidth || 300));
         const ratio =
           video.videoWidth && video.videoHeight
             ? video.videoHeight / video.videoWidth
             : 9 / 16;
         const h = Math.max(90, Math.round(w * ratio));
-        const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d');
@@ -107,10 +166,13 @@ async function generateVideoThumbnailFromUrl(
           return;
         }
         ctx.drawImage(video, 0, 0, w, h);
-        const url = canvas.toDataURL('image/jpeg', 0.8);
+        const url = canvas.toDataURL('image/jpeg', 0.78);
         cleanup({ kind: 'image-url', url });
       } catch {
         cleanup(null);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
       }
     };
 
@@ -191,7 +253,7 @@ export async function getOrCreateThumbnail(
   }
 
   const key = getCacheKey(entry);
-  const cached = cache.get(key);
+  const cached = getCachedThumbnailSync(entry);
   if (cached) return cached;
 
   const existingPromise = inflight.get(key);
@@ -201,13 +263,15 @@ export async function getOrCreateThumbnail(
     const nativeUrl = getNativeMediaUrl(entry);
     if (nativeUrl && entry.kind === 'image') {
       const result: ThumbnailData = { kind: 'image-url', url: nativeUrl };
-      cache.set(key, result);
+      setCachedThumbnail(key, result);
       return result;
     }
     if (nativeUrl && entry.kind === 'video') {
-      const result = await generateVideoThumbnailFromUrl(nativeUrl, false);
+      const result = await runWithSemaphore(() =>
+        generateVideoThumbnailFromUrl(nativeUrl, false)
+      );
       if (result) {
-        cache.set(key, result);
+        setCachedThumbnail(key, result);
         return result;
       }
     }
@@ -226,17 +290,21 @@ export async function getOrCreateThumbnail(
       const url = URL.createObjectURL(blob);
       result = { kind: 'image-url', url };
     } else if (entry.kind === 'pdf') {
-      result = await generatePdfThumbnail(bytes);
+      result = await runWithSemaphore(() => generatePdfThumbnail(bytes));
     } else if (entry.kind === 'video') {
-      result = await generateVideoThumbnail(bytes, entry.mimeType);
+      result = await runWithSemaphore(() =>
+        generateVideoThumbnail(bytes, entry.mimeType)
+      );
     } else if (entry.kind === 'word') {
-      result = await generateWordSnippet(bytes, entry.name);
+      result = await runWithSemaphore(() =>
+        generateWordSnippet(bytes, entry.name)
+      );
     } else if (entry.kind === 'document') {
       result = generateTextSnippet(bytes, entry.name);
     }
 
     if (result) {
-      cache.set(key, result);
+      setCachedThumbnail(key, result);
     }
     return result;
   })().finally(() => {

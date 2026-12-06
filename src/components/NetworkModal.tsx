@@ -19,7 +19,7 @@ const PROTOCOLS: Array<{
   label: string;
   defaultPort: string;
 }> = [
-  { id: 'Wi-Fi (LAN)', label: 'Wi-Fi (LAN)', defaultPort: '8080' },
+  { id: 'Wi-Fi (LAN)', label: 'Wi-Fi (LAN)', defaultPort: '8765' },
   { id: 'SMB', label: 'SMB', defaultPort: '445' },
   { id: 'WebDAV', label: 'WebDAV', defaultPort: '443' },
   { id: 'FTP', label: 'FTP', defaultPort: '21' },
@@ -32,7 +32,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   onAddConnection,
 }) => {
   const defaultPort =
-    PROTOCOLS.find((p) => p.id === initialProtocol)?.defaultPort || '8080';
+    PROTOCOLS.find((p) => p.id === initialProtocol)?.defaultPort || '8765';
 
   const [name, setName] = useState('');
   const [protocol, setProtocol] =
@@ -40,6 +40,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [host, setHost] = useState('');
   const [port, setPort] = useState(defaultPort);
   const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [saving, setSaving] = useState(false);
 
   const [scanning, setScanning] = useState(false);
@@ -78,16 +79,11 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (protocol === 'Wi-Fi (LAN)' || protocol === 'WebDAV') {
-      runScan();
-    } else {
-      scanAbortRef.current?.abort();
-      setScanning(false);
-    }
+    runScan();
     return () => {
       scanAbortRef.current?.abort();
     };
-  }, [protocol, runScan]);
+  }, [runScan]);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
     setProtocol(p);
@@ -116,8 +112,9 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             : `${protocol} ${host.trim()}`),
         protocol,
         host: host.trim(),
-        port: Number.parseInt(port, 10) || 8080,
+        port: Number.parseInt(port, 10) || 8765,
         username: username.trim() || 'invité',
+        password: password || undefined,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -171,66 +168,64 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             ))}
           </div>
 
-          {(protocol === 'Wi-Fi (LAN)' || protocol === 'WebDAV') && (
-            <div className="rounded-xl bg-sky-50 border border-sky-100 p-3 text-xs text-slate-700 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className="font-semibold text-sky-900">
-                    {wifiStatus.connectionType}
-                    {scanProgress?.subnet ? ` · ${scanProgress.subnet}.x` : ''}
-                  </p>
-                  <p className="text-[11px] text-sky-800/80">
-                    {scanning
-                      ? `Recherche sur le réseau local (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 0})...`
-                      : discovered.length > 0
-                      ? `${discovered.length} connexion(s) locale(s) détectée(s)`
-                      : 'Aucun partage détecté automatiquement — saisissez l’IP ci-dessous'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={runScan}
-                  disabled={scanning}
-                  className="h-8 px-2.5 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1 hover:bg-sky-100 disabled:opacity-60 shrink-0"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-                  {scanning ? 'Scan...' : 'Scanner'}
-                </button>
+          <div className="rounded-xl bg-sky-50 border border-sky-100 p-3 text-xs text-slate-700 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="font-semibold text-sky-900">
+                  {wifiStatus.connectionType}
+                  {scanProgress?.subnet ? ` · ${scanProgress.subnet}.x` : ''}
+                </p>
+                <p className="text-[11px] text-sky-800/80">
+                  {scanning
+                    ? `Recherche des appareils sur le Wi-Fi (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 0})...`
+                    : discovered.length > 0
+                    ? `${discovered.length} appareil(s) / partage(s) détecté(s)`
+                    : 'Aucun partage détecté automatiquement — saisissez l’IP ci-dessous'}
+                </p>
               </div>
-
-              {discovered.length > 0 && (
-                <div className="space-y-1.5 pt-1">
-                  {discovered.map((item) => {
-                    const selected = host === item.host && port === String(item.port);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => handleSelectDiscovered(item)}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
-                          selected
-                            ? 'bg-white border-sky-500 ring-1 ring-sky-500'
-                            : 'bg-white/85 border-sky-200 hover:bg-white'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <p className="font-semibold text-slate-900 truncate">{item.name}</p>
-                          <p className="font-mono text-[11px] text-slate-500 truncate">
-                            {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
-                          </p>
-                        </div>
-                        <CheckCircle2
-                          className={`w-4 h-4 shrink-0 ${
-                            selected ? 'text-sky-600' : 'text-emerald-600'
-                          }`}
-                        />
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={runScan}
+                disabled={scanning}
+                className="h-8 px-2.5 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1 hover:bg-sky-100 disabled:opacity-60 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                {scanning ? 'Scan...' : 'Scanner'}
+              </button>
             </div>
-          )}
+
+            {discovered.length > 0 && (
+              <div className="space-y-1.5 pt-1 max-h-40 overflow-y-auto">
+                {discovered.map((item) => {
+                  const selected = host === item.host && port === String(item.port);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleSelectDiscovered(item)}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                        selected
+                          ? 'bg-white border-sky-500 ring-1 ring-sky-500'
+                          : 'bg-white/85 border-sky-200 hover:bg-white'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{item.name}</p>
+                        <p className="font-mono text-[11px] text-slate-500 truncate">
+                          {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                        </p>
+                      </div>
+                      <CheckCircle2
+                        className={`w-4 h-4 shrink-0 ${
+                          selected ? 'text-sky-600' : 'text-emerald-600'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           <div className="space-y-3">
             <div>
@@ -243,8 +238,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                 onChange={(e) => setName(e.target.value)}
                 placeholder={
                   protocol === 'Wi-Fi (LAN)'
-                    ? 'Ex : PC Bureau Wi-Fi'
-                    : 'Ex : NAS Entreprise'
+                    ? 'Ex : Téléphone / PC Wi-Fi'
+                    : 'Ex : NAS / Serveur FTP'
                 }
                 className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
@@ -277,17 +272,31 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
-                Nom d’utilisateur (optionnel)
-              </label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="invité"
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Nom d’utilisateur (optionnel)
+                </label>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="invité"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Mot de passe (optionnel)
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
             </div>
           </div>
 

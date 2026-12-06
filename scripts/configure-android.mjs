@@ -58,6 +58,14 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
+  // Allow local LAN HTTP (http://192.168.x.x:8765) for Wi-Fi device-to-device sharing
+  if (!manifest.includes('android:usesCleartextTraffic')) {
+    manifest = manifest.replace(
+      '<application',
+      '<application\n        android:usesCleartextTraffic="true"'
+    );
+  }
+
   for (const tag of permissionTags) {
     const nameMatch = tag.match(/android:name="([^"]+)"/);
     const permName = nameMatch ? nameMatch[1] : '';
@@ -131,10 +139,13 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.PendingIntent;
 import android.app.RecoverableSecurityException;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.UriPermission;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -144,8 +155,12 @@ import android.database.ContentObserver;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
@@ -164,17 +179,47 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 @CapacitorPlugin(
     name = "PivotDeviceSync",
@@ -200,6 +245,15 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ContentObserver mediaObserver;
+    private final List<FileObserver> directoryObservers = new ArrayList<>();
+    private final Set<String> observedSafTrees = new HashSet<>();
+    private BroadcastReceiver packageReceiver;
+    private volatile ServerSocket wifiShareSocket;
+    private volatile boolean wifiShareRunning = false;
+    private volatile int wifiSharePort = 8765;
+    private volatile ExecutorService wifiShareExecutor;
+    private NsdManager.RegistrationListener nsdRegListener;
+    private final Map<String, JSObject> sharedFileIndex = new ConcurrentHashMap<>();
     private final Runnable notifyChangeRunnable = new Runnable() {
         @Override
         public void run() {
@@ -219,25 +273,145 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 public void onChange(boolean selfChange) {
                     scheduleDeviceChangeNotification();
                 }
+
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    scheduleDeviceChangeNotification();
+                }
             };
             ContentResolver resolver = getContext().getContentResolver();
             resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver);
             resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver);
             resolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaObserver);
+            if (Build.VERSION.SDK_INT >= 29) {
+                resolver.registerContentObserver(MediaStore.Downloads.EXTERNAL_CONTENT_URI, true, mediaObserver);
+            }
             resolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, mediaObserver);
+            registerPersistedSafObservers();
         } catch (Exception ignored) {
+        }
+
+        registerDirectoryObservers();
+        registerPackageChangeReceiver();
+    }
+
+    private void registerPersistedSafObservers() {
+        if (mediaObserver == null) return;
+        try {
+            ContentResolver resolver = getContext().getContentResolver();
+            List<UriPermission> persisted = resolver.getPersistedUriPermissions();
+            for (UriPermission perm : persisted) {
+                if (!perm.isReadPermission()) continue;
+                Uri treeUri = perm.getUri();
+                String key = treeUri.toString();
+                if (observedSafTrees.contains(key)) continue;
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId);
+                resolver.registerContentObserver(childrenUri, true, mediaObserver);
+                observedSafTrees.add(key);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void registerDirectoryObservers() {
+        stopDirectoryObservers();
+        try {
+            File root = Environment.getExternalStorageDirectory();
+            if (root == null || !root.exists()) return;
+            final int mask =
+                FileObserver.CREATE
+                    | FileObserver.CLOSE_WRITE
+                    | FileObserver.MODIFY
+                    | FileObserver.MOVED_TO
+                    | FileObserver.MOVED_FROM
+                    | FileObserver.DELETE
+                    | FileObserver.DELETE_SELF;
+            String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
+            for (String sub : dirs) {
+                File dir = new File(root, sub);
+                if (!dir.exists() || !dir.isDirectory()) continue;
+                FileObserver observer = createDirectoryObserver(dir, mask);
+                observer.startWatching();
+                directoryObservers.add(observer);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private FileObserver createDirectoryObserver(File dir, int mask) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return new FileObserver(dir, mask) {
+                @Override
+                public void onEvent(int event, String path) {
+                    if (path != null && path.startsWith(".")) return;
+                    scheduleDeviceChangeNotification();
+                }
+            };
+        }
+        return new FileObserver(dir.getAbsolutePath(), mask) {
+            @Override
+            public void onEvent(int event, String path) {
+                if (path != null && path.startsWith(".")) return;
+                scheduleDeviceChangeNotification();
+            }
+        };
+    }
+
+    private void stopDirectoryObservers() {
+        for (FileObserver obs : directoryObservers) {
+            try {
+                obs.stopWatching();
+            } catch (Exception ignored) {
+            }
+        }
+        directoryObservers.clear();
+    }
+
+    private void registerPackageChangeReceiver() {
+        try {
+            packageReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    scheduleDeviceChangeNotification();
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+            filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+            filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+            filter.addDataScheme("package");
+            ContextCompat.registerReceiver(
+                getContext(),
+                packageReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            );
+        } catch (Exception ignored) {
+            packageReceiver = null;
         }
     }
 
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        registerPersistedSafObservers();
         scheduleDeviceChangeNotification();
     }
 
     @Override
     protected void handleOnDestroy() {
+        stopWifiShareInternal();
+        stopDirectoryObservers();
         mainHandler.removeCallbacks(notifyChangeRunnable);
+        if (packageReceiver != null) {
+            try {
+                getContext().unregisterReceiver(packageReceiver);
+            } catch (Exception ignored) {
+            }
+            packageReceiver = null;
+        }
         if (mediaObserver != null) {
             try {
                 getContext().getContentResolver().unregisterContentObserver(mediaObserver);
@@ -245,12 +419,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
             mediaObserver = null;
         }
+        observedSafTrees.clear();
         super.handleOnDestroy();
     }
 
     private void scheduleDeviceChangeNotification() {
         mainHandler.removeCallbacks(notifyChangeRunnable);
-        mainHandler.postDelayed(notifyChangeRunnable, 700);
+        mainHandler.postDelayed(notifyChangeRunnable, 550);
     }
 
     private boolean hasMediaOrStorageAccess() {
@@ -332,6 +507,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
     @PermissionCallback
     private void permissionsResultCallback(PluginCall call) {
         if (call == null) return;
+        registerDirectoryObservers();
+        scheduleDeviceChangeNotification();
         getStorageStatus(call);
     }
 
@@ -373,6 +550,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ignored) {
             }
         }
+        registerPersistedSafObservers();
+        scheduleDeviceChangeNotification();
         ret.put("picked", true);
         ret.put("uri", treeUri.toString());
         ret.put("persistedTrees", getPersistedSafTreesCount());
@@ -955,6 +1134,1110 @@ public class PivotDeviceSyncPlugin extends Plugin {
             JSObject res = new JSObject();
             res.put("deleted", deleted);
             call.resolve(res);
+        }).start();
+    }
+
+    // =========================================================================
+    // Wi-Fi Local Share Server, mDNS/TCP LAN Discovery & Native FTP Client
+    // =========================================================================
+
+    private String getDeviceLocalIpv4() {
+        try {
+            String fallback = null;
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback() || iface.isVirtual()) continue;
+                String ifaceName = iface.getName() != null ? iface.getName().toLowerCase(Locale.ROOT) : "";
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) {
+                        continue;
+                    }
+                    String ip = addr.getHostAddress();
+                    if (ip == null) continue;
+                    if (ifaceName.startsWith("wlan") || ifaceName.startsWith("eth") || ifaceName.startsWith("ap")) {
+                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                            return ip;
+                        }
+                    }
+                    if (fallback == null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
+                        fallback = ip;
+                    }
+                }
+            }
+            return fallback;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String getDeviceDisplayLabel() {
+        String model = Build.MODEL != null ? Build.MODEL.trim() : "Android";
+        String brand = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+        if (!brand.isEmpty() && !model.toLowerCase(Locale.ROOT).startsWith(brand.toLowerCase(Locale.ROOT))) {
+            return "Pivot (" + brand + " " + model + ")";
+        }
+        return "Pivot (" + model + ")";
+    }
+
+    private void refreshSharedFileIndex() {
+        JSArray files = new JSArray();
+        Set<String> seenKeys = new HashSet<>();
+        int limit = 1500;
+        queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, limit);
+        queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, limit);
+        queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, limit);
+        if (Build.VERSION.SDK_INT >= 29) {
+            queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, limit);
+        }
+        queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, limit);
+        try {
+            ContentResolver resolver = getContext().getContentResolver();
+            List<UriPermission> persisted = resolver.getPersistedUriPermissions();
+            for (UriPermission perm : persisted) {
+                if (files.length() >= limit) break;
+                if (!perm.isReadPermission()) continue;
+                Uri treeUri = perm.getUri();
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                walkSafTree(resolver, treeUri, rootDocId, extractFolderNameFromTreeId(rootDocId), files, seenKeys, 0, limit);
+            }
+        } catch (Exception ignored) {
+        }
+        File root = Environment.getExternalStorageDirectory();
+        if (root != null && root.exists()) {
+            String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
+            for (String sub : dirs) {
+                walkDirectory(new File(root, sub), files, seenKeys, 1, limit);
+            }
+        }
+        sharedFileIndex.clear();
+        for (int i = 0; i < files.length(); i++) {
+            try {
+                JSObject obj = new JSObject(files.getJSONObject(i).toString());
+                String id = obj.getString("id");
+                if (id != null && !id.isEmpty()) {
+                    sharedFileIndex.put(id, obj);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void writeHttpResponse(OutputStream out, int status, String statusText, String contentType, byte[] body) throws Exception {
+        String headers = "HTTP/1.1 " + status + " " + statusText + "\\r\\n"
+            + "Content-Type: " + contentType + "\\r\\n"
+            + "Content-Length: " + body.length + "\\r\\n"
+            + "Access-Control-Allow-Origin: *\\r\\n"
+            + "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\\r\\n"
+            + "Access-Control-Allow-Headers: Content-Type, X-File-Name\\r\\n"
+            + "Server: Pivot-WiFi-Share/1.0\\r\\n"
+            + "X-Pivot-Device: " + getDeviceDisplayLabel() + "\\r\\n"
+            + "Connection: close\\r\\n\\r\\n";
+        out.write(headers.getBytes(StandardCharsets.UTF_8));
+        out.write(body);
+        out.flush();
+    }
+
+    private void handleWifiShareClient(Socket client) {
+        try {
+            client.setSoTimeout(15000);
+            BufferedInputStream bis = new BufferedInputStream(client.getInputStream());
+            OutputStream out = client.getOutputStream();
+
+            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+            int b;
+            int prev3 = 0, prev2 = 0, prev1 = 0;
+            while ((b = bis.read()) != -1) {
+                headerBuf.write(b);
+                if (prev3 == '\\r' && prev2 == '\\n' && prev1 == '\\r' && b == '\\n') {
+                    break;
+                }
+                prev3 = prev2;
+                prev2 = prev1;
+                prev1 = b;
+                if (headerBuf.size() > 32768) break;
+            }
+
+            String headerStr = headerBuf.toString(StandardCharsets.UTF_8.name());
+            String[] lines = headerStr.split("\\r?\\n");
+            if (lines.length == 0) {
+                client.close();
+                return;
+            }
+            String[] reqLine = lines[0].split(" ");
+            String method = reqLine.length > 0 ? reqLine[0].toUpperCase(Locale.ROOT) : "GET";
+            String rawTarget = reqLine.length > 1 ? reqLine[1] : "/";
+
+            if (method.equals("OPTIONS")) {
+                writeHttpResponse(out, 204, "No Content", "text/plain", new byte[0]);
+                client.close();
+                return;
+            }
+
+            long contentLength = 0;
+            String acceptHeader = "";
+            String xFileName = null;
+            for (int i = 1; i < lines.length; i++) {
+                int idx = lines[i].indexOf(':');
+                if (idx <= 0) continue;
+                String k = lines[i].substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String v = lines[i].substring(idx + 1).trim();
+                if (k.equals("content-length")) {
+                    try { contentLength = Long.parseLong(v); } catch (Exception ignored) {}
+                } else if (k.equals("accept")) {
+                    acceptHeader = v.toLowerCase(Locale.ROOT);
+                } else if (k.equals("x-file-name")) {
+                    xFileName = URLDecoder.decode(v, "UTF-8");
+                }
+            }
+
+            String reqPath = rawTarget;
+            String queryStr = "";
+            int qIdx = rawTarget.indexOf('?');
+            if (qIdx >= 0) {
+                reqPath = rawTarget.substring(0, qIdx);
+                queryStr = rawTarget.substring(qIdx + 1);
+            }
+
+            if (method.equals("POST") || method.equals("PUT")) {
+                if (contentLength > 60L * 1024L * 1024L) {
+                    writeHttpResponse(out, 413, "Payload Too Large", "text/plain", "Max 60 MB".getBytes(StandardCharsets.UTF_8));
+                    client.close();
+                    return;
+                }
+                String fileName = xFileName;
+                if ((fileName == null || fileName.isEmpty()) && !queryStr.isEmpty()) {
+                    for (String param : queryStr.split("&")) {
+                        if (param.startsWith("name=")) {
+                            fileName = URLDecoder.decode(param.substring(5), "UTF-8");
+                        }
+                    }
+                }
+                if ((fileName == null || fileName.isEmpty()) && reqPath.length() > 1 && !reqPath.equals("/upload")) {
+                    fileName = URLDecoder.decode(reqPath.substring(reqPath.lastIndexOf('/') + 1), "UTF-8");
+                }
+                if (fileName == null || fileName.isEmpty()) {
+                    fileName = "transfert-" + System.currentTimeMillis() + ".bin";
+                }
+                fileName = new File(fileName).getName();
+
+                ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream();
+                byte[] chunk = new byte[16384];
+                long remaining = contentLength;
+                while (remaining > 0) {
+                    int toRead = (int) Math.min(chunk.length, remaining);
+                    int n = bis.read(chunk, 0, toRead);
+                    if (n == -1) break;
+                    bodyBuf.write(chunk, 0, n);
+                    remaining -= n;
+                }
+                byte[] receivedBytes = bodyBuf.toByteArray();
+                saveReceivedWifiBytes(fileName, receivedBytes);
+                scheduleDeviceChangeNotification();
+                JSObject ok = new JSObject();
+                ok.put("saved", true);
+                ok.put("name", fileName);
+                ok.put("size", receivedBytes.length);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", ok.toString().getBytes(StandardCharsets.UTF_8));
+                client.close();
+                return;
+            }
+
+            if (sharedFileIndex.isEmpty()) {
+                refreshSharedFileIndex();
+            }
+
+            if (reqPath.startsWith("/file/")) {
+                String encodedId = reqPath.substring(6);
+                String id = URLDecoder.decode(encodedId, "UTF-8");
+                JSObject meta = sharedFileIndex.get(id);
+                if (meta == null) {
+                    writeHttpResponse(out, 404, "Not Found", "text/plain", "Not found".getBytes(StandardCharsets.UTF_8));
+                    client.close();
+                    return;
+                }
+                String path = meta.optString("path", "");
+                String uriStr = meta.optString("uri", "");
+                String mime = meta.optString("mimeType", "application/octet-stream");
+                InputStream fis = null;
+                if (uriStr != null && uriStr.startsWith("content://")) {
+                    try { fis = getContext().getContentResolver().openInputStream(Uri.parse(uriStr)); } catch (Exception ignored) {}
+                }
+                if (fis == null && path != null && !path.isEmpty()) {
+                    File f = new File(path);
+                    if (f.exists() && f.canRead()) fis = new FileInputStream(f);
+                }
+                if (fis == null) {
+                    writeHttpResponse(out, 404, "Not Found", "text/plain", "Unreadable".getBytes(StandardCharsets.UTF_8));
+                    client.close();
+                    return;
+                }
+                ByteArrayOutputStream fbuf = new ByteArrayOutputStream();
+                byte[] chunk = new byte[16384];
+                int n;
+                long total = 0;
+                while ((n = fis.read(chunk)) != -1) {
+                    total += n;
+                    if (total > 50L * 1024L * 1024L) break;
+                    fbuf.write(chunk, 0, n);
+                }
+                fis.close();
+                writeHttpResponse(out, 200, "OK", mime, fbuf.toByteArray());
+                client.close();
+                return;
+            }
+
+            String ip = getDeviceLocalIpv4();
+            String baseUrl = "http://" + (ip != null ? ip : "127.0.0.1") + ":" + wifiSharePort;
+            boolean wantsJson = acceptHeader.contains("application/json") || queryStr.contains("format=json") || reqPath.startsWith("/folder/");
+
+            if (reqPath.equals("/") || reqPath.equals("/index.html")) {
+                if (wantsJson) {
+                    JSArray dirs = new JSArray();
+                    String[][] cats = new String[][] {
+                        { "Photos", "Photos" },
+                        { "Videos", "Videos" },
+                        { "Audio", "Audio" },
+                        { "Documents", "Documents" }
+                    };
+                    for (String[] c : cats) {
+                        JSObject item = new JSObject();
+                        item.put("name", c[0]);
+                        item.put("url", baseUrl + "/folder/" + c[1] + "/");
+                        item.put("isDirectory", true);
+                        dirs.put(item);
+                    }
+                    writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", dirs.toString().getBytes(StandardCharsets.UTF_8));
+                } else {
+                    StringBuilder html = new StringBuilder();
+                    html.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>")
+                        .append(getDeviceDisplayLabel())
+                        .append("</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#0f172a}a{color:#0284c7;text-decoration:none}li{padding:10px 0;border-bottom:1px solid #e2e8f0}</style></head><body>");
+                    html.append("<h2>").append(getDeviceDisplayLabel()).append("</h2>");
+                    html.append("<ul>");
+                    html.append("<li><a href='/folder/Photos/'>Photos/</a></li>");
+                    html.append("<li><a href='/folder/Videos/'>Videos/</a></li>");
+                    html.append("<li><a href='/folder/Audio/'>Audio/</a></li>");
+                    html.append("<li><a href='/folder/Documents/'>Documents/</a></li>");
+                    html.append("</ul></body></html>");
+                    writeHttpResponse(out, 200, "OK", "text/html; charset=utf-8", html.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                client.close();
+                return;
+            }
+
+            if (reqPath.startsWith("/folder/")) {
+                refreshSharedFileIndex();
+                String cat = reqPath.substring(8).replaceAll("/+$", "").toLowerCase(Locale.ROOT);
+                JSArray outList = new JSArray();
+                StringBuilder html = new StringBuilder("<!doctype html><html><head><meta charset='utf-8'><title>Pivot</title></head><body><ul>");
+                for (JSObject item : sharedFileIndex.values()) {
+                    String kind = item.optString("kind", "");
+                    boolean match =
+                        (cat.equals("photos") && kind.equals("image")) ||
+                        (cat.equals("videos") && kind.equals("video")) ||
+                        (cat.equals("audio") && kind.equals("audio")) ||
+                        (cat.equals("documents") && (kind.equals("pdf") || kind.equals("word") || kind.equals("document") || kind.equals("archive")));
+                    if (!match) continue;
+                    String id = item.optString("id", "");
+                    String name = item.optString("name", "fichier");
+                    long size = item.optLong("size", 0L);
+                    String fileUrl = baseUrl + "/file/" + URLEncoder.encode(id, "UTF-8");
+                    JSObject row = new JSObject();
+                    row.put("name", name);
+                    row.put("url", fileUrl);
+                    row.put("isDirectory", false);
+                    row.put("size", size);
+                    outList.put(row);
+                    html.append("<li><a href='").append(fileUrl).append("'>").append(name).append("</a></li>");
+                }
+                html.append("</ul></body></html>");
+                if (acceptHeader.contains("application/json") || queryStr.contains("format=json") || !acceptHeader.contains("text/html")) {
+                    writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", outList.toString().getBytes(StandardCharsets.UTF_8));
+                } else {
+                    writeHttpResponse(out, 200, "OK", "text/html; charset=utf-8", html.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                client.close();
+                return;
+            }
+
+            writeHttpResponse(out, 404, "Not Found", "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8));
+            client.close();
+        } catch (Exception ignored) {
+            try { client.close(); } catch (Exception ignored2) {}
+        }
+    }
+
+    private void saveReceivedWifiBytes(String fileName, byte[] bytes) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver resolver = getContext().getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(fileName));
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pivot");
+            Uri inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (inserted != null) {
+                try (OutputStream os = resolver.openOutputStream(inserted)) {
+                    if (os != null) os.write(bytes);
+                }
+                return;
+            }
+        }
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pivot");
+        if (!dir.exists()) dir.mkdirs();
+        File target = new File(dir, fileName);
+        try (FileOutputStream fos = new FileOutputStream(target)) {
+            fos.write(bytes);
+        }
+        MediaScannerConnection.scanFile(getContext(), new String[] { target.getAbsolutePath() }, null, null);
+    }
+
+    private void unregisterNsdService() {
+        if (nsdRegListener != null) {
+            try {
+                NsdManager nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
+                if (nsd != null) nsd.unregisterService(nsdRegListener);
+            } catch (Exception ignored) {
+            }
+            nsdRegListener = null;
+        }
+    }
+
+    private void stopWifiShareInternal() {
+        wifiShareRunning = false;
+        unregisterNsdService();
+        if (wifiShareSocket != null) {
+            try { wifiShareSocket.close(); } catch (Exception ignored) {}
+            wifiShareSocket = null;
+        }
+        if (wifiShareExecutor != null) {
+            wifiShareExecutor.shutdownNow();
+            wifiShareExecutor = null;
+        }
+    }
+
+    private JSObject buildWifiShareStatusObject() {
+        JSObject ret = new JSObject();
+        String ip = getDeviceLocalIpv4();
+        ret.put("running", wifiShareRunning);
+        ret.put("ip", ip);
+        ret.put("port", wifiSharePort);
+        ret.put("url", (wifiShareRunning && ip != null) ? ("http://" + ip + ":" + wifiSharePort) : null);
+        ret.put("deviceName", getDeviceDisplayLabel());
+        ret.put("sharedCount", sharedFileIndex.size());
+        return ret;
+    }
+
+    @PluginMethod
+    public void getWifiShareStatus(PluginCall call) {
+        call.resolve(buildWifiShareStatusObject());
+    }
+
+    @PluginMethod
+    public void stopWifiShareServer(PluginCall call) {
+        stopWifiShareInternal();
+        call.resolve(buildWifiShareStatusObject());
+    }
+
+    @PluginMethod
+    public void startWifiShareServer(PluginCall call) {
+        int requestedPort = call.getInt("port", 8765);
+        new Thread(() -> {
+            if (!wifiShareRunning) {
+                refreshSharedFileIndex();
+                ServerSocket bound = null;
+                int chosenPort = requestedPort;
+                for (int p = requestedPort; p <= requestedPort + 8; p++) {
+                    try {
+                        bound = new ServerSocket(p);
+                        chosenPort = p;
+                        break;
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (bound == null) {
+                    call.reject("Impossible de démarrer le serveur de partage Wi-Fi.");
+                    return;
+                }
+                wifiShareSocket = bound;
+                wifiSharePort = chosenPort;
+                wifiShareRunning = true;
+                wifiShareExecutor = Executors.newFixedThreadPool(6);
+
+                final ServerSocket activeSocket = bound;
+                new Thread(() -> {
+                    while (wifiShareRunning && !activeSocket.isClosed()) {
+                        try {
+                            Socket client = activeSocket.accept();
+                            ExecutorService ex = wifiShareExecutor;
+                            if (ex != null && !ex.isShutdown()) {
+                                ex.submit(() -> handleWifiShareClient(client));
+                            } else {
+                                client.close();
+                            }
+                        } catch (Exception ignored) {
+                            break;
+                        }
+                    }
+                }).start();
+
+                try {
+                    NsdManager nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
+                    if (nsd != null) {
+                        NsdServiceInfo info = new NsdServiceInfo();
+                        info.setServiceName(getDeviceDisplayLabel());
+                        info.setServiceType("_pivot._tcp.");
+                        info.setPort(chosenPort);
+                        nsdRegListener = new NsdManager.RegistrationListener() {
+                            @Override public void onServiceRegistered(NsdServiceInfo s) {}
+                            @Override public void onRegistrationFailed(NsdServiceInfo s, int err) {}
+                            @Override public void onServiceUnregistered(NsdServiceInfo s) {}
+                            @Override public void onUnregistrationFailed(NsdServiceInfo s, int err) {}
+                        };
+                        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdRegListener);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            call.resolve(buildWifiShareStatusObject());
+        }).start();
+    }
+
+    private String mapPortToProtocol(int port) {
+        if (port == 445) return "SMB";
+        if (port == 21) return "FTP";
+        if (port == 22) return "SFTP";
+        if (port == 5005 || port == 5006 || port == 443) return "WebDAV";
+        return "Wi-Fi (LAN)";
+    }
+
+    private String mapPortToLabel(String host, int port) {
+        if (port == 8765) return "Appareil Pivot · " + host;
+        if (port == 445) return "PC / Mac / NAS (SMB) · " + host;
+        if (port == 21) return "Serveur FTP · " + host;
+        if (port == 22) return "Serveur SFTP / SSH · " + host;
+        if (port == 5000 || port == 5001) return "NAS / Serveur local · " + host;
+        if (port == 5005 || port == 5006) return "Partage WebDAV · " + host;
+        return "Appareil Wi-Fi · " + host;
+    }
+
+    @PluginMethod
+    public void discoverLanDevices(PluginCall call) {
+        new Thread(() -> {
+            String localIp = getDeviceLocalIpv4();
+            String subnet = null;
+            if (localIp != null) {
+                String[] parts = localIp.split("\\\\.");
+                if (parts.length == 4) {
+                    subnet = parts[0] + "." + parts[1] + "." + parts[2];
+                }
+            }
+
+            Map<String, JSObject> foundMap = new ConcurrentHashMap<>();
+            WifiManager.MulticastLock multicastLock = null;
+            NsdManager nsd = null;
+            List<NsdManager.DiscoveryListener> activeListeners = new ArrayList<>();
+
+            try {
+                WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    multicastLock = wm.createMulticastLock("PivotNsdLock");
+                    multicastLock.setReferenceCounted(false);
+                    multicastLock.acquire();
+                }
+                nsd = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
+                if (nsd != null) {
+                    final NsdManager nsdRef = nsd;
+                    String[] serviceTypes = new String[] {
+                        "_pivot._tcp.",
+                        "_http._tcp.",
+                        "_webdav._tcp.",
+                        "_smb._tcp.",
+                        "_ftp._tcp.",
+                        "_sftp-ssh._tcp."
+                    };
+                    for (final String sType : serviceTypes) {
+                        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+                            @Override public void onDiscoveryStarted(String regType) {}
+                            @Override public void onDiscoveryStopped(String serviceType) {}
+                            @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {}
+                            @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+                            @Override public void onServiceLost(NsdServiceInfo service) {}
+                            @Override
+                            public void onServiceFound(NsdServiceInfo service) {
+                                try {
+                                    nsdRef.resolveService(service, new NsdManager.ResolveListener() {
+                                        @Override public void onResolveFailed(NsdServiceInfo s, int err) {}
+                                        @Override
+                                        public void onServiceResolved(NsdServiceInfo resolved) {
+                                            InetAddress hostAddr = resolved.getHost();
+                                            if (hostAddr == null) return;
+                                            String host = hostAddr.getHostAddress();
+                                            int port = resolved.getPort();
+                                            if (host == null || port <= 0) return;
+                                            if (wifiShareRunning && host.equals(localIp) && port == wifiSharePort) return;
+                                            String proto = "Wi-Fi (LAN)";
+                                            if (sType.contains("_smb")) proto = "SMB";
+                                            else if (sType.contains("_ftp")) proto = "FTP";
+                                            else if (sType.contains("_sftp")) proto = "SFTP";
+                                            else if (sType.contains("_webdav")) proto = "WebDAV";
+                                            String key = host + ":" + port;
+                                            JSObject obj = new JSObject();
+                                            obj.put("id", key);
+                                            obj.put("host", host);
+                                            obj.put("port", port);
+                                            obj.put("name", resolved.getServiceName() != null ? resolved.getServiceName() : mapPortToLabel(host, port));
+                                            obj.put("protocol", proto);
+                                            obj.put("latencyMs", 8);
+                                            obj.put("corsReadable", true);
+                                            obj.put("serviceType", sType);
+                                            foundMap.put(key, obj);
+                                        }
+                                    });
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        };
+                        try {
+                            nsd.discoverServices(sType, NsdManager.PROTOCOL_DNS_SD, listener);
+                            activeListeners.add(listener);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            // Fast parallel TCP connect scan across the actual Wi-Fi /24 subnet
+            if (subnet != null) {
+                int ownOctet = -1;
+                try {
+                    ownOctet = Integer.parseInt(localIp.split("\\\\.")[3]);
+                } catch (Exception ignored) {}
+
+                final int[] ports = new int[] { 8765, 8080, 8000, 5000, 5001, 5005, 5006, 8888, 80, 443, 445, 21, 22 };
+                ExecutorService pool = Executors.newFixedThreadPool(48);
+                CountDownLatch latch = new CountDownLatch(254);
+
+                for (int octet = 1; octet <= 254; octet++) {
+                    final int targetOctet = octet;
+                    final String host = subnet + "." + targetOctet;
+                    final boolean isSelf = (targetOctet == ownOctet);
+                    pool.submit(() -> {
+                        try {
+                            if (isSelf) return;
+                            for (int port : ports) {
+                                long t0 = System.currentTimeMillis();
+                                try (Socket s = new Socket()) {
+                                    s.connect(new InetSocketAddress(host, port), 240);
+                                    int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                    String key = host + ":" + port;
+                                    if (!foundMap.containsKey(key)) {
+                                        JSObject obj = new JSObject();
+                                        obj.put("id", key);
+                                        obj.put("host", host);
+                                        obj.put("port", port);
+                                        obj.put("name", mapPortToLabel(host, port));
+                                        obj.put("protocol", mapPortToProtocol(port));
+                                        obj.put("latencyMs", latency);
+                                        obj.put("corsReadable", port != 445 && port != 22);
+                                        foundMap.put(key, obj);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                }
+
+                try {
+                    latch.await(9, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                pool.shutdownNow();
+            } else {
+                try { Thread.sleep(1600); } catch (InterruptedException ignored) {}
+            }
+
+            if (nsd != null) {
+                for (NsdManager.DiscoveryListener l : activeListeners) {
+                    try { nsd.stopServiceDiscovery(l); } catch (Exception ignored) {}
+                }
+            }
+            if (multicastLock != null && multicastLock.isHeld()) {
+                try { multicastLock.release(); } catch (Exception ignored) {}
+            }
+
+            JSArray devices = new JSArray();
+            for (JSObject item : foundMap.values()) {
+                devices.put(item);
+            }
+            JSObject res = new JSObject();
+            res.put("localIp", localIp);
+            res.put("subnet", subnet);
+            res.put("devices", devices);
+            call.resolve(res);
+        }).start();
+    }
+
+    private String readFtpResponse(BufferedReader reader) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            sb.append(line).append("\\n");
+            if (line.length() >= 4 && Character.isDigit(line.charAt(0)) && Character.isDigit(line.charAt(1))
+                && Character.isDigit(line.charAt(2)) && line.charAt(3) == ' ') {
+                break;
+            }
+        }
+        return sb.toString();
+    }
+
+    private InetSocketAddress openFtpPassiveSocket(BufferedReader reader, OutputStream ctrlOut) throws Exception {
+        ctrlOut.write("PASV\\r\\n".getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        String resp = readFtpResponse(reader);
+        Matcher m = Pattern.compile("(\\\\d+),(\\\\d+),(\\\\d+),(\\\\d+),(\\\\d+),(\\\\d+)").matcher(resp);
+        if (!m.find()) {
+            throw new Exception("Mode FTP PASV refusé : " + resp);
+        }
+        String ip = m.group(1) + "." + m.group(2) + "." + m.group(3) + "." + m.group(4);
+        int port = (Integer.parseInt(m.group(5)) << 8) + Integer.parseInt(m.group(6));
+        return new InetSocketAddress(ip, port);
+    }
+
+    private Socket connectAndLoginFtp(String host, int port, String user, String pass, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
+        Socket ctrl = new Socket();
+        ctrl.connect(new InetSocketAddress(host, port), 5000);
+        ctrl.setSoTimeout(10000);
+        BufferedReader reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
+        OutputStream ctrlOut = ctrl.getOutputStream();
+        readFtpResponse(reader);
+        String u = (user == null || user.isEmpty() || user.equals("invité")) ? "anonymous" : user;
+        String p = (pass == null || pass.isEmpty()) ? "pivot@local" : pass;
+        ctrlOut.write(("USER " + u + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        String uResp = readFtpResponse(reader);
+        if (uResp.startsWith("331")) {
+            ctrlOut.write(("PASS " + p + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+            ctrlOut.flush();
+            String pResp = readFtpResponse(reader);
+            if (!pResp.startsWith("230") && !pResp.startsWith("200")) {
+                ctrl.close();
+                throw new Exception("Authentification FTP refusée : " + pResp);
+            }
+        }
+        ctrlOut.write("TYPE I\\r\\n".getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        readFtpResponse(reader);
+        outReader[0] = reader;
+        outCtrl[0] = ctrlOut;
+        return ctrl;
+    }
+
+    @PluginMethod
+    public void browseFtp(PluginCall call) {
+        String host = call.getString("host", "");
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        String path = call.getString("path", "/");
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                BufferedReader reader = rArr[0];
+                OutputStream ctrlOut = oArr[0];
+                if (path != null && !path.isEmpty() && !path.equals("/")) {
+                    ctrlOut.write(("CWD " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    ctrlOut.flush();
+                    readFtpResponse(reader);
+                }
+                InetSocketAddress dataAddr = openFtpPassiveSocket(reader, ctrlOut);
+                try (Socket dataSock = new Socket()) {
+                    dataSock.connect(dataAddr, 5000);
+                    ctrlOut.write("LIST\\r\\n".getBytes(StandardCharsets.UTF_8));
+                    ctrlOut.flush();
+                    readFtpResponse(reader);
+                    BufferedReader dataReader = new BufferedReader(new InputStreamReader(dataSock.getInputStream(), StandardCharsets.UTF_8));
+                    JSArray items = new JSArray();
+                    String line;
+                    String basePrefix = (path == null || path.equals("/")) ? "" : path.replaceAll("/+$", "");
+                    while ((line = dataReader.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) continue;
+                        String[] tokens = trimmed.split("\\\\s+", 9);
+                        if (tokens.length < 9) continue;
+                        String name = tokens[8];
+                        if (name.equals(".") || name.equals("..")) continue;
+                        boolean isDir = trimmed.startsWith("d");
+                        long size = 0;
+                        try { size = Long.parseLong(tokens[4]); } catch (Exception ignored) {}
+                        JSObject item = new JSObject();
+                        item.put("name", name);
+                        item.put("path", basePrefix + "/" + name);
+                        item.put("isDirectory", isDir);
+                        item.put("size", size);
+                        items.put(item);
+                    }
+                    readFtpResponse(reader);
+                    JSObject res = new JSObject();
+                    res.put("items", items);
+                    call.resolve(res);
+                }
+            } catch (Exception ex) {
+                call.reject("Erreur FTP : " + ex.getMessage());
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void downloadFtpFile(PluginCall call) {
+        String host = call.getString("host", "");
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        String path = call.getString("path", "");
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
+                try (Socket dataSock = new Socket()) {
+                    dataSock.connect(dataAddr, 5000);
+                    oArr[0].write(("RETR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String resp = readFtpResponse(rArr[0]);
+                    if (resp.startsWith("5")) {
+                        call.reject("Téléchargement FTP refusé : " + resp);
+                        return;
+                    }
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    InputStream dis = dataSock.getInputStream();
+                    byte[] chunk = new byte[16384];
+                    int n;
+                    while ((n = dis.read(chunk)) != -1) {
+                        buf.write(chunk, 0, n);
+                    }
+                    byte[] data = buf.toByteArray();
+                    JSObject res = new JSObject();
+                    res.put("dataBase64", Base64.encodeToString(data, Base64.NO_WRAP));
+                    res.put("size", data.length);
+                    call.resolve(res);
+                }
+            } catch (Exception ex) {
+                call.reject("Erreur téléchargement FTP : " + ex.getMessage());
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void uploadFtpFile(PluginCall call) {
+        String host = call.getString("host", "");
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        String path = call.getString("path", "");
+        String dataBase64 = call.getString("dataBase64", "");
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, rArr, oArr);
+                InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
+                try (Socket dataSock = new Socket()) {
+                    dataSock.connect(dataAddr, 5000);
+                    oArr[0].write(("STOR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String resp = readFtpResponse(rArr[0]);
+                    if (resp.startsWith("5")) {
+                        call.reject("Envoi FTP refusé : " + resp);
+                        return;
+                    }
+                    OutputStream dos = dataSock.getOutputStream();
+                    dos.write(bytes);
+                    dos.flush();
+                }
+                readFtpResponse(rArr[0]);
+                JSObject res = new JSObject();
+                res.put("uploaded", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur envoi FTP : " + ex.getMessage());
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    // =========================================================================
+    // Native HTTP/1.1 WebDAV Socket Client (supports PROPFIND, MKCOL, PUT, etc.)
+    // =========================================================================
+
+    private String readAsciiLine(BufferedInputStream in) throws Exception {
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
+        int prev = -1;
+        int cur;
+        while ((cur = in.read()) != -1) {
+            if (cur == '\\n') {
+                byte[] arr = lineBuf.toByteArray();
+                int len = arr.length;
+                if (len > 0 && arr[len - 1] == '\\r') {
+                    len--;
+                }
+                return new String(arr, 0, len, StandardCharsets.US_ASCII);
+            }
+            lineBuf.write(cur);
+            prev = cur;
+        }
+        if (lineBuf.size() == 0 && prev == -1) return null;
+        byte[] arr = lineBuf.toByteArray();
+        int len = arr.length;
+        if (len > 0 && arr[len - 1] == '\\r') len--;
+        return new String(arr, 0, len, StandardCharsets.US_ASCII);
+    }
+
+    private byte[] readExactOrEof(BufferedInputStream in, long maxBytes) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        long remaining = maxBytes;
+        while (remaining != 0) {
+            int toRead = (remaining < 0 || remaining > buf.length) ? buf.length : (int) remaining;
+            int n = in.read(buf, 0, toRead);
+            if (n == -1) break;
+            out.write(buf, 0, n);
+            if (remaining > 0) remaining -= n;
+        }
+        return out.toByteArray();
+    }
+
+    private byte[] readChunkedBody(BufferedInputStream in) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readAsciiLine(in);
+            if (sizeLine == null) break;
+            String trimmed = sizeLine.trim();
+            int semi = trimmed.indexOf(';');
+            if (semi >= 0) trimmed = trimmed.substring(0, semi).trim();
+            if (trimmed.isEmpty()) continue;
+            int chunkSize = Integer.parseInt(trimmed, 16);
+            if (chunkSize == 0) {
+                while (true) {
+                    String trailer = readAsciiLine(in);
+                    if (trailer == null || trailer.isEmpty()) break;
+                }
+                break;
+            }
+            byte[] chunkData = new byte[chunkSize];
+            int offset = 0;
+            while (offset < chunkSize) {
+                int n = in.read(chunkData, offset, chunkSize - offset);
+                if (n == -1) break;
+                offset += n;
+            }
+            out.write(chunkData, 0, offset);
+            readAsciiLine(in); // consume trailing CRLF after chunk
+        }
+        return out.toByteArray();
+    }
+
+    @PluginMethod
+    public void webdavRequest(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String method = call.getString("method", "GET").trim().toUpperCase(Locale.ROOT);
+        JSObject headersObj = call.getObject("headers");
+        String bodyText = call.getString("bodyText", "");
+        String bodyBase64 = call.getString("bodyBase64", "");
+
+        Set<String> allowedMethods = new HashSet<>();
+        allowedMethods.add("PROPFIND");
+        allowedMethods.add("GET");
+        allowedMethods.add("PUT");
+        allowedMethods.add("DELETE");
+        allowedMethods.add("MKCOL");
+        allowedMethods.add("HEAD");
+        allowedMethods.add("OPTIONS");
+
+        if (!allowedMethods.contains(method)) {
+            call.reject("Méthode WebDAV non supportée : " + method);
+            return;
+        }
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("URL WebDAV requise");
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                byte[] bodyBytes = new byte[0];
+                if (bodyBase64 != null && !bodyBase64.isEmpty()) {
+                    bodyBytes = Base64.decode(bodyBase64, Base64.DEFAULT);
+                } else if (bodyText != null && !bodyText.isEmpty()) {
+                    bodyBytes = bodyText.getBytes(StandardCharsets.UTF_8);
+                }
+
+                String currentUrl = rawUrl.trim();
+                String originalHost = new URL(currentUrl).getHost().toLowerCase(Locale.ROOT);
+                int status = 0;
+                Map<String, String> respHeaders = new HashMap<>();
+                byte[] respBody = new byte[0];
+
+                for (int hop = 0; hop < 5; hop++) {
+                    URL parsed = new URL(currentUrl);
+                    String proto = parsed.getProtocol().toLowerCase(Locale.ROOT);
+                    String host = parsed.getHost();
+                    int port = parsed.getPort() > 0 ? parsed.getPort() : ("https".equals(proto) ? 443 : 80);
+                    String reqPath = parsed.getFile();
+                    if (reqPath == null || reqPath.isEmpty()) reqPath = "/";
+
+                    Socket sock;
+                    if ("https".equals(proto)) {
+                        SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                        Socket raw = new Socket();
+                        raw.connect(new InetSocketAddress(host, port), 15000);
+                        raw.setSoTimeout(25000);
+                        SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
+                        try {
+                            SSLParameters sslParams = ssl.getSSLParameters();
+                            sslParams.setServerNames(Collections.singletonList(new SNIHostName(host)));
+                            ssl.setSSLParameters(sslParams);
+                        } catch (Exception ignored) {
+                        }
+                        ssl.startHandshake();
+                        sock = ssl;
+                    } else {
+                        sock = new Socket();
+                        sock.connect(new InetSocketAddress(host, port), 15000);
+                        sock.setSoTimeout(25000);
+                    }
+
+                    try {
+                        String hostHeader = parsed.getPort() > 0 ? (host + ":" + port) : host;
+                        StringBuilder reqHead = new StringBuilder();
+                        reqHead.append(method).append(" ").append(reqPath).append(" HTTP/1.1\\r\\n");
+                        reqHead.append("Host: ").append(hostHeader).append("\\r\\n");
+                        reqHead.append("Connection: close\\r\\n");
+                        reqHead.append("User-Agent: Pivot-Android-WebDAV/1.0\\r\\n");
+
+                        if (headersObj != null) {
+                            Iterator<String> keys = headersObj.keys();
+                            while (keys.hasNext()) {
+                                String k = keys.next();
+                                String lowerK = k.toLowerCase(Locale.ROOT);
+                                if (lowerK.equals("host") || lowerK.equals("connection")
+                                    || lowerK.equals("content-length") || lowerK.equals("transfer-encoding")) {
+                                    continue;
+                                }
+                                if (lowerK.equals("authorization") && !host.toLowerCase(Locale.ROOT).equals(originalHost)) {
+                                    continue;
+                                }
+                                String v = headersObj.getString(k);
+                                if (v != null) {
+                                    reqHead.append(k).append(": ").append(v).append("\\r\\n");
+                                }
+                            }
+                        }
+
+                        boolean sendBody = bodyBytes.length > 0 && !method.equals("GET") && !method.equals("HEAD");
+                        if (sendBody) {
+                            reqHead.append("Content-Length: ").append(bodyBytes.length).append("\\r\\n");
+                        }
+                        reqHead.append("\\r\\n");
+
+                        OutputStream os = sock.getOutputStream();
+                        os.write(reqHead.toString().getBytes(StandardCharsets.UTF_8));
+                        if (sendBody) {
+                            os.write(bodyBytes);
+                        }
+                        os.flush();
+
+                        BufferedInputStream bis = new BufferedInputStream(sock.getInputStream());
+                        String statusLine = readAsciiLine(bis);
+                        if (statusLine == null) {
+                            throw new Exception("Réponse vide du serveur WebDAV");
+                        }
+                        status = 0;
+                        String[] statusParts = statusLine.split("\\\\s+", 3);
+                        if (statusParts.length >= 2) {
+                            try {
+                                status = Integer.parseInt(statusParts[1]);
+                            } catch (Exception ignored) {
+                            }
+                        }
+
+                        respHeaders = new HashMap<>();
+                        String hLine;
+                        while ((hLine = readAsciiLine(bis)) != null) {
+                            if (hLine.isEmpty()) break;
+                            int colon = hLine.indexOf(':');
+                            if (colon > 0) {
+                                String hk = hLine.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                                String hv = hLine.substring(colon + 1).trim();
+                                respHeaders.put(hk, hv);
+                            }
+                        }
+
+                        if (method.equals("HEAD") || status == 204 || status == 304) {
+                            respBody = new byte[0];
+                        } else {
+                            String te = respHeaders.get("transfer-encoding");
+                            String cl = respHeaders.get("content-length");
+                            if (te != null && te.toLowerCase(Locale.ROOT).contains("chunked")) {
+                                respBody = readChunkedBody(bis);
+                            } else if (cl != null) {
+                                long expected = -1L;
+                                try {
+                                    expected = Long.parseLong(cl.trim());
+                                } catch (Exception ignored) {
+                                }
+                                respBody = readExactOrEof(bis, expected);
+                            } else {
+                                respBody = readExactOrEof(bis, -1L);
+                            }
+                        }
+                    } finally {
+                        try { sock.close(); } catch (Exception ignored) {}
+                    }
+
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                        String loc = respHeaders.get("location");
+                        if (loc == null || loc.isEmpty()) break;
+                        currentUrl = new URL(parsed, loc).toString();
+                        continue;
+                    }
+                    break;
+                }
+
+                JSObject hOut = new JSObject();
+                for (Map.Entry<String, String> entry : respHeaders.entrySet()) {
+                    hOut.put(entry.getKey(), entry.getValue());
+                }
+
+                boolean isBinaryGet = method.equals("GET") && status >= 200 && status < 300;
+                JSObject res = new JSObject();
+                res.put("status", status);
+                res.put("finalUrl", currentUrl);
+                res.put("headers", hOut);
+                res.put("dataText", isBinaryGet ? "" : new String(respBody, StandardCharsets.UTF_8));
+                res.put("dataBase64", isBinaryGet ? Base64.encodeToString(respBody, Base64.NO_WRAP) : "");
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur WebDAV mobile : " + ex.getMessage());
+            }
         }).start();
     }
 }

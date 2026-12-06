@@ -400,14 +400,22 @@ export async function subscribeToDeviceChanges(
     }
   }
 
+  const handleResumeLike = () => {
+    if (document.visibilityState === 'visible') {
+      onChange();
+    }
+  };
+  window.addEventListener('pageshow', handleResumeLike);
+
   const intervalId = window.setInterval(() => {
     if (document.visibilityState === 'visible') {
       onChange();
     }
-  }, 15000);
+  }, 4000);
 
   return () => {
     window.clearInterval(intervalId);
+    window.removeEventListener('pageshow', handleResumeLike);
     listenerHandle?.remove().catch(() => {});
   };
 }

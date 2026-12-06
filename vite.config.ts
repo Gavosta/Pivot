@@ -19,32 +19,12 @@ export default defineConfig(() => {
     releaseTag,
   };
 
-  const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
-  let localFirebaseConfig: Record<string, string> = {};
-  if (fs.existsSync(firebaseConfigPath)) {
-    try {
-      localFirebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8')) as Record<string, string>;
-    } catch {
-      localFirebaseConfig = {};
-    }
-  }
-  const firebaseConfig = {
-    apiKey: process.env.VITE_FIREBASE_API_KEY || localFirebaseConfig.apiKey || '',
-    authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || localFirebaseConfig.authDomain || '',
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || localFirebaseConfig.projectId || '',
-    storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || localFirebaseConfig.storageBucket || '',
-    messagingSenderId:
-      process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || localFirebaseConfig.messagingSenderId || '',
-    appId: process.env.VITE_FIREBASE_APP_ID || localFirebaseConfig.appId || '',
-  };
-
   return {
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
       __APP_BUILD_ID__: JSON.stringify(buildId),
       __APP_BUILD_TIME__: JSON.stringify(buildTime),
       __APP_RELEASE_TAG__: JSON.stringify(releaseTag),
-      __FIREBASE_CONFIG__: JSON.stringify(firebaseConfig),
     },
     plugins: [
       react(),

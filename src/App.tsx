@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -17,6 +16,7 @@ import {
   Grid2x2,
   HardDrive,
   Image as ImageIcon,
+  KeyRound,
   List,
   LogOut,
   Music,
@@ -34,6 +34,8 @@ import {
   Wifi,
 } from 'lucide-react';
 import type {
+  CloudAccount,
+  CloudProviderId,
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
@@ -81,17 +83,24 @@ import {
 import { createBlankDocumentPdf } from './services/pdfTemplates';
 import { htmlToDocxBytes, parseWordDocumentToHtml } from './services/docEngine';
 import {
+  type GoogleSessionUser,
   createGoogleDoc,
   downloadDriveWordFile,
   getGoogleAccessToken,
   googleLogout,
-  googleSignIn,
   initGoogleAuth,
   listGoogleDriveDocuments,
   loadGoogleDocContent,
   saveGoogleDocContent,
+  setGoogleSession,
   uploadDocxToGoogleDrive,
 } from './services/googleWorkspace';
+import {
+  deleteCloudAccount,
+  getCloudProviderMeta,
+  listCloudAccounts,
+  saveCloudAccount,
+} from './services/cloudStorageService';
 import { CxHeroHeader } from './components/CxHeroHeader';
 import { CleanerModal } from './components/CleanerModal';
 import { PdfEditorModal } from './components/PdfEditorModal';
@@ -100,6 +109,8 @@ import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
+import { CloudConnectModal } from './components/CloudConnectModal';
+import { CloudBrowserModal } from './components/CloudBrowserModal';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import {
@@ -109,10 +120,14 @@ import {
 import {
   type DiscoveredLanHost,
   type LanScanProgress,
+  getWifiShareStatus,
   getWifiStatus,
   probeLanEndpoint,
   scanLocalWifiNetwork,
+  startWifiShareServer,
+  stopWifiShareServer,
 } from './services/lanWifiService';
+import type { WifiShareStatusResult } from './services/pivotDevicePlugin';
 
 type BrowseView =
   | { kind: 'home' }
@@ -127,7 +142,6 @@ type BrowseView =
         | 'recent'
         | 'apps'
         | 'trash'
-        | 'pdf_studio'
         | 'google_docs';
       title: string;
     };
@@ -173,6 +187,12 @@ export default function App() {
   const [installedApps, setInstalledApps] = useState<InstalledAppEntry[]>([]);
   const [showSystemApps, setShowSystemApps] = useState(false);
   const [isSyncingDevice, setIsSyncingDevice] = useState(false);
+  const syncInFlightRef = useRef(false);
+  const pendingSyncOptsRef = useRef<{
+    requestPermission?: boolean;
+    openAllFilesSettings?: boolean;
+    silent?: boolean;
+  } | null>(null);
   const [deviceAccessStatus, setDeviceAccessStatus] = useState<{
     granted: boolean;
     hasAllMedia: boolean;
@@ -186,21 +206,35 @@ export default function App() {
     fromTrash: boolean;
   } | null>(null);
 
-  // Automatic Local Wi-Fi (LAN) scan state
+  // Automatic Local Wi-Fi (LAN) scan & device share state
   const [lanScanning, setLanScanning] = useState(false);
   const [lanScanProgress, setLanScanProgress] = useState<LanScanProgress | null>(null);
   const [discoveredLanHosts, setDiscoveredLanHosts] = useState<DiscoveredLanHost[]>([]);
   const [savedReachability, setSavedReachability] = useState<
     Record<string, { checking: boolean; reachable: boolean | null; latencyMs?: number }>
   >({});
+  const [wifiShareStatus, setWifiShareStatus] = useState<WifiShareStatusResult | null>(null);
+  const [togglingWifiShare, setTogglingWifiShare] = useState(false);
   const lanScanAbortRef = useRef<AbortController | null>(null);
   const networksRef = useRef<NetworkConnection[]>([]);
 
-  // Google Workspace Auth & Drive Docs state
-  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  // Cloud Services (OneDrive, Google Drive, Nextcloud, Dropbox, kDrive, pCloud, Koofr, WebDAV)
+  const [cloudAccounts, setCloudAccounts] = useState<CloudAccount[]>(() =>
+    listCloudAccounts()
+  );
+  const [cloudConnectTarget, setCloudConnectTarget] = useState<{
+    provider: CloudProviderId;
+    reconnectAccount?: CloudAccount;
+  } | null>(null);
+  const [activeCloudBrowser, setActiveCloudBrowser] =
+    useState<CloudAccount | null>(null);
+
+  // Google Workspace Auth & Drive Docs state (Option 2: OAuth 2.0 / Code / Bearer — zero Firebase)
+  const [googleUser, setGoogleUser] = useState<GoogleSessionUser | null>(null);
   const [googleToken, setGoogleToken] = useState<string | null>(null);
   const [needsGoogleAuth, setNeedsGoogleAuth] = useState(true);
   const [isLoggingInGoogle, setIsLoggingInGoogle] = useState(false);
+  const [quickGoogleTokenInput, setQuickGoogleTokenInput] = useState('');
   const [googleDocs, setGoogleDocs] = useState<GoogleDriveDocItem[]>([]);
   const [loadingGoogleDocs, setLoadingGoogleDocs] = useState(false);
   const [googleError, setGoogleError] = useState<string | null>(null);
@@ -232,6 +266,14 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const lastFilesDigestRef = useRef('');
+  const lastSigsDigestRef = useRef('');
+  const lastNetsDigestRef = useRef('');
+  const lastStatsDigestRef = useRef('');
+
+  const [visibleLimit, setVisibleLimit] = useState(60);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
   const notify = useCallback((msg: string) => {
     setStatusMessage(msg);
     setTimeout(() => setStatusMessage(null), 3200);
@@ -243,11 +285,49 @@ export default function App() {
       listSavedSignatures(),
       listNetworkConnections(),
     ]);
-    setFiles(allFiles);
-    setSignatures(allSigs);
-    setNetworks(allNets);
+
+    let maxMod = 0;
+    let totalSize = 0;
+    let trashedCount = 0;
+    let idChecksum = 0;
+    for (let i = 0; i < allFiles.length; i += 1) {
+      const f = allFiles[i];
+      if (f.modifiedAt > maxMod) maxMod = f.modifiedAt;
+      totalSize += f.size;
+      if (f.trashed) trashedCount += 1;
+      for (let j = 0; j < f.id.length; j += 1) {
+        idChecksum = (idChecksum * 31 + f.id.charCodeAt(j)) | 0;
+      }
+      for (let j = 0; j < f.name.length; j += 1) {
+        idChecksum = (idChecksum * 31 + f.name.charCodeAt(j)) | 0;
+      }
+    }
+    const filesDigest = `${allFiles.length}:${trashedCount}:${maxMod}:${totalSize}:${idChecksum}`;
+    if (filesDigest !== lastFilesDigestRef.current) {
+      lastFilesDigestRef.current = filesDigest;
+      setFiles(allFiles);
+    }
+
+    const sigsDigest = allSigs.map((s) => `${s.id}:${s.createdAt}`).join('|');
+    if (sigsDigest !== lastSigsDigestRef.current) {
+      lastSigsDigestRef.current = sigsDigest;
+      setSignatures(allSigs);
+    }
+
+    const netsDigest = allNets
+      .map((n) => `${n.id}:${n.connected}:${n.lastSyncedAt}:${n.host}:${n.port}`)
+      .join('|');
+    if (netsDigest !== lastNetsDigestRef.current) {
+      lastNetsDigestRef.current = netsDigest;
+      setNetworks(allNets);
+    }
+
     const stats = await getRealStorageStats(allFiles);
-    setStorageStats(stats);
+    const statsDigest = `${stats.source}:${stats.totalBytes}:${stats.freeBytes}`;
+    if (statsDigest !== lastStatsDigestRef.current) {
+      lastStatsDigestRef.current = statsDigest;
+      setStorageStats(stats);
+    }
     setLoading(false);
   }, []);
 
@@ -257,6 +337,23 @@ export default function App() {
       openAllFilesSettings?: boolean;
       silent?: boolean;
     } = {}) => {
+      if (syncInFlightRef.current) {
+        pendingSyncOptsRef.current = {
+          requestPermission:
+            Boolean(pendingSyncOptsRef.current?.requestPermission) ||
+            Boolean(opts.requestPermission),
+          openAllFilesSettings:
+            Boolean(pendingSyncOptsRef.current?.openAllFilesSettings) ||
+            Boolean(opts.openAllFilesSettings),
+          silent:
+            pendingSyncOptsRef.current?.silent === false || opts.silent === false
+              ? false
+              : opts.silent ?? true,
+        };
+        return;
+      }
+
+      syncInFlightRef.current = true;
       setIsSyncingDevice(true);
       try {
         if (isNativeAndroidDevice()) {
@@ -300,7 +397,13 @@ export default function App() {
           }
         }
       } finally {
+        syncInFlightRef.current = false;
         setIsSyncingDevice(false);
+        const queued = pendingSyncOptsRef.current;
+        if (queued) {
+          pendingSyncOptsRef.current = null;
+          void runDeviceSync(queued);
+        }
       }
     },
     [notify, refreshData]
@@ -422,6 +525,17 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
+      setCloudAccounts(listCloudAccounts());
+      if (isNativeAndroidDevice()) {
+        getWifiShareStatus().then(async (status) => {
+          if (status?.running) {
+            setWifiShareStatus(status);
+          } else {
+            const started = await startWifiShareServer(8765);
+            if (started) setWifiShareStatus(started);
+          }
+        });
+      }
       runLocalWifiScan();
     } else {
       lanScanAbortRef.current?.abort();
@@ -443,6 +557,21 @@ export default function App() {
         setNeedsGoogleAuth(true);
       }
     );
+
+    if (!getGoogleAccessToken()) {
+      const savedGoogleAcc = listCloudAccounts().find(
+        (acc) => acc.provider === 'google-drive' && Boolean(acc.accessToken)
+      );
+      if (savedGoogleAcc?.accessToken) {
+        setGoogleSession(savedGoogleAcc.accessToken, {
+          email: savedGoogleAcc.email || savedGoogleAcc.name,
+          displayName: savedGoogleAcc.name,
+        }).catch(() => {
+          // Ignore invalid cached token until user connects
+        });
+      }
+    }
+
     return () => unsubscribe();
   }, []);
 
@@ -463,23 +592,44 @@ export default function App() {
     }
   }, []);
 
-  const handleGoogleLogin = async (): Promise<boolean> => {
+  const handleQuickGoogleTokenConnect = async (rawToken: string): Promise<boolean> => {
+    const clean = rawToken.trim();
+    if (!clean) {
+      setGoogleError('Collez un jeton d’accès OAuth Google valide.');
+      return false;
+    }
     setIsLoggingInGoogle(true);
     setGoogleError(null);
     try {
-      const result = await googleSignIn();
-      if (result) {
-        setGoogleUser(result.user);
-        setGoogleToken(result.accessToken);
-        setNeedsGoogleAuth(false);
-        await loadDriveDocs(result.accessToken);
-        notify('Connecté à Google Docs & Drive.');
-        return true;
-      }
-      return false;
+      const session = await setGoogleSession(clean);
+      setGoogleUser(session.user);
+      setGoogleToken(session.accessToken);
+      setNeedsGoogleAuth(false);
+      setQuickGoogleTokenInput('');
+
+      const existingAcc = listCloudAccounts().find(
+        (acc) => acc.provider === 'google-drive'
+      );
+      const nextAcc: CloudAccount = {
+        id: existingAcc?.id || `cloud-${crypto.randomUUID()}`,
+        provider: 'google-drive',
+        name:
+          existingAcc?.name ||
+          (session.user.displayName
+            ? `Google Drive · ${session.user.displayName}`
+            : 'Google Drive'),
+        accessToken: session.accessToken,
+        email: session.user.email || existingAcc?.email,
+        createdAt: existingAcc?.createdAt || Date.now(),
+        lastSyncedAt: Date.now(),
+      };
+      setCloudAccounts(saveCloudAccount(nextAcc));
+      await loadDriveDocs(session.accessToken);
+      notify('Connecté à Google Docs & Drive.');
+      return true;
     } catch (err) {
       setGoogleError(
-        err instanceof Error ? err.message : 'Échec de la connexion Google.'
+        err instanceof Error ? err.message : 'Jeton Google invalide ou expiré.'
       );
       return false;
     } finally {
@@ -769,13 +919,12 @@ export default function App() {
       initialValue: 'Document Pivot',
       confirmLabel: 'Créer sur Google Docs',
       onConfirm: async (val) => {
-        const token = googleToken || getGoogleAccessToken();
-        if (!token) {
-          const ok = await handleGoogleLogin();
-          if (!ok) return;
-        }
         const activeTok = getGoogleAccessToken() || googleToken;
-        if (!activeTok) return;
+        if (!activeTok) {
+          setCloudConnectTarget({ provider: 'google-drive' });
+          notify('Connectez votre compte Google Drive (jeton Bearer, code ou OAuth).');
+          return;
+        }
         const initialHtml = `<h1>${val.trim() || 'Document Pivot'}</h1><p>Créé depuis Pivot.</p>`;
         const created = await createGoogleDoc(val.trim(), initialHtml, activeTok);
         await loadDriveDocs(activeTok);
@@ -823,26 +972,77 @@ export default function App() {
     });
   };
 
-  const handleMountLocalDeviceFolder = async () => {
-    try {
-      const res = await linkAndSyncWebDeviceFolder();
-      await refreshData();
-      if (res.linked) {
-        setActiveTab('local');
-        setBrowseView({
-          kind: 'folder',
-          folderId: ROOT_IDS.PRIMARY,
-          title: 'Stockage principal',
-        });
-        notify(
-          `${res.filesSynced} fichier(s) synchronisé(s) avec le dossier ${res.folderName}.`
-        );
+  const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
+    const childCounts = new Map<string, number>();
+    const stats = {
+      primaryCount: 0,
+      downloadsCount: 0,
+      imagesCount: 0,
+      imagesBytes: 0,
+      audioCount: 0,
+      audioBytes: 0,
+      videosCount: 0,
+      videosBytes: 0,
+      documentsCount: 0,
+      documentsBytes: 0,
+      appsCount: 0,
+      trashCount: 0,
+      trashBytes: 0,
+      recentCount: 0,
+    };
+    const previewCandidates: FileEntry[] = [];
+
+    for (const f of files) {
+      if (f.trashed) {
+        stats.trashCount += 1;
+        stats.trashBytes += f.size;
+        continue;
       }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      fileInputRef.current?.click();
+
+      if (f.parentId) {
+        childCounts.set(f.parentId, (childCounts.get(f.parentId) || 0) + 1);
+      }
+      if (f.parentId === ROOT_IDS.PRIMARY) stats.primaryCount += 1;
+      if (f.parentId === ROOT_IDS.DOWNLOADS) stats.downloadsCount += 1;
+
+      if (f.kind === 'folder') continue;
+      stats.recentCount += 1;
+
+      if (f.kind === 'image') {
+        stats.imagesCount += 1;
+        stats.imagesBytes += f.size;
+      } else if (f.kind === 'audio') {
+        stats.audioCount += 1;
+        stats.audioBytes += f.size;
+      } else if (f.kind === 'video') {
+        stats.videosCount += 1;
+        stats.videosBytes += f.size;
+      } else if (f.kind === 'pdf' || f.kind === 'word' || f.kind === 'document') {
+        stats.documentsCount += 1;
+        stats.documentsBytes += f.size;
+      } else if (f.kind === 'apk') {
+        stats.appsCount += 1;
+      }
+
+      if (
+        f.kind === 'pdf' ||
+        f.kind === 'word' ||
+        f.kind === 'image' ||
+        f.kind === 'video' ||
+        f.kind === 'audio'
+      ) {
+        previewCandidates.push(f);
+      }
     }
-  };
+
+    previewCandidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+
+    return {
+      folderChildCountMap: childCounts,
+      categoryStats: stats,
+      recentPreviewItems: previewCandidates.slice(0, 12),
+    };
+  }, [files]);
 
   // Filtered and sorted items for current view or search query
   const displayedItems = useMemo(() => {
@@ -869,8 +1069,6 @@ export default function App() {
             !f.trashed &&
             (f.kind === 'pdf' || f.kind === 'word' || f.kind === 'document')
         );
-      } else if (cat === 'pdf_studio') {
-        list = files.filter((f) => !f.trashed && f.kind === 'pdf');
       } else if (cat === 'apps') {
         list = files.filter((f) => !f.trashed && f.kind === 'apk');
       } else if (cat === 'recent') {
@@ -892,6 +1090,32 @@ export default function App() {
       return (a.modifiedAt - b.modifiedAt) * factor;
     });
   }, [files, browseView, searchQuery, sortField, sortDir]);
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [activeTab, browseView, searchQuery, sortField, sortDir]);
+
+  const visibleItems = useMemo(
+    () => displayedItems.slice(0, visibleLimit),
+    [displayedItems, visibleLimit]
+  );
+
+  useEffect(() => {
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || visibleLimit >= displayedItems.length) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleLimit((prev) => Math.min(displayedItems.length, prev + 60));
+        }
+      },
+      { rootMargin: '320px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleLimit, displayedItems.length]);
 
   const breadcrumbs = useMemo(() => {
     if (browseView.kind !== 'folder') return [];
@@ -928,7 +1152,7 @@ export default function App() {
     browseView.category === 'google_docs';
 
   return (
-    <div className="min-h-screen bg-white text-slate-900 flex flex-col">
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
       <input
         ref={fileInputRef}
         type="file"
@@ -948,8 +1172,6 @@ export default function App() {
         onCreateBlankDoc={handleCreateBlankWordDoc}
         onImportFiles={() => fileInputRef.current?.click()}
         onCreateFolder={handleCreateFolder}
-        onSyncDevice={() => runDeviceSync({ requestPermission: true })}
-        isSyncingDevice={isSyncingDevice}
         onOpenAppUpdate={() => setUpdateModalState({ open: true, autoStart: false })}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
       />
@@ -975,7 +1197,7 @@ export default function App() {
       )}
 
       {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
-      <nav className="sticky top-0 z-20 bg-white border-b border-slate-200">
+      <nav className="sticky top-0 z-20 bg-white/90 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div className="max-w-6xl mx-auto grid grid-cols-3">
           {(
             [
@@ -994,13 +1216,13 @@ export default function App() {
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
                 }}
-                className={`relative h-12 text-xs sm:text-sm font-semibold tracking-wide transition-colors whitespace-nowrap ${
-                  active ? 'text-[#555CE6]' : 'text-slate-600 hover:text-slate-900'
+                className={`relative h-12 text-xs sm:text-sm font-semibold tracking-wider transition-colors whitespace-nowrap ${
+                  active ? 'text-[#0284C7]' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {tab.label}
                 {active && (
-                  <span className="absolute bottom-0 left-0 right-0 h-[3px] bg-[#555CE6] rounded-t-full" />
+                  <span className="absolute bottom-0 left-6 right-6 sm:left-12 sm:right-12 h-[3px] bg-[#0284C7] rounded-t-full" />
                 )}
               </button>
             );
@@ -1071,7 +1293,7 @@ export default function App() {
             </div>
 
             {needsGoogleAuth || !googleToken ? (
-              <div className="py-12 px-6 rounded-2xl border border-slate-200 bg-slate-50/70 text-center space-y-5 max-w-lg mx-auto">
+              <div className="py-8 px-6 rounded-2xl border border-slate-200 bg-slate-50/70 text-center space-y-5 max-w-lg mx-auto">
                 <div className="w-16 h-16 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center mx-auto">
                   <Cloud className="w-8 h-8" />
                 </div>
@@ -1080,7 +1302,7 @@ export default function App() {
                     Accéder à vos Google Docs et fichiers Word Drive
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600">
-                    Lisez, modifiez et enregistrez vos documents Google Docs et fichiers .docx directement depuis Pivot.
+                    Connexion directe par jeton OAuth Bearer, code Google ou Client ID OAuth 2.0 — sans Firebase.
                   </p>
                 </div>
 
@@ -1090,43 +1312,41 @@ export default function App() {
                   </p>
                 )}
 
-                <div className="flex justify-center">
+                <div className="space-y-3 text-left">
                   <button
                     type="button"
-                    disabled={isLoggingInGoogle}
-                    onClick={handleGoogleLogin}
-                    className="gsi-material-button inline-flex items-center gap-3 h-11 px-5 rounded-full bg-white border border-slate-300 shadow-sm hover:bg-slate-50 active:scale-[0.99] transition-all text-sm font-medium text-slate-800 disabled:opacity-60"
+                    onClick={() => setCloudConnectTarget({ provider: 'google-drive' })}
+                    className="w-full h-11 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
                   >
-                    <span className="w-5 h-5 block shrink-0">
-                      <svg
-                        version="1.1"
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 48 48"
-                        className="w-full h-full block"
-                      >
-                        <path
-                          fill="#EA4335"
-                          d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                        />
-                        <path
-                          fill="#4285F4"
-                          d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                        />
-                        <path
-                          fill="#FBBC05"
-                          d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                        />
-                        <path
-                          fill="#34A853"
-                          d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                        />
-                        <path fill="none" d="M0 0h48v48H0z" />
-                      </svg>
-                    </span>
-                    <span className="gsi-material-button-contents">
-                      {isLoggingInGoogle ? 'Connexion en cours...' : 'Sign in with Google'}
-                    </span>
+                    <ExternalLink className="w-4 h-4" />
+                    Connexion Google OAuth / Code (sans Firebase)
                   </button>
+
+                  <div className="pt-2 border-t border-slate-200 space-y-2">
+                    <label className="block text-xs font-medium text-slate-600">
+                      Ou collez directement votre jeton d’accès Google (Bearer token)
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <div className="relative flex-1">
+                        <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
+                        <input
+                          type="password"
+                          value={quickGoogleTokenInput}
+                          onChange={(e) => setQuickGoogleTokenInput(e.target.value)}
+                          placeholder="ya29.a0..."
+                          className="w-full h-11 pl-9 pr-3 rounded-xl border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isLoggingInGoogle || !quickGoogleTokenInput.trim()}
+                        onClick={() => handleQuickGoogleTokenConnect(quickGoogleTokenInput)}
+                        className="h-11 px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 shrink-0"
+                      >
+                        {isLoggingInGoogle ? 'Connexion...' : 'Connecter'}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             ) : loadingGoogleDocs ? (
@@ -1186,118 +1406,145 @@ export default function App() {
         ) : isExploring ? (
           <section className="space-y-4">
             {/* Folder / Category Navigation & Action Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (searchQuery.trim()) {
-                      setSearchQuery('');
-                      return;
-                    }
-                    if (browseView.kind === 'folder' && breadcrumbs.length > 1) {
-                      const parent = breadcrumbs[breadcrumbs.length - 2];
-                      setBrowseView({
-                        kind: 'folder',
-                        folderId: parent.id,
-                        title: parent.name,
-                      });
-                    } else {
-                      setBrowseView({ kind: 'home' });
-                    }
-                  }}
-                  aria-label="Retour"
-                  className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100 transition-colors"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
+            <div className="space-y-3 pb-3 border-b border-slate-200/80">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (searchQuery.trim()) {
+                        setSearchQuery('');
+                        return;
+                      }
+                      if (browseView.kind === 'folder' && breadcrumbs.length > 1) {
+                        const parent = breadcrumbs[breadcrumbs.length - 2];
+                        setBrowseView({
+                          kind: 'folder',
+                          folderId: parent.id,
+                          title: parent.name,
+                        });
+                      } else {
+                        setBrowseView({ kind: 'home' });
+                      }
+                    }}
+                    aria-label="Retour"
+                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
 
-                <div className="min-w-0">
-                  <h2 className="text-base sm:text-lg font-semibold text-slate-900 truncate">
-                    {searchQuery.trim()
-                      ? `Résultats pour « ${searchQuery} »`
-                      : browseView.kind !== 'home'
-                      ? browseView.title
-                      : ''}
-                  </h2>
-                  {!searchQuery.trim() && breadcrumbs.length > 0 && (
-                    <div className="flex items-center gap-1.5 text-xs text-slate-500 overflow-x-auto">
-                      <button
-                        type="button"
-                        onClick={() => setBrowseView({ kind: 'home' })}
-                        className="hover:text-sky-600 whitespace-nowrap"
-                      >
-                        Accueil
-                      </button>
-                      {breadcrumbs.map((crumb) => (
-                        <React.Fragment key={crumb.id}>
-                          <span>/</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBrowseView({
-                                kind: 'folder',
-                                folderId: crumb.id,
-                                title: crumb.name,
-                              })
-                            }
-                            className="hover:text-sky-600 whitespace-nowrap"
-                          >
-                            {crumb.name}
-                          </button>
-                        </React.Fragment>
-                      ))}
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-2 min-w-0">
+                      <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
+                        {searchQuery.trim()
+                          ? `Résultats pour « ${searchQuery} »`
+                          : browseView.kind !== 'home'
+                          ? browseView.title
+                          : ''}
+                      </h2>
+                      <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
+                        {displayedItems.length} élément{displayedItems.length > 1 ? 's' : ''}
+                      </span>
                     </div>
-                  )}
+                    {!searchQuery.trim() && breadcrumbs.length > 0 && (
+                      <div className="flex items-center gap-1.5 text-xs text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setBrowseView({ kind: 'home' })}
+                          className="hover:text-sky-600 whitespace-nowrap"
+                        >
+                          Accueil
+                        </button>
+                        {breadcrumbs.map((crumb) => (
+                          <React.Fragment key={crumb.id}>
+                            <span className="text-slate-300">/</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBrowseView({
+                                  kind: 'folder',
+                                  folderId: crumb.id,
+                                  title: crumb.name,
+                                })
+                              }
+                              className="hover:text-sky-600 whitespace-nowrap"
+                            >
+                              {crumb.name}
+                            </button>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Compact View Mode Switcher */}
+                <div className="flex items-center p-1 bg-slate-200/70 rounded-xl shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    aria-label="Vue icônes"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'grid'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Icônes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('list')}
+                    aria-label="Vue liste"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'list'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Liste</span>
+                  </button>
                 </div>
               </div>
 
-              {/* Toolbar Actions */}
-              <div className="flex items-center gap-2 flex-wrap">
+              {/* Single-line Horizontal Scrollable Toolbar Actions */}
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="h-10 px-3.5 rounded-xl bg-sky-600 text-white text-xs sm:text-sm font-medium hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
                 >
-                  <Upload className="w-4 h-4" />
+                  <Upload className="w-3.5 h-3.5" />
                   Importer
                 </button>
                 <button
                   type="button"
                   onClick={handleCreateBlankWordDoc}
-                  className="h-10 px-3.5 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs sm:text-sm font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="h-9 px-3.5 rounded-xl bg-white border border-blue-200/80 text-blue-700 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <FilePlus2 className="w-4 h-4" />
+                  <FilePlus2 className="w-3.5 h-3.5" />
                   Nouveau Doc
                 </button>
                 <button
                   type="button"
                   onClick={handleCreateBlankPdf}
-                  className="h-10 px-3.5 rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs sm:text-sm font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="h-9 px-3.5 rounded-xl bg-white border border-rose-200/80 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <FilePlus2 className="w-4 h-4" />
+                  <FilePlus2 className="w-3.5 h-3.5" />
                   Nouveau PDF
                 </button>
                 {browseView.kind === 'folder' && (
                   <button
                     type="button"
                     onClick={handleCreateFolder}
-                    className="h-10 px-3 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs sm:text-sm font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                   >
-                    <FolderPlus className="w-4 h-4" />
+                    <FolderPlus className="w-3.5 h-3.5" />
                     Dossier
                   </button>
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => runDeviceSync({ requestPermission: true })}
-                  disabled={isSyncingDevice}
-                  className="h-10 px-3 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDevice ? 'animate-spin text-sky-600' : ''}`} />
-                  Sync mobile
-                </button>
 
                 {displayedItems.some((i) => !i.isSystem) && (
                   <button
@@ -1309,10 +1556,10 @@ export default function App() {
                         setSelectionMode(true);
                       }
                     }}
-                    className={`h-10 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                       selectionMode
                         ? 'bg-sky-600 border-sky-600 text-white'
-                        : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                     }`}
                   >
                     <CheckSquare className="w-3.5 h-3.5" />
@@ -1331,7 +1578,7 @@ export default function App() {
                         setSelectedIds(new Set(selectable));
                       }
                     }}
-                    className="h-10 px-3 rounded-xl bg-slate-100 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap"
+                    className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
                   >
                     {selectedIds.size >= displayedItems.filter((i) => !i.isSystem).length
                       ? 'Tout désél.'
@@ -1345,40 +1592,11 @@ export default function App() {
                     toggleSort(sortField === 'modifiedAt' ? 'name' : 'modifiedAt')
                   }
                   aria-label="Trier"
-                  className="h-10 px-3 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5"
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <ArrowUpDown className="w-3.5 h-3.5" />
                   {sortField === 'name' ? 'Nom' : 'Date'}
                 </button>
-
-                <div className="flex items-center p-1 bg-slate-100 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    aria-label="Vue icônes"
-                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors ${
-                      viewMode === 'grid'
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Grid2x2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Icônes</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    aria-label="Vue liste"
-                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors ${
-                      viewMode === 'list'
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Liste</span>
-                  </button>
-                </div>
               </div>
             </div>
 
@@ -1445,12 +1663,10 @@ export default function App() {
                 </div>
               )
             ) : viewMode === 'list' ? (
-              <div className="divide-y divide-slate-100 border border-slate-100 rounded-2xl bg-white overflow-hidden">
-                {displayedItems.map((item) => {
+              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                {visibleItems.map((item) => {
                   const childCount =
-                    item.kind === 'folder'
-                      ? files.filter((f) => !f.trashed && f.parentId === item.id).length
-                      : 0;
+                    item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
                   return (
                     <div
@@ -1605,11 +1821,9 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                {displayedItems.map((item) => {
+                {visibleItems.map((item) => {
                   const childCount =
-                    item.kind === 'folder'
-                      ? files.filter((f) => !f.trashed && f.parentId === item.id).length
-                      : 0;
+                    item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
                   return (
                     <div
@@ -1617,7 +1831,7 @@ export default function App() {
                       className={`group relative rounded-2xl border bg-white transition-all flex flex-col overflow-hidden ${
                         isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                          : 'border-slate-200 hover:border-sky-300 hover:shadow-sm'
+                          : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
                       {selectionMode && !item.isSystem && (
@@ -1732,6 +1946,23 @@ export default function App() {
               </div>
             )}
 
+            {visibleLimit < displayedItems.length && (
+              <div
+                ref={loadMoreSentinelRef}
+                className="flex flex-col items-center justify-center gap-2 py-4"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVisibleLimit((prev) => Math.min(displayedItems.length, prev + 60))
+                  }
+                  className="h-9 px-4 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 shadow-xs tabular-nums"
+                >
+                  Afficher plus ({displayedItems.length - visibleItems.length} restants)
+                </button>
+              </div>
+            )}
+
             {/* Installed Mobile Applications Panel */}
             {browseView.kind === 'category' && browseView.category === 'apps' && (
               <div className="pt-4 border-t border-slate-100 space-y-3">
@@ -1754,14 +1985,6 @@ export default function App() {
                         {showSystemApps ? 'Masquer système' : 'Inclure système'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => runDeviceSync({ requestPermission: true })}
-                      className="h-9 px-3 rounded-xl bg-lime-600 text-white text-xs font-semibold hover:bg-lime-700 flex items-center gap-1.5"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingDevice ? 'animate-spin' : ''}`} />
-                      Actualiser
-                    </button>
                   </div>
                 </div>
 
@@ -1774,7 +1997,7 @@ export default function App() {
                     </p>
                     <p className="text-xs text-slate-500">
                       {isNativeAndroidDevice()
-                        ? 'Appuyez sur Actualiser pour scanner les applications installées sur ce téléphone.'
+                        ? 'Les applications installées sur ce téléphone sont détectées et mises à jour automatiquement.'
                         : 'Les fichiers installateurs .apk présents dans vos dossiers synchronisés apparaissent ci-dessus et peuvent être sélectionnés ou supprimés.'}
                     </p>
                   </div>
@@ -1833,8 +2056,8 @@ export default function App() {
           </section>
         ) : activeTab === 'local' ? (
           /* LOCAL TAB — Pivot Home Shortcuts */
-          <section className="space-y-8">
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-y-7 gap-x-4 pt-2">
+          <section className="space-y-7">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 pt-1">
               <button
                 type="button"
                 onClick={() =>
@@ -1844,14 +2067,19 @@ export default function App() {
                     title: 'Stockage principal',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-amber-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
               >
-                <div className="w-16 h-16 rounded-full bg-[#FF8F00] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Smartphone className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Smartphone className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Stockage principal
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Stockage principal
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                    {categoryStats.primaryCount} élément{categoryStats.primaryCount > 1 ? 's' : ''}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -1863,14 +2091,19 @@ export default function App() {
                     title: 'Téléchargements',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
               >
-                <div className="w-16 h-16 rounded-full bg-[#1E88E5] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Download className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Download className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Téléchargements
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Téléchargements
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                    {categoryStats.downloadsCount} fichier{categoryStats.downloadsCount > 1 ? 's' : ''}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -1882,14 +2115,21 @@ export default function App() {
                     title: 'Applications APK',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-lime-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
               >
-                <div className="w-16 h-16 rounded-full bg-[#8BC34A] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Package className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-lime-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Package className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Applications
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Applications
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                    {installedApps.length > 0
+                      ? `${installedApps.filter((a) => !a.isSystem).length} installées`
+                      : `${categoryStats.appsCount} APK`}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -1901,33 +2141,19 @@ export default function App() {
                     title: 'Corbeille',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
               >
-                <div className="w-16 h-16 rounded-full bg-[#607D8B] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Trash2 className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Trash2 className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Corbeille
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'pdf_studio',
-                    title: 'PDF & Signatures',
-                  })
-                }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
-              >
-                <div className="w-16 h-16 rounded-full bg-[#4F46E5] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <PenTool className="w-7 h-7" />
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Corbeille
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                    {categoryStats.trashCount} élément{categoryStats.trashCount > 1 ? 's' : ''}
+                  </p>
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Signer un PDF
-                </span>
               </button>
 
               <button
@@ -1942,19 +2168,24 @@ export default function App() {
                     loadDriveDocs(googleToken);
                   }
                 }}
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group col-span-2 sm:col-span-1 rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-row sm:flex-col items-center sm:items-start gap-3"
               >
-                <div className="w-16 h-16 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Cloud className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Cloud className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Google Docs
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Google Docs
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                    {googleUser ? googleUser.email || 'Connecté' : 'Drive & Docs'}
+                  </p>
+                </div>
               </button>
             </div>
 
             {isNativeAndroidDevice() && deviceAccessStatus && (!deviceAccessStatus.hasAllMedia || deviceAccessStatus.persistedTrees === 0) && (
-              <div className="p-3.5 rounded-2xl border border-amber-200 bg-amber-50 flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 rounded-2xl border border-amber-200/80 bg-amber-50/90 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <HardDrive className="w-5 h-5 text-amber-700 shrink-0" />
                   <p className="text-xs sm:text-sm font-medium text-amber-950">
@@ -1967,14 +2198,16 @@ export default function App() {
                   {!deviceAccessStatus.hasAllMedia && (
                     <button
                       type="button"
+                      disabled={isSyncingDevice}
                       onClick={() => runDeviceSync({ requestPermission: true })}
-                      className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold"
+                      className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold disabled:opacity-60"
                     >
                       Autoriser médias
                     </button>
                   )}
                   <button
                     type="button"
+                    disabled={isSyncingDevice}
                     onClick={async () => {
                       setIsSyncingDevice(true);
                       try {
@@ -1994,7 +2227,7 @@ export default function App() {
                         setIsSyncingDevice(false);
                       }
                     }}
-                    className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold"
+                    className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold disabled:opacity-60"
                   >
                     Lier un dossier
                   </button>
@@ -2002,14 +2235,31 @@ export default function App() {
               </div>
             )}
 
-            {/* Quick Access with Live Visual Thumbnails (Photos, PDFs, Word, Videos) */}
-            <div className="pt-4 border-t border-slate-100 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Aperçus récents (Photos, Documents &amp; Vidéos)
-                </h2>
+            {/* Quick Access with Compact Visual Thumbnails (Photos, PDFs, Word, Videos) */}
+            <div className="pt-2 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
+                    Aperçus récents
+                  </h2>
+                </div>
                 <div className="flex items-center gap-3">
-                  {files.some((f) => !f.trashed && f.kind !== 'folder') && (
+                  {recentPreviewItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBrowseView({
+                          kind: 'category',
+                          category: 'recent',
+                          title: 'Nouveaux fichiers',
+                        })
+                      }
+                      className="text-xs font-semibold text-sky-600 hover:text-sky-700"
+                    >
+                      Tout voir
+                    </button>
+                  )}
+                  {categoryStats.recentCount > 0 && (
                     <button
                       type="button"
                       onClick={() => {
@@ -2024,97 +2274,64 @@ export default function App() {
                       {selectionMode ? 'Terminer' : 'Sélectionner'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleCreateBlankWordDoc}
-                    className="text-xs font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1"
-                  >
-                    <Plus className="w-4 h-4" /> Nouveau Doc
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="text-xs font-semibold text-sky-600 hover:text-sky-700 flex items-center gap-1"
-                  >
-                    <Plus className="w-4 h-4" /> Importer
-                  </button>
                 </div>
               </div>
 
-              {(() => {
-                const recentPreviewItems = files
-                  .filter(
-                    (f) =>
-                      !f.trashed &&
-                      (f.kind === 'pdf' ||
-                        f.kind === 'word' ||
-                        f.kind === 'image' ||
-                        f.kind === 'video' ||
-                        f.kind === 'audio')
-                  )
-                  .sort((a, b) => b.modifiedAt - a.modifiedAt)
-                  .slice(0, 12);
-
-                if (recentPreviewItems.length === 0) {
-                  return (
-                    <div className="py-12 px-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 text-center space-y-2">
-                      <p className="text-sm font-medium text-slate-700">
-                        Aucun fichier affiché pour le moment
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        Synchronisez votre mobile ou importez vos photos, vidéos, PDF et documents Word.
-                      </p>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                    {recentPreviewItems.map((docItem) => {
-                      const isSelected = selectedIds.has(docItem.id);
-                      return (
-                        <button
-                          key={docItem.id}
-                          type="button"
-                          onClick={() => handleItemClick(docItem)}
-                          {...getMediaHoldProps(docItem)}
-                          style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
-                          className={`relative p-2.5 rounded-2xl border bg-white transition-all text-left flex flex-col gap-2.5 ${
-                            isSelected
-                              ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                              : 'border-slate-200 hover:border-sky-300 hover:shadow-sm'
-                          } ${isHoldPreviewable(docItem) ? 'select-none' : ''}`}
-                        >
-                          {selectionMode && (
-                            <span className="absolute top-3.5 left-3.5 z-10 w-6 h-6 rounded-lg bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
-                              {isSelected ? (
-                                <CheckSquare className="w-4 h-4 text-sky-600" />
-                              ) : (
-                                <Square className="w-4 h-4 text-slate-400" />
-                              )}
-                            </span>
-                          )}
-                          <FileThumbnail entry={docItem} variant="tile" />
-                          <div className="min-w-0 px-1">
-                            <p className="text-sm font-medium text-slate-900 truncate">
-                              {docItem.name}
-                            </p>
-                            <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                              {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
-                            </p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
+              {recentPreviewItems.length === 0 ? (
+                <div className="py-12 px-4 rounded-2xl border border-dashed border-slate-200 bg-white text-center space-y-2">
+                  <p className="text-sm font-medium text-slate-700">
+                    Aucun fichier affiché pour le moment
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Les ajouts et modifications sur votre mobile (photos, vidéos, musiques, PDF et Word) apparaissent ici automatiquement.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5 sm:gap-3">
+                  {recentPreviewItems.map((docItem) => {
+                    const isSelected = selectedIds.has(docItem.id);
+                    return (
+                      <button
+                        key={docItem.id}
+                        type="button"
+                        onClick={() => handleItemClick(docItem)}
+                        {...getMediaHoldProps(docItem)}
+                        style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
+                        className={`relative p-2 rounded-2xl border bg-white transition-all text-left flex flex-col gap-2 ${
+                          isSelected
+                            ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                            : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                        } ${isHoldPreviewable(docItem) ? 'select-none' : ''}`}
+                      >
+                        {selectionMode && (
+                          <span className="absolute top-2.5 left-2.5 z-10 w-5 h-5 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
+                            {isSelected ? (
+                              <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                            ) : (
+                              <Square className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                          </span>
+                        )}
+                        <FileThumbnail entry={docItem} variant="mini-tile" />
+                        <div className="min-w-0 px-0.5">
+                          <p className="text-[11px] font-semibold text-slate-900 truncate">
+                            {docItem.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 tabular-nums truncate mt-0.5">
+                            {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </section>
         ) : activeTab === 'library' ? (
           /* BIBLIOTHÈQUE TAB */
-          <section className="pt-2">
-            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-y-7 gap-x-4">
+          <section className="pt-1 space-y-5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -2124,14 +2341,19 @@ export default function App() {
                     title: 'Images',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#6A1B9A] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <ImageIcon className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <ImageIcon className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center">
-                  Images
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Images
+                  </p>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                    {categoryStats.imagesCount} fichier{categoryStats.imagesCount > 1 ? 's' : ''} · {formatBytes(categoryStats.imagesBytes)}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -2143,14 +2365,19 @@ export default function App() {
                     title: 'Audio',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-teal-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#00796B] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Music className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-teal-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Music className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center">
-                  Audio
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Audio
+                  </p>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                    {categoryStats.audioCount} piste{categoryStats.audioCount > 1 ? 's' : ''} · {formatBytes(categoryStats.audioBytes)}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -2162,14 +2389,19 @@ export default function App() {
                     title: 'Vidéos',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-rose-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#C62828] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <FileVideo className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-rose-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <FileVideo className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center">
-                  Vidéos
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Vidéos
+                  </p>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                    {categoryStats.videosCount} vidéo{categoryStats.videosCount > 1 ? 's' : ''} · {formatBytes(categoryStats.videosBytes)}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -2181,14 +2413,19 @@ export default function App() {
                     title: 'Documents (PDF & Word)',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#2B509E] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <FileText className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <FileText className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center">
-                  Documents
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Documents
+                  </p>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                    {categoryStats.documentsCount} PDF/Word · {formatBytes(categoryStats.documentsBytes)}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -2200,14 +2437,19 @@ export default function App() {
                     title: 'Google Docs & Drive',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Cloud className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Cloud className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center">
-                  Google Docs
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Google Docs
+                  </p>
+                  <p className="text-xs text-slate-500 truncate mt-0.5">
+                    {googleUser ? googleUser.email || 'Compte connecté' : 'Drive & Docs'}
+                  </p>
+                </div>
               </button>
 
               <button
@@ -2219,71 +2461,147 @@ export default function App() {
                     title: 'Nouveaux fichiers',
                   })
                 }
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#607D8B] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Clock className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-xl bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Clock className="w-6 h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Nouveaux fichiers
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                    Nouveaux fichiers
+                  </p>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                    20 derniers ajouts
+                  </p>
+                </div>
               </button>
             </div>
           </section>
         ) : (
           /* RÉSEAU TAB */
-          <section className="space-y-6 pt-2">
-            {/* Quick Network & Wi-Fi Local Shortcuts matching Cx style */}
-            <div className="grid grid-cols-3 sm:grid-cols-4 gap-y-6 gap-x-4 pb-4 border-b border-slate-100">
+          <section className="space-y-6 pt-1">
+            {/* Cloud & Wi-Fi Local Shortcuts */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 pb-2">
               <button
                 type="button"
                 onClick={() => {
                   setNetworkInitialProtocol('Wi-Fi (LAN)');
                   setNetworkModalOpen(true);
                 }}
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#0284C7] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Wifi className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Wifi className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Réseau local (Wi-Fi)
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Réseau Wi-Fi
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">Partage local</p>
+                </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => {
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'google_docs',
-                    title: 'Google Docs & Drive',
-                  });
-                  if (googleToken) {
-                    loadDriveDocs(googleToken);
+                  const existing = cloudAccounts.find((a) => a.provider === 'google-drive');
+                  if (existing) {
+                    setActiveCloudBrowser(existing);
+                  } else {
+                    setCloudConnectTarget({ provider: 'google-drive' });
                   }
                 }}
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#2563EB] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Cloud className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-[#2563EB] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Cloud className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Google Docs
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Google Drive
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {cloudAccounts.some((a) => a.provider === 'google-drive') ? (
+                      <span className="text-emerald-600 font-medium">Connecté</span>
+                    ) : (
+                      'Configurer'
+                    )}
+                  </p>
+                </div>
               </button>
 
               <button
                 type="button"
-                onClick={handleMountLocalDeviceFolder}
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                onClick={() => {
+                  const existing = cloudAccounts.find((a) => a.provider === 'onedrive');
+                  if (existing) {
+                    setActiveCloudBrowser(existing);
+                  } else {
+                    setCloudConnectTarget({ provider: 'onedrive' });
+                  }
+                }}
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#F59E0B] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <FolderOpen className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-[#0078D4] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Cloud className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Dossier local
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    OneDrive
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {cloudAccounts.some((a) => a.provider === 'onedrive') ? (
+                      <span className="text-emerald-600 font-medium">Connecté</span>
+                    ) : (
+                      'Microsoft 365'
+                    )}
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const existing = cloudAccounts.find((a) => a.provider === 'nextcloud');
+                  if (existing) {
+                    setActiveCloudBrowser(existing);
+                  } else {
+                    setCloudConnectTarget({ provider: 'nextcloud' });
+                  }
+                }}
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
+              >
+                <div className="w-11 h-11 rounded-xl bg-[#0082C9] text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Cloud className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Nextcloud
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {cloudAccounts.some((a) => a.provider === 'nextcloud') ? (
+                      <span className="text-emerald-600 font-medium">Connecté</span>
+                    ) : (
+                      'Cloud privé'
+                    )}
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCloudConnectTarget({ provider: 'dropbox' })}
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-emerald-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
+              >
+                <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Cloud className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Autres Clouds
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">Dropbox, kDrive...</p>
+                </div>
               </button>
 
               <button
@@ -2292,26 +2610,136 @@ export default function App() {
                   setNetworkInitialProtocol('SMB');
                   setNetworkModalOpen(true);
                 }}
-                className="flex flex-col items-center gap-2.5 group focus:outline-none"
+                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex flex-col gap-2.5"
               >
-                <div className="w-16 h-16 rounded-full bg-[#4F46E5] text-white flex items-center justify-center shadow-sm group-hover:scale-105 group-active:scale-95 transition-transform">
-                  <Server className="w-7 h-7" />
+                <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Server className="w-5 h-5" />
                 </div>
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight">
-                  Serveur SMB / FTP
-                </span>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    SMB / FTP
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">PC, Mac &amp; NAS</p>
+                </div>
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Connected Cloud Services Section */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Services Cloud (OneDrive, Google Drive, Nextcloud &amp; WebDAV)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Parcourez, ouvrez, envoyez et supprimez vos fichiers Cloud directement depuis Pivot.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCloudConnectTarget({ provider: 'onedrive' })}
+                  className="h-9 px-3.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Ajouter un Cloud
+                </button>
+              </div>
+
+              {cloudAccounts.length === 0 ? (
+                <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs sm:text-sm text-slate-600">
+                    Aucun compte Cloud connecté. Ajoutez Microsoft OneDrive, Google Drive, Nextcloud, Dropbox, kDrive, pCloud ou Koofr.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCloudConnectTarget({ provider: 'onedrive' })}
+                      className="h-8 px-3 rounded-lg bg-[#0078D4] text-white text-xs font-semibold hover:opacity-95"
+                    >
+                      OneDrive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCloudConnectTarget({ provider: 'google-drive' })}
+                      className="h-8 px-3 rounded-lg bg-[#2563EB] text-white text-xs font-semibold hover:opacity-95"
+                    >
+                      Google Drive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCloudConnectTarget({ provider: 'nextcloud' })}
+                      className="h-8 px-3 rounded-lg bg-[#0082C9] text-white text-xs font-semibold hover:opacity-95"
+                    >
+                      Nextcloud
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {cloudAccounts.map((acc) => {
+                    const meta = getCloudProviderMeta(acc.provider);
+                    return (
+                      <div
+                        key={acc.id}
+                        className="p-4 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className="w-11 h-11 rounded-xl text-white flex items-center justify-center shrink-0"
+                            style={{ backgroundColor: meta.color }}
+                          >
+                            <Cloud className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 truncate">
+                              {acc.name}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate">
+                              {meta.label}
+                              {acc.email
+                                ? ` · ${acc.email}`
+                                : acc.username
+                                ? ` · ${acc.username}`
+                                : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveCloudBrowser(acc)}
+                            className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold"
+                          >
+                            Parcourir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCloudAccounts(deleteCloudAccount(acc.id));
+                              notify(`${acc.name} retiré.`);
+                            }}
+                            aria-label="Supprimer le compte Cloud"
+                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  Connexions Wi-Fi &amp; emplacements réseau
+                  Appareils Wi-Fi &amp; emplacements réseau
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Statut : {getWifiStatus().connectionType}
                   {lanScanProgress?.localIp ? ` · IP locale ${lanScanProgress.localIp}` : ''}
-                  {' '}— Recherche automatique des partages sur le réseau local.
+                  {' '}— Détection mDNS &amp; scan Wi-Fi local (Pivot, PC/Mac SMB, FTP, WebDAV).
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -2344,25 +2772,75 @@ export default function App() {
               </div>
             </div>
 
+            {/* Device Wi-Fi Share Server Card (makes this Android device visible to other Pivot phones & PCs) */}
+            {isNativeAndroidDevice() && (
+              <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <Smartphone className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-emerald-950">
+                      {wifiShareStatus?.running
+                        ? `Cet appareil est visible sur le Wi-Fi (${wifiShareStatus.deviceName})`
+                        : 'Partage Wi-Fi de cet appareil désactivé'}
+                    </p>
+                    <p className="text-xs font-mono text-emerald-800 truncate">
+                      {wifiShareStatus?.running && wifiShareStatus.url
+                        ? `${wifiShareStatus.url} · ${wifiShareStatus.sharedCount ?? 0} fichiers prêts à être vus / transférés`
+                        : 'Activez le partage pour que vos autres appareils trouvent ce téléphone sur le Wi-Fi'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={togglingWifiShare}
+                  onClick={async () => {
+                    setTogglingWifiShare(true);
+                    try {
+                      if (wifiShareStatus?.running) {
+                        const res = await stopWifiShareServer();
+                        setWifiShareStatus(res);
+                        notify('Partage Wi-Fi local arrêté.');
+                      } else {
+                        const res = await startWifiShareServer(8765);
+                        setWifiShareStatus(res);
+                        notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
+                      }
+                    } finally {
+                      setTogglingWifiShare(false);
+                    }
+                  }}
+                  className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors ${
+                    wifiShareStatus?.running
+                      ? 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                  }`}
+                >
+                  {wifiShareStatus?.running ? 'Désactiver' : 'Rendre visible'}
+                </button>
+              </div>
+            )}
+
             {/* Automatic Local Wi-Fi Discovery Panel */}
             <div className="p-4 rounded-2xl border border-sky-100 bg-sky-50/60 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-600 flex items-center justify-center shrink-0">
-                    <Wifi className={`w-4 h-4 ${lanScanning ? 'animate-pulse' : ''}`} />
+                    <Wifi className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-slate-900">
                       {lanScanning
-                        ? 'Recherche automatique sur le réseau local...'
+                        ? 'Recherche automatique des appareils sur votre Wi-Fi...'
                         : discoveredLanHosts.length > 0
-                        ? `${discoveredLanHosts.length} connexion(s) locale(s) détectée(s)`
+                        ? `${discoveredLanHosts.length} appareil(s) prêt(s) sur le réseau local`
                         : 'Scan réseau local terminé'}
                     </p>
                     <p className="text-xs text-slate-600 truncate">
                       {lanScanProgress
                         ? `${lanScanProgress.subnet ? `Sous-réseau ${lanScanProgress.subnet}.x · ` : ''}${lanScanProgress.scanned}/${lanScanProgress.total} adresses vérifiées`
-                        : 'Analyse des appareils HTTP / WebDAV sur votre Wi-Fi'}
+                        : 'Détection mDNS + scan des appareils Pivot, SMB, FTP, WebDAV & HTTP'}
                     </p>
                   </div>
                 </div>
@@ -2450,8 +2928,8 @@ export default function App() {
               ) : !lanScanning ? (
                 <p className="text-xs text-slate-600">
                   {lanScanProgress?.mixedContentRestricted
-                    ? 'Aucun partage HTTPS ou localhost détecté depuis ce navigateur (les serveurs HTTP locaux 192.168.x.x nécessitent l’APK Android ou une connexion manuelle).'
-                    : 'Aucun serveur HTTP/WebDAV actif détecté sur le réseau local pour le moment. Vérifiez que le partage Wi-Fi est activé sur votre PC ou NAS.'}
+                    ? 'Dans un navigateur HTTPS, seuls les appareils HTTPS/localhost répondent ; ouvrez l’application Android Pivot pour détecter automatiquement tous les téléphones, PC et NAS sur votre Wi-Fi.'
+                    : 'Aucun appareil détecté pour le moment. Ouvrez Pivot sur votre autre appareil ou activez le partage Wi-Fi / FTP / WebDAV sur votre PC ou NAS.'}
                 </p>
               ) : null}
             </div>
@@ -2571,9 +3049,71 @@ export default function App() {
             await saveNetworkConnection(conn);
             await refreshData();
             notify(`${conn.name} ajouté.`);
-            if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
+            if (
+              conn.protocol === 'Wi-Fi (LAN)' ||
+              conn.protocol === 'WebDAV' ||
+              conn.protocol === 'FTP'
+            ) {
               setActiveLanBrowser(conn);
             }
+          }}
+        />
+      )}
+
+      {cloudConnectTarget && (
+        <CloudConnectModal
+          initialProvider={cloudConnectTarget.provider}
+          reconnectAccount={cloudConnectTarget.reconnectAccount}
+          existingGoogleToken={googleToken || getGoogleAccessToken()}
+          existingGoogleEmail={googleUser?.email}
+          onGoogleSessionCreated={(session) => {
+            setGoogleSession(session.accessToken, {
+              email: session.email,
+              displayName: session.displayName,
+            }).catch(() => {});
+            if (isGoogleDocsView) {
+              loadDriveDocs(session.accessToken);
+            }
+          }}
+          onClose={() => setCloudConnectTarget(null)}
+          onSaveAccount={(acc) => {
+            setCloudAccounts(saveCloudAccount(acc));
+            if (acc.provider === 'google-drive' && acc.accessToken) {
+              setGoogleSession(acc.accessToken, {
+                email: acc.email || acc.name,
+                displayName: acc.name,
+              }).catch(() => {});
+            }
+            notify(`${acc.name} connecté.`);
+            setActiveCloudBrowser(acc);
+          }}
+        />
+      )}
+
+      {activeCloudBrowser && (
+        <CloudBrowserModal
+          account={activeCloudBrowser}
+          onClose={() => setActiveCloudBrowser(null)}
+          onAccountUpdated={(updated) => {
+            setCloudAccounts(saveCloudAccount(updated));
+            setActiveCloudBrowser(updated);
+          }}
+          onRequestReconnect={(acc) => {
+            setCloudConnectTarget({
+              provider: acc.provider,
+              reconnectAccount: acc,
+            });
+          }}
+          onImportRemoteFile={async (name, bytes, mimeType) => {
+            const saved = await saveNewFile({
+              name,
+              parentId: ROOT_IDS.DOWNLOADS,
+              mimeType,
+              data: bytes,
+            });
+            await refreshData();
+            notify(`${name} importé depuis ${activeCloudBrowser.name}.`);
+            await handleOpenFile(saved);
           }}
         />
       )}
@@ -2678,7 +3218,11 @@ export default function App() {
           initialHtml={activeDoc.initialHtml}
           hasGoogleToken={Boolean(googleToken || getGoogleAccessToken())}
           onClose={() => setActiveDoc(null)}
-          onRequestGoogleSignIn={handleGoogleLogin}
+          onRequestGoogleSignIn={async () => {
+            setCloudConnectTarget({ provider: 'google-drive' });
+            notify('Connectez votre compte Google Drive (jeton Bearer, code ou OAuth).');
+            return false;
+          }}
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {
             if (fileId) {
               const updated = await updateFileBlob(fileId, bytes, name);

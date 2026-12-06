@@ -1,0 +1,663 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
+const ALLOWED_WEBDAV_METHODS = new Set([
+  'PROPFIND',
+  'GET',
+  'PUT',
+  'DELETE',
+  'MKCOL',
+  'HEAD',
+  'OPTIONS',
+]);
+
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase();
+  if (!ip) return true;
+
+  // Strip IPv6 zone index if present
+  const zoneIdx = ip.indexOf('%');
+  const cleanIp = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+
+  // Handle IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1
+  if (cleanIp.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(cleanIp.slice(7));
+  }
+
+  const family = net.isIP(cleanIp);
+  if (family === 4) {
+    const parts = cleanIp.split('.').map((n) => Number.parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  if (family === 6) {
+    if (cleanIp === '::' || cleanIp === '::1') return true;
+    if (cleanIp.startsWith('fe80:') || cleanIp.startsWith('feb') || cleanIp.startsWith('fe9') || cleanIp.startsWith('fea')) {
+      return true; // fe80::/10 link-local
+    }
+    if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) {
+      return true; // fc00::/7 unique local
+    }
+    if (cleanIp.startsWith('ff')) {
+      return true; // ff00::/8 multicast
+    }
+    return false;
+  }
+
+  return true;
+}
+
+async function assertSafePublicWebDavUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('URL WebDAV invalide.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Seuls les protocoles HTTPS et HTTP sont autorisés pour le Cloud WebDAV.');
+  }
+
+  const host = parsed.hostname.trim().toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error(
+      'Les adresses locales/privées ne passent pas par le relais Cloud : utilisez l’onglet Wi-Fi local ou l’application Android.'
+    );
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(
+        'Adresse IP privée ou réservée non autorisée sur le relais Cloud.'
+      );
+    }
+    return parsed;
+  }
+
+  const records = await dns.lookup(host, { all: true });
+  if (!records || records.length === 0) {
+    throw new Error(`Nom d’hôte introuvable : ${host}`);
+  }
+  for (const rec of records) {
+    if (isPrivateOrReservedIp(rec.address)) {
+      throw new Error(
+        'L’adresse résolue du serveur pointe vers un réseau privé non autorisé.'
+      );
+    }
+  }
+  return parsed;
+}
+
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+  // ============================================================================
+  // OAuth Callback Popup Landing Page (postMessage bridge for AI Studio iframe)
+  // ============================================================================
+  const handleOAuthCallbackPage = (req: Request, res: Response) => {
+    const serverPayload = {
+      type: 'PIVOT_OAUTH_CALLBACK',
+      code: typeof req.query.code === 'string' ? req.query.code : '',
+      access_token: '',
+      expires_in: '',
+      state: typeof req.query.state === 'string' ? req.query.state : '',
+      error: typeof req.query.error === 'string' ? req.query.error : '',
+      error_description:
+        typeof req.query.error_description === 'string'
+          ? req.query.error_description
+          : '',
+    };
+    const serialized = JSON.stringify(serverPayload).replace(/</g, '\\u003c');
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(`<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Authentification Pivot</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #0f172a; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px 28px; max-width: 380px; text-align: center; box-shadow: 0 10px 25px rgba(15,23,42,0.06); }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #475569; margin: 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="status-title">Authentification terminée</h1>
+    <p id="status-desc">Retour à Pivot en cours... Vous pouvez fermer cette fenêtre si elle ne se ferme pas automatiquement.</p>
+  </div>
+  <script>
+    (function () {
+      var payload = ${serialized};
+      if (window.location.hash) {
+        var hp = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        payload.code = payload.code || hp.get('code') || '';
+        payload.access_token = hp.get('access_token') || '';
+        payload.expires_in = hp.get('expires_in') || '';
+        payload.state = hp.get('state') || payload.state;
+        payload.error = payload.error || hp.get('error') || '';
+        payload.error_description = payload.error_description || hp.get('error_description') || '';
+      }
+      if (payload.error) {
+        document.getElementById('status-title').textContent = 'Connexion annulée ou refusée';
+        document.getElementById('status-desc').textContent = payload.error_description || payload.error;
+      }
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(payload, '*');
+        }
+      } catch (e) {}
+      try {
+        if (window.BroadcastChannel) {
+          var ch = new BroadcastChannel('pivot_oauth_channel');
+          ch.postMessage(payload);
+          ch.close();
+        }
+      } catch (e) {}
+      setTimeout(function () {
+        try { window.close(); } catch (e) {}
+      }, 250);
+    })();
+  </script>
+</body>
+</html>`);
+  };
+
+  app.get('/auth/callback', handleOAuthCallbackPage);
+  app.get('/auth/callback/', handleOAuthCallbackPage);
+
+  // ============================================================================
+  // Public Cloud OAuth Configuration (never exposes secrets)
+  // ============================================================================
+  app.get('/api/cloud/oauth-config', (_req: Request, res: Response) => {
+    res.json({
+      onedriveClientId:
+        process.env.ONEDRIVE_CLIENT_ID || process.env.VITE_ONEDRIVE_CLIENT_ID || '',
+      dropboxAppKey:
+        process.env.DROPBOX_APP_KEY || process.env.VITE_DROPBOX_APP_KEY || '',
+      googleClientId:
+        process.env.GOOGLE_OAUTH_CLIENT_ID ||
+        process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+        '',
+      googleHasSecret: Boolean(process.env.GOOGLE_OAUTH_CLIENT_SECRET),
+    });
+  });
+
+  // ============================================================================
+  // OAuth 2.0 Token Exchange & Refresh Proxy (Google, OneDrive & Dropbox)
+  // ============================================================================
+  app.post('/api/cloud/oauth/token', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        provider?: string;
+        grantType?: 'authorization_code' | 'refresh_token';
+        clientId?: string;
+        code?: string;
+        redirectUri?: string;
+        codeVerifier?: string;
+        refreshToken?: string;
+        scope?: string;
+      };
+
+      const provider = (body.provider || '').trim();
+      const grantType = body.grantType === 'refresh_token' ? 'refresh_token' : 'authorization_code';
+
+      let tokenEndpoint = '';
+      let clientId = (body.clientId || '').trim();
+      let clientSecret = '';
+
+      if (provider === 'google-drive') {
+        tokenEndpoint = 'https://oauth2.googleapis.com/token';
+        clientId =
+          clientId ||
+          process.env.GOOGLE_OAUTH_CLIENT_ID ||
+          process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+          '';
+        clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET || '';
+      } else if (provider === 'onedrive') {
+        tokenEndpoint = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+        clientId = clientId || process.env.ONEDRIVE_CLIENT_ID || process.env.VITE_ONEDRIVE_CLIENT_ID || '';
+        clientSecret = process.env.ONEDRIVE_CLIENT_SECRET || '';
+      } else if (provider === 'dropbox') {
+        tokenEndpoint = 'https://api.dropboxapi.com/oauth2/token';
+        clientId = clientId || process.env.DROPBOX_APP_KEY || process.env.VITE_DROPBOX_APP_KEY || '';
+        clientSecret = process.env.DROPBOX_APP_SECRET || '';
+      } else {
+        res.status(400).json({ error: 'Fournisseur OAuth non supporté sur cet endpoint.' });
+        return;
+      }
+
+      if (!clientId) {
+        res.status(400).json({ error: 'Client ID / App Key requis.' });
+        return;
+      }
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        grant_type: grantType,
+      });
+
+      if (grantType === 'authorization_code') {
+        if (!body.code || !body.redirectUri) {
+          res.status(400).json({ error: 'Code et redirectUri requis.' });
+          return;
+        }
+        params.set('code', body.code);
+        params.set('redirect_uri', body.redirectUri);
+        if (body.codeVerifier) {
+          params.set('code_verifier', body.codeVerifier);
+        }
+      } else {
+        if (!body.refreshToken) {
+          res.status(400).json({ error: 'refreshToken requis.' });
+          return;
+        }
+        params.set('refresh_token', body.refreshToken);
+      }
+
+      if (provider === 'onedrive' && body.scope) {
+        params.set('scope', body.scope);
+      }
+      if (clientSecret) {
+        params.set('client_secret', clientSecret);
+      }
+
+      const upstream = await fetch(tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+
+      const text = await upstream.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+
+      res.status(upstream.status).json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur échange de jeton OAuth.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Microsoft OneDrive Device Code Flow (works without Redirect URI in Azure)
+  // ============================================================================
+  app.post('/api/cloud/oauth/onedrive-device-code', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { clientId?: string; scope?: string };
+      const clientId = (
+        body.clientId ||
+        process.env.ONEDRIVE_CLIENT_ID ||
+        process.env.VITE_ONEDRIVE_CLIENT_ID ||
+        ''
+      ).trim();
+
+      if (!clientId) {
+        res.status(400).json({ error: 'Client ID Microsoft Entra / Azure requis.' });
+        return;
+      }
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        scope: body.scope || 'Files.ReadWrite offline_access User.Read',
+      });
+
+      const upstream = await fetch(
+        'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        }
+      );
+
+      const text = await upstream.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+      res.status(upstream.status).json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Impossible de démarrer Device Code Microsoft.',
+      });
+    }
+  });
+
+  app.post('/api/cloud/oauth/onedrive-device-poll', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { clientId?: string; deviceCode?: string };
+      const clientId = (
+        body.clientId ||
+        process.env.ONEDRIVE_CLIENT_ID ||
+        process.env.VITE_ONEDRIVE_CLIENT_ID ||
+        ''
+      ).trim();
+      const deviceCode = (body.deviceCode || '').trim();
+
+      if (!clientId || !deviceCode) {
+        res.status(400).json({ error: 'clientId et deviceCode requis.' });
+        return;
+      }
+
+      const params = new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: deviceCode,
+      });
+
+      const upstream = await fetch(
+        'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        }
+      );
+
+      const text = await upstream.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+      res.status(upstream.status).json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur vérification code Microsoft.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Google OAuth 2.0 Device Code Flow (Option 2: zero Firebase / zero Redirect URI)
+  // ============================================================================
+  app.post('/api/cloud/oauth/google-device-code', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { clientId?: string; scope?: string };
+      const clientId = (
+        body.clientId ||
+        process.env.GOOGLE_OAUTH_CLIENT_ID ||
+        process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+        ''
+      ).trim();
+
+      if (!clientId) {
+        res.status(400).json({ error: 'Client ID OAuth Google requis.' });
+        return;
+      }
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        scope:
+          body.scope ||
+          'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/documents',
+      });
+
+      const upstream = await fetch('https://oauth2.googleapis.com/device/code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+
+      const text = await upstream.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+      res.status(upstream.status).json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de démarrer la connexion par code Google.',
+      });
+    }
+  });
+
+  app.post('/api/cloud/oauth/google-device-poll', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { clientId?: string; deviceCode?: string };
+      const clientId = (
+        body.clientId ||
+        process.env.GOOGLE_OAUTH_CLIENT_ID ||
+        process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+        ''
+      ).trim();
+      const deviceCode = (body.deviceCode || '').trim();
+      const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET || '';
+
+      if (!clientId || !deviceCode) {
+        res.status(400).json({ error: 'clientId et deviceCode requis.' });
+        return;
+      }
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        device_code: deviceCode,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      });
+      if (clientSecret) {
+        params.set('client_secret', clientSecret);
+      }
+
+      const upstream = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+
+      const text = await upstream.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
+      }
+      res.status(upstream.status).json(parsed);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Erreur vérification du code Google.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Secure WebDAV Proxy (Nextcloud, Infomaniak kDrive, pCloud, Koofr, ownCloud)
+  // ============================================================================
+  app.post('/api/cloud/webdav', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        url?: string;
+        method?: string;
+        headers?: Record<string, string>;
+        bodyText?: string;
+        bodyBase64?: string;
+      };
+
+      const method = (body.method || 'GET').trim().toUpperCase();
+      if (!ALLOWED_WEBDAV_METHODS.has(method)) {
+        res.status(400).json({ error: `Méthode HTTP WebDAV non autorisée : ${method}` });
+        return;
+      }
+
+      if (!body.url || typeof body.url !== 'string') {
+        res.status(400).json({ error: 'URL WebDAV manquante.' });
+        return;
+      }
+
+      let currentUrl = await assertSafePublicWebDavUrl(body.url);
+
+      const forwardHeaders: Record<string, string> = {};
+      if (body.headers && typeof body.headers === 'object') {
+        const allowHeader = new Set([
+          'authorization',
+          'depth',
+          'content-type',
+          'accept',
+          'overwrite',
+          'user-agent',
+        ]);
+        for (const [k, v] of Object.entries(body.headers)) {
+          const lower = k.toLowerCase();
+          if (allowHeader.has(lower) && typeof v === 'string') {
+            forwardHeaders[lower] = v;
+          }
+        }
+      }
+      if (!forwardHeaders['user-agent']) {
+        forwardHeaders['user-agent'] = 'Pivot-Cloud-Client/1.0';
+      }
+
+      let payloadBuffer: Buffer | undefined;
+      if (typeof body.bodyBase64 === 'string' && body.bodyBase64.length > 0) {
+        payloadBuffer = Buffer.from(body.bodyBase64, 'base64');
+      } else if (typeof body.bodyText === 'string' && body.bodyText.length > 0) {
+        payloadBuffer = Buffer.from(body.bodyText, 'utf8');
+      }
+
+      let upstream: globalThis.Response | null = null;
+      const originalHost = currentUrl.hostname.toLowerCase();
+
+      for (let hop = 0; hop < 5; hop += 1) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 25000);
+        try {
+          const reqHeaders: Record<string, string> = { ...forwardHeaders };
+          if (currentUrl.hostname.toLowerCase() !== originalHost) {
+            delete reqHeaders.authorization;
+          }
+          upstream = await fetch(currentUrl.toString(), {
+            method,
+            headers: reqHeaders,
+            body:
+              method === 'GET' || method === 'HEAD' || !payloadBuffer
+                ? undefined
+                : new Uint8Array(payloadBuffer),
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (
+          upstream.status === 301 ||
+          upstream.status === 302 ||
+          upstream.status === 303 ||
+          upstream.status === 307 ||
+          upstream.status === 308
+        ) {
+          const loc = upstream.headers.get('location');
+          if (!loc) break;
+          const nextResolved = new URL(loc, currentUrl).toString();
+          currentUrl = await assertSafePublicWebDavUrl(nextResolved);
+          continue;
+        }
+        break;
+      }
+
+      if (!upstream) {
+        res.status(502).json({ error: 'Aucune réponse du serveur WebDAV.' });
+        return;
+      }
+
+      const respHeaders: Record<string, string> = {};
+      upstream.headers.forEach((v, k) => {
+        respHeaders[k.toLowerCase()] = v;
+      });
+
+      const ab = await upstream.arrayBuffer();
+      const buf = Buffer.from(ab);
+      const isBinaryGet = method === 'GET' && upstream.status >= 200 && upstream.status < 300;
+
+      res.status(200).json({
+        status: upstream.status,
+        finalUrl: currentUrl.toString(),
+        headers: respHeaders,
+        dataText: isBinaryGet ? '' : buf.toString('utf8'),
+        dataBase64: isBinaryGet ? buf.toString('base64') : '',
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erreur proxy WebDAV.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Vite Middleware (Dev) or Static Dist Serving (Prod)
+  // ============================================================================
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Pivot server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Pivot server:', err);
+  process.exit(1);
+});

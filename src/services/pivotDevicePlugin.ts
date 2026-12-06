@@ -31,6 +31,26 @@ export interface ScannedDeviceFile {
   parentFolder: string;
 }
 
+export interface NativeDiscoveredDevice {
+  id: string;
+  host: string;
+  port: number;
+  name: string;
+  protocol: 'Wi-Fi (LAN)' | 'WebDAV' | 'SMB' | 'FTP' | 'SFTP';
+  latencyMs: number;
+  corsReadable: boolean;
+  serviceType?: string;
+}
+
+export interface WifiShareStatusResult {
+  running: boolean;
+  ip: string | null;
+  port: number;
+  url: string | null;
+  deviceName: string;
+  sharedCount?: number;
+}
+
 export interface PivotDeviceSyncPlugin {
   getStorageStatus(): Promise<DeviceStorageStatusResult>;
   requestStorageAccess(options?: {
@@ -70,6 +90,56 @@ export interface PivotDeviceSyncPlugin {
     path?: string;
     uri?: string;
   }): Promise<{ deleted: boolean }>;
+  startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
+  stopWifiShareServer(): Promise<WifiShareStatusResult>;
+  getWifiShareStatus(): Promise<WifiShareStatusResult>;
+  discoverLanDevices(options?: { timeoutMs?: number }): Promise<{
+    localIp: string | null;
+    subnet: string | null;
+    devices: NativeDiscoveredDevice[];
+  }>;
+  browseFtp(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    path?: string;
+  }): Promise<{
+    items: Array<{
+      name: string;
+      path: string;
+      isDirectory: boolean;
+      size?: number;
+    }>;
+  }>;
+  downloadFtpFile(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    path: string;
+  }): Promise<{ dataBase64: string; size: number }>;
+  uploadFtpFile(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    path: string;
+    dataBase64: string;
+  }): Promise<{ uploaded: boolean }>;
+  webdavRequest(options: {
+    url: string;
+    method: string;
+    headers?: Record<string, string>;
+    bodyText?: string;
+    bodyBase64?: string;
+  }): Promise<{
+    status: number;
+    finalUrl?: string;
+    headers: Record<string, string>;
+    dataText: string;
+    dataBase64: string;
+  }>;
   addListener(
     eventName: 'deviceFilesChanged',
     listenerFunc: (event: { granted: boolean; timestamp: number }) => void
@@ -78,3 +148,4 @@ export interface PivotDeviceSyncPlugin {
 
 export const PivotDeviceSync =
   registerPlugin<PivotDeviceSyncPlugin>('PivotDeviceSync');
+

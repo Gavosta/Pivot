@@ -1,19 +1,23 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Download,
   FileText,
   Folder,
   RefreshCw,
+  Upload,
   Wifi,
   X,
 } from 'lucide-react';
 import type { NetworkConnection } from '../types/files';
 import {
   type LanRemoteItem,
+  browseFtpShare,
   browseWifiLanShare,
+  downloadFtpShareBytes,
   fetchWifiLanFileBytes,
   normalizeLanUrl,
+  uploadWifiLanFile,
 } from '../services/lanWifiService';
 import { formatBytes } from '../services/fileStore';
 
@@ -35,20 +39,35 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const [subPath, setSubPath] = useState('');
   const [items, setItems] = useState<LanRemoteItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const supportsTransfer =
+    connection.protocol === 'Wi-Fi (LAN)' ||
+    connection.protocol === 'WebDAV' ||
+    connection.protocol === 'FTP';
 
   const loadDirectory = useCallback(
     async (pathToLoad: string) => {
       setLoading(true);
       setError(null);
       try {
-        const res = await browseWifiLanShare(
-          connection.host,
-          connection.port,
-          pathToLoad
-        );
-        setItems(res);
+        if (connection.protocol === 'FTP') {
+          const res = await browseFtpShare(connection, pathToLoad);
+          setItems(res);
+        } else {
+          const res = await browseWifiLanShare(
+            connection.host,
+            connection.port,
+            pathToLoad,
+            connection.username,
+            connection.password
+          );
+          setItems(res);
+        }
       } catch (err) {
         setError(
           err instanceof Error
@@ -59,30 +78,53 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         setLoading(false);
       }
     },
-    [connection.host, connection.port]
+    [connection]
   );
 
   useEffect(() => {
-    if (connection.protocol === 'Wi-Fi (LAN)' || connection.protocol === 'WebDAV') {
+    if (supportsTransfer) {
       loadDirectory(subPath);
     } else {
       setLoading(false);
       setError(
-        `Le protocole ${connection.protocol} (${connection.host}:${connection.port}) nécessite l’APK Android natif ou un pont HTTP/WebDAV Wi-Fi sur le réseau local.`
+        `Appareil détecté (${connection.protocol} sur ${connection.host}:${connection.port}). Pour transférer directement des fichiers avec cet appareil sans pilote SMB externe, activez Pivot Partage Wi-Fi ou connectez-vous via FTP (port 21) / WebDAV (port 5005) / HTTP (port 8080).`
       );
     }
-  }, [connection, subPath, loadDirectory]);
+  }, [connection, subPath, loadDirectory, supportsTransfer]);
 
   const handleItemClick = async (item: LanRemoteItem) => {
     if (item.isDirectory) {
+      if (connection.protocol === 'FTP' && item.ftpPath) {
+        setSubPath(item.ftpPath.replace(/^\/+/, ''));
+        return;
+      }
+      // Support Pivot Share /folder/Photos/ URLs cleanly
+      try {
+        const parsed = new URL(item.url);
+        const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
+        if (rel) {
+          setSubPath(rel);
+          return;
+        }
+      } catch {
+        // Fallback to appending folder name
+      }
       const next = subPath ? `${subPath.replace(/\/$/, '')}/${item.name}` : item.name;
       setSubPath(next);
       return;
     }
 
     setDownloadingName(item.name);
+    setError(null);
     try {
-      const { bytes, mimeType } = await fetchWifiLanFileBytes(item.url);
+      const { bytes, mimeType } =
+        connection.protocol === 'FTP' && item.ftpPath
+          ? await downloadFtpShareBytes(connection, item.ftpPath)
+          : await fetchWifiLanFileBytes(
+              item.url,
+              connection.username,
+              connection.password
+            );
       await onImportRemoteFile(item.name, bytes, mimeType);
       onClose();
     } catch (err) {
@@ -94,8 +136,44 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
+  const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files;
+    if (!selected || selected.length === 0) return;
+    setUploading(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      let sent = 0;
+      for (const file of Array.from(selected)) {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        await uploadWifiLanFile(
+          connection,
+          subPath,
+          file.name,
+          buf,
+          file.type || 'application/octet-stream'
+        );
+        sent += 1;
+      }
+      setStatusNote(`${sent} fichier${sent > 1 ? 's' : ''} envoyé${sent > 1 ? 's' : ''} via Wi-Fi.`);
+      await loadDirectory(subPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Envoi Wi-Fi échoué.');
+    } finally {
+      e.target.value = '';
+      setUploading(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        onChange={handleUploadFiles}
+        className="hidden"
+      />
       <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -105,17 +183,29 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                 {connection.name}
               </h2>
               <p className="text-xs font-mono text-slate-500 truncate">
-                {normalizeLanUrl(connection.host, connection.port)}
-                {subPath ? `/${subPath}` : ''}
+                {connection.protocol === 'FTP'
+                  ? `ftp://${connection.host}:${connection.port}/${subPath}`
+                  : `${normalizeLanUrl(connection.host, connection.port)}${subPath ? `/${subPath}` : ''}`}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {supportsTransfer && (
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => uploadInputRef.current?.click()}
+                className="h-9 px-3 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {uploading ? 'Envoi...' : 'Envoyer'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => loadDirectory(subPath)}
               aria-label="Actualiser"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
+              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -123,7 +213,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="min-w-[40px] min-h-[40px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+              className="min-w-[38px] min-h-[38px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
             >
               <X className="w-5 h-5" />
             </button>
@@ -146,24 +236,30 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             </button>
           )}
 
+          {statusNote && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+              {statusNote}
+            </div>
+          )}
+
           {loading ? (
             <div className="py-12 text-center text-sm text-slate-500">
               Connexion au partage Wi-Fi en cours...
             </div>
           ) : error ? (
             <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900 space-y-2">
-              <p className="font-semibold">Partage local non accessible</p>
+              <p className="font-semibold">Partage local détecté</p>
               <p>{error}</p>
             </div>
           ) : items.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">
-              Aucun fichier trouvé dans ce dossier partagé.
+              Aucun fichier trouvé ici. Utilisez « Envoyer » pour transférer un fichier vers cet appareil.
             </div>
           ) : (
             <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
               {items.map((item) => (
                 <button
-                  key={item.url}
+                  key={`${item.url}-${item.name}`}
                   type="button"
                   disabled={downloadingName === item.name}
                   onClick={() => handleItemClick(item)}
@@ -189,7 +285,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   {!item.isDirectory && (
                     <span className="text-xs font-semibold text-sky-600 flex items-center gap-1 shrink-0">
                       <Download className="w-3.5 h-3.5" />
-                      {downloadingName === item.name ? 'Import...' : 'Ouvrir'}
+                      {downloadingName === item.name ? 'Transfert...' : 'Ouvrir'}
                     </span>
                   )}
                 </button>

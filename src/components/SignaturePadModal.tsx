@@ -340,48 +340,68 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           )}
 
           {mode === 'saved' && (
-            <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
               {savedSignatures.length === 0 ? (
-                <div className="py-10 text-center text-sm text-slate-500">
-                  Aucune signature enregistrée. Dessinez ou saisissez votre signature pour la réutiliser.
+                <div className="py-8 text-center space-y-3">
+                  <p className="text-sm text-slate-500">
+                    Aucune signature mémorisée. Dessinez ou saisissez votre signature pour la réutiliser sur vos prochains PDF.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setMode('draw')}
+                    className="h-10 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5"
+                  >
+                    <PenTool className="w-3.5 h-3.5" />
+                    Créer ma signature
+                  </button>
                 </div>
               ) : (
-                savedSignatures.map((sig) => (
-                  <div
-                    key={sig.id}
-                    className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 transition-colors"
+                <>
+                  {savedSignatures.map((sig) => (
+                    <div
+                      key={sig.id}
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectSignature(sig.dataUrl)}
+                        className="flex-1 flex items-center gap-3 text-left min-w-0"
+                      >
+                        <div className="w-28 h-14 rounded-lg bg-white border border-slate-100 flex items-center justify-center p-1 shrink-0">
+                          <img
+                            src={sig.dataUrl}
+                            alt={sig.name}
+                            className="max-h-full max-w-full object-contain"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {sig.name}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            Toucher pour placer sur le PDF
+                          </p>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteSignatureProfile(sig.id)}
+                        aria-label="Supprimer cette signature"
+                        className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setMode('draw')}
+                    className="w-full h-10 rounded-xl border border-dashed border-sky-300 text-sky-700 hover:bg-sky-50 text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectSignature(sig.dataUrl)}
-                      className="flex-1 flex items-center gap-3 text-left min-w-0"
-                    >
-                      <div className="w-28 h-14 rounded-lg bg-white border border-slate-100 flex items-center justify-center p-1 shrink-0">
-                        <img
-                          src={sig.dataUrl}
-                          alt={sig.name}
-                          className="max-h-full max-w-full object-contain"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {sig.name}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          Toucher pour placer sur le PDF
-                        </p>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteSignatureProfile(sig.id)}
-                      aria-label="Supprimer cette signature"
-                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))
+                    <PenTool className="w-3.5 h-3.5" />
+                    + Dessiner / mémoriser une nouvelle signature
+                  </button>
+                </>
               )}
             </div>
           )}

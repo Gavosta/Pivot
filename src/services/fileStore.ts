@@ -761,8 +761,20 @@ export async function upsertSyncedEntries(
   const existingById = new Map(existing.map((f) => [f.id, f]));
 
   const toPut: FileEntry[] = [];
+  const staleBlobIdsToClear: string[] = [];
   for (const entry of entries) {
     const prev = existingById.get(entry.id);
+    if (
+      prev &&
+      (!blobsById || !blobsById.has(entry.id)) &&
+      (prev.modifiedAt !== entry.modifiedAt ||
+        prev.size !== entry.size ||
+        prev.name !== entry.name ||
+        prev.devicePath !== entry.devicePath ||
+        prev.deviceUri !== entry.deviceUri)
+    ) {
+      staleBlobIdsToClear.push(entry.id);
+    }
     toPut.push({
       ...entry,
       createdAt: prev?.createdAt ?? entry.createdAt,
@@ -773,6 +785,10 @@ export async function upsertSyncedEntries(
 
   if (toPut.length > 0) {
     await idbPutBatch('files', toPut);
+  }
+
+  for (const staleId of staleBlobIdsToClear) {
+    await idbDelete('blobs', staleId).catch(() => {});
   }
 
   if (blobsById && blobsById.size > 0) {
