@@ -4,6 +4,7 @@ import path from 'node:path';
 const runNumber = Number.parseInt(process.argv[2] || '1', 10) || 1;
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
 const buildGradlePath = path.resolve('android/app/build.gradle');
+const proguardRulesPath = path.resolve('android/app/proguard-rules.pro');
 const javaPkgDir = path.resolve('android/app/src/main/java/com/pivot/explorateur');
 const mainActivityPath = path.join(javaPkgDir, 'MainActivity.java');
 const syncPluginPath = path.join(javaPkgDir, 'PivotDeviceSyncPlugin.java');
@@ -88,8 +89,39 @@ if (fs.existsSync(buildGradlePath)) {
   let gradle = fs.readFileSync(buildGradlePath, 'utf8');
   gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${runNumber}`);
   gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "1.0.${runNumber}"`);
+
+  if (process.env.PIVOT_KEYSTORE_PATH && !gradle.includes('signingConfigs')) {
+    gradle = gradle.replace(
+      /buildTypes\s*\{/,
+      `signingConfigs {
+        release {
+            storeFile file(System.getenv("PIVOT_KEYSTORE_PATH"))
+            storePassword System.getenv("PIVOT_KEYSTORE_PASSWORD")
+            keyAlias System.getenv("PIVOT_KEY_ALIAS")
+            keyPassword System.getenv("PIVOT_KEY_PASSWORD")
+        }
+    }
+    buildTypes {`
+    );
+    gradle = gradle.replace(
+      /buildTypes\s*\{\s*release\s*\{/,
+      `buildTypes {
+        release {
+            signingConfig signingConfigs.release`
+    );
+  }
+
   fs.writeFileSync(buildGradlePath, gradle, 'utf8');
   console.log(`Configured build.gradle versionCode=${runNumber}, versionName=1.0.${runNumber}`);
+}
+
+if (fs.existsSync(proguardRulesPath)) {
+  let rules = fs.readFileSync(proguardRulesPath, 'utf8');
+  if (!rules.includes('com.pivot.explorateur')) {
+    rules += `\n# Keep Pivot native Capacitor plugin\n-keep class com.pivot.explorateur.** { *; }\n-keepclassmembers class * extends com.getcapacitor.Plugin {\n    @com.getcapacitor.PluginMethod <methods>;\n}\n`;
+    fs.writeFileSync(proguardRulesPath, rules, 'utf8');
+    console.log('Configured proguard-rules.pro for PivotDeviceSyncPlugin.');
+  }
 }
 
 const pivotDeviceSyncPluginJava = `package com.pivot.explorateur;

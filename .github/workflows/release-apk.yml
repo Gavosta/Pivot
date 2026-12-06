@@ -66,6 +66,49 @@ jobs:
           VITE_APP_RELEASE_TAG="${VERSION_TAG}" \
           npm run build
 
+      - name: Restore release keystore cache (fallback if secret not set)
+        uses: actions/cache@v4
+        with:
+          path: ~/.pivot-keystore
+          key: pivot-release-keystore-v1
+
+      - name: Prepare release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            KEYSTORE_FILE="/tmp/pivot-release.keystore"
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-pivot}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-${KS_PASS}}"
+          else
+            mkdir -p ~/.pivot-keystore
+            KEYSTORE_FILE="$HOME/.pivot-keystore/pivot-release.keystore"
+            KS_PASS="PivotReleaseKey2026!"
+            KEY_ALIAS="pivot-release"
+            KEY_PASS="${KS_PASS}"
+            if [ ! -f "${KEYSTORE_FILE}" ]; then
+              keytool -genkeypair -v \
+                -keystore "${KEYSTORE_FILE}" \
+                -storetype PKCS12 \
+                -alias "${KEY_ALIAS}" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "${KS_PASS}" \
+                -keypass "${KEY_PASS}" \
+                -dname "CN=Pivot Explorateur, OU=Mobile, O=Gavosta, L=Paris, C=FR"
+            fi
+          fi
+          echo "PIVOT_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+          echo "PIVOT_KEYSTORE_PASSWORD=${KS_PASS}" >> "$GITHUB_ENV"
+          echo "PIVOT_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+          echo "PIVOT_KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+
       - name: Ensure Capacitor Android project is synced & configured
         run: |
           if [ ! -d "android" ]; then
@@ -77,22 +120,11 @@ jobs:
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x android/gradlew
 
-      - name: Build Android Release APK
+      - name: Build signed Android Release APK
         working-directory: android
         run: ./gradlew assembleRelease
 
-      - name: Restore release keystore cache (fallback if secret not set)
-        uses: actions/cache@v4
-        with:
-          path: ~/.pivot-keystore
-          key: pivot-release-keystore-v1
-
-      - name: Prepare signed Release APK & OTA web bundle
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Verify signed Release APK & package OTA web bundle
         run: |
           mkdir -p release-apks
           VERSION_TAG="${{ env.RELEASE_TAG }}"
@@ -100,66 +132,41 @@ jobs:
           # Package compiled web bundle for 1-click in-app OTA updates without re-downloading APK
           (cd dist && zip -qr ../release-apks/pivot-web-bundle.zip .)
 
-          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           PRE_SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="release-apks/app-release-aligned.apk"
           SIGNED_RELEASE_APK="release-apks/Pivot-${VERSION_TAG}.apk"
+
+          BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          if [ -z "${BUILD_TOOLS_DIR}" ]; then
+            echo "Android build-tools not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
 
           if [ -f "${PRE_SIGNED_APK}" ]; then
             cp "${PRE_SIGNED_APK}" "${SIGNED_RELEASE_APK}"
           elif [ -f "${UNSIGNED_APK}" ]; then
-            BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-            if [ -z "${BUILD_TOOLS_DIR}" ]; then
-              echo "Android build-tools not found under ${ANDROID_HOME}/build-tools" >&2
-              exit 1
-            fi
-
-            KEYSTORE_FILE="/tmp/pivot-release.keystore"
-            if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
-              echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-              KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-              KEY_ALIAS="${ANDROID_KEY_ALIAS:-pivot}"
-              KEY_PASS="${ANDROID_KEY_PASSWORD:-${KS_PASS}}"
-            else
-              mkdir -p ~/.pivot-keystore
-              KEYSTORE_FILE="$HOME/.pivot-keystore/pivot-release.keystore"
-              KS_PASS="PivotReleaseKey2026!"
-              KEY_ALIAS="pivot-release"
-              KEY_PASS="${KS_PASS}"
-              if [ ! -f "${KEYSTORE_FILE}" ]; then
-                keytool -genkeypair -v \
-                  -keystore "${KEYSTORE_FILE}" \
-                  -storetype PKCS12 \
-                  -alias "${KEY_ALIAS}" \
-                  -keyalg RSA \
-                  -keysize 2048 \
-                  -validity 10000 \
-                  -storepass "${KS_PASS}" \
-                  -keypass "${KEY_PASS}" \
-                  -dname "CN=Pivot Explorateur, OU=Mobile, O=Gavosta, L=Paris, C=FR"
-              fi
-            fi
-
-            "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+            "${BUILD_TOOLS_DIR}/zipalign" -f -P 16 -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}" || "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
             "${BUILD_TOOLS_DIR}/apksigner" sign \
-              --ks "${KEYSTORE_FILE}" \
-              --ks-pass "pass:${KS_PASS}" \
-              --ks-key-alias "${KEY_ALIAS}" \
-              --key-pass "pass:${KEY_PASS}" \
+              --ks "${PIVOT_KEYSTORE_PATH}" \
+              --ks-pass "pass:${PIVOT_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${PIVOT_KEY_ALIAS}" \
+              --key-pass "pass:${PIVOT_KEY_PASSWORD}" \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
               --v3-signing-enabled true \
               --out "${SIGNED_RELEASE_APK}" \
               "${ALIGNED_APK}"
-
-            "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${SIGNED_RELEASE_APK}"
-            rm -f "${ALIGNED_APK}" "${SIGNED_RELEASE_APK}.idsig"
-            if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
-              rm -f "${KEYSTORE_FILE}"
-            fi
+            rm -f "${ALIGNED_APK}"
           else
             echo "Release APK output not found." >&2
             exit 1
+          fi
+
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${SIGNED_RELEASE_APK}"
+          rm -f "${SIGNED_RELEASE_APK}.idsig"
+          if [ -f "/tmp/pivot-release.keystore" ]; then
+            rm -f "/tmp/pivot-release.keystore"
           fi
 
           ls -lh release-apks/
