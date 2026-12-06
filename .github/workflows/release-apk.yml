@@ -1,0 +1,116 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-apk:
+    name: Build Android APK & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Ensure Capacitor Android project is synced & configured
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          node scripts/configure-android.mjs "${{ github.run_number }}"
+
+      - name: Grant execute permission for Gradle wrapper
+        run: chmod +x android/gradlew
+
+      - name: Build Android APK
+        working-directory: android
+        run: ./gradlew assembleDebug assembleRelease
+
+      - name: Prepare APK artifacts
+        run: |
+          mkdir -p release-apks
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          VERSION_TAG="v1.0.${{ github.run_number }}-${SHORT_SHA}"
+          echo "RELEASE_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
+
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_RELEASE_APK="release-apks/Pivot-${VERSION_TAG}.apk"
+
+          if [ -f "android/app/build/outputs/apk/release/app-release.apk" ]; then
+            cp "android/app/build/outputs/apk/release/app-release.apk" "${SIGNED_RELEASE_APK}"
+          elif [ -f "${DEBUG_APK}" ]; then
+            cp "${DEBUG_APK}" "${SIGNED_RELEASE_APK}"
+          fi
+
+          # Also attach raw debug APK if built
+          if [ -f "${DEBUG_APK}" ]; then
+            cp "${DEBUG_APK}" "release-apks/Pivot-debug-${VERSION_TAG}.apk"
+          fi
+
+          # Copy unsigned release APK for reference if available
+          if [ -f "${RELEASE_APK}" ]; then
+            cp "${RELEASE_APK}" "release-apks/Pivot-release-unsigned-${VERSION_TAG}.apk"
+          fi
+
+          ls -lh release-apks/
+
+      - name: Summarize changed files for release notes
+        id: changes
+        run: |
+          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
+          echo "COMMIT_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Pivot ${{ env.RELEASE_TAG }}"
+          body: |
+            Build Android automatique généré suite au push sur `${{ github.ref_name }}`.
+
+            - **Dernier commit** : `${{ env.COMMIT_MSG }}` (`${{ github.sha }}`)
+            - **Fichier principal à installer sur Android** : `Pivot-${{ env.RELEASE_TAG }}.apk`
+
+            ### Fonctionnalités incluses
+            - Explorateur de fichiers Android (Stockage local, Bibliothèque, Réseau, Corbeille, Nettoyeur)
+            - Lecteur & éditeur de documents Word (.doc / .docx) et Google Docs (lecture, édition, sauvegarde)
+            - Lecteur PDF haute précision & remplissage de formulaires (AcroForm + texte libre + tampons)
+            - Signature manuscrite / tapée / tampon et export PDF signé
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            release-apks/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
