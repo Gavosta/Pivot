@@ -6,7 +6,6 @@ import {
   onAuthStateChanged,
   signInWithPopup,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
 import type { GoogleDriveDocItem } from '../types/files';
 
 export const WORKSPACE_SCOPES = [
@@ -15,8 +14,10 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
 ];
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+const firebaseConfig = __FIREBASE_CONFIG__;
+const hasFirebaseConfig = Boolean(firebaseConfig?.apiKey && firebaseConfig?.projectId);
+const app = hasFirebaseConfig ? initializeApp(firebaseConfig) : null;
+const auth = app ? getAuth(app) : null;
 
 const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
@@ -30,6 +31,10 @@ export const initGoogleAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
+  if (!auth) {
+    onAuthFailure?.();
+    return () => {};
+  }
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user && cachedAccessToken) {
       onAuthSuccess?.(user, cachedAccessToken);
@@ -44,6 +49,11 @@ export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
+  if (!auth) {
+    throw new Error(
+      'Authentification Google non configurée sur cette compilation (ajoutez les secrets VITE_FIREBASE_* sur GitHub).'
+    );
+  }
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -61,7 +71,9 @@ export const googleSignIn = async (): Promise<{
 export const getGoogleAccessToken = (): string | null => cachedAccessToken;
 
 export const googleLogout = async (): Promise<void> => {
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 };
 
