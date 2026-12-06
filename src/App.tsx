@@ -1943,7 +1943,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => runDeviceSync({ requestPermission: true, openAllFilesSettings: true })}
+                  onClick={() => runDeviceSync({ requestPermission: true })}
                   className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
                 >
                   Autoriser

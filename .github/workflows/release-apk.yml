@@ -77,11 +77,22 @@ jobs:
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x android/gradlew
 
-      - name: Build Android APK
+      - name: Build Android Release APK
         working-directory: android
-        run: ./gradlew assembleDebug assembleRelease
+        run: ./gradlew assembleRelease
 
-      - name: Prepare APK & OTA web bundle artifacts
+      - name: Restore release keystore cache (fallback if secret not set)
+        uses: actions/cache@v4
+        with:
+          path: ~/.pivot-keystore
+          key: pivot-release-keystore-v1
+
+      - name: Prepare signed Release APK & OTA web bundle
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p release-apks
           VERSION_TAG="${{ env.RELEASE_TAG }}"
@@ -89,24 +100,66 @@ jobs:
           # Package compiled web bundle for 1-click in-app OTA updates without re-downloading APK
           (cd dist && zip -qr ../release-apks/pivot-web-bundle.zip .)
 
-          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          RELEASE_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          PRE_SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
+          ALIGNED_APK="release-apks/app-release-aligned.apk"
           SIGNED_RELEASE_APK="release-apks/Pivot-${VERSION_TAG}.apk"
 
-          if [ -f "android/app/build/outputs/apk/release/app-release.apk" ]; then
-            cp "android/app/build/outputs/apk/release/app-release.apk" "${SIGNED_RELEASE_APK}"
-          elif [ -f "${DEBUG_APK}" ]; then
-            cp "${DEBUG_APK}" "${SIGNED_RELEASE_APK}"
-          fi
+          if [ -f "${PRE_SIGNED_APK}" ]; then
+            cp "${PRE_SIGNED_APK}" "${SIGNED_RELEASE_APK}"
+          elif [ -f "${UNSIGNED_APK}" ]; then
+            BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+            if [ -z "${BUILD_TOOLS_DIR}" ]; then
+              echo "Android build-tools not found under ${ANDROID_HOME}/build-tools" >&2
+              exit 1
+            fi
 
-          # Also attach raw debug APK if built
-          if [ -f "${DEBUG_APK}" ]; then
-            cp "${DEBUG_APK}" "release-apks/Pivot-debug-${VERSION_TAG}.apk"
-          fi
+            KEYSTORE_FILE="/tmp/pivot-release.keystore"
+            if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+              echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+              KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+              KEY_ALIAS="${ANDROID_KEY_ALIAS:-pivot}"
+              KEY_PASS="${ANDROID_KEY_PASSWORD:-${KS_PASS}}"
+            else
+              mkdir -p ~/.pivot-keystore
+              KEYSTORE_FILE="$HOME/.pivot-keystore/pivot-release.keystore"
+              KS_PASS="PivotReleaseKey2026!"
+              KEY_ALIAS="pivot-release"
+              KEY_PASS="${KS_PASS}"
+              if [ ! -f "${KEYSTORE_FILE}" ]; then
+                keytool -genkeypair -v \
+                  -keystore "${KEYSTORE_FILE}" \
+                  -storetype PKCS12 \
+                  -alias "${KEY_ALIAS}" \
+                  -keyalg RSA \
+                  -keysize 2048 \
+                  -validity 10000 \
+                  -storepass "${KS_PASS}" \
+                  -keypass "${KEY_PASS}" \
+                  -dname "CN=Pivot Explorateur, OU=Mobile, O=Gavosta, L=Paris, C=FR"
+              fi
+            fi
 
-          # Copy unsigned release APK for reference if available
-          if [ -f "${RELEASE_APK}" ]; then
-            cp "${RELEASE_APK}" "release-apks/Pivot-release-unsigned-${VERSION_TAG}.apk"
+            "${BUILD_TOOLS_DIR}/zipalign" -f -p 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+            "${BUILD_TOOLS_DIR}/apksigner" sign \
+              --ks "${KEYSTORE_FILE}" \
+              --ks-pass "pass:${KS_PASS}" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --key-pass "pass:${KEY_PASS}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "${SIGNED_RELEASE_APK}" \
+              "${ALIGNED_APK}"
+
+            "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${SIGNED_RELEASE_APK}"
+            rm -f "${ALIGNED_APK}" "${SIGNED_RELEASE_APK}.idsig"
+            if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+              rm -f "${KEYSTORE_FILE}"
+            fi
+          else
+            echo "Release APK output not found." >&2
+            exit 1
           fi
 
           ls -lh release-apks/
@@ -123,7 +176,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: "Pivot ${{ env.RELEASE_TAG }}"
           body: |
-            Build Android automatique généré suite au push sur `${{ github.ref_name }}`.
+            Build Android Release signé généré suite au push sur `${{ github.ref_name }}`.
 
             - **Dernier commit** : `${{ env.COMMIT_MSG }}` (`${{ github.sha }}`)
             - **Fichier principal à installer sur Android** : `Pivot-${{ env.RELEASE_TAG }}.apk`
@@ -139,7 +192,8 @@ jobs:
           make_latest: true
           generate_release_notes: true
           files: |
-            release-apks/*.apk
+            release-apks/Pivot-${{ env.RELEASE_TAG }}.apk
             release-apks/pivot-web-bundle.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+

@@ -48,10 +48,10 @@ export const ApkInfoModal: React.FC<ApkInfoModalProps> = ({
               <Smartphone className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
               <div>
                 <p className="font-medium text-slate-900">
-                  Packaging natif Capacitor Android
+                  Packaging natif Capacitor Android (Release signé)
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Permissions de gestion de fichiers Android (<code className="font-mono">MANAGE_EXTERNAL_STORAGE</code>, <code className="font-mono">READ_MEDIA_*</code>, <code className="font-mono">REQUEST_INSTALL_PACKAGES</code>), éditeur Word/Google Docs et export natif des PDF signés.
+                  Build Release non-debuggable signé (<code className="font-mono">apksigner</code> v1/v2/v3), accès Scoped Storage standard (<code className="font-mono">READ_MEDIA_*</code>, <code className="font-mono">MediaStore</code>), éditeur Word/Google Docs et export natif des PDF signés.
                 </p>
               </div>
             </div>

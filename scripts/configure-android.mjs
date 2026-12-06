@@ -8,23 +8,45 @@ const javaPkgDir = path.resolve('android/app/src/main/java/com/pivot/explorateur
 const mainActivityPath = path.join(javaPkgDir, 'MainActivity.java');
 const syncPluginPath = path.join(javaPkgDir, 'PivotDeviceSyncPlugin.java');
 
-const permissions = [
-  'android.permission.READ_EXTERNAL_STORAGE',
-  'android.permission.WRITE_EXTERNAL_STORAGE',
+const permissionTags = [
+  '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+  '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
+  '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+  '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
+  '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
+  '<uses-permission android:name="android.permission.INTERNET" />',
+  '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+  '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
+  '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+];
+
+const blockedPermissions = [
   'android.permission.MANAGE_EXTERNAL_STORAGE',
-  'android.permission.READ_MEDIA_IMAGES',
-  'android.permission.READ_MEDIA_VIDEO',
-  'android.permission.READ_MEDIA_AUDIO',
   'android.permission.REQUEST_INSTALL_PACKAGES',
   'android.permission.QUERY_ALL_PACKAGES',
-  'android.permission.INTERNET',
-  'android.permission.ACCESS_NETWORK_STATE',
-  'android.permission.ACCESS_WIFI_STATE',
-  'android.permission.CHANGE_WIFI_MULTICAST_STATE',
 ];
 
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
+
+  // Strip high-risk permissions flagged by Google Play Protect
+  for (const blocked of blockedPermissions) {
+    const permRegex = new RegExp(
+      `\\s*<uses-permission[^>]*android:name="${blocked.replace(/\./g, '\\.')}"[^>]*\\/?>`,
+      'g'
+    );
+    manifest = manifest.replace(permRegex, '');
+  }
+
+  // Ensure android:allowBackup="false" for security hardening
+  if (manifest.includes('android:allowBackup="true"')) {
+    manifest = manifest.replace('android:allowBackup="true"', 'android:allowBackup="false"');
+  } else if (!manifest.includes('android:allowBackup=')) {
+    manifest = manifest.replace(
+      '<application',
+      '<application\n        android:allowBackup="false"'
+    );
+  }
 
   // Enable requestLegacyExternalStorage for Android 10 compatibility
   if (!manifest.includes('android:requestLegacyExternalStorage')) {
@@ -34,17 +56,32 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
-  for (const perm of permissions) {
-    if (!manifest.includes(perm)) {
+  for (const tag of permissionTags) {
+    const nameMatch = tag.match(/android:name="([^"]+)"/);
+    const permName = nameMatch ? nameMatch[1] : '';
+    if (permName && !manifest.includes(`android:name="${permName}"`)) {
       manifest = manifest.replace(
         '<application',
-        `    <uses-permission android:name="${perm}" />\n\n    <application`
+        `    ${tag}\n\n    <application`
       );
     }
   }
 
+  // Standard Android 11+ <queries> visibility for user-launchable apps (replaces QUERY_ALL_PACKAGES)
+  if (!manifest.includes('android.intent.action.MAIN') || !manifest.includes('<queries>')) {
+    const queriesBlock = `    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>`;
+    if (!manifest.includes('<queries>')) {
+      manifest = manifest.replace('<application', `${queriesBlock}\n\n    <application`);
+    }
+  }
+
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Configured AndroidManifest.xml with file manager & package query permissions.');
+  console.log('Configured AndroidManifest.xml with clean Scoped Storage & <queries> permissions.');
 }
 
 if (fs.existsSync(buildGradlePath)) {
@@ -62,10 +99,12 @@ import android.app.PendingIntent;
 import android.app.RecoverableSecurityException;
 import android.content.ContentResolver;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
@@ -76,12 +115,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.provider.MediaStore;
-import android.provider.Settings;
 import android.util.Base64;
+import android.webkit.MimeTypeMap;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
-import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -93,8 +131,10 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
@@ -176,9 +216,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private boolean hasMediaOrStorageAccess() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
-            return true;
-        }
         if (Build.VERSION.SDK_INT >= 33) {
             return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
                 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
@@ -190,7 +227,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
     @PluginMethod
     public void getStorageStatus(PluginCall call) {
         JSObject ret = new JSObject();
-        boolean allFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager();
+        boolean granted = hasMediaOrStorageAccess();
         long totalBytes = 0L;
         long freeBytes = 0L;
         try {
@@ -199,8 +236,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
             freeBytes = stat.getAvailableBytes();
         } catch (Exception ignored) {
         }
-        ret.put("granted", hasMediaOrStorageAccess());
-        ret.put("allFilesAccess", allFiles);
+        ret.put("granted", granted);
+        ret.put("allFilesAccess", granted);
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         ret.put("totalBytes", totalBytes);
         ret.put("freeBytes", freeBytes);
@@ -209,18 +246,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     @PluginMethod
     public void requestStorageAccess(PluginCall call) {
-        boolean openAllFiles = Boolean.TRUE.equals(call.getBoolean("openAllFilesSettings", false));
-        if (openAllFiles && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            try {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                intent.setData(Uri.parse("package:" + getContext().getPackageName()));
-                getActivity().startActivity(intent);
-            } catch (Exception ex) {
-                Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
-                getActivity().startActivity(fallback);
-            }
-        }
-
         if (hasMediaOrStorageAccess()) {
             getStorageStatus(call);
             return;
@@ -236,11 +261,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
     @PermissionCallback
     private void permissionsResultCallback(PluginCall call) {
         if (call == null) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            if (getPermissionState("media") == PermissionState.DENIED && getPermissionState("storage") == PermissionState.DENIED) {
-                // Still return current status cleanly
-            }
-        }
         getStorageStatus(call);
     }
 
@@ -391,7 +411,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             JSObject res = new JSObject();
             res.put("files", files);
             res.put("total", files.length());
-            res.put("allFilesAccess", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager());
+            res.put("allFilesAccess", hasMediaOrStorageAccess());
             call.resolve(res);
         }).start();
     }
@@ -401,18 +421,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             JSArray apps = new JSArray();
             PackageManager pm = getContext().getPackageManager();
+            Set<String> seenPackages = new HashSet<>();
             try {
-                for (ApplicationInfo info : pm.getInstalledApplications(PackageManager.GET_META_DATA)) {
-                    boolean isSystem = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                    Intent launchIntent = pm.getLaunchIntentForPackage(info.packageName);
-                    if (isSystem && launchIntent == null) continue;
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> resolved = pm.queryIntentActivities(mainIntent, 0);
+                for (ResolveInfo ri : resolved) {
+                    if (ri.activityInfo == null || ri.activityInfo.packageName == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (seenPackages.contains(pkg)) continue;
+                    seenPackages.add(pkg);
 
-                    String label = String.valueOf(pm.getApplicationLabel(info));
+                    ApplicationInfo info = ri.activityInfo.applicationInfo;
+                    boolean isSystem = info != null && (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    String label = ri.loadLabel(pm) != null ? String.valueOf(ri.loadLabel(pm)) : pkg;
                     String versionName = "";
                     long versionCode = 0;
                     long lastUpdate = 0;
                     try {
-                        PackageInfo pi = pm.getPackageInfo(info.packageName, 0);
+                        PackageInfo pi = pm.getPackageInfo(pkg, 0);
                         versionName = pi.versionName != null ? pi.versionName : "";
                         versionCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                         lastUpdate = pi.lastUpdateTime;
@@ -420,20 +447,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
 
                     long apkSize = 0;
-                    if (info.sourceDir != null) {
+                    if (info != null && info.sourceDir != null) {
                         File apkFile = new File(info.sourceDir);
                         if (apkFile.exists()) apkSize = apkFile.length();
                     }
 
                     JSObject appObj = new JSObject();
-                    appObj.put("packageName", info.packageName);
+                    appObj.put("packageName", pkg);
                     appObj.put("name", label);
                     appObj.put("versionName", versionName);
                     appObj.put("versionCode", versionCode);
                     appObj.put("size", apkSize);
                     appObj.put("isSystem", isSystem);
                     appObj.put("lastUpdateTime", lastUpdate);
-                    appObj.put("canLaunch", launchIntent != null);
+                    appObj.put("canLaunch", true);
                     apps.put(appObj);
                 }
             } catch (Exception ex) {
@@ -521,6 +548,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }).start();
     }
 
+    private String guessMimeType(String filename) {
+        if (filename == null) return "application/octet-stream";
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        if (lower.endsWith(".doc")) return "application/msword";
+        String ext = MimeTypeMap.getFileExtensionFromUrl(lower);
+        if (ext != null && !ext.isEmpty()) {
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime != null) return mime;
+        }
+        return "application/octet-stream";
+    }
+
     @PluginMethod
     public void writeDeviceFile(PluginCall call) {
         String existingPath = call.getString("path");
@@ -536,6 +577,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             return;
         }
         new Thread(() -> {
+            byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
             try {
                 File target;
                 if (existingPath != null && !existingPath.isEmpty()) {
@@ -552,7 +594,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                     target = new File(dir, name);
                 }
-                byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
                 try (FileOutputStream fos = new FileOutputStream(target)) {
                     fos.write(bytes);
                 }
@@ -568,8 +609,41 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 res.put("size", target.length());
                 res.put("modifiedAt", target.lastModified());
                 call.resolve(res);
-            } catch (Exception ex) {
-                call.reject("Erreur écriture sur le mobile : " + ex.getMessage());
+                return;
+            } catch (Exception directEx) {
+                // Scoped Storage fallback on Android 10+ (no MANAGE_EXTERNAL_STORAGE required)
+                if (Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        String fileName = (name != null && !name.isEmpty())
+                            ? name
+                            : new File(existingPath).getName();
+                        ContentResolver resolver = getContext().getContentResolver();
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                        values.put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(fileName));
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOCUMENTS + "/Pivot");
+                        Uri collection = MediaStore.Files.getContentUri("external");
+                        Uri inserted = resolver.insert(collection, values);
+                        if (inserted != null) {
+                            try (OutputStream os = resolver.openOutputStream(inserted)) {
+                                if (os != null) {
+                                    os.write(bytes);
+                                }
+                            }
+                            JSObject res = new JSObject();
+                            res.put("path", "");
+                            res.put("uri", inserted.toString());
+                            res.put("size", bytes.length);
+                            res.put("modifiedAt", System.currentTimeMillis());
+                            call.resolve(res);
+                            return;
+                        }
+                    } catch (Exception mediaEx) {
+                        call.reject("Erreur écriture Scoped Storage : " + mediaEx.getMessage());
+                        return;
+                    }
+                }
+                call.reject("Erreur écriture sur le mobile : " + directEx.getMessage());
             }
         }).start();
     }
