@@ -24,15 +24,23 @@ import {
 import { Capacitor } from '@capacitor/core';
 import type {
   CloudAccount,
+  DesktopDriveInfo,
+  DesktopFsItem,
   FileEntry,
   NetworkConnection,
 } from '../types/files';
 import {
   ROOT_IDS,
   createFolder,
+  joinDesktopFsPath,
   mapDeviceDirPathToPivotRoot,
   type MoveDestination,
 } from '../services/fileStore';
+import {
+  createDesktopFolder,
+  listDesktopDirectory,
+  listDesktopDrives,
+} from '../services/deviceSyncService';
 import {
   type DeviceDirectoryItem,
   PivotDeviceSync,
@@ -43,6 +51,7 @@ import {
   browseSmbShare,
   browseWifiLanShare,
   createRemoteFolder,
+  isElectronDesktop,
 } from '../services/lanWifiService';
 import {
   createCloudFolder,
@@ -67,7 +76,7 @@ interface MoveFilesModalProps {
   allowDeleteSourceToggle?: boolean;
   defaultDeleteSource?: boolean;
   defaultMode?: 'copy' | 'move';
-  defaultTab?: 'mobile' | 'pivot' | 'servers';
+  defaultTab?: 'mobile' | 'pivot' | 'servers' | 'desktop';
 }
 
 type ServerBrowseTarget =
@@ -124,9 +133,14 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   defaultTab,
 }) => {
   const isNative = Capacitor.isNativePlatform();
-  const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot' | 'servers'>(() => {
-    if (defaultTab === 'mobile' && !isNative) return 'pivot';
-    return defaultTab || (isNative ? 'mobile' : 'pivot');
+  const isDesktop = !isNative && isElectronDesktop();
+  const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot' | 'servers' | 'desktop'>(() => {
+    if (defaultTab === 'mobile' && !isNative) return isDesktop ? 'desktop' : 'pivot';
+    if (defaultTab === 'desktop' && !isDesktop) return isNative ? 'mobile' : 'pivot';
+    if (defaultTab) return defaultTab;
+    if (isNative) return 'mobile';
+    if (isDesktop) return 'desktop';
+    return 'pivot';
   });
 
   // Explicit Move vs Copy mode across all destinations (prevents accidental duplicate photos)
@@ -146,6 +160,14 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [deviceDirs, setDeviceDirs] = useState<DeviceDirectoryItem[]>([]);
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
+
+  // Windows Desktop drives & folder browser state
+  const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
+  const [desktopPath, setDesktopPath] = useState<string>('');
+  const [desktopParentPath, setDesktopParentPath] = useState<string | null>(null);
+  const [desktopDirs, setDesktopDirs] = useState<DesktopFsItem[]>([]);
+  const [loadingDesktop, setLoadingDesktop] = useState(false);
+  const [desktopError, setDesktopError] = useState<string | null>(null);
 
   // Pivot folder browser state
   const [pivotParentId, setPivotParentId] = useState<string>(ROOT_IDS.PRIMARY);
@@ -210,6 +232,42 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       void loadAndroidDirectories('');
     }
   }, [browseTab, isNative, loadAndroidDirectories]);
+
+  const loadDesktopDrivesAndDir = useCallback(async (targetDirPath?: string) => {
+    setLoadingDesktop(true);
+    setDesktopError(null);
+    setCreatingFolder(false);
+    try {
+      const drives = await listDesktopDrives();
+      setDesktopDrives(drives);
+      const nextPath =
+        targetDirPath !== undefined
+          ? targetDirPath
+          : desktopPath || drives[0]?.rootPath || '';
+      if (!nextPath) {
+        setDesktopDirs([]);
+        setDesktopPath('');
+        setDesktopParentPath(null);
+        return;
+      }
+      const listing = await listDesktopDirectory(nextPath);
+      setDesktopPath(listing.path);
+      setDesktopParentPath(listing.parentPath);
+      setDesktopDirs(listing.items.filter((i) => i.isDirectory));
+    } catch (err) {
+      setDesktopError(
+        err instanceof Error ? err.message : 'Impossible de lire ce disque PC.'
+      );
+    } finally {
+      setLoadingDesktop(false);
+    }
+  }, [desktopPath]);
+
+  useEffect(() => {
+    if (browseTab === 'desktop' && isDesktop) {
+      void loadDesktopDrivesAndDir();
+    }
+  }, [browseTab, isDesktop, loadDesktopDrivesAndDir]);
 
   const loadServerDirectory = useCallback(
     async (
@@ -396,6 +454,13 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         setNewFolderName('');
         setCreatingFolder(false);
         await loadAndroidDirectories(res.path || currentPath);
+      } else if (browseTab === 'desktop' && isDesktop) {
+        if (!desktopPath) return;
+        const targetNewDir = joinDesktopFsPath(desktopPath, clean);
+        await createDesktopFolder(targetNewDir);
+        setNewFolderName('');
+        setCreatingFolder(false);
+        await loadDesktopDrivesAndDir(targetNewDir);
       } else if (browseTab === 'servers' && selectedServer) {
         if (selectedServer.kind === 'lan') {
           await createRemoteFolder(selectedServer.conn, serverSubPath, clean);
@@ -422,6 +487,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         err instanceof Error ? err.message : 'Erreur lors de la création du dossier.';
       if (browseTab === 'servers') {
         setServerError(msg);
+      } else if (browseTab === 'desktop') {
+        setDesktopError(msg);
       } else {
         setDirError(msg);
       }
@@ -432,6 +499,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   const handleMoveHere = async () => {
     if (browseTab === 'servers' && !selectedServer) return;
+    if (browseTab === 'desktop' && !desktopPath) return;
     setSubmitting(true);
     try {
       const effectiveMode: 'copy' | 'move' = allowDeleteSourceToggle
@@ -445,6 +513,15 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           dirPath: currentPath,
           folderName: currentAndroidFolderName,
           pivotParentId: mapDeviceDirPathToPivotRoot(currentPath, sampleKind),
+          mode: effectiveMode,
+        });
+      } else if (browseTab === 'desktop' && isDesktop) {
+        const parts = desktopPath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+        const driveLabel = parts[parts.length - 1] || desktopPath;
+        await onConfirmMove({
+          kind: 'desktop-path',
+          dirPath: desktopPath,
+          driveLabel,
           mode: effectiveMode,
         });
       } else if (browseTab === 'servers' && selectedServer) {
@@ -487,9 +564,18 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   const ctaVerb = actionVerb;
 
+  const desktopCurrentLabel = useMemo(() => {
+    if (!desktopPath) return 'Disques PC';
+    const trimmed = desktopPath.replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || desktopPath;
+  }, [desktopPath]);
+
   const destinationDisplayName =
     browseTab === 'mobile' && isNative
       ? currentAndroidFolderName
+      : browseTab === 'desktop' && isDesktop
+      ? desktopCurrentLabel
       : browseTab === 'servers'
       ? serverCurrentLabel
       : currentPivotTitle;
@@ -572,6 +658,23 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             >
               <Smartphone className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Tout le mobile</span>
+            </button>
+          )}
+          {isDesktop && (
+            <button
+              type="button"
+              onClick={() => {
+                setCreatingFolder(false);
+                setBrowseTab('desktop');
+              }}
+              className={`flex-1 h-9 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                browseTab === 'desktop'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Disques PC</span>
             </button>
           )}
           <button
@@ -797,6 +900,118 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                             {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} · {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
                           </p>
                         </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : browseTab === 'desktop' && isDesktop ? (
+            <>
+              {desktopDrives.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {desktopDrives.map((drive) => {
+                    const active =
+                      desktopPath.toLowerCase().startsWith(drive.rootPath.toLowerCase());
+                    return (
+                      <button
+                        key={drive.rootPath}
+                        type="button"
+                        onClick={() => void loadDesktopDrivesAndDir(drive.rootPath)}
+                        className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          active
+                            ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <HardDrive className="w-3.5 h-3.5" />
+                        {drive.letter} {drive.label ? `(${drive.label})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {desktopParentPath && (
+                    <button
+                      type="button"
+                      onClick={() => void loadDesktopDrivesAndDir(desktopParentPath)}
+                      aria-label="Dossier parent"
+                      className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
+                  )}
+                  <p className="text-xs font-semibold text-slate-800 truncate">
+                    {desktopPath || 'Choisissez un disque'}
+                  </p>
+                </div>
+                {desktopPath && (
+                  <button
+                    type="button"
+                    onClick={() => setCreatingFolder((v) => !v)}
+                    className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1 shrink-0"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
+                    Nouveau
+                  </button>
+                )}
+              </div>
+
+              {creatingFolder && (
+                <form
+                  onSubmit={handleCreateSubfolder}
+                  className="flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="Nom du nouveau dossier"
+                    className="flex-1 h-9 px-3 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submitting || !newFolderName.trim()}
+                    className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 disabled:opacity-60"
+                  >
+                    Créer
+                  </button>
+                </form>
+              )}
+
+              {desktopError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {desktopError}
+                </div>
+              )}
+
+              {loadingDesktop ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  Lecture des dossiers du disque...
+                </div>
+              ) : desktopDirs.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
+                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {desktopCurrentLabel} ».
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                  {desktopDirs.map((dir) => (
+                    <button
+                      key={dir.path}
+                      type="button"
+                      onClick={() => void loadDesktopDrivesAndDir(dir.path)}
+                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                        <span className="text-sm font-medium text-slate-900 truncate">
+                          {dir.name}
+                        </span>
                       </div>
                       <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                     </button>
@@ -1091,7 +1306,11 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={submitting || (browseTab === 'servers' && !selectedServer)}
+            disabled={
+              submitting ||
+              (browseTab === 'servers' && !selectedServer) ||
+              (browseTab === 'desktop' && !desktopPath)
+            }
             onClick={() => void handleMoveHere()}
             className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 shadow-xs"
           >
@@ -1101,6 +1320,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 ? 'Transfert en cours...'
                 : browseTab === 'servers' && !selectedServer
                 ? 'Choisissez un serveur'
+                : browseTab === 'desktop' && !desktopPath
+                ? 'Choisissez un disque'
                 : `${ctaVerb} vers « ${destinationDisplayName} »`}
             </span>
           </button>

@@ -29,13 +29,18 @@ import {
   listCloudFolder,
   uploadCloudFile,
 } from '../services/cloudStorageService';
-import { transferBetweenServers } from '../services/lanWifiService';
+import {
+  isElectronDesktop,
+  transferBetweenServers,
+} from '../services/lanWifiService';
 import {
   type MoveDestination,
   detectKindFromFilename,
   formatBytes,
+  joinDesktopFsPath,
   saveBytesToDestination,
 } from '../services/fileStore';
+import { createDesktopFolder } from '../services/deviceSyncService';
 import { MoveFilesModal } from './MoveFilesModal';
 
 export interface CloudPreviewPayload {
@@ -304,14 +309,25 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           remoteFile,
           handleAccountRefreshed
         );
-        const finalDest: MoveDestination =
-          dest.kind === 'android-path' && relSubDir
-            ? {
-                ...dest,
-                dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
-                folderName: relSubDir.split('/').pop() || dest.folderName,
-              }
-            : dest;
+        let finalDest: MoveDestination = dest;
+        if (dest.kind === 'android-path' && relSubDir) {
+          finalDest = {
+            ...dest,
+            dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
+            folderName: relSubDir.split('/').pop() || dest.folderName,
+          };
+        } else if (dest.kind === 'desktop-path' && relSubDir) {
+          const nextDir = relSubDir
+            .split('/')
+            .filter(Boolean)
+            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
+          await createDesktopFolder(nextDir).catch(() => {});
+          finalDest = {
+            ...dest,
+            dirPath: nextDir,
+            driveLabel: relSubDir.split('/').pop() || dest.driveLabel,
+          };
+        }
         await saveBytesToDestination({
           name: fileName,
           bytes,
@@ -327,6 +343,13 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
         relParent = ''
       ) => {
         const nextRel = relParent ? `${relParent}/${folderItem.name}` : folderItem.name;
+        if (dest.kind === 'desktop-path') {
+          const nextDir = nextRel
+            .split('/')
+            .filter(Boolean)
+            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
+          await createDesktopFolder(nextDir).catch(() => {});
+        }
         const children = await listCloudFolder(
           liveAccount,
           folderItem.path,
@@ -364,6 +387,8 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
       const destName =
         destination.kind === 'android-path'
           ? destination.folderName
+          : destination.kind === 'desktop-path'
+          ? destination.driveLabel
           : 'dossier Pivot';
       setStatusNote(
         `${savedCount} fichier${savedCount > 1 ? 's' : ''} ${
@@ -788,7 +813,13 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           excludeServerId={liveAccount.id}
           allowDeleteSourceToggle={true}
           defaultMode="move"
-          defaultTab={Capacitor.isNativePlatform() ? 'mobile' : 'servers'}
+          defaultTab={
+            Capacitor.isNativePlatform()
+              ? 'mobile'
+              : isElectronDesktop()
+              ? 'desktop'
+              : 'servers'
+          }
           onCloudAccountUpdated={handleAccountRefreshed}
           onClose={() => setTransferSourceItems(null)}
           onConfirmMove={handleConfirmUnifiedTransfer}

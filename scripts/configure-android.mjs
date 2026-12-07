@@ -1273,8 +1273,21 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }).start();
     }
 
+    private void removeMediaStoreEntryForPath(String absPath) {
+        if (absPath == null || absPath.isEmpty()) return;
+        try {
+            getContext().getContentResolver().delete(
+                MediaStore.Files.getContentUri("external"),
+                MediaStore.MediaColumns.DATA + "=?",
+                new String[] { absPath }
+            );
+        } catch (Exception ignored) {
+        }
+    }
+
     private boolean deleteFileOrDirRecursive(File target, List<String> scannedPaths) {
         if (target == null || !target.exists()) return false;
+        boolean wasFile = target.isFile();
         if (target.isDirectory()) {
             File[] children = target.listFiles();
             if (children != null) {
@@ -1285,8 +1298,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
         String p = target.getAbsolutePath();
         boolean ok = target.delete();
-        if (ok && scannedPaths != null) {
-            scannedPaths.add(p);
+        if (ok) {
+            if (wasFile) {
+                removeMediaStoreEntryForPath(p);
+            }
+            if (scannedPaths != null) {
+                scannedPaths.add(p);
+            }
         }
         return ok;
     }
@@ -1851,6 +1869,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 // 1. Try fast atomic File.renameTo when moving on same filesystem
                 if (sourceFile != null && sourceFile.exists() && sourceFile.renameTo(destFile)) {
+                    removeMediaStoreEntryForPath(sourceFile.getAbsolutePath());
                     MediaScannerConnection.scanFile(
                         getContext(),
                         new String[] { sourceFile.getAbsolutePath(), destFile.getAbsolutePath() },
@@ -1963,6 +1982,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     return;
                 }
 
+                if (sourcePath != null && !sourcePath.isEmpty()) {
+                    removeMediaStoreEntryForPath(sourcePath);
+                }
                 List<String> scanTargets = new ArrayList<>();
                 if (sourcePath != null && !sourcePath.isEmpty()) scanTargets.add(sourcePath);
                 scanTargets.add(destFile.getAbsolutePath());
@@ -2078,6 +2100,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 // Fast path when moving on same filesystem
                 if (isMove && sourceFile != null && sourceFile.exists() && sourceFile.renameTo(destTarget)) {
+                    if (!isDir) {
+                        removeMediaStoreEntryForPath(sourceFile.getAbsolutePath());
+                    }
                     scannedPaths.add(sourceFile.getAbsolutePath());
                     scannedPaths.add(destTarget.getAbsolutePath());
                     MediaScannerConnection.scanFile(getContext(), scannedPaths.toArray(new String[0]), null, null);

@@ -2549,6 +2549,127 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
   });
 }
 
+function normalizeDesktopComparePath(p) {
+  const clean = normalizeDesktopPath(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
+
+function isSameOrDescendantDesktopPath(ancestorPath, candidateDir) {
+  const a = normalizeDesktopComparePath(ancestorPath);
+  const c = normalizeDesktopComparePath(candidateDir);
+  if (a === c) return true;
+  const sep = process.platform === 'win32' ? '\\' : path.sep;
+  return c.startsWith(a + sep);
+}
+
+async function resolveUniqueDesktopTarget(destDir, desiredName, isDirectory) {
+  const cleanName = String(desiredName || (isDirectory ? 'dossier' : 'fichier')).trim();
+  const firstCandidate = path.join(destDir, cleanName);
+  if (!fs.existsSync(firstCandidate)) {
+    return firstCandidate;
+  }
+  const ext = isDirectory ? '' : path.extname(cleanName);
+  const stem = ext ? cleanName.slice(0, -ext.length) : cleanName;
+  for (let i = 1; i < 500; i += 1) {
+    const alt = path.join(destDir, `${stem} (${i})${ext}`);
+    if (!fs.existsSync(alt)) {
+      return alt;
+    }
+  }
+  return path.join(destDir, `${stem}_${Date.now()}${ext}`);
+}
+
+async function copyDesktopRecursive(srcPath, destPath) {
+  const st = await fs.promises.stat(srcPath);
+  if (st.isDirectory()) {
+    await fs.promises.mkdir(destPath, { recursive: true });
+    const entries = await fs.promises.readdir(srcPath, { withFileTypes: true });
+    for (const ent of entries) {
+      const childSrc = path.join(srcPath, ent.name);
+      const childDest = path.join(destPath, ent.name);
+      await copyDesktopRecursive(childSrc, childDest);
+    }
+    return;
+  }
+  await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+  await fs.promises.copyFile(srcPath, destPath);
+}
+
+async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
+  const list = Array.isArray(fromPaths) ? fromPaths.filter(Boolean) : [];
+  if (list.length === 0 || !toDirPath) {
+    throw new Error('Chemins source et dossier de destination requis.');
+  }
+  const destDir = normalizeDesktopPath(toDirPath);
+  await fs.promises.mkdir(destDir, { recursive: true });
+
+  let processedCount = 0;
+  let skippedCount = 0;
+  const errors = [];
+  const isMove = mode === 'move';
+
+  for (const rawFrom of list) {
+    try {
+      const srcPath = normalizeDesktopPath(rawFrom);
+      if (!fs.existsSync(srcPath)) {
+        skippedCount += 1;
+        continue;
+      }
+      const st = await fs.promises.stat(srcPath);
+      const isDir = st.isDirectory();
+
+      if (isDir && isSameOrDescendantDesktopPath(srcPath, destDir)) {
+        errors.push(`Impossible de transférer « ${path.basename(srcPath)} » dans lui-même.`);
+        skippedCount += 1;
+        continue;
+      }
+
+      const srcParent = normalizeDesktopComparePath(path.dirname(srcPath));
+      const destCompare = normalizeDesktopComparePath(destDir);
+      if (isMove && srcParent === destCompare) {
+        processedCount += 1;
+        continue;
+      }
+
+      const targetPath = await resolveUniqueDesktopTarget(
+        destDir,
+        path.basename(srcPath),
+        isDir
+      );
+
+      if (isMove) {
+        try {
+          await fs.promises.rename(srcPath, targetPath);
+        } catch (renameErr) {
+          // Cross-volume move (e.g. C:\ -> D:\) or Windows busy directory
+          await copyDesktopRecursive(srcPath, targetPath);
+          if (isDir) {
+            await fs.promises.rm(srcPath, { recursive: true, force: true });
+          } else {
+            await fs.promises.unlink(srcPath);
+          }
+        }
+      } else {
+        await copyDesktopRecursive(srcPath, targetPath);
+      }
+
+      processedCount += 1;
+    } catch (itemErr) {
+      skippedCount += 1;
+      errors.push(
+        itemErr instanceof Error ? itemErr.message : 'Erreur opération fichier'
+      );
+    }
+  }
+
+  return {
+    ok: processedCount > 0 || errors.length === 0,
+    processedCount,
+    skippedCount,
+    errors,
+  };
+}
+
 async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}) {
   const {
     wifiShareRunning = false,
@@ -2718,6 +2839,40 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       normalizeDesktopPath(payload.toPath)
     );
     sendJson(res, 200, { renamed: true });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/fs/copy' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await copyOrMoveDesktopPaths({
+        fromPaths: payload.fromPaths,
+        toDirPath: payload.toDirPath,
+        mode: 'copy',
+      });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur copie Windows.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/fs/move' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await copyOrMoveDesktopPaths({
+        fromPaths: payload.fromPaths,
+        toDirPath: payload.toDirPath,
+        mode: 'move',
+      });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur déplacement Windows.',
+      });
+    }
     return true;
   }
 

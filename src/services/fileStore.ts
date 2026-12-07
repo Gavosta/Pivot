@@ -681,6 +681,12 @@ export type MoveDestination =
       mode?: 'copy' | 'move';
     }
   | {
+      kind: 'desktop-path';
+      dirPath: string;
+      driveLabel: string;
+      mode?: 'copy' | 'move';
+    }
+  | {
       kind: 'pivot-folder';
       folderId: string;
       mode?: 'copy' | 'move';
@@ -699,6 +705,87 @@ export type MoveDestination =
       deleteSource?: boolean;
       mode?: 'copy' | 'move';
     };
+
+export function joinDesktopFsPath(dirPath: string, name: string): string {
+  const sep = dirPath.includes('\\') || /^[a-zA-Z]:/.test(dirPath) ? '\\' : '/';
+  const cleanDir = dirPath.replace(/[\\/]+$/, '');
+  const cleanName = name.replace(/^[\\/]+/, '');
+  return cleanDir ? `${cleanDir}${sep}${cleanName}` : cleanName;
+}
+
+async function createDesktopFsDir(dirPath: string): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dirPath }),
+  });
+  if (!res.ok) {
+    throw new Error('Impossible de créer le dossier sur le disque PC.');
+  }
+}
+
+async function writeBytesToDesktopFs(
+  dirPath: string,
+  fileName: string,
+  bytes: Uint8Array
+): Promise<void> {
+  const targetPath = joinDesktopFsPath(dirPath, fileName);
+  const qs = new URLSearchParams({ path: targetPath });
+  const body = new Blob([new Uint8Array(bytes)]);
+  const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  });
+  if (!res.ok) {
+    throw new Error('Impossible d’écrire le fichier sur le disque PC.');
+  }
+}
+
+async function readEntryBytesAnySource(entry: FileEntry): Promise<Uint8Array | null> {
+  const cached = await getFileBlob(entry.id);
+  if (cached) return cached;
+  if (
+    Capacitor.isNativePlatform() &&
+    entry.source === 'android-device' &&
+    (entry.devicePath || entry.deviceUri)
+  ) {
+    try {
+      const res = await PivotDeviceSync.readDeviceFile({
+        path: entry.devicePath,
+        uri: entry.deviceUri,
+      });
+      const bin = atob(res.dataBase64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function resolveAndroidPhysicalDirForPivotRoot(
+  folderId: string
+): { dirPath: string; folderName: string } | null {
+  switch (folderId) {
+    case ROOT_IDS.DOWNLOADS:
+      return { dirPath: '/storage/emulated/0/Download', folderName: 'Download' };
+    case ROOT_IDS.DOCUMENTS:
+      return { dirPath: '/storage/emulated/0/Documents/Pivot', folderName: 'Pivot' };
+    case ROOT_IDS.DCIM:
+      return { dirPath: '/storage/emulated/0/Pictures/Pivot', folderName: 'Pivot' };
+    case ROOT_IDS.VIDEOS:
+      return { dirPath: '/storage/emulated/0/Movies/Pivot', folderName: 'Pivot' };
+    case ROOT_IDS.MUSIC:
+      return { dirPath: '/storage/emulated/0/Music/Pivot', folderName: 'Pivot' };
+    default:
+      return null;
+  }
+}
 
 export function mapDeviceDirPathToPivotRoot(
   dirPath: string,
@@ -754,6 +841,47 @@ export async function moveEntriesToDestination(
   for (const id of ids) {
     const entry = byId.get(id);
     if (!entry || entry.isSystem) continue;
+
+    if (destination.kind === 'desktop-path') {
+      try {
+        if (entry.kind === 'folder') {
+          const nextDir = joinDesktopFsPath(destination.dirPath, entry.name);
+          await createDesktopFsDir(nextDir);
+          const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
+          if (children.length > 0) {
+            const subRes = await moveEntriesToDestination(
+              children.map((c) => c.id),
+              {
+                kind: 'desktop-path',
+                dirPath: nextDir,
+                driveLabel: entry.name,
+                mode: 'move',
+              }
+            );
+            failedCount += subRes.failedCount;
+            if (subRes.needsAllFilesAccess) needsAllFilesAccess = true;
+          }
+          await idbDelete('files', entry.id);
+          movedCount += 1;
+          continue;
+        }
+
+        const bytes = await readEntryBytesAnySource(entry);
+        if (!bytes) {
+          failedCount += 1;
+          continue;
+        }
+        await writeBytesToDesktopFs(destination.dirPath, entry.name, bytes);
+        const delRes = await deleteEntryFromPhysicalDevice(entry);
+        if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+        await idbDelete('blobs', entry.id).catch(() => {});
+        await idbDelete('files', entry.id);
+        movedCount += 1;
+      } catch {
+        failedCount += 1;
+      }
+      continue;
+    }
 
     if (destination.kind === 'android-path') {
       if (entry.kind === 'folder') {
@@ -886,6 +1014,45 @@ export async function moveEntriesToDestination(
       continue;
     }
 
+    // On Capacitor native Android, moving an android-device file into another system Pivot root
+    // physically moves the file on disk and deletes the old MediaStore entry so sync does not revert/duplicate it.
+    if (
+      Capacitor.isNativePlatform() &&
+      destination.kind === 'pivot-folder' &&
+      entry.kind !== 'folder' &&
+      entry.source === 'android-device' &&
+      (entry.devicePath || entry.deviceUri)
+    ) {
+      const physicalRoot = resolveAndroidPhysicalDirForPivotRoot(targetFolderId);
+      if (physicalRoot && entry.parentId !== targetFolderId) {
+        try {
+          const res = await PivotDeviceSync.moveDeviceFile({
+            sourcePath: entry.devicePath,
+            sourceUri: entry.deviceUri,
+            targetDirPath: physicalRoot.dirPath,
+            fileName: entry.name,
+          });
+          if (res.moved && res.newPath) {
+            await idbPut('files', {
+              ...entry,
+              parentId: targetFolderId,
+              devicePath: res.newPath,
+              deviceUri: res.newUri || entry.deviceUri,
+              parentFolderName: res.parentFolderName || physicalRoot.folderName,
+              modifiedAt: res.modifiedAt || Date.now(),
+            });
+            movedCount += 1;
+            continue;
+          }
+          if (res.needsAllFilesAccess) {
+            needsAllFilesAccess = true;
+          }
+        } catch {
+          // Fallback to IndexedDB parent update below
+        }
+      }
+    }
+
     const targetFolder = byId.get(targetFolderId);
     const targetFolderName = targetFolder?.name || entry.parentFolderName;
 
@@ -988,6 +1155,22 @@ export async function copyEntriesToDestination(
     if (entry.isSystem) return;
 
     if (entry.kind === 'folder') {
+      if (dest.kind === 'desktop-path') {
+        const nextDesktopDir = joinDesktopFsPath(dest.dirPath, entry.name);
+        await createDesktopFsDir(nextDesktopDir);
+        const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
+        for (const child of children) {
+          await copySingleEntry(child, {
+            kind: 'desktop-path',
+            dirPath: nextDesktopDir,
+            driveLabel: entry.name,
+            mode: 'copy',
+          });
+        }
+        copiedCount += 1;
+        return;
+      }
+
       const targetPivotId =
         dest.kind === 'pivot-folder'
           ? dest.folderId
@@ -1110,6 +1293,24 @@ export async function saveBytesToDestination(params: {
 }): Promise<FileEntry> {
   const kind = detectKindFromFilename(params.name, params.mimeType);
   const now = Date.now();
+
+  if (params.destination.kind === 'desktop-path') {
+    await writeBytesToDesktopFs(params.destination.dirPath, params.name, params.bytes);
+    const savedPath = joinDesktopFsPath(params.destination.dirPath, params.name);
+    return {
+      id: `desktop-fs::${savedPath}`,
+      name: params.name,
+      parentId: ROOT_IDS.PRIMARY,
+      kind,
+      size: params.bytes.byteLength,
+      mimeType: params.mimeType || 'application/octet-stream',
+      createdAt: now,
+      modifiedAt: now,
+      trashed: false,
+      source: 'local',
+      parentFolderName: params.destination.driveLabel,
+    };
+  }
 
   if (params.destination.kind === 'android-path' && Capacitor.isNativePlatform()) {
     const cleanDir = params.destination.dirPath.replace(/\/+$/, '');

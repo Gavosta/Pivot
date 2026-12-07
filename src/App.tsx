@@ -4,14 +4,17 @@ import {
   ArrowRightLeft,
   ArrowUpDown,
   CheckSquare,
+  ClipboardPaste,
   Clock,
   Cloud,
+  Copy,
   Download,
   DownloadCloud,
   ExternalLink,
   FilePlus2,
   FileText,
   FileVideo,
+  Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -28,6 +31,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Scissors,
   Server,
   Smartphone,
   Square,
@@ -54,6 +58,7 @@ import type {
 import {
   ROOT_IDS,
   cleanStorageItems,
+  copyEntriesToDestination,
   createFolder,
   deleteNetworkConnection,
   deleteSignatureProfile,
@@ -63,6 +68,7 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  joinDesktopFsPath,
   type MoveDestination,
   listAllFiles,
   listNetworkConnections,
@@ -71,12 +77,14 @@ import {
   permanentlyDeleteMultipleFiles,
   renameFileEntry,
   restoreFileEntry,
+  saveBytesToDestination,
   saveNetworkConnection,
   saveNewFile,
   saveSignatureProfile,
   updateFileBlob,
 } from './services/fileStore';
 import {
+  copyDesktopPaths,
   createDesktopFolder,
   createMobileFolder,
   deleteDesktopPath,
@@ -94,6 +102,7 @@ import {
   listDesktopDrives,
   listMobileDirectoryContents,
   type MobileFolderListing,
+  moveDesktopPaths,
   readDesktopFileBytes,
   readMobileFileBytes,
   renameDesktopPath,
@@ -101,6 +110,7 @@ import {
   subscribeToDeviceChanges,
   syncAndroidDevice,
   syncLinkedWebFolders,
+  transferMobilePath,
   uninstallAndroidApp,
   unlinkWebFolder,
   writeDesktopFileBytes,
@@ -270,6 +280,23 @@ export default function App() {
   } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [desktopSelectionMode, setDesktopSelectionMode] = useState(false);
+  const [selectedDesktopPaths, setSelectedDesktopPaths] = useState<Set<string>>(new Set());
+  const lastDesktopSelectedIndexRef = useRef<number | null>(null);
+  const lastPivotSelectedIndexRef = useRef<number | null>(null);
+  const [mobileSelectionMode, setMobileSelectionMode] = useState(false);
+  const [selectedMobileKeys, setSelectedMobileKeys] = useState<Set<string>>(new Set());
+  const [clipboardState, setClipboardState] = useState<
+    | { mode: 'copy' | 'cut'; sourceKind: 'desktop'; paths: string[]; items: DesktopFsItem[] }
+    | { mode: 'copy' | 'cut'; sourceKind: 'pivot'; entries: FileEntry[] }
+    | null
+  >(null);
+  const [dragPayload, setDragPayload] = useState<
+    | { sourceKind: 'desktop'; paths: string[] }
+    | { sourceKind: 'pivot'; ids: string[] }
+    | null
+  >(null);
+  const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [moveModalItems, setMoveModalItems] = useState<FileEntry[] | null>(null);
 
   // Automatic Local Wi-Fi (LAN) scan state
@@ -327,6 +354,9 @@ export default function App() {
     loading: boolean;
     error: string | null;
   } | null>(null);
+  const [mobileNavStack, setMobileNavStack] = useState<
+    Array<{ dirPath?: string; safTreeUri?: string; documentId?: string; rootLabel: string }>
+  >([]);
   const [mobileFolderEditSession, setMobileFolderEditSession] = useState<{
     syntheticId: string;
     path?: string;
@@ -827,6 +857,12 @@ export default function App() {
   const clearSelection = useCallback(() => {
     setSelectionMode(false);
     setSelectedIds(new Set());
+    setDesktopSelectionMode(false);
+    setSelectedDesktopPaths(new Set());
+    setMobileSelectionMode(false);
+    setSelectedMobileKeys(new Set());
+    lastDesktopSelectedIndexRef.current = null;
+    lastPivotSelectedIndexRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -839,6 +875,43 @@ export default function App() {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleDesktopSelect = useCallback(
+    (pathStr: string, index?: number, orderedPaths?: string[], shiftKey = false) => {
+      setDesktopSelectionMode(true);
+      setSelectedDesktopPaths((prev) => {
+        const next = new Set(prev);
+        if (
+          shiftKey &&
+          typeof index === 'number' &&
+          orderedPaths &&
+          lastDesktopSelectedIndexRef.current !== null
+        ) {
+          const start = Math.min(lastDesktopSelectedIndexRef.current, index);
+          const end = Math.max(lastDesktopSelectedIndexRef.current, index);
+          for (let i = start; i <= end; i += 1) {
+            if (orderedPaths[i]) next.add(orderedPaths[i]);
+          }
+          return next;
+        }
+        if (next.has(pathStr)) next.delete(pathStr);
+        else next.add(pathStr);
+        if (typeof index === 'number') lastDesktopSelectedIndexRef.current = index;
+        return next;
+      });
+    },
+    []
+  );
+
+  const toggleMobileSelect = useCallback((key: string) => {
+    setMobileSelectionMode(true);
+    setSelectedMobileKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }, []);
@@ -944,20 +1017,78 @@ export default function App() {
   );
 
   const handleItemClick = useCallback(
-    (entry: FileEntry) => {
+    (
+      entry: FileEntry,
+      e?: React.MouseEvent,
+      index?: number,
+      orderedIds?: string[]
+    ) => {
       if (holdTriggeredRef.current) {
         holdTriggeredRef.current = false;
         return;
       }
+      if ((e?.ctrlKey || e?.metaKey || e?.shiftKey) && !entry.isSystem) {
+        setSelectionMode(true);
+        if (
+          e.shiftKey &&
+          typeof index === 'number' &&
+          orderedIds &&
+          lastPivotSelectedIndexRef.current !== null
+        ) {
+          const start = Math.min(lastPivotSelectedIndexRef.current, index);
+          const end = Math.max(lastPivotSelectedIndexRef.current, index);
+          const selectableSet = new Set(
+            files.filter((i) => !i.isSystem).map((i) => i.id)
+          );
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (let i = start; i <= end; i += 1) {
+              const id = orderedIds[i];
+              if (id && selectableSet.has(id)) next.add(id);
+            }
+            return next;
+          });
+        } else {
+          toggleSelectItem(entry.id);
+          if (typeof index === 'number') {
+            lastPivotSelectedIndexRef.current = index;
+          }
+        }
+        return;
+      }
       if (selectionMode) {
         if (!entry.isSystem) {
-          toggleSelectItem(entry.id);
+          if (
+            e?.shiftKey &&
+            typeof index === 'number' &&
+            orderedIds &&
+            lastPivotSelectedIndexRef.current !== null
+          ) {
+            const start = Math.min(lastPivotSelectedIndexRef.current, index);
+            const end = Math.max(lastPivotSelectedIndexRef.current, index);
+            const selectableSet = new Set(
+              files.filter((i) => !i.isSystem).map((i) => i.id)
+            );
+            setSelectedIds((prev) => {
+              const next = new Set(prev);
+              for (let i = start; i <= end; i += 1) {
+                const id = orderedIds[i];
+                if (id && selectableSet.has(id)) next.add(id);
+              }
+              return next;
+            });
+          } else {
+            toggleSelectItem(entry.id);
+            if (typeof index === 'number') {
+              lastPivotSelectedIndexRef.current = index;
+            }
+          }
         }
         return;
       }
       handleOpenFile(entry);
     },
-    [handleOpenFile, selectionMode, toggleSelectItem]
+    [files, handleOpenFile, selectionMode, toggleSelectItem]
   );
 
   const handleOpenGoogleDriveItem = async (item: GoogleDriveDocItem) => {
@@ -1191,22 +1322,161 @@ export default function App() {
     async (destination: MoveDestination) => {
       if (!moveModalItems || moveModalItems.length === 0) return;
       const itemsSnapshot = [...moveModalItems];
-      const hasMobileFs = itemsSnapshot.some((i) => i.id.startsWith('mobile-fs::'));
+      const hasMobileFs = itemsSnapshot.some(
+        (i) => i.id.startsWith('mobile-fs::') || i.id.startsWith('mobile-dir::')
+      );
       const hasDesktopFs = itemsSnapshot.some((i) => i.id.startsWith('desktop-fs::'));
       const currentFilesSnapshot = [...files];
+
+      const effectiveMode: 'copy' | 'move' =
+        destination.mode ??
+        (destination.kind === 'lan-server' || destination.kind === 'cloud-account'
+          ? destination.deleteSource
+            ? 'move'
+            : 'copy'
+          : 'move');
+      const shouldDeleteSource = effectiveMode === 'move';
 
       let movedCount = 0;
       let failedCount = 0;
       let needsAllFilesAccess = false;
 
+      const importDesktopFsRecursiveToPivotOrAndroid = async (
+        srcPath: string,
+        name: string,
+        isDirectory: boolean,
+        mimeType: string,
+        dest: MoveDestination
+      ) => {
+        if (isDirectory) {
+          let nextDest = dest;
+          if (dest.kind === 'pivot-folder') {
+            const createdFolder = await createFolder(name, dest.folderId);
+            nextDest = { kind: 'pivot-folder', folderId: createdFolder.id, mode: effectiveMode };
+          } else if (dest.kind === 'android-path' && isNativeAndroidDevice()) {
+            const created = await PivotDeviceSync.createDeviceDirectory({
+              parentPath: dest.dirPath,
+              name,
+            });
+            nextDest = {
+              kind: 'android-path',
+              dirPath: created.path || `${dest.dirPath.replace(/\/+$/, '')}/${name}`,
+              folderName: name,
+              pivotParentId: dest.pivotParentId,
+              mode: effectiveMode,
+            };
+          }
+          const listing = await listDesktopDirectory(srcPath);
+          for (const child of listing.items) {
+            await importDesktopFsRecursiveToPivotOrAndroid(
+              child.path,
+              child.name,
+              child.isDirectory,
+              child.mimeType,
+              nextDest
+            );
+          }
+          if (shouldDeleteSource) {
+            await deleteDesktopPath(srcPath, true);
+          }
+          return;
+        }
+        const bytes = await readDesktopFileBytes(srcPath);
+        await saveBytesToDestination({
+          name,
+          bytes,
+          mimeType,
+          destination: dest,
+        });
+        if (shouldDeleteSource) {
+          await deleteDesktopPath(srcPath, false);
+        }
+      };
+
+      const importMobileEntryRecursiveToPivotOrDesktop = async (
+        entry: FileEntry,
+        dest: MoveDestination
+      ) => {
+        if (entry.kind === 'folder') {
+          let nextDest = dest;
+          if (dest.kind === 'pivot-folder') {
+            const createdFolder = await createFolder(entry.name, dest.folderId);
+            nextDest = { kind: 'pivot-folder', folderId: createdFolder.id, mode: effectiveMode };
+          } else if (dest.kind === 'desktop-path') {
+            const nextDir = joinDesktopFsPath(dest.dirPath, entry.name);
+            await createDesktopFolder(nextDir);
+            nextDest = { kind: 'desktop-path', dirPath: nextDir, driveLabel: entry.name, mode: effectiveMode };
+          }
+          const dirPath = entry.devicePath;
+          const safUri = entry.deviceUri;
+          const isSaf = Boolean(safUri && safUri.startsWith('content://'));
+          const listing = await listMobileDirectoryContents({
+            dirPath: isSaf ? undefined : dirPath,
+            safTreeUri: isSaf ? mobileFolderState?.safTreeUri : undefined,
+            documentId: isSaf ? entry.id.slice('mobile-dir::'.length) : undefined,
+          });
+          for (const subDir of listing.directories) {
+            await importMobileEntryRecursiveToPivotOrDesktop(
+              {
+                id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                name: subDir.name,
+                parentId: null,
+                kind: 'folder',
+                size: 0,
+                mimeType: 'inode/directory',
+                createdAt: Date.now(),
+                modifiedAt: Date.now(),
+                trashed: false,
+                devicePath: subDir.path,
+                deviceUri: subDir.uri,
+              },
+              nextDest
+            );
+          }
+          for (const f of listing.files) {
+            await importMobileEntryRecursiveToPivotOrDesktop(
+              {
+                id: `mobile-fs::${f.path || f.uri}`,
+                name: f.name,
+                parentId: null,
+                kind: detectKindFromFilename(f.name, f.mimeType),
+                size: f.size,
+                mimeType: f.mimeType,
+                createdAt: f.modifiedAt,
+                modifiedAt: f.modifiedAt,
+                trashed: false,
+                devicePath: f.path,
+                deviceUri: f.uri,
+              },
+              nextDest
+            );
+          }
+          if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
+            const delRes = await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri });
+            if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+          }
+          return;
+        }
+        const bytes = await readMobileFileBytes({ path: entry.devicePath, uri: entry.deviceUri });
+        await saveBytesToDestination({
+          name: entry.name,
+          bytes,
+          mimeType: entry.mimeType,
+          destination: dest,
+        });
+        if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
+          const delRes = await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri });
+          if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+        }
+      };
+
       if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
-        const shouldDeleteSource = Boolean(destination.deleteSource);
         const destName =
           destination.kind === 'lan-server'
             ? destination.connection.name
             : destination.account.name;
         notify(
-          `${shouldDeleteSource ? 'Déplacement' : 'Transfert'} vers « ${destName} »...`
+          `${shouldDeleteSource ? 'Déplacement' : 'Copie'} vers « ${destName} »...`
         );
 
         const uploadSingleFileToServerOrCloud = async (
@@ -1316,16 +1586,10 @@ export default function App() {
           }
         };
 
-        const uploadEntryRecursive = async (
-          item: FileEntry,
-          targetSubPathOrFolderId: string
-        ) => {
-          if (item.kind !== 'folder') {
-            await uploadSingleFileToServerOrCloud(item, targetSubPathOrFolderId);
-            movedCount += 1;
-            return;
-          }
-
+        const ensureRemoteSubdir = async (
+          targetSubPathOrFolderId: string,
+          folderName: string
+        ): Promise<string> => {
           let childTarget = targetSubPathOrFolderId;
           if (destination.kind === 'lan-server') {
             if (
@@ -1336,16 +1600,16 @@ export default function App() {
               await createRemoteFolder(
                 destination.connection,
                 targetSubPathOrFolderId,
-                item.name
+                folderName
               ).catch(() => {});
               const cleanParent = targetSubPathOrFolderId.replace(/^\/+|\/+$/g, '');
-              childTarget = cleanParent ? `${cleanParent}/${item.name}` : item.name;
+              childTarget = cleanParent ? `${cleanParent}/${folderName}` : folderName;
             }
           } else {
             await createCloudFolder(
               destination.account,
               targetSubPathOrFolderId,
-              item.name,
+              folderName,
               handleCloudAccountRefresh
             ).catch(() => {});
             if (
@@ -1360,15 +1624,113 @@ export default function App() {
               const found = listed.find(
                 (c) =>
                   c.isDirectory &&
-                  c.name.toLowerCase() === item.name.toLowerCase()
+                  c.name.toLowerCase() === folderName.toLowerCase()
               );
               if (found) {
                 childTarget = found.path;
               }
             } else {
               const cleanParent = targetSubPathOrFolderId.replace(/^\/+|\/+$/g, '');
-              childTarget = cleanParent ? `${cleanParent}/${item.name}` : item.name;
+              childTarget = cleanParent ? `${cleanParent}/${folderName}` : folderName;
             }
+          }
+          return childTarget;
+        };
+
+        const uploadEntryRecursive = async (
+          item: FileEntry,
+          targetSubPathOrFolderId: string
+        ) => {
+          if (item.kind !== 'folder') {
+            await uploadSingleFileToServerOrCloud(item, targetSubPathOrFolderId);
+            movedCount += 1;
+            return;
+          }
+
+          const childTarget = await ensureRemoteSubdir(
+            targetSubPathOrFolderId,
+            item.name
+          );
+
+          if (item.id.startsWith('desktop-fs::')) {
+            const desktopDirPath = item.id.slice('desktop-fs::'.length);
+            const listing = await listDesktopDirectory(desktopDirPath);
+            for (const child of listing.items) {
+              const childEntry: FileEntry = {
+                id: `desktop-fs::${child.path}`,
+                name: child.name,
+                parentId: null,
+                kind: child.isDirectory
+                  ? 'folder'
+                  : detectKindFromFilename(child.name, child.mimeType),
+                size: child.size,
+                mimeType: child.mimeType,
+                createdAt: child.modifiedAt,
+                modifiedAt: child.modifiedAt,
+                trashed: false,
+              };
+              await uploadEntryRecursive(childEntry, childTarget);
+            }
+            if (shouldDeleteSource) {
+              await deleteDesktopPath(desktopDirPath, true);
+            }
+            movedCount += 1;
+            return;
+          }
+
+          if (item.id.startsWith('mobile-dir::')) {
+            const rawKey = item.id.slice('mobile-dir::'.length);
+            const isSaf = Boolean(item.deviceUri && item.deviceUri.startsWith('content://'));
+            const listing = await listMobileDirectoryContents({
+              dirPath: isSaf ? undefined : item.devicePath || rawKey,
+              safTreeUri: isSaf ? mobileFolderState?.safTreeUri : undefined,
+              documentId: isSaf ? rawKey : undefined,
+            });
+            for (const subDir of listing.directories) {
+              await uploadEntryRecursive(
+                {
+                  id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                  name: subDir.name,
+                  parentId: null,
+                  kind: 'folder',
+                  size: 0,
+                  mimeType: 'inode/directory',
+                  createdAt: Date.now(),
+                  modifiedAt: Date.now(),
+                  trashed: false,
+                  devicePath: subDir.path,
+                  deviceUri: subDir.uri,
+                },
+                childTarget
+              );
+            }
+            for (const f of listing.files) {
+              await uploadEntryRecursive(
+                {
+                  id: `mobile-fs::${f.path || f.uri}`,
+                  name: f.name,
+                  parentId: null,
+                  kind: detectKindFromFilename(f.name, f.mimeType),
+                  size: f.size,
+                  mimeType: f.mimeType,
+                  createdAt: f.modifiedAt,
+                  modifiedAt: f.modifiedAt,
+                  trashed: false,
+                  devicePath: f.path,
+                  deviceUri: f.uri,
+                },
+                childTarget
+              );
+            }
+            if (shouldDeleteSource && (item.devicePath || item.deviceUri)) {
+              const delRes = await deleteMobilePath({
+                path: item.devicePath,
+                uri: item.deviceUri,
+              });
+              if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+            }
+            movedCount += 1;
+            return;
           }
 
           const children = currentFilesSnapshot.filter(
@@ -1383,6 +1745,7 @@ export default function App() {
               syncToDevice: true,
             });
           }
+          movedCount += 1;
         };
 
         for (const item of itemsSnapshot) {
@@ -1400,76 +1763,91 @@ export default function App() {
         const standardIds = itemsSnapshot
           .filter(
             (i) =>
-              !i.id.startsWith('mobile-fs::') && !i.id.startsWith('desktop-fs::')
+              !i.id.startsWith('mobile-fs::') &&
+              !i.id.startsWith('mobile-dir::') &&
+              !i.id.startsWith('desktop-fs::')
           )
           .map((i) => i.id);
 
         if (standardIds.length > 0) {
-          const res = await moveEntriesToDestination(standardIds, destination);
-          movedCount += res.movedCount;
-          failedCount += res.failedCount;
-          if (res.needsAllFilesAccess) {
-            needsAllFilesAccess = true;
+          if (effectiveMode === 'copy') {
+            const res = await copyEntriesToDestination(standardIds, destination);
+            movedCount += res.copiedCount;
+            failedCount += res.failedCount;
+            if (res.needsAllFilesAccess) {
+              needsAllFilesAccess = true;
+            }
+          } else {
+            const res = await moveEntriesToDestination(standardIds, destination);
+            movedCount += res.movedCount;
+            failedCount += res.failedCount;
+            if (res.needsAllFilesAccess) {
+              needsAllFilesAccess = true;
+            }
           }
         }
 
-        for (const item of itemsSnapshot) {
-          if (item.id.startsWith('mobile-fs::')) {
-            try {
-              if (
-                destination.kind === 'android-path' &&
-                isNativeAndroidDevice()
-              ) {
-                const res = await PivotDeviceSync.moveDeviceFile({
-                  sourcePath: item.devicePath,
-                  sourceUri: item.deviceUri,
-                  targetDirPath: destination.dirPath,
-                  fileName: item.name,
-                });
-                if (res.moved) {
-                  movedCount += 1;
-                } else {
-                  if (res.needsAllFilesAccess) needsAllFilesAccess = true;
-                  failedCount += 1;
-                }
-              } else {
-                const bytes = await readMobileFileBytes({
-                  path: item.devicePath,
-                  uri: item.deviceUri,
-                });
-                await saveNewFile({
-                  name: item.name,
-                  parentId:
-                    destination.kind === 'pivot-folder'
-                      ? destination.folderId
-                      : destination.pivotParentId || ROOT_IDS.DOCUMENTS,
-                  mimeType: item.mimeType,
-                  kind: item.kind,
-                  data: bytes,
-                });
-                movedCount += 1;
-              }
-            } catch {
-              failedCount += 1;
-            }
-          } else if (item.id.startsWith('desktop-fs::')) {
+        const desktopFsItems = itemsSnapshot.filter((i) =>
+          i.id.startsWith('desktop-fs::')
+        );
+        if (desktopFsItems.length > 0 && destination.kind === 'desktop-path') {
+          try {
+            const fromPaths = desktopFsItems.map((i) =>
+              i.id.slice('desktop-fs::'.length)
+            );
+            const res =
+              effectiveMode === 'copy'
+                ? await copyDesktopPaths(fromPaths, destination.dirPath)
+                : await moveDesktopPaths(fromPaths, destination.dirPath);
+            movedCount += res.processedCount;
+            failedCount += res.skippedCount;
+          } catch {
+            failedCount += desktopFsItems.length;
+          }
+        } else {
+          for (const item of desktopFsItems) {
             try {
               const desktopPath = item.id.slice('desktop-fs::'.length);
-              const bytes = await readDesktopFileBytes(desktopPath);
-              await saveNewFile({
-                name: item.name,
-                parentId:
-                  destination.kind === 'pivot-folder'
-                    ? destination.folderId
-                    : destination.pivotParentId || ROOT_IDS.DOCUMENTS,
-                mimeType: item.mimeType,
-                kind: item.kind,
-                data: bytes,
-              });
+              await importDesktopFsRecursiveToPivotOrAndroid(
+                desktopPath,
+                item.name,
+                item.kind === 'folder',
+                item.mimeType,
+                destination
+              );
               movedCount += 1;
             } catch {
               failedCount += 1;
             }
+          }
+        }
+
+        const mobileFsItems = itemsSnapshot.filter(
+          (i) => i.id.startsWith('mobile-fs::') || i.id.startsWith('mobile-dir::')
+        );
+        for (const item of mobileFsItems) {
+          try {
+            if (destination.kind === 'android-path' && isNativeAndroidDevice()) {
+              const res = await transferMobilePath({
+                sourcePath: item.devicePath,
+                sourceUri: item.deviceUri,
+                targetDirPath: destination.dirPath,
+                name: item.name,
+                mode: effectiveMode,
+                isDirectory: item.kind === 'folder',
+              });
+              if (res.ok) {
+                movedCount += 1;
+              } else {
+                if (res.needsAllFilesAccess) needsAllFilesAccess = true;
+                failedCount += 1;
+              }
+            } else {
+              await importMobileEntryRecursiveToPivotOrDesktop(item, destination);
+              movedCount += 1;
+            }
+          } catch {
+            failedCount += 1;
           }
         }
       }
@@ -1503,7 +1881,7 @@ export default function App() {
         }
       }
 
-      if (hasDesktopFs && desktopDriveState) {
+      if ((hasDesktopFs || destination.kind === 'desktop-path') && desktopDriveState) {
         try {
           const listing = await listDesktopDirectory(desktopDriveState.currentPath);
           setDesktopDriveState((prev) =>
@@ -1535,10 +1913,18 @@ export default function App() {
         notify(
           movedCount === 1
             ? isServerTransfer
-              ? 'Fichier transféré.'
-              : 'Fichier déplacé.'
+              ? shouldDeleteSource
+                ? 'Élément déplacé.'
+                : 'Élément copié.'
+              : effectiveMode === 'copy'
+              ? 'Élément copié.'
+              : 'Élément déplacé.'
             : isServerTransfer
-            ? `${movedCount} éléments transférés.`
+            ? shouldDeleteSource
+              ? `${movedCount} éléments déplacés.`
+              : `${movedCount} éléments copiés.`
+            : effectiveMode === 'copy'
+            ? `${movedCount} éléments copiés.`
             : `${movedCount} éléments déplacés.`
         );
       }
@@ -1875,7 +2261,29 @@ export default function App() {
       safTreeUri?: string;
       documentId?: string;
       rootLabel: string;
+      pushHistory?: boolean;
     }) => {
+      if (options.pushHistory !== false && mobileFolderState) {
+        const sameTarget =
+          (options.safTreeUri
+            ? mobileFolderState.safTreeUri === options.safTreeUri &&
+              mobileFolderState.documentId === options.documentId
+            : mobileFolderState.listing.currentPath === options.dirPath) &&
+          !mobileFolderState.loading;
+        if (!sameTarget && (mobileFolderState.listing.currentPath || mobileFolderState.safTreeUri)) {
+          setMobileNavStack((prev) => [
+            ...prev.slice(-24),
+            {
+              dirPath: mobileFolderState.safTreeUri
+                ? undefined
+                : mobileFolderState.listing.currentPath,
+              safTreeUri: mobileFolderState.safTreeUri,
+              documentId: mobileFolderState.documentId,
+              rootLabel: mobileFolderState.rootLabel,
+            },
+          ]);
+        }
+      }
       setBrowseView({
         kind: 'mobile_folder',
         title: options.rootLabel,
@@ -1930,7 +2338,7 @@ export default function App() {
         }));
       }
     },
-    [mobileRoots.allFilesAccess]
+    [mobileFolderState, mobileRoots.allFilesAccess]
   );
 
   const handleOpenMobileFolderFile = useCallback(
@@ -2462,6 +2870,467 @@ export default function App() {
     });
   }, [desktopDriveState, sortField, sortDir]);
 
+  const desktopItemToEntry = useCallback((item: DesktopFsItem): FileEntry => {
+    return {
+      id: `desktop-fs::${item.path}`,
+      name: item.name,
+      parentId: null,
+      kind: item.isDirectory
+        ? 'folder'
+        : detectKindFromFilename(item.name, item.mimeType),
+      size: item.size,
+      mimeType: item.mimeType,
+      createdAt: item.modifiedAt,
+      modifiedAt: item.modifiedAt,
+      trashed: false,
+    };
+  }, []);
+
+  const handleCopyOrCutDesktopItems = useCallback(
+    (items: DesktopFsItem[], mode: 'copy' | 'cut') => {
+      if (items.length === 0) return;
+      setClipboardState({
+        mode,
+        sourceKind: 'desktop',
+        paths: items.map((i) => i.path),
+        items,
+      });
+      notify(
+        `${items.length} élément${items.length > 1 ? 's' : ''} ${
+          mode === 'cut' ? 'coupé(s)' : 'copié(s)'
+        } — Ctrl+V pour coller.`
+      );
+    },
+    [notify]
+  );
+
+  const handleCopyOrCutPivotItems = useCallback(
+    (entries: FileEntry[], mode: 'copy' | 'cut') => {
+      const valid = entries.filter((e) => !e.isSystem && !e.trashed);
+      if (valid.length === 0) return;
+      setClipboardState({
+        mode,
+        sourceKind: 'pivot',
+        entries: valid,
+      });
+      notify(
+        `${valid.length} élément${valid.length > 1 ? 's' : ''} ${
+          mode === 'cut' ? 'coupé(s)' : 'copié(s)'
+        } — Ctrl+V pour coller.`
+      );
+    },
+    [notify]
+  );
+
+  const handlePasteClipboard = useCallback(async () => {
+    if (!clipboardState) return;
+    const isCut = clipboardState.mode === 'cut';
+
+    if (isDesktopDriveView && desktopDriveState) {
+      const targetDir = desktopDriveState.currentPath;
+      try {
+        if (clipboardState.sourceKind === 'desktop') {
+          const res = isCut
+            ? await moveDesktopPaths(clipboardState.paths, targetDir)
+            : await copyDesktopPaths(clipboardState.paths, targetDir);
+          if (isCut) setClipboardState(null);
+          await openDesktopDrivePath(desktopDriveState.drive, targetDir);
+          notify(
+            res.errors.length > 0 && res.processedCount === 0
+              ? res.errors[0]
+              : `${res.processedCount} élément${res.processedCount > 1 ? 's' : ''} ${
+                  isCut ? 'déplacé(s)' : 'collé(s)'
+                }.`
+          );
+        } else {
+          const ids = clipboardState.entries.map((e) => e.id);
+          const dest: MoveDestination = {
+            kind: 'desktop-path',
+            dirPath: targetDir,
+            driveLabel: desktopDriveState.drive.letter,
+            mode: isCut ? 'move' : 'copy',
+          };
+          const res = isCut
+            ? await moveEntriesToDestination(ids, dest)
+            : await copyEntriesToDestination(ids, dest);
+          const count = isCut
+            ? (res as { movedCount: number }).movedCount
+            : (res as { copiedCount: number }).copiedCount;
+          if (isCut) setClipboardState(null);
+          await refreshData();
+          await openDesktopDrivePath(desktopDriveState.drive, targetDir);
+          notify(`${count} élément${count > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Erreur lors du collage.');
+      }
+      return;
+    }
+
+    if (browseView.kind === 'folder') {
+      const targetFolderId = browseView.folderId;
+      try {
+        if (clipboardState.sourceKind === 'pivot') {
+          const ids = clipboardState.entries.map((e) => e.id);
+          const dest: MoveDestination = {
+            kind: 'pivot-folder',
+            folderId: targetFolderId,
+            mode: isCut ? 'move' : 'copy',
+          };
+          const res = isCut
+            ? await moveEntriesToDestination(ids, dest)
+            : await copyEntriesToDestination(ids, dest);
+          const count = isCut
+            ? (res as { movedCount: number }).movedCount
+            : (res as { copiedCount: number }).copiedCount;
+          if (isCut) setClipboardState(null);
+          await refreshData();
+          notify(`${count} élément${count > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
+        } else {
+          const importDesktopPathToPivot = async (
+            srcPath: string,
+            name: string,
+            isDir: boolean,
+            mimeType: string,
+            parentFolderId: string
+          ) => {
+            if (isDir) {
+              const created = await createFolder(name, parentFolderId);
+              const listing = await listDesktopDirectory(srcPath);
+              for (const child of listing.items) {
+                await importDesktopPathToPivot(
+                  child.path,
+                  child.name,
+                  child.isDirectory,
+                  child.mimeType,
+                  created.id
+                );
+              }
+              if (isCut) await deleteDesktopPath(srcPath, true);
+              return;
+            }
+            const bytes = await readDesktopFileBytes(srcPath);
+            await saveNewFile({
+              name,
+              parentId: parentFolderId,
+              mimeType,
+              kind: detectKindFromFilename(name, mimeType),
+              data: bytes,
+            });
+            if (isCut) await deleteDesktopPath(srcPath, false);
+          };
+
+          let processed = 0;
+          for (const item of clipboardState.items) {
+            await importDesktopPathToPivot(
+              item.path,
+              item.name,
+              item.isDirectory,
+              item.mimeType,
+              targetFolderId
+            );
+            processed += 1;
+          }
+          if (isCut) setClipboardState(null);
+          await refreshData();
+          notify(`${processed} élément${processed > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Erreur lors du collage.');
+      }
+    }
+  }, [
+    browseView,
+    clipboardState,
+    desktopDriveState,
+    isDesktopDriveView,
+    notify,
+    openDesktopDrivePath,
+    refreshData,
+  ]);
+
+  const handleBatchDeleteDesktop = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0 || !desktopDriveState) return;
+      const byPath = new Map(desktopDriveState.items.map((i) => [i.path, i]));
+      let deleted = 0;
+      for (const p of paths) {
+        const item = byPath.get(p);
+        if (!item) continue;
+        try {
+          await deleteDesktopPath(item.path, item.isDirectory);
+          deleted += 1;
+        } catch {
+          // Ignore individual failures
+        }
+      }
+      clearSelection();
+      await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+      await refreshData();
+      notify(`${deleted} élément${deleted > 1 ? 's' : ''} déplacé${deleted > 1 ? 's' : ''} vers la Corbeille Windows.`);
+    },
+    [clearSelection, desktopDriveState, notify, openDesktopDrivePath, refreshData]
+  );
+
+  const handleBatchDeleteMobile = useCallback(
+    async (keys: string[]) => {
+      if (keys.length === 0 || !mobileFolderState) return;
+      let deleted = 0;
+      let needsAllFiles = false;
+      for (const key of keys) {
+        if (key.startsWith('mobile-dir::')) {
+          const dirKey = key.slice('mobile-dir::'.length);
+          const dir = mobileFolderState.listing.directories.find(
+            (d) => (d.path || d.documentId) === dirKey
+          );
+          if (!dir) continue;
+          const res = await deleteMobilePath({ path: dir.path, uri: dir.uri }).catch(() => ({
+            deleted: false,
+            needsAllFilesAccess: false,
+          }));
+          if (res.deleted) deleted += 1;
+          if (res.needsAllFilesAccess) needsAllFiles = true;
+        } else if (key.startsWith('mobile-fs::')) {
+          const fileKey = key.slice('mobile-fs::'.length);
+          const file = mobileFolderState.listing.files.find(
+            (f) => (f.path || f.uri) === fileKey
+          );
+          if (!file) continue;
+          const res = await deleteMobilePath({ path: file.path, uri: file.uri }).catch(() => ({
+            deleted: false,
+            needsAllFilesAccess: false,
+          }));
+          if (res.deleted) deleted += 1;
+          if (res.needsAllFilesAccess) needsAllFiles = true;
+        }
+      }
+      clearSelection();
+      await openMobileFolderPath({
+        dirPath: mobileFolderState.listing.currentPath,
+        safTreeUri: mobileFolderState.safTreeUri,
+        documentId: mobileFolderState.documentId,
+        rootLabel: mobileFolderState.rootLabel,
+        pushHistory: false,
+      });
+      await refreshData();
+      if (needsAllFiles && isNativeAndroidDevice()) {
+        notify('Autorisez « Accès tous les fichiers » pour supprimer librement.');
+        void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+      } else {
+        notify(`${deleted} élément${deleted > 1 ? 's' : ''} supprimé${deleted > 1 ? 's' : ''}.`);
+      }
+    },
+    [clearSelection, mobileFolderState, notify, openMobileFolderPath, refreshData, runDeviceSync]
+  );
+
+  const handleDesktopDropToTarget = useCallback(
+    async (targetDirPath: string, copyInsteadOfMove: boolean) => {
+      setDropTargetKey(null);
+      if (!dragPayload || dragPayload.sourceKind !== 'desktop' || !desktopDriveState) {
+        setDragPayload(null);
+        return;
+      }
+      const paths = dragPayload.paths;
+      setDragPayload(null);
+      if (paths.length === 0 || paths.includes(targetDirPath)) return;
+      try {
+        const res = copyInsteadOfMove
+          ? await copyDesktopPaths(paths, targetDirPath)
+          : await moveDesktopPaths(paths, targetDirPath);
+        clearSelection();
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        notify(
+          res.errors.length > 0 && res.processedCount === 0
+            ? res.errors[0]
+            : `${res.processedCount} élément${res.processedCount > 1 ? 's' : ''} ${
+                copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
+              }.`
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Glisser-déposer impossible.');
+      }
+    },
+    [clearSelection, desktopDriveState, dragPayload, notify, openDesktopDrivePath]
+  );
+
+  const handlePivotDropToTarget = useCallback(
+    async (targetFolderId: string, copyInsteadOfMove: boolean) => {
+      setDropTargetKey(null);
+      if (!dragPayload || dragPayload.sourceKind !== 'pivot') {
+        setDragPayload(null);
+        return;
+      }
+      const ids = dragPayload.ids.filter((id) => id !== targetFolderId);
+      setDragPayload(null);
+      if (ids.length === 0) return;
+      try {
+        const dest: MoveDestination = {
+          kind: 'pivot-folder',
+          folderId: targetFolderId,
+          mode: copyInsteadOfMove ? 'copy' : 'move',
+        };
+        const res = copyInsteadOfMove
+          ? await copyEntriesToDestination(ids, dest)
+          : await moveEntriesToDestination(ids, dest);
+        const count = copyInsteadOfMove
+          ? (res as { copiedCount: number }).copiedCount
+          : (res as { movedCount: number }).movedCount;
+        clearSelection();
+        await refreshData();
+        notify(
+          `${count} élément${count > 1 ? 's' : ''} ${
+            copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
+          }.`
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Glisser-déposer impossible.');
+      }
+    },
+    [clearSelection, dragPayload, notify, refreshData]
+  );
+
+  // Global keyboard shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Escape, Delete) for Desktop & Pivot
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        activePdf ||
+        activeDoc ||
+        activePreview ||
+        moveModalItems ||
+        promptDialog ||
+        activeLanBrowser ||
+        activeCloudBrowser ||
+        cleanerOpen ||
+        networkModalOpen ||
+        cloudConnectOpen ||
+        updateModalOpen
+      ) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (e.key === 'Escape') {
+        if (selectedDesktopPaths.size > 0 || selectedIds.size > 0 || selectedMobileKeys.size > 0) {
+          clearSelection();
+          e.preventDefault();
+        } else if (clipboardState) {
+          setClipboardState(null);
+          notify('Presse-papiers vidé.');
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (mod && key === 'a') {
+        if (isDesktopDriveView && sortedDesktopItems.length > 0) {
+          e.preventDefault();
+          setDesktopSelectionMode(true);
+          setSelectedDesktopPaths(new Set(sortedDesktopItems.map((i) => i.path)));
+        } else if (isMobileFolderView && mobileFolderState) {
+          e.preventDefault();
+          setMobileSelectionMode(true);
+          const keys = [
+            ...mobileFolderState.listing.directories.map(
+              (d) => `mobile-dir::${d.path || d.documentId}`
+            ),
+            ...mobileFolderState.listing.files.map(
+              (f) => `mobile-fs::${f.path || f.uri}`
+            ),
+          ];
+          setSelectedMobileKeys(new Set(keys));
+        } else if (isExploring && displayedItems.some((i) => !i.isSystem)) {
+          e.preventDefault();
+          setSelectionMode(true);
+          setSelectedIds(
+            new Set(displayedItems.filter((i) => !i.isSystem).map((i) => i.id))
+          );
+        }
+        return;
+      }
+
+      if (mod && (key === 'c' || key === 'x')) {
+        const mode = key === 'x' ? 'cut' : 'copy';
+        if (isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0) {
+          e.preventDefault();
+          const chosen = sortedDesktopItems.filter((i) =>
+            selectedDesktopPaths.has(i.path)
+          );
+          handleCopyOrCutDesktopItems(chosen, mode);
+        } else if (isExploring && selectedIds.size > 0) {
+          e.preventDefault();
+          const chosen = files.filter((f) => selectedIds.has(f.id));
+          handleCopyOrCutPivotItems(chosen, mode);
+        }
+        return;
+      }
+
+      if (mod && key === 'v') {
+        if (clipboardState && (isDesktopDriveView || browseView.kind === 'folder')) {
+          e.preventDefault();
+          void handlePasteClipboard();
+        }
+        return;
+      }
+
+      if (e.key === 'Delete') {
+        if (isDesktopDriveView && selectedDesktopPaths.size > 0) {
+          e.preventDefault();
+          void handleBatchDeleteDesktop(Array.from(selectedDesktopPaths));
+        } else if (isExploring && selectedIds.size > 0) {
+          e.preventDefault();
+          void handleDirectDelete(Array.from(selectedIds));
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeCloudBrowser,
+    activeDoc,
+    activeLanBrowser,
+    activePdf,
+    activePreview,
+    browseView.kind,
+    cleanerOpen,
+    clearSelection,
+    clipboardState,
+    cloudConnectOpen,
+    desktopDriveState,
+    displayedItems,
+    files,
+    handleBatchDeleteDesktop,
+    handleCopyOrCutDesktopItems,
+    handleCopyOrCutPivotItems,
+    handleDirectDelete,
+    handlePasteClipboard,
+    isDesktopDriveView,
+    isExploring,
+    isMobileFolderView,
+    mobileFolderState,
+    moveModalItems,
+    networkModalOpen,
+    notify,
+    promptDialog,
+    selectedDesktopPaths,
+    selectedIds,
+    selectedMobileKeys.size,
+    sortedDesktopItems,
+    updateModalOpen,
+  ]);
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
       <div
@@ -2737,8 +3606,37 @@ export default function App() {
                         setBrowseView({ kind: 'home' });
                       }
                     }}
+                    onDragOver={(e) => {
+                      if (dragPayload?.sourceKind === 'desktop' && desktopDriveState.parentPath) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect =
+                          e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                        setDropTargetKey('desktop-parent');
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (dropTargetKey === 'desktop-parent') setDropTargetKey(null);
+                    }}
+                    onDrop={(e) => {
+                      if (dragPayload?.sourceKind === 'desktop' && desktopDriveState.parentPath) {
+                        e.preventDefault();
+                        void handleDesktopDropToTarget(
+                          desktopDriveState.parentPath,
+                          e.ctrlKey || e.metaKey || e.altKey
+                        );
+                      }
+                    }}
                     aria-label="Retour"
-                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                    title={
+                      desktopDriveState.parentPath
+                        ? 'Retour (ou déposer ici pour remonter au dossier parent)'
+                        : 'Retour à l’accueil'
+                    }
+                    className={`min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl border transition-colors shrink-0 ${
+                      dropTargetKey === 'desktop-parent'
+                        ? 'bg-sky-100 border-sky-500 text-sky-800 ring-2 ring-sky-400'
+                        : 'bg-white border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                    }`}
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -2826,6 +3724,43 @@ export default function App() {
                   <FolderPlus className="w-3.5 h-3.5" />
                   Dossier
                 </button>
+                {sortedDesktopItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (desktopSelectionMode) {
+                        clearSelection();
+                      } else {
+                        setDesktopSelectionMode(true);
+                      }
+                    }}
+                    className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                      desktopSelectionMode
+                        ? 'bg-sky-600 border-sky-600 text-white'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    {desktopSelectionMode ? 'Terminer' : 'Sélectionner'}
+                  </button>
+                )}
+                {desktopSelectionMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedDesktopPaths.size >= sortedDesktopItems.length) {
+                        setSelectedDesktopPaths(new Set());
+                      } else {
+                        setSelectedDesktopPaths(new Set(sortedDesktopItems.map((i) => i.path)));
+                      }
+                    }}
+                    className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
+                  >
+                    {selectedDesktopPaths.size >= sortedDesktopItems.length
+                      ? 'Tout désél.'
+                      : 'Tout sél.'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -2850,6 +3785,35 @@ export default function App() {
                   {sortField === 'name' ? 'Nom' : 'Date'}
                 </button>
               </div>
+
+              {clipboardState && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+                  <span className="truncate font-medium">
+                    Presse-papiers ({clipboardState.mode === 'cut' ? 'Couper' : 'Copier'}) :{' '}
+                    {clipboardState.sourceKind === 'desktop'
+                      ? clipboardState.paths.length
+                      : clipboardState.entries.length}{' '}
+                    élément(s) prêt(s)
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteClipboard()}
+                      className="h-7 px-2.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 flex items-center gap-1"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                      Coller ici (Ctrl+V)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClipboardState(null)}
+                      className="h-7 px-2 rounded-lg bg-white border border-sky-200 text-slate-600 hover:bg-slate-50"
+                    >
+                      Vider
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {desktopDriveState.loading ? (
@@ -2868,28 +3832,102 @@ export default function App() {
               </div>
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                {sortedDesktopItems.map((item) => {
-                  const previewEntry: FileEntry = {
-                    id: `desktop-fs::${item.path}`,
-                    name: item.name,
-                    parentId: null,
-                    kind: item.isDirectory
-                      ? 'folder'
-                      : detectKindFromFilename(item.name, item.mimeType),
-                    size: item.size,
-                    mimeType: item.mimeType,
-                    createdAt: item.modifiedAt,
-                    modifiedAt: item.modifiedAt,
-                    trashed: false,
-                  };
+                {sortedDesktopItems.map((item, idx) => {
+                  const previewEntry = desktopItemToEntry(item);
+                  const orderedDesktopPaths = sortedDesktopItems.map((i) => i.path);
+                  const isSelected = selectedDesktopPaths.has(item.path);
+                  const dropKey = `desktop::${item.path}`;
+                  const isDropTarget = item.isDirectory && dropTargetKey === dropKey;
                   return (
                     <div
                       key={item.path}
-                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                      draggable
+                      onDragStart={(e) => {
+                        const paths =
+                          selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
+                            ? Array.from(selectedDesktopPaths)
+                            : [item.path];
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                        e.dataTransfer.setData('text/plain', paths.join('\n'));
+                        setDragPayload({ sourceKind: 'desktop', paths });
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setDropTargetKey(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          item.isDirectory &&
+                          dragPayload?.sourceKind === 'desktop' &&
+                          !dragPayload.paths.includes(item.path)
+                        ) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === dropKey) setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        if (item.isDirectory && dragPayload?.sourceKind === 'desktop') {
+                          e.preventDefault();
+                          void handleDesktopDropToTarget(
+                            item.path,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
+                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                        isDropTarget
+                          ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                          : isSelected
+                          ? 'bg-sky-50/70'
+                          : 'hover:bg-slate-50/80'
+                      }`}
                     >
+                      {desktopSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            toggleDesktopSelect(
+                              item.path,
+                              idx,
+                              orderedDesktopPaths,
+                              e.shiftKey
+                            )
+                          }
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4 text-slate-300" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleOpenDesktopFsItem(item)}
+                        onClick={(e) => {
+                          if (
+                            e.ctrlKey ||
+                            e.metaKey ||
+                            e.shiftKey ||
+                            desktopSelectionMode
+                          ) {
+                            e.preventDefault();
+                            toggleDesktopSelect(
+                              item.path,
+                              idx,
+                              orderedDesktopPaths,
+                              e.shiftKey
+                            );
+                            return;
+                          }
+                          void handleOpenDesktopFsItem(item);
+                        }}
                         className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
                       >
                         <FileThumbnail entry={previewEntry} variant="compact" />
@@ -2905,38 +3943,38 @@ export default function App() {
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        {previewEntry.kind === 'pdf' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenDesktopFsItem(item)}
-                            className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5"
-                          >
-                            <PenTool className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Lire / Signer</span>
-                          </button>
-                        )}
-                        {previewEntry.kind === 'word' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenDesktopFsItem(item)}
-                            className="h-9 px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Lire / Éditer</span>
-                          </button>
-                        )}
-                        {!item.isDirectory && (
-                          <>
+                      {!desktopSelectionMode && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {previewEntry.kind === 'pdf' && (
                             <button
                               type="button"
-                              onClick={() => handleOpenMoveModal([previewEntry])}
-                              aria-label="Déplacer ou transférer"
-                              title="Déplacer ou transférer"
-                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                              onClick={() => void handleOpenDesktopFsItem(item)}
+                              className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5"
                             >
-                              <FolderInput className="w-4 h-4" />
+                              <PenTool className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Lire / Signer</span>
                             </button>
+                          )}
+                          {previewEntry.kind === 'word' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenDesktopFsItem(item)}
+                              className="h-9 px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Lire / Éditer</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([previewEntry])}
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                          >
+                            <FolderInput className="w-4 h-4" />
+                          </button>
+                          {!item.isDirectory && (
                             <button
                               type="button"
                               onClick={async () => {
@@ -2948,53 +3986,127 @@ export default function App() {
                             >
                               <Download className="w-4 h-4" />
                             </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleRenameDesktopItem(item)}
-                          aria-label="Renommer"
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteDesktopItem(item)}
-                          aria-label="Supprimer"
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRenameDesktopItem(item)}
+                            aria-label="Renommer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDesktopItem(item)}
+                            aria-label="Supprimer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                {sortedDesktopItems.map((item) => {
-                  const previewEntry: FileEntry = {
-                    id: `desktop-fs::${item.path}`,
-                    name: item.name,
-                    parentId: null,
-                    kind: item.isDirectory
-                      ? 'folder'
-                      : detectKindFromFilename(item.name, item.mimeType),
-                    size: item.size,
-                    mimeType: item.mimeType,
-                    createdAt: item.modifiedAt,
-                    modifiedAt: item.modifiedAt,
-                    trashed: false,
-                  };
+                {sortedDesktopItems.map((item, idx) => {
+                  const previewEntry = desktopItemToEntry(item);
+                  const orderedDesktopPaths = sortedDesktopItems.map((i) => i.path);
+                  const isSelected = selectedDesktopPaths.has(item.path);
+                  const dropKey = `desktop::${item.path}`;
+                  const isDropTarget = item.isDirectory && dropTargetKey === dropKey;
                   return (
                     <div
                       key={item.path}
-                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                      draggable
+                      onDragStart={(e) => {
+                        const paths =
+                          selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
+                            ? Array.from(selectedDesktopPaths)
+                            : [item.path];
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                        e.dataTransfer.setData('text/plain', paths.join('\n'));
+                        setDragPayload({ sourceKind: 'desktop', paths });
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setDropTargetKey(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          item.isDirectory &&
+                          dragPayload?.sourceKind === 'desktop' &&
+                          !dragPayload.paths.includes(item.path)
+                        ) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === dropKey) setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        if (item.isDirectory && dragPayload?.sourceKind === 'desktop') {
+                          e.preventDefault();
+                          void handleDesktopDropToTarget(
+                            item.path,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
+                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                        isDropTarget
+                          ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
+                          : isSelected
+                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                      }`}
                     >
+                      {desktopSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            toggleDesktopSelect(
+                              item.path,
+                              idx,
+                              orderedDesktopPaths,
+                              e.shiftKey
+                            )
+                          }
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleOpenDesktopFsItem(item)}
+                        onClick={(e) => {
+                          if (
+                            e.ctrlKey ||
+                            e.metaKey ||
+                            e.shiftKey ||
+                            desktopSelectionMode
+                          ) {
+                            e.preventDefault();
+                            toggleDesktopSelect(
+                              item.path,
+                              idx,
+                              orderedDesktopPaths,
+                              e.shiftKey
+                            );
+                            return;
+                          }
+                          void handleOpenDesktopFsItem(item);
+                        }}
                         className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
                       >
                         <FileThumbnail entry={previewEntry} variant="tile" />
@@ -3007,35 +4119,35 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
-                        {!item.isDirectory && (
+                      {!desktopSelectionMode && (
+                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           <button
                             type="button"
                             onClick={() => handleOpenMoveModal([previewEntry])}
-                            aria-label="Déplacer ou transférer"
-                            title="Déplacer ou transférer"
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
                             className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:text-sky-700 hover:bg-sky-50"
                           >
                             <FolderInput className="w-3 h-3" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleRenameDesktopItem(item)}
-                          aria-label="Renommer"
-                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
-                        >
-                          <Pencil className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteDesktopItem(item)}
-                          aria-label="Supprimer"
-                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRenameDesktopItem(item)}
+                            aria-label="Renommer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDesktopItem(item)}
+                            aria-label="Supprimer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -3051,7 +4163,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (
+                      if (mobileNavStack.length > 0) {
+                        const prevLoc = mobileNavStack[mobileNavStack.length - 1];
+                        setMobileNavStack((prev) => prev.slice(0, -1));
+                        void openMobileFolderPath({
+                          ...prevLoc,
+                          pushHistory: false,
+                        });
+                      } else if (
                         mobileFolderState.listing.parentPath &&
                         mobileFolderState.listing.parentPath !==
                           mobileFolderState.listing.currentPath
@@ -3059,8 +4178,10 @@ export default function App() {
                         void openMobileFolderPath({
                           dirPath: mobileFolderState.listing.parentPath,
                           rootLabel: mobileFolderState.rootLabel,
+                          pushHistory: false,
                         });
                       } else {
+                        setMobileNavStack([]);
                         setBrowseView({ kind: 'home' });
                       }
                     }}
@@ -3123,12 +4244,14 @@ export default function App() {
                     <button
                       key={r.id}
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setMobileNavStack([]);
                         void openMobileFolderPath({
                           dirPath: r.path,
                           rootLabel: r.label,
-                        })
-                      }
+                          pushHistory: false,
+                        });
+                      }}
                       className={`h-8 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 ${
                         mobileFolderState.listing.currentPath.startsWith(r.path)
                           ? 'bg-sky-600 border-sky-600 text-white'
@@ -3161,6 +4284,54 @@ export default function App() {
                       Dossier
                     </button>
                   </>
+                )}
+                {(mobileFolderState.listing.directories.length > 0 ||
+                  mobileFolderState.listing.files.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (mobileSelectionMode) {
+                        clearSelection();
+                      } else {
+                        setMobileSelectionMode(true);
+                      }
+                    }}
+                    className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                      mobileSelectionMode
+                        ? 'bg-sky-600 border-sky-600 text-white'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    {mobileSelectionMode ? 'Terminer' : 'Sélectionner'}
+                  </button>
+                )}
+                {mobileSelectionMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allKeys = [
+                        ...mobileFolderState.listing.directories.map(
+                          (d) => `mobile-dir::${d.path || d.documentId}`
+                        ),
+                        ...mobileFolderState.listing.files.map(
+                          (f) => `mobile-fs::${f.path || f.uri}`
+                        ),
+                      ];
+                      if (selectedMobileKeys.size >= allKeys.length) {
+                        setSelectedMobileKeys(new Set());
+                      } else {
+                        setSelectedMobileKeys(new Set(allKeys));
+                      }
+                    }}
+                    className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
+                  >
+                    {selectedMobileKeys.size >=
+                    mobileFolderState.listing.directories.length +
+                      mobileFolderState.listing.files.length
+                      ? 'Tout désél.'
+                      : 'Tout sél.'}
+                  </button>
                 )}
                 {!mobileFolderState.listing.allFilesAccess && (
                   <button
@@ -3195,6 +4366,7 @@ export default function App() {
                       safTreeUri: mobileFolderState.safTreeUri,
                       documentId: mobileFolderState.documentId,
                       rootLabel: mobileFolderState.rootLabel,
+                      pushHistory: false,
                     })
                   }
                   className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -3225,8 +4397,10 @@ export default function App() {
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
                 {mobileFolderState.listing.directories.map((dir) => {
+                  const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
+                  const isSelected = selectedMobileKeys.has(dirKey);
                   const dirEntry: FileEntry = {
-                    id: `mobile-dir::${dir.path || dir.documentId}`,
+                    id: dirKey,
                     name: dir.name,
                     parentId: null,
                     kind: 'folder',
@@ -3235,22 +4409,44 @@ export default function App() {
                     createdAt: Date.now(),
                     modifiedAt: Date.now(),
                     trashed: false,
+                    devicePath: dir.path,
+                    deviceUri: dir.uri,
                   };
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
-                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                      }`}
                     >
+                      {mobileSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={() => toggleMobileSelect(dirKey)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4 text-slate-300" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          if (mobileSelectionMode) {
+                            toggleMobileSelect(dirKey);
+                            return;
+                          }
                           void openMobileFolderPath({
                             dirPath: dir.safTreeUri ? undefined : dir.path,
                             safTreeUri: dir.safTreeUri,
                             documentId: dir.documentId,
                             rootLabel: mobileFolderState.rootLabel,
-                          })
-                        }
+                          });
+                        }}
                         className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
                       >
                         <FileThumbnail entry={dirEntry} variant="compact" />
@@ -3264,8 +4460,17 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      {!dir.safTreeUri && (
+                      {!mobileSelectionMode && !dir.safTreeUri && (
                         <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([dirEntry])}
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
+                          >
+                            <FolderInput className="w-4 h-4" />
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -3300,8 +4505,10 @@ export default function App() {
                   );
                 })}
                 {mobileFolderState.listing.files.map((file) => {
+                  const fileKey = `mobile-fs::${file.path || file.uri}`;
+                  const isSelected = selectedMobileKeys.has(fileKey);
                   const fileEntry: FileEntry = {
-                    id: `mobile-fs::${file.path || file.uri}`,
+                    id: fileKey,
                     name: file.name,
                     parentId: ROOT_IDS.DOCUMENTS,
                     kind: detectKindFromFilename(file.name, file.mimeType),
@@ -3317,11 +4524,33 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
-                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                      }`}
                     >
+                      {mobileSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={() => toggleMobileSelect(fileKey)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4 text-slate-300" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleOpenMobileFolderFile(file)}
+                        onClick={() => {
+                          if (mobileSelectionMode) {
+                            toggleMobileSelect(fileKey);
+                            return;
+                          }
+                          void handleOpenMobileFolderFile(file);
+                        }}
                         className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
                       >
                         <FileThumbnail entry={fileEntry} variant="compact" />
@@ -3334,45 +4563,47 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenMoveModal([fileEntry])}
-                          aria-label="Déplacer ou transférer"
-                          title="Déplacer ou transférer"
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
-                        >
-                          <FolderInput className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleRenameMobileFolderItem({
-                              name: file.name,
-                              path: file.path,
-                              uri: file.uri,
-                            })
-                          }
-                          aria-label="Renommer"
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleDeleteMobileFolderItem({
-                              name: file.name,
-                              path: file.path,
-                              uri: file.uri,
-                            })
-                          }
-                          aria-label="Supprimer"
-                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
+                      {!mobileSelectionMode && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([fileEntry])}
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
+                          >
+                            <FolderInput className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRenameMobileFolderItem({
+                                name: file.name,
+                                path: file.path,
+                                uri: file.uri,
+                              })
+                            }
+                            aria-label="Renommer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleDeleteMobileFolderItem({
+                                name: file.name,
+                                path: file.path,
+                                uri: file.uri,
+                              })
+                            }
+                            aria-label="Supprimer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -3380,8 +4611,10 @@ export default function App() {
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
                 {mobileFolderState.listing.directories.map((dir) => {
+                  const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
+                  const isSelected = selectedMobileKeys.has(dirKey);
                   const dirEntry: FileEntry = {
-                    id: `mobile-dir::${dir.path || dir.documentId}`,
+                    id: dirKey,
                     name: dir.name,
                     parentId: null,
                     kind: 'folder',
@@ -3390,22 +4623,46 @@ export default function App() {
                     createdAt: Date.now(),
                     modifiedAt: Date.now(),
                     trashed: false,
+                    devicePath: dir.path,
+                    deviceUri: dir.uri,
                   };
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
-                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                        isSelected
+                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                      }`}
                     >
+                      {mobileSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={() => toggleMobileSelect(dirKey)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          if (mobileSelectionMode) {
+                            toggleMobileSelect(dirKey);
+                            return;
+                          }
                           void openMobileFolderPath({
                             dirPath: dir.safTreeUri ? undefined : dir.path,
                             safTreeUri: dir.safTreeUri,
                             documentId: dir.documentId,
                             rootLabel: mobileFolderState.rootLabel,
-                          })
-                        }
+                          });
+                        }}
                         className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
                       >
                         <FileThumbnail entry={dirEntry} variant="tile" />
@@ -3419,12 +4676,55 @@ export default function App() {
                           </p>
                         </div>
                       </button>
+                      {!mobileSelectionMode && !dir.safTreeUri && (
+                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([dirEntry])}
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
+                          >
+                            <FolderInput className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRenameMobileFolderItem({
+                                name: dir.name,
+                                path: dir.path,
+                                uri: dir.uri,
+                              })
+                            }
+                            aria-label="Renommer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleDeleteMobileFolderItem({
+                                name: dir.name,
+                                path: dir.path,
+                                uri: dir.uri,
+                              })
+                            }
+                            aria-label="Supprimer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
                 {mobileFolderState.listing.files.map((file) => {
+                  const fileKey = `mobile-fs::${file.path || file.uri}`;
+                  const isSelected = selectedMobileKeys.has(fileKey);
                   const fileEntry: FileEntry = {
-                    id: `mobile-fs::${file.path || file.uri}`,
+                    id: fileKey,
                     name: file.name,
                     parentId: ROOT_IDS.DOCUMENTS,
                     kind: detectKindFromFilename(file.name, file.mimeType),
@@ -3440,11 +4740,35 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
-                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                        isSelected
+                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                      }`}
                     >
+                      {mobileSelectionMode && (
+                        <button
+                          type="button"
+                          onClick={() => toggleMobileSelect(fileKey)}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleOpenMobileFolderFile(file)}
+                        onClick={() => {
+                          if (mobileSelectionMode) {
+                            toggleMobileSelect(fileKey);
+                            return;
+                          }
+                          void handleOpenMobileFolderFile(file);
+                        }}
                         className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
                       >
                         <FileThumbnail entry={fileEntry} variant="tile" />
@@ -3457,31 +4781,33 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenMoveModal([fileEntry])}
-                          aria-label="Déplacer ou transférer"
-                          title="Déplacer ou transférer"
-                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
-                        >
-                          <FolderInput className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleDeleteMobileFolderItem({
-                              name: file.name,
-                              path: file.path,
-                              uri: file.uri,
-                            })
-                          }
-                          aria-label="Supprimer"
-                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {!mobileSelectionMode && (
+                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([fileEntry])}
+                            aria-label="Copier ou déplacer"
+                            title="Copier ou déplacer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
+                          >
+                            <FolderInput className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleDeleteMobileFolderItem({
+                                name: file.name,
+                                path: file.path,
+                                uri: file.uri,
+                              })
+                            }
+                            aria-label="Supprimer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -3512,8 +4838,41 @@ export default function App() {
                         setBrowseView({ kind: 'home' });
                       }
                     }}
+                    onDragOver={(e) => {
+                      if (
+                        dragPayload?.sourceKind === 'pivot' &&
+                        browseView.kind === 'folder' &&
+                        breadcrumbs.length > 1
+                      ) {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect =
+                          e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                        setDropTargetKey('pivot-parent');
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (dropTargetKey === 'pivot-parent') setDropTargetKey(null);
+                    }}
+                    onDrop={(e) => {
+                      if (
+                        dragPayload?.sourceKind === 'pivot' &&
+                        browseView.kind === 'folder' &&
+                        breadcrumbs.length > 1
+                      ) {
+                        e.preventDefault();
+                        const parent = breadcrumbs[breadcrumbs.length - 2];
+                        void handlePivotDropToTarget(
+                          parent.id,
+                          e.ctrlKey || e.metaKey || e.altKey
+                        );
+                      }
+                    }}
                     aria-label="Retour"
-                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                    className={`min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl border transition-colors shrink-0 ${
+                      dropTargetKey === 'pivot-parent'
+                        ? 'bg-sky-100 border-sky-500 text-sky-800 ring-2 ring-sky-400'
+                        : 'bg-white border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                    }`}
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -3540,24 +4899,52 @@ export default function App() {
                         >
                           Accueil
                         </button>
-                        {breadcrumbs.map((crumb) => (
-                          <React.Fragment key={crumb.id}>
-                            <span className="text-slate-300">/</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setBrowseView({
-                                  kind: 'folder',
-                                  folderId: crumb.id,
-                                  title: crumb.name,
-                                })
-                              }
-                              className="hover:text-sky-600 whitespace-nowrap"
-                            >
-                              {crumb.name}
-                            </button>
-                          </React.Fragment>
-                        ))}
+                        {breadcrumbs.map((crumb) => {
+                          const crumbKey = `pivot-crumb::${crumb.id}`;
+                          const isCrumbDrop = dropTargetKey === crumbKey;
+                          return (
+                            <React.Fragment key={crumb.id}>
+                              <span className="text-slate-300">/</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBrowseView({
+                                    kind: 'folder',
+                                    folderId: crumb.id,
+                                    title: crumb.name,
+                                  })
+                                }
+                                onDragOver={(e) => {
+                                  if (dragPayload?.sourceKind === 'pivot') {
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect =
+                                      e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                                    setDropTargetKey(crumbKey);
+                                  }
+                                }}
+                                onDragLeave={() => {
+                                  if (dropTargetKey === crumbKey) setDropTargetKey(null);
+                                }}
+                                onDrop={(e) => {
+                                  if (dragPayload?.sourceKind === 'pivot') {
+                                    e.preventDefault();
+                                    void handlePivotDropToTarget(
+                                      crumb.id,
+                                      e.ctrlKey || e.metaKey || e.altKey
+                                    );
+                                  }
+                                }}
+                                className={`whitespace-nowrap rounded px-1 ${
+                                  isCrumbDrop
+                                    ? 'bg-sky-100 text-sky-800 font-semibold'
+                                    : 'hover:text-sky-600'
+                                }`}
+                              >
+                                {crumb.name}
+                              </button>
+                            </React.Fragment>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -3724,7 +5111,164 @@ export default function App() {
                     })}
                   </div>
                 )}
+
+              {clipboardState && browseView.kind === 'folder' && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+                  <span className="truncate font-medium">
+                    Presse-papiers ({clipboardState.mode === 'cut' ? 'Couper' : 'Copier'}) :{' '}
+                    {clipboardState.sourceKind === 'desktop'
+                      ? clipboardState.paths.length
+                      : clipboardState.entries.length}{' '}
+                    élément(s) prêt(s)
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteClipboard()}
+                      className="h-7 px-2.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 flex items-center gap-1"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                      Coller ici (Ctrl+V)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClipboardState(null)}
+                      className="h-7 px-2 rounded-lg bg-white border border-sky-200 text-slate-600 hover:bg-slate-50"
+                    >
+                      Vider
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
+
+            {/* Embedded Complete Device Directory inside Stockage principal */}
+            {browseView.kind === 'folder' &&
+              browseView.folderId === ROOT_IDS.PRIMARY &&
+              !searchQuery.trim() && (
+                <div className="p-3.5 rounded-2xl border border-amber-200/90 bg-gradient-to-br from-amber-50/80 to-white space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
+                        <Folder className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                          Répertoire complet du mobile
+                        </p>
+                        <p className="text-[11px] text-slate-600 truncate">
+                          {isNativeAndroidDevice()
+                            ? 'Tous les dossiers et sous-dossiers de l’appareil (/storage/emulated/0, SD, SAF)'
+                            : isElectronDesktop()
+                            ? 'Tous vos disques et dossiers PC Windows'
+                            : 'Connectez un dossier complet de l’appareil'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {isNativeAndroidDevice() ? (
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                      {(mobileRoots.roots.length > 0
+                        ? mobileRoots.roots
+                        : [
+                            {
+                              id: 'primary',
+                              label: 'Stockage interne (/storage/emulated/0)',
+                              path: '/storage/emulated/0',
+                              kind: 'internal' as const,
+                              totalBytes: 0,
+                              freeBytes: 0,
+                            },
+                          ]
+                      ).map((root) => (
+                        <button
+                          key={root.id}
+                          type="button"
+                          onClick={() => {
+                            setMobileNavStack([]);
+                            void openMobileFolderPath({
+                              dirPath: root.path,
+                              rootLabel: root.label,
+                              pushHistory: false,
+                            });
+                          }}
+                          className="h-9 px-3 rounded-xl bg-white border border-amber-300 text-amber-950 hover:bg-amber-50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Smartphone className="w-3.5 h-3.5 text-amber-600" />
+                          {root.label}
+                        </button>
+                      ))}
+                      {mobileRoots.safTrees.map((tree) => (
+                        <button
+                          key={tree.uri}
+                          type="button"
+                          onClick={() => {
+                            setMobileNavStack([]);
+                            void openMobileFolderPath({
+                              safTreeUri: tree.uri,
+                              documentId: tree.documentId,
+                              rootLabel: tree.label,
+                              pushHistory: false,
+                            });
+                          }}
+                          className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-900 hover:bg-sky-50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
+                          {tree.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const summary = await linkAndroidSafFolder();
+                          await refreshData();
+                          notify(summary.message);
+                        }}
+                        className="h-9 px-3 rounded-xl bg-amber-100/70 border border-dashed border-amber-400 text-amber-950 hover:bg-amber-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Android/data / SD / OTG
+                      </button>
+                    </div>
+                  ) : isElectronDesktop() ? (
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                      {desktopDrives.map((drive) => (
+                        <button
+                          key={drive.rootPath}
+                          type="button"
+                          onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                          className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-slate-900 hover:bg-sky-50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <HardDrive className="w-3.5 h-3.5 text-sky-600" />
+                          {drive.label} ({drive.letter})
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await linkAndSyncWebDeviceFolder();
+                          await refreshData();
+                          if (res.linked) {
+                            notify(`${res.folderName} connecté (${res.filesSynced} fichiers).`);
+                          }
+                        } catch (err) {
+                          if (err instanceof Error && err.name !== 'AbortError') {
+                            notify(err.message);
+                          }
+                        }
+                      }}
+                      className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-950 hover:bg-amber-50 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
+                      Connecter le répertoire complet de l’appareil
+                    </button>
+                  )}
+                </div>
+              )}
 
             {/* File List or Grid */}
             {displayedItems.length === 0 ? (
@@ -3792,21 +5336,75 @@ export default function App() {
               )
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                {visibleItems.map((item) => {
+                {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
+                  const orderedIds = visibleItems.map((v) => v.id);
+                  const dropKey = `pivot::${item.id}`;
+                  const isDropTarget =
+                    item.kind === 'folder' && !item.trashed && dropTargetKey === dropKey;
                   return (
                     <div
                       key={item.id}
+                      draggable={!item.isSystem && !item.trashed}
+                      onDragStart={(e) => {
+                        if (item.isSystem || item.trashed) return;
+                        const ids =
+                          selectedIds.has(item.id) && selectedIds.size > 0
+                            ? Array.from(selectedIds)
+                            : [item.id];
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                        e.dataTransfer.setData('text/plain', ids.join('\n'));
+                        setDragPayload({ sourceKind: 'pivot', ids });
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setDropTargetKey(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          item.kind === 'folder' &&
+                          !item.trashed &&
+                          dragPayload?.sourceKind === 'pivot' &&
+                          !dragPayload.ids.includes(item.id)
+                        ) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === dropKey) setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        if (
+                          item.kind === 'folder' &&
+                          !item.trashed &&
+                          dragPayload?.sourceKind === 'pivot'
+                        ) {
+                          e.preventDefault();
+                          void handlePivotDropToTarget(
+                            item.id,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
                       className={`flex items-center justify-between gap-2.5 px-3 py-2 transition-colors min-h-[52px] ${
-                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                        isDropTarget
+                          ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                          : isSelected
+                          ? 'bg-sky-50/70'
+                          : 'hover:bg-slate-50/80'
                       }`}
                     >
                       {selectionMode && !item.isSystem && (
                         <button
                           type="button"
-                          onClick={() => toggleSelectItem(item.id)}
+                          onClick={(e) =>
+                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds)
+                          }
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
                           className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
                         >
@@ -3819,7 +5417,7 @@ export default function App() {
                       )}
                       <button
                         type="button"
-                        onClick={() => handleItemClick(item)}
+                        onClick={(e) => handleItemClick(item, e, idx, orderedIds)}
                         {...getMediaHoldProps(item)}
                         style={isHoldPreviewable(item) ? { WebkitTouchCallout: 'none' } : undefined}
                         className={`flex items-center gap-2.5 flex-1 min-w-0 text-left ${
@@ -3920,8 +5518,8 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => handleOpenMoveModal([item])}
-                                    aria-label="Déplacer"
-                                    title="Déplacer"
+                                    aria-label="Copier ou déplacer"
+                                    title="Copier ou déplacer"
                                     className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
                                   >
                                     <FolderInput className="w-4 h-4" />
@@ -3954,23 +5552,75 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                {visibleItems.map((item) => {
+                {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
+                  const orderedIds = visibleItems.map((v) => v.id);
+                  const dropKey = `pivot::${item.id}`;
+                  const isDropTarget =
+                    item.kind === 'folder' && !item.trashed && dropTargetKey === dropKey;
                   return (
                     <div
                       key={item.id}
-                      className={`group relative rounded-xl border bg-white transition-all flex flex-col overflow-hidden ${
-                        isSelected
+                      draggable={!item.isSystem && !item.trashed}
+                      onDragStart={(e) => {
+                        if (item.isSystem || item.trashed) return;
+                        const ids =
+                          selectedIds.has(item.id) && selectedIds.size > 0
+                            ? Array.from(selectedIds)
+                            : [item.id];
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                        e.dataTransfer.setData('text/plain', ids.join('\n'));
+                        setDragPayload({ sourceKind: 'pivot', ids });
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setDropTargetKey(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (
+                          item.kind === 'folder' &&
+                          !item.trashed &&
+                          dragPayload?.sourceKind === 'pivot' &&
+                          !dragPayload.ids.includes(item.id)
+                        ) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetKey === dropKey) setDropTargetKey(null);
+                      }}
+                      onDrop={(e) => {
+                        if (
+                          item.kind === 'folder' &&
+                          !item.trashed &&
+                          dragPayload?.sourceKind === 'pivot'
+                        ) {
+                          e.preventDefault();
+                          void handlePivotDropToTarget(
+                            item.id,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
+                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                        isDropTarget
+                          ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
+                          : isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                          : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
                       {selectionMode && !item.isSystem && (
                         <button
                           type="button"
-                          onClick={() => toggleSelectItem(item.id)}
+                          onClick={(e) =>
+                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds)
+                          }
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
                           className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
                         >
@@ -3984,7 +5634,7 @@ export default function App() {
 
                       <button
                         type="button"
-                        onClick={() => handleItemClick(item)}
+                        onClick={(e) => handleItemClick(item, e, idx, orderedIds)}
                         {...getMediaHoldProps(item)}
                         style={isHoldPreviewable(item) ? { WebkitTouchCallout: 'none' } : undefined}
                         className={`p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1 ${
@@ -4052,8 +5702,8 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => handleOpenMoveModal([item])}
-                                aria-label="Déplacer"
-                                title="Déplacer"
+                                aria-label="Copier ou déplacer"
+                                title="Copier ou déplacer"
                                 className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:text-sky-700 hover:bg-sky-50"
                               >
                                 <FolderInput className="w-3 h-3" />
@@ -4699,12 +6349,14 @@ export default function App() {
                     <button
                       key={root.id}
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setMobileNavStack([]);
                         void openMobileFolderPath({
                           dirPath: root.path,
                           rootLabel: root.label,
-                        })
-                      }
+                          pushHistory: false,
+                        });
+                      }}
                       className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
                     >
                       <Smartphone className="w-5 h-5 text-amber-600 shrink-0" />
@@ -4723,13 +6375,15 @@ export default function App() {
                     <button
                       key={tree.uri}
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setMobileNavStack([]);
                         void openMobileFolderPath({
                           safTreeUri: tree.uri,
                           documentId: tree.documentId,
                           rootLabel: tree.label,
-                        })
-                      }
+                          pushHistory: false,
+                        });
+                      }}
                       className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
                     >
                       <FolderOpen className="w-5 h-5 text-sky-600 shrink-0" />
@@ -6112,10 +7766,142 @@ export default function App() {
       )}
 
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-lg bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-2.5">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
           <div className="min-w-0">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
               {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+            >
+              Annuler
+            </button>
+            {isElectronDesktop() && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const chosen = files.filter((f) => selectedIds.has(f.id));
+                    handleCopyOrCutPivotItems(chosen, 'copy');
+                  }}
+                  className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Copier</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const chosen = files.filter((f) => selectedIds.has(f.id));
+                    handleCopyOrCutPivotItems(chosen, 'cut');
+                  }}
+                  className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Couper</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = files.filter((f) => selectedIds.has(f.id));
+                handleOpenMoveModal(chosen);
+              }}
+              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+              Copier / Déplacer
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDirectDelete(Array.from(selectedIds))}
+              className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Supprimer
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
+          <div className="min-w-0">
+            <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
+              {selectedDesktopPaths.size} sélectionné{selectedDesktopPaths.size > 1 ? 's' : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+            >
+              Annuler
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems.filter((i) =>
+                  selectedDesktopPaths.has(i.path)
+                );
+                handleCopyOrCutDesktopItems(chosen, 'copy');
+              }}
+              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copier
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems.filter((i) =>
+                  selectedDesktopPaths.has(i.path)
+                );
+                handleCopyOrCutDesktopItems(chosen, 'cut');
+              }}
+              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+            >
+              <Scissors className="w-3.5 h-3.5" />
+              Couper
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems
+                  .filter((i) => selectedDesktopPaths.has(i.path))
+                  .map(desktopItemToEntry);
+                handleOpenMoveModal(chosen);
+              }}
+              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+              Copier / Déplacer
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void handleBatchDeleteDesktop(Array.from(selectedDesktopPaths))
+              }
+              className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Supprimer
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isMobileFolderView && mobileFolderState && selectedMobileKeys.size > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-lg bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-2.5">
+          <div className="min-w-0">
+            <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
+              {selectedMobileKeys.size} élément{selectedMobileKeys.size > 1 ? 's' : ''}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -6129,17 +7915,63 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                const chosen = files.filter((f) => selectedIds.has(f.id));
+                const chosen: FileEntry[] = [];
+                for (const key of selectedMobileKeys) {
+                  if (key.startsWith('mobile-dir::')) {
+                    const dirKey = key.slice('mobile-dir::'.length);
+                    const dir = mobileFolderState.listing.directories.find(
+                      (d) => (d.path || d.documentId) === dirKey
+                    );
+                    if (dir) {
+                      chosen.push({
+                        id: key,
+                        name: dir.name,
+                        parentId: null,
+                        kind: 'folder',
+                        size: 0,
+                        mimeType: 'inode/directory',
+                        createdAt: Date.now(),
+                        modifiedAt: Date.now(),
+                        trashed: false,
+                        devicePath: dir.path,
+                        deviceUri: dir.uri,
+                      });
+                    }
+                  } else if (key.startsWith('mobile-fs::')) {
+                    const fileKey = key.slice('mobile-fs::'.length);
+                    const file = mobileFolderState.listing.files.find(
+                      (f) => (f.path || f.uri) === fileKey
+                    );
+                    if (file) {
+                      chosen.push({
+                        id: key,
+                        name: file.name,
+                        parentId: ROOT_IDS.DOCUMENTS,
+                        kind: detectKindFromFilename(file.name, file.mimeType),
+                        size: file.size,
+                        mimeType: file.mimeType,
+                        createdAt: file.modifiedAt,
+                        modifiedAt: file.modifiedAt,
+                        trashed: false,
+                        devicePath: file.path,
+                        deviceUri: file.uri,
+                        parentFolderName: file.parentFolder,
+                      });
+                    }
+                  }
+                }
                 handleOpenMoveModal(chosen);
               }}
               className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <FolderInput className="w-3.5 h-3.5" />
-              Déplacer
+              Copier / Déplacer
             </button>
             <button
               type="button"
-              onClick={() => void handleDirectDelete(Array.from(selectedIds))}
+              onClick={() =>
+                void handleBatchDeleteMobile(Array.from(selectedMobileKeys))
+              }
               className="h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />

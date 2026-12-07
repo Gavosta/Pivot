@@ -66,9 +66,11 @@ import {
   type MoveDestination,
   detectKindFromFilename,
   formatBytes,
+  joinDesktopFsPath,
   permanentlyDeleteMultipleFiles,
   saveBytesToDestination,
 } from '../services/fileStore';
+import { createDesktopFolder } from '../services/deviceSyncService';
 import { MoveFilesModal } from './MoveFilesModal';
 
 export interface RemoteEditPayload {
@@ -1124,14 +1126,25 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         setBusyMessage(
           `${effectiveDelete ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
         );
-        const finalDest: MoveDestination =
-          dest.kind === 'android-path' && relSubDir
-            ? {
-                ...dest,
-                dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
-                folderName: relSubDir.split('/').pop() || dest.folderName,
-              }
-            : dest;
+        let finalDest: MoveDestination = dest;
+        if (dest.kind === 'android-path' && relSubDir) {
+          finalDest = {
+            ...dest,
+            dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
+            folderName: relSubDir.split('/').pop() || dest.folderName,
+          };
+        } else if (dest.kind === 'desktop-path' && relSubDir) {
+          const nextDir = relSubDir
+            .split('/')
+            .filter(Boolean)
+            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
+          await createDesktopFolder(nextDir).catch(() => {});
+          finalDest = {
+            ...dest,
+            dirPath: nextDir,
+            driveLabel: relSubDir.split('/').pop() || dest.driveLabel,
+          };
+        }
 
         if (Capacitor.isNativePlatform() && finalDest.kind === 'android-path') {
           await downloadRemoteToMobileFolder({
@@ -1161,6 +1174,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         relParent = ''
       ) => {
         const nextRel = relParent ? `${relParent}/${folderItem.name}` : folderItem.name;
+        if (dest.kind === 'desktop-path') {
+          const nextDir = nextRel
+            .split('/')
+            .filter(Boolean)
+            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
+          await createDesktopFolder(nextDir).catch(() => {});
+        }
         const res = await fetchDirectoryItems(activeConn, folderPath);
         for (const child of res.items || []) {
           if (child.isDirectory) {
@@ -1199,6 +1219,8 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       const destName =
         destination.kind === 'android-path'
           ? destination.folderName
+          : destination.kind === 'desktop-path'
+          ? destination.driveLabel
           : 'dossier Pivot';
       setStatusNote(
         `${transferredFiles} fichier${transferredFiles > 1 ? 's' : ''} ${
@@ -1364,9 +1386,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const mobileSendCandidates = useMemo(() => {
     const q = mobilePickerQuery.trim().toLowerCase();
     return allMobileFiles
-      .filter((f) => !f.trashed && f.kind !== 'folder')
+      .filter((f) => !f.trashed && !f.isSystem)
       .filter((f) => (!q ? true : f.name.toLowerCase().includes(q)))
-      .sort((a, b) => b.modifiedAt - a.modifiedAt);
+      .sort((a, b) => {
+        if (a.kind === 'folder' && b.kind !== 'folder') return -1;
+        if (a.kind !== 'folder' && b.kind === 'folder') return 1;
+        return b.modifiedAt - a.modifiedAt;
+      });
   }, [allMobileFiles, mobilePickerQuery]);
 
   const handleSendSelectedMobileFiles = async () => {
@@ -1380,18 +1406,50 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     try {
       let sent = 0;
       const sentIds: string[] = [];
-      for (const entry of chosen) {
+
+      const sendMobileEntryRecursive = async (
+        entry: FileEntry,
+        targetSubPath: string
+      ) => {
+        if (entry.kind === 'folder') {
+          let nextRemoteSub = targetSubPath;
+          if (
+            activeConn.protocol === 'SMB' ||
+            activeConn.protocol === 'FTP' ||
+            activeConn.protocol === 'WebDAV'
+          ) {
+            await createRemoteFolder(activeConn, targetSubPath, entry.name).catch(
+              () => {}
+            );
+            const cleanParent = targetSubPath.replace(/^\/+|\/+$/g, '');
+            nextRemoteSub = cleanParent ? `${cleanParent}/${entry.name}` : entry.name;
+          }
+          const children = allMobileFiles.filter(
+            (f) => !f.trashed && f.parentId === entry.id
+          );
+          for (const child of children) {
+            await sendMobileEntryRecursive(child, nextRemoteSub);
+          }
+          sentIds.push(entry.id);
+          return;
+        }
+
         setBusyMessage(
-          `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} (${sent}/${chosen.length}) · ${entry.name}`
+          `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} (${sent}) · ${entry.name}`
         );
         await transferDeviceEntryToServer({
           entry,
           connection: activeConn,
-          subPath,
+          subPath: targetSubPath,
         });
         sent += 1;
         sentIds.push(entry.id);
+      };
+
+      for (const entry of chosen) {
+        await sendMobileEntryRecursive(entry, subPath);
       }
+
       if (mobilePickerMoveMode && sentIds.length > 0) {
         await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
         if (onMobileFilesChanged) {
@@ -1402,7 +1460,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       setMobilePickerQuery('');
       await loadDirectory(subPath);
       setStatusNote(
-        `${sent} fichier${sent > 1 ? 's' : ''} ${
+        `${sent} élément${sent > 1 ? 's' : ''} ${
           mobilePickerMoveMode ? 'déplacé' : 'ajouté'
         }${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
       );
@@ -2479,14 +2537,19 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                             ) : (
                               <Square className="w-4 h-4 text-slate-300 shrink-0" />
                             )}
-                            <div className="min-w-0">
-                              <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
-                                {entry.name}
-                              </p>
-                              <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                                {formatBytes(entry.size)}
-                                {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
-                              </p>
+                            <div className="min-w-0 flex items-center gap-2">
+                              {entry.kind === 'folder' && (
+                                <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                                  {entry.name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                                  {entry.kind === 'folder' ? 'Dossier' : formatBytes(entry.size)}
+                                  {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
+                                </p>
+                              </div>
                             </div>
                           </div>
                         </button>
