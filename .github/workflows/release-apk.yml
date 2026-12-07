@@ -292,7 +292,7 @@ jobs:
           node -e "const fs = require('fs'); const pngToIco = require('png-to-ico'); const fn = typeof pngToIco === 'function' ? pngToIco : pngToIco.default; fn('public/pivot-icon.png').then(buf => fs.writeFileSync('build/icon.ico', buf));"
           RELEASE_TAG="${{ needs.build-android-apk.outputs.release_tag }}"
           APP_VER="${{ needs.build-android-apk.outputs.release_version }}"
-          npx electron-builder --win nsis portable --x64 --config electron-builder.json \
+          npx electron-builder --win nsis portable --x64 --publish never --config electron-builder.json \
             -c.extraMetadata.version="${APP_VER}" \
             -c.nsis.artifactName="Pivot-Setup-${RELEASE_TAG}.exe" \
             -c.portable.artifactName="Pivot-${RELEASE_TAG}-Portable.exe"

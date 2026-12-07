@@ -2,6 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
   "appId": "com.gavosta.pivot",
   "productName": "Pivot",
+  "publish": null,
   "asar": true,
   "directories": {
     "output": "release-windows",
