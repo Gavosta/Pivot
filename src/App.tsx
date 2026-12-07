@@ -15,6 +15,7 @@ import {
   FolderOpen,
   FolderPlus,
   Grid2x2,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   List,
@@ -34,6 +35,8 @@ import {
   Wifi,
 } from 'lucide-react';
 import type {
+  DesktopDriveInfo,
+  DesktopFsItem,
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
@@ -43,6 +46,7 @@ import type {
   SavedSignature,
   SortDirection,
   SortField,
+  SyncRootRecord,
 } from './types/files';
 import {
   ROOT_IDS,
@@ -70,16 +74,25 @@ import {
   updateFileBlob,
 } from './services/fileStore';
 import {
+  createDesktopFolder,
+  deleteDesktopPath,
+  getLinkedWebFolders,
   getNativeStorageStatus,
   getRealStorageStats,
   isNativeAndroidDevice,
   launchAndroidApp,
   linkAndSyncWebDeviceFolder,
   linkAndroidSafFolder,
+  listDesktopDirectory,
+  listDesktopDrives,
+  readDesktopFileBytes,
+  renameDesktopPath,
   subscribeToDeviceChanges,
   syncAndroidDevice,
   syncLinkedWebFolders,
   uninstallAndroidApp,
+  unlinkWebFolder,
+  writeDesktopFileBytes,
 } from './services/deviceSyncService';
 import { createBlankDocumentPdf } from './services/pdfTemplates';
 import { htmlToDocxBytes, parseWordDocumentToHtml } from './services/docEngine';
@@ -128,6 +141,7 @@ import {
 type BrowseView =
   | { kind: 'home' }
   | { kind: 'folder'; folderId: string; title: string }
+  | { kind: 'desktop_drive'; rootPath: string; title: string }
   | {
       kind: 'category';
       category:
@@ -246,12 +260,33 @@ export default function App() {
     bytes: Uint8Array;
   } | null>(null);
 
+  // Desktop (Windows/Electron) hard drives & real filesystem browser state
+  const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
+  const [linkedWebFolders, setLinkedWebFolders] = useState<SyncRootRecord[]>([]);
+  const [loadingDesktopDrives, setLoadingDesktopDrives] = useState(false);
+  const [desktopDriveState, setDesktopDriveState] = useState<{
+    drive: DesktopDriveInfo;
+    currentPath: string;
+    parentPath: string | null;
+    items: DesktopFsItem[];
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [desktopEditSession, setDesktopEditSession] = useState<{
+    syntheticId: string;
+    filePath: string;
+    name: string;
+    mimeType: string;
+    dirPath: string;
+  } | null>(null);
+
   const holdTimerRef = useRef<number | null>(null);
   const holdStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const holdTriggeredRef = useRef(false);
   const preloadedHoldBytesRef = useRef<{ id: string; bytes: Uint8Array } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const desktopFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const lastFilesDigestRef = useRef('');
   const lastSigsDigestRef = useRef('');
@@ -317,7 +352,20 @@ export default function App() {
       setNetworks(allNets);
     }
 
-    const stats = await getRealStorageStats(allFiles);
+    const [stats, drivesList, webRoots] = await Promise.all([
+      getRealStorageStats(allFiles),
+      isElectronDesktop()
+        ? listDesktopDrives().catch(() => [] as DesktopDriveInfo[])
+        : Promise.resolve([] as DesktopDriveInfo[]),
+      !isElectronDesktop() && !isNativeAndroidDevice()
+        ? getLinkedWebFolders().catch(() => [] as SyncRootRecord[])
+        : Promise.resolve([] as SyncRootRecord[]),
+    ]);
+    if (isElectronDesktop()) {
+      setDesktopDrives(drivesList);
+    } else if (!isNativeAndroidDevice()) {
+      setLinkedWebFolders(webRoots);
+    }
     const statsDigest = `${stats.source}:${stats.totalBytes}:${stats.freeBytes}`;
     if (statsDigest !== lastStatsDigestRef.current) {
       lastStatsDigestRef.current = statsDigest;
@@ -1063,6 +1111,284 @@ export default function App() {
     });
   };
 
+  const joinDesktopPath = useCallback((dirPath: string, name: string) => {
+    const cleanName = name.replace(/[\\/]+/g, '_').trim();
+    const useBackslash = dirPath.includes('\\') || /^[a-zA-Z]:/.test(dirPath);
+    const sep = useBackslash ? '\\' : '/';
+    const base = dirPath.replace(/[\\/]+$/, '');
+    if (/^[a-zA-Z]:$/.test(base)) {
+      return `${base}\\${cleanName}`;
+    }
+    return `${base || ''}${sep}${cleanName}`;
+  }, []);
+
+  const refreshDesktopDrivesList = useCallback(async () => {
+    if (!isElectronDesktop()) return;
+    setLoadingDesktopDrives(true);
+    try {
+      const drives = await listDesktopDrives();
+      setDesktopDrives(drives);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erreur lecture des disques.');
+    } finally {
+      setLoadingDesktopDrives(false);
+    }
+  }, [notify]);
+
+  const openDesktopDrivePath = useCallback(
+    async (drive: DesktopDriveInfo, targetPath: string) => {
+      setBrowseView({
+        kind: 'desktop_drive',
+        rootPath: drive.rootPath,
+        title: `${drive.label} (${drive.letter})`,
+      });
+      setDesktopDriveState((prev) => ({
+        drive,
+        currentPath: targetPath,
+        parentPath: prev?.drive.rootPath === drive.rootPath ? prev.parentPath : null,
+        items: prev?.currentPath === targetPath ? prev.items : [],
+        loading: true,
+        error: null,
+      }));
+      try {
+        const listing = await listDesktopDirectory(targetPath);
+        setDesktopDriveState({
+          drive,
+          currentPath: listing.path,
+          parentPath: listing.parentPath,
+          items: listing.items,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        setDesktopDriveState({
+          drive,
+          currentPath: targetPath,
+          parentPath: null,
+          items: [],
+          loading: false,
+          error: err instanceof Error ? err.message : 'Dossier inaccessible.',
+        });
+      }
+    },
+    []
+  );
+
+  const handleOpenDesktopFsItem = useCallback(
+    async (item: DesktopFsItem) => {
+      if (!desktopDriveState) return;
+      if (item.isDirectory) {
+        await openDesktopDrivePath(desktopDriveState.drive, item.path);
+        return;
+      }
+      try {
+        const bytes = await readDesktopFileBytes(item.path);
+        const kind = detectKindFromFilename(item.name, item.mimeType);
+        const syntheticId = `desktop-fs::${item.path}`;
+        const nowTs = Date.now();
+        const syntheticEntry: FileEntry = {
+          id: syntheticId,
+          name: item.name,
+          parentId: ROOT_IDS.DOCUMENTS,
+          kind,
+          size: bytes.byteLength,
+          mimeType: item.mimeType || 'application/octet-stream',
+          createdAt: item.modifiedAt || nowTs,
+          modifiedAt: item.modifiedAt || nowTs,
+          trashed: false,
+        };
+        setDesktopEditSession({
+          syntheticId,
+          filePath: item.path,
+          name: item.name,
+          mimeType: item.mimeType || 'application/octet-stream',
+          dirPath: desktopDriveState.currentPath,
+        });
+        if (kind === 'pdf') {
+          setActivePdf({ entry: syntheticEntry, bytes });
+        } else if (kind === 'word') {
+          const html = await parseWordDocumentToHtml(bytes, item.name);
+          setActiveDoc({
+            target: {
+              source: 'local',
+              fileId: syntheticId,
+              name: item.name,
+              parentId: ROOT_IDS.DOCUMENTS,
+            },
+            initialHtml: html,
+          });
+        } else {
+          setActivePreview({ entry: syntheticEntry, bytes });
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Impossible d’ouvrir ce fichier.');
+      }
+    },
+    [desktopDriveState, notify, openDesktopDrivePath]
+  );
+
+  const handleDesktopImportChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const selected = e.target.files;
+      if (!selected || selected.length === 0 || !desktopDriveState) return;
+      let count = 0;
+      try {
+        for (const file of Array.from(selected)) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          const destPath = joinDesktopPath(desktopDriveState.currentPath, file.name);
+          await writeDesktopFileBytes(destPath, buf);
+          count += 1;
+        }
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        await refreshData();
+        notify(`${count} fichier${count > 1 ? 's' : ''} enregistré${count > 1 ? 's' : ''} sur ${desktopDriveState.drive.letter}.`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Erreur d’écriture sur le disque.');
+      } finally {
+        e.target.value = '';
+      }
+    },
+    [desktopDriveState, joinDesktopPath, notify, openDesktopDrivePath, refreshData]
+  );
+
+  const handleCreateDesktopFolder = useCallback(() => {
+    if (!desktopDriveState) return;
+    setPromptInput('Nouveau dossier');
+    setPromptDialog({
+      title: `Nouveau dossier sur ${desktopDriveState.drive.letter}`,
+      placeholder: 'Nom du dossier',
+      initialValue: 'Nouveau dossier',
+      confirmLabel: 'Créer',
+      onConfirm: async (val) => {
+        const clean = val.trim();
+        if (!clean || !desktopDriveState) return;
+        await createDesktopFolder(joinDesktopPath(desktopDriveState.currentPath, clean));
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        notify('Dossier créé sur le disque.');
+      },
+    });
+  }, [desktopDriveState, joinDesktopPath, notify, openDesktopDrivePath]);
+
+  const handleCreateDesktopBlankPdf = useCallback(() => {
+    if (!desktopDriveState) return;
+    setPromptInput('Nouveau_Document.pdf');
+    setPromptDialog({
+      title: `Nouveau PDF sur ${desktopDriveState.drive.letter}`,
+      placeholder: 'Nom du document (ex. Contrat.pdf)',
+      initialValue: 'Nouveau_Document.pdf',
+      confirmLabel: 'Créer et ouvrir',
+      onConfirm: async (val) => {
+        if (!desktopDriveState) return;
+        const clean = val.trim() || 'Nouveau_Document';
+        const fileName = clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`;
+        const bytes = await createBlankDocumentPdf(fileName.replace(/\.pdf$/i, ''));
+        const filePath = joinDesktopPath(desktopDriveState.currentPath, fileName);
+        await writeDesktopFileBytes(filePath, bytes);
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        const syntheticId = `desktop-fs::${filePath}`;
+        setDesktopEditSession({
+          syntheticId,
+          filePath,
+          name: fileName,
+          mimeType: 'application/pdf',
+          dirPath: desktopDriveState.currentPath,
+        });
+        setActivePdf({
+          entry: {
+            id: syntheticId,
+            name: fileName,
+            parentId: ROOT_IDS.DOCUMENTS,
+            kind: 'pdf',
+            size: bytes.byteLength,
+            mimeType: 'application/pdf',
+            createdAt: Date.now(),
+            modifiedAt: Date.now(),
+            trashed: false,
+          },
+          bytes,
+        });
+      },
+    });
+  }, [desktopDriveState, joinDesktopPath, openDesktopDrivePath]);
+
+  const handleCreateDesktopBlankWord = useCallback(() => {
+    if (!desktopDriveState) return;
+    setPromptInput('Nouveau_Document.docx');
+    setPromptDialog({
+      title: `Nouveau document Word sur ${desktopDriveState.drive.letter}`,
+      placeholder: 'Nom du document (ex. Note.docx)',
+      initialValue: 'Nouveau_Document.docx',
+      confirmLabel: 'Créer et éditer',
+      onConfirm: async (val) => {
+        if (!desktopDriveState) return;
+        const clean = val.trim() || 'Nouveau_Document';
+        const fileName = clean.toLowerCase().endsWith('.docx') ? clean : `${clean}.docx`;
+        const title = fileName.replace(/\.docx$/i, '');
+        const initialHtml = `<h1>${title}</h1><p>Commencez à rédiger votre document ici...</p>`;
+        const bytes = await htmlToDocxBytes(initialHtml);
+        const filePath = joinDesktopPath(desktopDriveState.currentPath, fileName);
+        await writeDesktopFileBytes(filePath, bytes);
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        const syntheticId = `desktop-fs::${filePath}`;
+        const mimeType =
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        setDesktopEditSession({
+          syntheticId,
+          filePath,
+          name: fileName,
+          mimeType,
+          dirPath: desktopDriveState.currentPath,
+        });
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: syntheticId,
+            name: fileName,
+            parentId: ROOT_IDS.DOCUMENTS,
+          },
+          initialHtml,
+        });
+      },
+    });
+  }, [desktopDriveState, joinDesktopPath, openDesktopDrivePath]);
+
+  const handleRenameDesktopItem = useCallback(
+    (item: DesktopFsItem) => {
+      if (!desktopDriveState) return;
+      setPromptInput(item.name);
+      setPromptDialog({
+        title: 'Renommer sur le disque',
+        placeholder: 'Nouveau nom',
+        initialValue: item.name,
+        confirmLabel: 'Renommer',
+        onConfirm: async (val) => {
+          const clean = val.trim();
+          if (!clean || !desktopDriveState || clean === item.name) return;
+          const destPath = joinDesktopPath(desktopDriveState.currentPath, clean);
+          await renameDesktopPath(item.path, destPath);
+          await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+          notify('Élément renommé sur le disque.');
+        },
+      });
+    },
+    [desktopDriveState, joinDesktopPath, notify, openDesktopDrivePath]
+  );
+
+  const handleDeleteDesktopItem = useCallback(
+    async (item: DesktopFsItem) => {
+      if (!desktopDriveState) return;
+      try {
+        await deleteDesktopPath(item.path, item.isDirectory);
+        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+        await refreshData();
+        notify(`« ${item.name} » déplacé vers la Corbeille Windows.`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Erreur lors de la suppression.');
+      }
+    },
+    [desktopDriveState, notify, openDesktopDrivePath, refreshData]
+  );
+
   const handleEditRemoteFile = useCallback(
     async (payload: RemoteEditPayload) => {
       const syntheticId = `remote-edit::${Date.now()}::${payload.item.name}`;
@@ -1314,6 +1640,19 @@ export default function App() {
     !searchQuery.trim() &&
     browseView.kind === 'category' &&
     browseView.category === 'google_docs';
+  const isDesktopDriveView =
+    !searchQuery.trim() && browseView.kind === 'desktop_drive' && Boolean(desktopDriveState);
+
+  const sortedDesktopItems = useMemo(() => {
+    if (!desktopDriveState) return [];
+    const factor = sortDir === 'asc' ? 1 : -1;
+    return [...desktopDriveState.items].sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      if (sortField === 'name') return a.name.localeCompare(b.name, 'fr') * factor;
+      if (sortField === 'size') return (a.size - b.size) * factor;
+      return (a.modifiedAt - b.modifiedAt) * factor;
+    });
+  }, [desktopDriveState, sortField, sortDir]);
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
@@ -1326,6 +1665,13 @@ export default function App() {
         type="file"
         multiple
         onChange={handleImportFilesChange}
+        className="hidden"
+      />
+      <input
+        ref={desktopFileInputRef}
+        type="file"
+        multiple
+        onChange={handleDesktopImportChange}
         className="hidden"
       />
 
@@ -1555,6 +1901,307 @@ export default function App() {
                     </span>
                   </button>
                 ))}
+              </div>
+            )}
+          </section>
+        ) : isDesktopDriveView && desktopDriveState ? (
+          /* WINDOWS PC HARD DRIVE FILE BROWSER */
+          <section className="space-y-4">
+            <div className="space-y-3 pb-3 border-b border-slate-200/80">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (desktopDriveState.parentPath) {
+                        void openDesktopDrivePath(
+                          desktopDriveState.drive,
+                          desktopDriveState.parentPath
+                        );
+                      } else {
+                        setBrowseView({ kind: 'home' });
+                      }
+                    }}
+                    aria-label="Retour"
+                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
+                        {desktopDriveState.drive.label} ({desktopDriveState.drive.letter})
+                      </h2>
+                      <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 text-[11px] font-semibold shrink-0">
+                        {desktopDriveState.drive.mediaKind}
+                      </span>
+                      <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
+                        {sortedDesktopItems.length} élément{sortedDesktopItems.length > 1 ? 's' : ''}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-slate-500 truncate mt-0.5">
+                      {desktopDriveState.currentPath} · Utilisé :{' '}
+                      {formatBytes(desktopDriveState.drive.usedBytes)} · Restant :{' '}
+                      {formatBytes(desktopDriveState.drive.freeBytes)} /{' '}
+                      {formatBytes(desktopDriveState.drive.totalBytes)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center p-1 bg-slate-200/70 rounded-xl shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    aria-label="Vue icônes"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'grid'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Icônes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('list')}
+                    aria-label="Vue liste"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'list'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Liste</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => desktopFileInputRef.current?.click()}
+                  className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Importer ici
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateDesktopBlankWord}
+                  className="h-9 px-3.5 rounded-xl bg-white border border-blue-200/80 text-blue-700 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  Nouveau Doc
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateDesktopBlankPdf}
+                  className="h-9 px-3.5 rounded-xl bg-white border border-rose-200/80 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  Nouveau PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateDesktopFolder}
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  Dossier
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openDesktopDrivePath(
+                      desktopDriveState.drive,
+                      desktopDriveState.currentPath
+                    )
+                  }
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${desktopDriveState.loading ? 'animate-spin' : ''}`} />
+                  Actualiser
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    toggleSort(sortField === 'modifiedAt' ? 'name' : 'modifiedAt')
+                  }
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  {sortField === 'name' ? 'Nom' : 'Date'}
+                </button>
+              </div>
+            </div>
+
+            {desktopDriveState.loading ? (
+              <div className="py-16 text-center text-sm text-slate-500">
+                Lecture du disque {desktopDriveState.drive.letter}...
+              </div>
+            ) : desktopDriveState.error ? (
+              <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-rose-700 space-y-2">
+                <p className="font-semibold">Dossier inaccessible</p>
+                <p className="text-xs">{desktopDriveState.error}</p>
+              </div>
+            ) : sortedDesktopItems.length === 0 ? (
+              <div className="py-14 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
+                <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
+              </div>
+            ) : viewMode === 'list' ? (
+              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                {sortedDesktopItems.map((item) => {
+                  const previewEntry: FileEntry = {
+                    id: `desktop-fs::${item.path}`,
+                    name: item.name,
+                    parentId: null,
+                    kind: item.isDirectory
+                      ? 'folder'
+                      : detectKindFromFilename(item.name, item.mimeType),
+                    size: item.size,
+                    mimeType: item.mimeType,
+                    createdAt: item.modifiedAt,
+                    modifiedAt: item.modifiedAt,
+                    trashed: false,
+                  };
+                  return (
+                    <div
+                      key={item.path}
+                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenDesktopFsItem(item)}
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                      >
+                        <FileThumbnail entry={previewEntry} variant="compact" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {item.name}
+                          </p>
+                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                            {item.isDirectory ? 'Dossier' : formatBytes(item.size)}
+                            <span className="mx-1.5">·</span>
+                            {formatDateRelative(item.modifiedAt)}
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {previewEntry.kind === 'pdf' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenDesktopFsItem(item)}
+                            className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <PenTool className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Lire / Signer</span>
+                          </button>
+                        )}
+                        {previewEntry.kind === 'word' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenDesktopFsItem(item)}
+                            className="h-9 px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Lire / Éditer</span>
+                          </button>
+                        )}
+                        {!item.isDirectory && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const b = await readDesktopFileBytes(item.path);
+                              await downloadOrShareFile(previewEntry, b);
+                            }}
+                            aria-label="Copier ou télécharger"
+                            className="min-w-[38px] min-h-[38px] hidden sm:flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <Download className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRenameDesktopItem(item)}
+                          aria-label="Renommer"
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDesktopItem(item)}
+                          aria-label="Supprimer"
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                {sortedDesktopItems.map((item) => {
+                  const previewEntry: FileEntry = {
+                    id: `desktop-fs::${item.path}`,
+                    name: item.name,
+                    parentId: null,
+                    kind: item.isDirectory
+                      ? 'folder'
+                      : detectKindFromFilename(item.name, item.mimeType),
+                    size: item.size,
+                    mimeType: item.mimeType,
+                    createdAt: item.modifiedAt,
+                    modifiedAt: item.modifiedAt,
+                    trashed: false,
+                  };
+                  return (
+                    <div
+                      key={item.path}
+                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenDesktopFsItem(item)}
+                        className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
+                      >
+                        <FileThumbnail entry={previewEntry} variant="tile" />
+                        <div className="min-w-0 px-0.5">
+                          <p className="text-xs font-medium text-slate-900 truncate">
+                            {item.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                            {item.isDirectory ? 'Dossier' : formatBytes(item.size)}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                        <button
+                          type="button"
+                          onClick={() => handleRenameDesktopItem(item)}
+                          aria-label="Renommer"
+                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDesktopItem(item)}
+                          aria-label="Supprimer"
+                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -2416,6 +3063,213 @@ export default function App() {
               </button>
             </div>
 
+            {/* PC Hard Drives (HDD / SSD / NVMe / USB) on Windows Desktop & Web */}
+            {!isNativeAndroidDevice() && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="w-4 h-4 text-sky-600" />
+                    <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
+                      Disques durs &amp; lecteurs PC (
+                      {isElectronDesktop() ? desktopDrives.length : linkedWebFolders.length})
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {isElectronDesktop() ? (
+                      <button
+                        type="button"
+                        onClick={() => void refreshDesktopDrivesList()}
+                        className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${loadingDesktopDrives ? 'animate-spin' : ''}`}
+                        />
+                        Actualiser
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const res = await linkAndSyncWebDeviceFolder();
+                            await refreshData();
+                            if (res.linked) {
+                              notify(
+                                `${res.folderName} connecté (${res.filesSynced} fichier${
+                                  res.filesSynced > 1 ? 's' : ''
+                                }).`
+                              );
+                            }
+                          } catch (err) {
+                            if (err instanceof Error && err.name !== 'AbortError') {
+                              notify(err.message);
+                            }
+                          }
+                        }}
+                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Connecter un disque / dossier
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isElectronDesktop() ? (
+                  desktopDrives.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-3 text-xs text-slate-600">
+                      <span>
+                        Aucun disque détecté pour le moment. Cliquez sur Actualiser pour relancer la lecture des disques Windows.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refreshDesktopDrivesList()}
+                        className="h-8 px-3 rounded-lg bg-sky-50 text-sky-700 font-semibold shrink-0 hover:bg-sky-100"
+                      >
+                        Réessayer
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {desktopDrives.map((drive) => {
+                        const pct =
+                          drive.totalBytes > 0
+                            ? Math.min(
+                                100,
+                                Math.max(1, Math.round((drive.usedBytes / drive.totalBytes) * 100))
+                              )
+                            : 0;
+                        const barColor =
+                          pct >= 90
+                            ? 'bg-rose-500'
+                            : pct >= 75
+                            ? 'bg-amber-500'
+                            : 'bg-sky-600';
+                        const iconBg =
+                          drive.mediaKind === 'NVMe'
+                            ? 'bg-indigo-600'
+                            : drive.mediaKind === 'SSD'
+                            ? 'bg-sky-600'
+                            : drive.mediaKind === 'HDD'
+                            ? 'bg-amber-600'
+                            : drive.mediaKind === 'USB'
+                            ? 'bg-emerald-600'
+                            : 'bg-slate-600';
+                        return (
+                          <button
+                            key={drive.rootPath}
+                            type="button"
+                            onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                            className="group rounded-xl bg-white border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.99] transition-all p-3.5 text-left space-y-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div
+                                  className={`w-9 h-9 rounded-lg ${iconBg} text-white flex items-center justify-center shrink-0 shadow-xs group-hover:scale-105 transition-transform`}
+                                >
+                                  <HardDrive className="w-4 h-4" />
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                                    {drive.label} ({drive.letter})
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'} · Capacité{' '}
+                                    {formatBytes(drive.totalBytes)}
+                                  </p>
+                                </div>
+                              </div>
+                              <span className="text-xs font-mono font-semibold text-slate-700 tabular-nums shrink-0">
+                                {pct}%
+                              </span>
+                            </div>
+
+                            <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className={`h-full ${barColor} rounded-full transition-all`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                              <span className="text-slate-600 font-medium">
+                                Utilisé :{' '}
+                                <strong className="text-slate-900">
+                                  {formatBytes(drive.usedBytes)}
+                                </strong>
+                              </span>
+                              <span className="text-emerald-700 font-semibold">
+                                Restant : {formatBytes(drive.freeBytes)}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : (
+                  <div className="space-y-2.5">
+                    {linkedWebFolders.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {linkedWebFolders.map((root) => (
+                          <div
+                            key={root.id}
+                            className="rounded-xl bg-white border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-3.5 flex items-center justify-between gap-2.5"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBrowseView({
+                                  kind: 'folder',
+                                  folderId: ROOT_IDS.DOCUMENTS,
+                                  title: root.name,
+                                })
+                              }
+                              className="flex items-center gap-2.5 min-w-0 text-left flex-1"
+                            >
+                              <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
+                                <HardDrive className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                                  {root.name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                                  {root.fileCount} fichier{root.fileCount > 1 ? 's' : ''} synchronisé
+                                  {root.fileCount > 1 ? 's' : ''}
+                                </p>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await unlinkWebFolder(root.id);
+                                await refreshData();
+                                notify(`Dossier « ${root.name} » déconnecté.`);
+                              }}
+                              aria-label="Déconnecter ce lecteur"
+                              className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="p-3.5 rounded-xl border border-sky-100 bg-sky-50/70 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Dans l’aperçu navigateur, le navigateur bloque l’accès automatique à{' '}
+                        <span className="font-mono font-semibold">C:\</span> /{' '}
+                        <span className="font-mono font-semibold">D:\</span> : cliquez sur{' '}
+                        <strong>Connecter un disque / dossier</strong> ou installez la dernière version{' '}
+                        <strong>Pivot.exe</strong> Windows pour afficher tous vos disques NVMe, SSD et HDD avec leur espace utilisé et restant.
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Quick Access with Compact Visual Thumbnails (Photos, PDFs, Word, Videos) */}
             <div className="pt-2 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -2860,6 +3714,8 @@ export default function App() {
                     ? 'Autorisez la permission « Réseau local » pour Pivot dans Paramètres > Applications > Pivot > Autorisations afin de détecter les PC et NAS sur votre Wi-Fi.'
                     : lanScanProgress?.mixedContentRestricted
                     ? 'Dans un navigateur HTTPS, seuls les appareils HTTPS/localhost répondent ; ouvrez l’application Android Pivot pour détecter automatiquement tous les téléphones, PC et NAS sur votre Wi-Fi.'
+                    : isElectronDesktop()
+                    ? `Aucun appareil détecté sur le sous-réseau ${lanScanProgress?.subnet ? `${lanScanProgress.subnet}.x` : 'local'} (IP PC : ${lanScanProgress?.localIp || 'non détectée'}). Vérifiez que le profil réseau Windows est en « Réseau privé », que le pare-feu Windows autorise Pivot, et ouvrez Pivot ou un partage Wi-Fi / FTP / SMB sur votre mobile ou NAS.`
                     : 'Aucun appareil détecté pour le moment. Ouvrez Pivot sur votre autre appareil ou activez le partage Wi-Fi / FTP / WebDAV sur votre PC ou NAS.'}
                 </p>
               ) : null}
@@ -3085,10 +3941,24 @@ export default function App() {
             if (remoteEditSession?.syntheticId === activePreview.entry.id) {
               setRemoteEditSession(null);
             }
+            if (desktopEditSession?.syntheticId === activePreview.entry.id) {
+              setDesktopEditSession(null);
+            }
             setActivePreview(null);
           }}
           onDownload={downloadOrShareFile}
           onSaveText={async (id, newBytes) => {
+            if (desktopEditSession && id === desktopEditSession.syntheticId) {
+              await writeDesktopFileBytes(desktopEditSession.filePath, newBytes);
+              setActivePreview((prev) =>
+                prev ? { ...prev, bytes: newBytes } : null
+              );
+              if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
+                void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+              }
+              notify(`Modifications enregistrées sur ${desktopEditSession.name}.`);
+              return;
+            }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,
@@ -3121,9 +3991,28 @@ export default function App() {
             if (remoteEditSession?.syntheticId === activePdf.entry.id) {
               setRemoteEditSession(null);
             }
+            if (desktopEditSession?.syntheticId === activePdf.entry.id) {
+              setDesktopEditSession(null);
+            }
             setActivePdf(null);
           }}
           onOverwritePdf={async (id, updatedBytes) => {
+            if (desktopEditSession && id === desktopEditSession.syntheticId) {
+              await writeDesktopFileBytes(desktopEditSession.filePath, updatedBytes);
+              setActivePdf((prev) =>
+                prev
+                  ? {
+                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
+                      bytes: updatedBytes,
+                    }
+                  : null
+              );
+              if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
+                void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+              }
+              notify(`PDF enregistré sur le disque.`);
+              return;
+            }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,
@@ -3186,6 +4075,12 @@ export default function App() {
             ) {
               setRemoteEditSession(null);
             }
+            if (
+              activeDoc.target.source === 'local' &&
+              desktopEditSession?.syntheticId === activeDoc.target.fileId
+            ) {
+              setDesktopEditSession(null);
+            }
             setActiveDoc(null);
           }}
           onRequestGoogleSignIn={async () => {
@@ -3200,6 +4095,14 @@ export default function App() {
             return false;
           }}
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {
+            if (fileId && desktopEditSession && fileId === desktopEditSession.syntheticId) {
+              await writeDesktopFileBytes(desktopEditSession.filePath, bytes);
+              if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
+                void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+              }
+              notify(`Document enregistré sur le disque.`);
+              return;
+            }
             if (fileId && remoteEditSession && fileId === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,

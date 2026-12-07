@@ -72,7 +72,11 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
       let usedBytes = totalUserBytes;
       let totalCapacityBytes = 0;
-      if (storageStats && storageStats.source === 'android' && storageStats.totalBytes > 0) {
+      if (
+        storageStats &&
+        (storageStats.source === 'android' || storageStats.source === 'desktop') &&
+        storageStats.totalBytes > 0
+      ) {
         totalCapacityBytes = storageStats.totalBytes;
         usedBytes = Math.max(totalUserBytes, storageStats.totalBytes - storageStats.freeBytes);
       } else if (storageStats && storageStats.totalBytes > 0) {

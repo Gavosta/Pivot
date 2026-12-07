@@ -74,6 +74,20 @@ function isVirtualAdapterName(name) {
     lower.includes('zerotier') ||
     lower.includes('nordlynx') ||
     lower.includes('wireguard') ||
+    lower.includes('openvpn') ||
+    lower.includes('proton') ||
+    lower.includes('surfshark') ||
+    lower.includes('expressvpn') ||
+    lower.includes('mullvad') ||
+    lower.includes('cloudflare') ||
+    lower.includes('warp') ||
+    lower.includes('cisco') ||
+    lower.includes('anyconnect') ||
+    lower.includes('fortinet') ||
+    lower.includes('checkpoint') ||
+    lower.includes('kaspersky') ||
+    lower.includes('softether') ||
+    lower.includes('wintun') ||
     lower.includes('hamachi') ||
     lower.includes('radmin') ||
     lower.includes('npcap') ||
@@ -133,10 +147,10 @@ function getLocalNetworkInterfaces(preferredIp = null) {
         lower.includes('local area');
       const virtual = isVirtualAdapterName(ifaceName);
       let score = 0;
-      if (preferredIp && addr.address === preferredIp) score += 100;
+      if (preferredIp && addr.address === preferredIp && !virtual) score += 100;
       if (isWifiOrEth) score += 20;
-      if (!virtual) score += 15;
-      if (addr.address.startsWith('192.168.')) score += 10;
+      if (!virtual) score += 30;
+      if (addr.address.startsWith('192.168.')) score += 12;
       else if (addr.address.startsWith('10.')) score += 5;
       candidates.push({
         ifaceName,
@@ -991,11 +1005,56 @@ async function handleDesktopHttpProxy(body) {
   });
 }
 
+function warmupArpTableForSubnets(subnets, ownIps) {
+  return new Promise((resolve) => {
+    if (!subnets || subnets.length === 0) {
+      resolve();
+      return;
+    }
+    const sock = dgram.createSocket('udp4');
+    sock.on('error', () => {});
+    const pingPayload = Buffer.from('PIVOT');
+    sock.bind(0, async () => {
+      try {
+        sock.setBroadcast(true);
+      } catch {
+        // Ignore
+      }
+      for (const sub of subnets.slice(0, 2)) {
+        for (let octet = 1; octet <= 254; octet += 1) {
+          const ip = `${sub}.${octet}`;
+          if (ownIps.has(ip)) continue;
+          try {
+            sock.send(NBSTAT_QUERY_PACKET, 137, ip);
+            sock.send(pingPayload, 8765, ip);
+          } catch {
+            // Ignore transient UDP buffer errors
+          }
+          if ((octet & 15) === 0) {
+            await new Promise((r) => setTimeout(r, 3));
+          }
+        }
+      }
+      setTimeout(() => {
+        try {
+          sock.close();
+        } catch {
+          // Ignore
+        }
+        resolve();
+      }, 420);
+    });
+  });
+}
+
 async function handleDiscoverLanStream(req, res) {
   res.writeHead(200, {
     'Content-Type': 'application/x-ndjson; charset=utf-8',
     'Cache-Control': 'no-store',
   });
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
 
   let closed = false;
   res.on('close', () => {
@@ -1015,13 +1074,37 @@ async function handleDiscoverLanStream(req, res) {
 
   const preferredIp = await getPrimaryOutboundIpv4();
   const ifaces = getLocalNetworkInterfaces(preferredIp);
-  const primary = ifaces[0] || null;
+  const nonVirtualIfaces = ifaces.filter((x) => !x.virtual);
+  const primary = nonVirtualIfaces[0] || ifaces[0] || null;
   const ownIps = new Set(ifaces.map((i) => i.ip));
   if (preferredIp) ownIps.add(preferredIp);
+
+  // Build active subnets prioritizing physical Wi-Fi/Ethernet adapters
+  const activeSubnets = [];
+  for (const iface of nonVirtualIfaces.length > 0 ? nonVirtualIfaces : ifaces) {
+    if (!activeSubnets.includes(iface.subnet)) {
+      activeSubnets.push(iface.subnet);
+    }
+  }
+
+  const displayLocalIp =
+    primary ? primary.ip : preferredIp || null;
+  const displaySubnet =
+    activeSubnets[0] || (displayLocalIp ? displayLocalIp.split('.').slice(0, 3).join('.') : null);
+
+  // Emit immediate progress event so UI displays local IP & starts progress smoothly
+  emit({
+    type: 'progress',
+    scanned: 1,
+    total: Math.max(254, Math.max(1, activeSubnets.slice(0, 3).length) * 254),
+    localIp: displayLocalIp,
+    subnet: displaySubnet,
+  });
 
   const seenKeys = new Set();
   const nameHintsByIp = new Map();
   const immediateProbedIps = new Set();
+  const immediateProbePromises = [];
   const socketsToClose = [];
 
   const emitHost = (hostObj) => {
@@ -1039,16 +1122,36 @@ async function handleDiscoverLanStream(req, res) {
     if (!ip || closed || ownIps.has(ip) || !isPrivateIpv4(ip)) return;
     if (immediateProbedIps.has(ip)) return;
     immediateProbedIps.add(ip);
-    const ports = Array.from(new Set([...extraPorts, 8765, 445, 5005, 21, 8080, 80, 22]));
-    void (async () => {
+    const ports = Array.from(
+      new Set([
+        ...extraPorts,
+        8765,
+        445,
+        139,
+        5005,
+        21,
+        2121,
+        3721,
+        2221,
+        8080,
+        80,
+        443,
+        5000,
+        5001,
+        8000,
+        22,
+      ])
+    );
+    const task = (async () => {
       for (const p of ports) {
         if (closed) break;
-        const tcpMs = await probeTcpSocket(ip, p, 950);
+        if (p === 139 && seenKeys.has(`${ip}:445`)) continue;
+        const tcpMs = await probeTcpSocket(ip, p, 1150);
         if (tcpMs !== null && !closed) {
           const hit = await probeSingleEndpoint(
             ip,
             p,
-            950,
+            1150,
             undefined,
             tcpMs,
             nameHintsByIp.get(ip) || null
@@ -1057,47 +1160,21 @@ async function handleDiscoverLanStream(req, res) {
         }
       }
     })();
+    immediateProbePromises.push(task);
   };
 
-  // Start ARP & net view queries in parallel right away
-  const [arpData, netViewHosts] = await Promise.all([
-    getArpDiscoveryData(ownIps),
-    discoverNetViewComputers(ownIps),
-  ]);
+  // Start non-blocking net view in background (never block scan start if Windows SMB1 is disabled)
+  const netViewPromise = discoverNetViewComputers(ownIps)
+    .then((nvHosts) => {
+      for (const nv of nvHosts) {
+        nameHintsByIp.set(nv.ip, nv.name);
+        probeImmediateIp(nv.ip, [445]);
+      }
+      return nvHosts;
+    })
+    .catch(() => []);
 
-  for (const nv of netViewHosts) {
-    nameHintsByIp.set(nv.ip, nv.name);
-    probeImmediateIp(nv.ip, [445]);
-  }
-
-  // Build active subnets from interfaces + ARP interface lines
-  const activeSubnets = [];
-  for (const iface of ifaces) {
-    if (iface.virtual && ifaces.some((x) => !x.virtual)) continue;
-    if (!activeSubnets.includes(iface.subnet)) {
-      activeSubnets.push(iface.subnet);
-    }
-  }
-  for (const arpIfaceIp of arpData.interfaceIps) {
-    const sub = arpIfaceIp.split('.').slice(0, 3).join('.');
-    if (!activeSubnets.includes(sub)) {
-      activeSubnets.push(sub);
-    }
-  }
-  if (activeSubnets.length === 0 && primary) {
-    activeSubnets.push(primary.subnet);
-  }
-  if (activeSubnets.length === 0 && arpData.neighborIps.length > 0) {
-    for (const ip of arpData.neighborIps) {
-      const sub = ip.split('.').slice(0, 3).join('.');
-      if (!activeSubnets.includes(sub)) activeSubnets.push(sub);
-    }
-  }
-
-  const displayLocalIp = primary ? primary.ip : preferredIp || arpData.interfaceIps[0] || null;
-  const displaySubnet = activeSubnets[0] || (displayLocalIp ? displayLocalIp.split('.').slice(0, 3).join('.') : null);
-
-  // Concurrent UDP Discovery: SSDP + WS-Discovery + mDNS + NetBIOS NBSTAT
+  // Concurrent UDP Discovery (bind to 0.0.0.0 so Windows Winsock receives broadcasts & multicasts)
   try {
     const ssdpSock = dgram.createSocket('udp4');
     socketsToClose.push(ssdpSock);
@@ -1105,7 +1182,7 @@ async function handleDiscoverLanStream(req, res) {
       probeImmediateIp(rinfo.address, [8765, 445, 5005, 8080, 80]);
     });
     ssdpSock.on('error', () => {});
-    ssdpSock.bind(0, displayLocalIp || undefined, () => {
+    ssdpSock.bind(0, () => {
       try {
         if (displayLocalIp) ssdpSock.setMulticastInterface(displayLocalIp);
       } catch {
@@ -1146,7 +1223,7 @@ async function handleDiscoverLanStream(req, res) {
       probeImmediateIp(rinfo.address);
     });
     mdnsSock.on('error', () => {});
-    mdnsSock.bind(0, displayLocalIp || undefined, () => {
+    mdnsSock.bind(0, () => {
       try {
         if (displayLocalIp) mdnsSock.setMulticastInterface(displayLocalIp);
       } catch {
@@ -1179,22 +1256,15 @@ async function handleDiscoverLanStream(req, res) {
       probeImmediateIp(rinfo.address, [445, 8765]);
     });
     nbSock.on('error', () => {});
-    nbSock.bind(0, displayLocalIp || undefined, () => {
+    nbSock.bind(0, () => {
       try {
         nbSock.setBroadcast(true);
       } catch {
         // Ignore
       }
-      for (const sub of activeSubnets.slice(0, 2)) {
+      for (const sub of activeSubnets.slice(0, 3)) {
         try {
           nbSock.send(NBSTAT_QUERY_PACKET, 137, `${sub}.255`);
-        } catch {
-          // Ignore
-        }
-      }
-      for (const ip of arpData.neighborIps) {
-        try {
-          nbSock.send(NBSTAT_QUERY_PACKET, 137, ip);
         } catch {
           // Ignore
         }
@@ -1204,7 +1274,32 @@ async function handleDiscoverLanStream(req, res) {
     // Ignore NetBIOS broadcast errors
   }
 
-  // Stage 1: Priority neighbors (ARP cache + net view + router/gateway) with generous 950ms timeout
+  // Send paced UDP ARP-warmup across active subnets so Windows ARP table discovers sleeping phones/PCs
+  await warmupArpTableForSubnets(activeSubnets, ownIps);
+  const arpData = await getArpDiscoveryData(ownIps);
+
+  for (const arpIfaceIp of arpData.interfaceIps) {
+    const sub = arpIfaceIp.split('.').slice(0, 3).join('.');
+    if (!activeSubnets.includes(sub)) {
+      activeSubnets.push(sub);
+    }
+  }
+  if (activeSubnets.length === 0 && arpData.neighborIps.length > 0) {
+    for (const ip of arpData.neighborIps) {
+      const sub = ip.split('.').slice(0, 3).join('.');
+      if (!activeSubnets.includes(sub)) activeSubnets.push(sub);
+    }
+  }
+  if (activeSubnets.length === 0) {
+    activeSubnets.push('192.168.1', '192.168.0');
+  }
+
+  const finalLocalIp = displayLocalIp || arpData.interfaceIps[0] || null;
+  const finalSubnet = activeSubnets[0] || displaySubnet;
+  const targetSubnets = activeSubnets.slice(0, 3);
+
+  // Stage 1: Priority live neighbors (ARP cache after warmup + router/gateway)
+  // Wave 1A checks core file-sharing ports first with high concurrency so devices appear immediately (< 2s)
   const priorityIps = [];
   const seenPriority = new Set();
   const addPriorityIp = (ip) => {
@@ -1212,24 +1307,25 @@ async function handleDiscoverLanStream(req, res) {
     seenPriority.add(ip);
     priorityIps.push(ip);
   };
-  for (const nv of netViewHosts) addPriorityIp(nv.ip);
   for (const ip of arpData.neighborIps) addPriorityIp(ip);
-  for (const sub of activeSubnets.slice(0, 2)) {
+  for (const sub of targetSubnets) {
     addPriorityIp(`${sub}.1`);
     addPriorityIp(`${sub}.254`);
   }
 
-  const allPorts = [8765, 445, 5005, 21, 8080, 80, 22];
-  const stage1Jobs = [];
-  for (const ip of priorityIps) {
-    for (const port of allPorts) {
-      stage1Jobs.push({ host: ip, port, timeoutMs: 950 });
+  const coreSharePorts = [8765, 445, 139, 2121, 3721, 5005, 21, 8080, 80, 443];
+  const extraSharePorts = [2221, 5000, 5001, 8000, 22];
+
+  const wave1CoreJobs = [];
+  for (const port of coreSharePorts) {
+    for (const ip of priorityIps) {
+      wave1CoreJobs.push({ host: ip, port, timeoutMs: 900 });
     }
   }
 
-  // Stage 2: Remaining /24 subnet IPs — fast Pivot & SMB ports first, then WebDAV/FTP/HTTP/SFTP
+  // Stage 2: Remaining /24 subnet IPs — fast Pivot, SMB & FTP ports first, then WebDAV/HTTP/SFTP
   const remainingIps = [];
-  for (const sub of activeSubnets.slice(0, 2)) {
+  for (const sub of targetSubnets.slice(0, 2)) {
     for (let octet = 1; octet <= 254; octet += 1) {
       const ip = `${sub}.${octet}`;
       if (ownIps.has(ip) || seenPriority.has(ip)) continue;
@@ -1237,28 +1333,30 @@ async function handleDiscoverLanStream(req, res) {
     }
   }
 
-  const stage2Jobs = [];
-  for (const port of [8765, 445]) {
+  const wave2FastSubnetJobs = [];
+  for (const port of [8765, 445, 2121, 3721]) {
     for (const ip of remainingIps) {
-      stage2Jobs.push({ host: ip, port, timeoutMs: 650 });
-    }
-  }
-  for (const port of [5005, 21, 8080, 80, 22]) {
-    for (const ip of remainingIps) {
-      stage2Jobs.push({ host: ip, port, timeoutMs: 550 });
+      wave2FastSubnetJobs.push({ host: ip, port, timeoutMs: 650 });
     }
   }
 
-  const totalJobs = Math.max(1, stage1Jobs.length + stage2Jobs.length);
-  const totalIps = Math.max(254, activeSubnets.slice(0, 2).length * 254);
+  const wave3ExtraJobs = [];
+  for (const port of extraSharePorts) {
+    for (const ip of priorityIps) {
+      wave3ExtraJobs.push({ host: ip, port, timeoutMs: 650 });
+    }
+  }
+  for (const port of [5005, 21, 2221, 8080, 80, 443, 5000, 5001, 8000, 22]) {
+    for (const ip of remainingIps) {
+      wave3ExtraJobs.push({ host: ip, port, timeoutMs: 550 });
+    }
+  }
 
-  emit({
-    type: 'progress',
-    scanned: 0,
-    total: totalIps,
-    localIp: displayLocalIp,
-    subnet: displaySubnet,
-  });
+  const totalJobs = Math.max(
+    1,
+    wave1CoreJobs.length + wave2FastSubnetJobs.length + wave3ExtraJobs.length
+  );
+  const totalIps = Math.max(254, targetSubnets.slice(0, 2).length * 254);
 
   let doneJobs = 0;
   const runJobBatch = async (jobs, concurrency) => {
@@ -1269,6 +1367,10 @@ async function handleDiscoverLanStream(req, res) {
         const idx = cursor;
         cursor += 1;
         const target = jobs[idx];
+        if (target.port === 139 && seenKeys.has(`${target.host}:445`)) {
+          doneJobs += 1;
+          continue;
+        }
         const tcpMs = await probeTcpSocket(target.host, target.port, target.timeoutMs);
         doneJobs += 1;
         if (tcpMs !== null && !closed) {
@@ -1284,17 +1386,17 @@ async function handleDiscoverLanStream(req, res) {
             emitHost(enriched);
           }
         }
-        if (doneJobs % 40 === 0 || doneJobs === totalJobs) {
+        if (doneJobs % 48 === 0 || doneJobs === totalJobs) {
           const scannedApprox = Math.min(
             totalIps,
-            Math.round((doneJobs / totalJobs) * totalIps)
+            Math.max(1, Math.round((doneJobs / totalJobs) * totalIps))
           );
           emit({
             type: 'progress',
             scanned: scannedApprox,
             total: totalIps,
-            localIp: displayLocalIp,
-            subnet: displaySubnet,
+            localIp: finalLocalIp,
+            subnet: finalSubnet,
           });
         }
       }
@@ -1304,8 +1406,14 @@ async function handleDiscoverLanStream(req, res) {
     );
   };
 
-  await runJobBatch(stage1Jobs, 32);
-  await runJobBatch(stage2Jobs, 48);
+  await runJobBatch(wave1CoreJobs, 64);
+  await runJobBatch(wave2FastSubnetJobs, 96);
+  await runJobBatch(wave3ExtraJobs, 80);
+  await Promise.race([
+    netViewPromise,
+    new Promise((r) => setTimeout(r, 800)),
+  ]);
+  await Promise.allSettled(immediateProbePromises);
 
   for (const sock of socketsToClose) {
     try {
@@ -1319,12 +1427,210 @@ async function handleDiscoverLanStream(req, res) {
     type: 'done',
     scanned: totalIps,
     total: totalIps,
-    localIp: displayLocalIp,
-    subnet: displaySubnet,
+    localIp: finalLocalIp,
+    subnet: finalSubnet,
   });
   if (!res.writableEnded) {
     res.end();
   }
+}
+
+function formatDriveFallbackLabel(driveType) {
+  if (driveType === 'removable') return 'Disque amovible';
+  if (driveType === 'network') return 'Lecteur réseau';
+  if (driveType === 'optical') return 'Lecteur optique';
+  return 'Disque local';
+}
+
+async function getDesktopStorageDrives() {
+  if (process.platform === 'win32') {
+    const psScript = [
+      "$ErrorActionPreference='SilentlyContinue';",
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;',
+      '$partMap=@{};',
+      '$disks=@{};',
+      'Get-PhysicalDisk | ForEach-Object { $disks[[string]$_.DeviceId]=$_ };',
+      'Get-Partition | Where-Object { [char]::IsLetter($_.DriveLetter) } | ForEach-Object {',
+      "  $dl=([string]$_.DriveLetter + ':');",
+      '  $dk=Get-Disk -Number $_.DiskNumber;',
+      "  $bus=if($dk){[string]$dk.BusType}else{''};",
+      '  $pd=if($dk){$disks[[string]$dk.Number]}else{$null};',
+      "  $mt=if($pd){[string]$pd.MediaType}else{''};",
+      "  $pBus=if($pd){[string]$pd.BusType}else{$bus};",
+      "  $kind=if($pBus -match 'NVMe' -or $bus -match 'NVMe'){'NVMe'}elseif($mt -eq 'SSD'){'SSD'}elseif($mt -eq 'HDD'){'HDD'}elseif($pBus -eq 'USB' -or $bus -eq 'USB'){'USB'}else{''};",
+      '  $partMap[$dl]=$kind',
+      '};',
+      '$out=@(Get-CimInstance Win32_LogicalDisk | Where-Object { $_.Size -gt 0 } | ForEach-Object {',
+      '  $id=[string]$_.DeviceID;',
+      '  $dt=[int]$_.DriveType;',
+      '  $mk=$partMap[$id];',
+      "  if(-not $mk){if($dt -eq 2){$mk='USB'}elseif($dt -eq 4){$mk='Réseau'}elseif($dt -eq 5){$mk='Optique'}else{$mk='Disque'}};",
+      '  $total=[double]$_.Size;',
+      '  $free=[double]$_.FreeSpace;',
+      '  [PSCustomObject]@{',
+      '    letter=$id;',
+      "    rootPath=($id + '\\');",
+      "    label=if($_.VolumeName){[string]$_.VolumeName}elseif($dt -eq 2){'Disque amovible'}elseif($dt -eq 4){'Lecteur réseau'}else{'Disque local'};",
+      "    driveType=switch($dt){2{'removable'}3{'fixed'}4{'network'}5{'optical'}6{'ram'}default{'fixed'}};",
+      '    mediaKind=$mk;',
+      '    fileSystem=[string]$_.FileSystem;',
+      '    totalBytes=$total;',
+      '    freeBytes=$free;',
+      '    usedBytes=[Math]::Max(0, $total - $free)',
+      '  }',
+      '});',
+      'ConvertTo-Json -InputObject $out -Compress',
+    ].join(' ');
+
+    try {
+      const { stdout } = await runExecFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        12000
+      );
+      const raw = String(stdout || '').trim();
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const clean = list
+          .filter((d) => d && d.letter && Number(d.totalBytes) > 0)
+          .map((d) => ({
+            letter: String(d.letter),
+            rootPath: String(d.rootPath || `${d.letter}\\`),
+            label: String(d.label || formatDriveFallbackLabel(d.driveType)),
+            driveType: String(d.driveType || 'fixed'),
+            mediaKind: String(d.mediaKind || 'Disque'),
+            fileSystem: String(d.fileSystem || 'NTFS'),
+            totalBytes: Number(d.totalBytes) || 0,
+            freeBytes: Number(d.freeBytes) || 0,
+            usedBytes: Math.max(0, (Number(d.totalBytes) || 0) - (Number(d.freeBytes) || 0)),
+          }));
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // Fallback to fs.statfs below
+    }
+
+    // Pure Node fallback probing C..Z
+    const fallbackDrives = [];
+    for (let code = 67; code <= 90; code += 1) {
+      const letter = `${String.fromCharCode(code)}:`;
+      const rootPath = `${letter}\\`;
+      try {
+        if (!fs.existsSync(rootPath) || typeof fs.statfsSync !== 'function') continue;
+        const st = fs.statfsSync(rootPath);
+        const totalBytes = Number(st.bsize) * Number(st.blocks);
+        const freeBytes = Number(st.bsize) * Number(st.bavail);
+        if (totalBytes > 0) {
+          fallbackDrives.push({
+            letter,
+            rootPath,
+            label: 'Disque local',
+            driveType: 'fixed',
+            mediaKind: 'Disque',
+            fileSystem: 'NTFS',
+            totalBytes,
+            freeBytes,
+            usedBytes: Math.max(0, totalBytes - freeBytes),
+          });
+        }
+      } catch {
+        // Skip unreadable drive
+      }
+    }
+    return fallbackDrives;
+  }
+
+  // POSIX fallback for non-Windows environments
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync('/');
+      const totalBytes = Number(st.bsize) * Number(st.blocks);
+      const freeBytes = Number(st.bsize) * Number(st.bavail);
+      return [
+        {
+          letter: '/',
+          rootPath: '/',
+          label: 'Disque système',
+          driveType: 'fixed',
+          mediaKind: 'SSD',
+          fileSystem: 'APFS/EXT4',
+          totalBytes,
+          freeBytes,
+          usedBytes: Math.max(0, totalBytes - freeBytes),
+        },
+      ];
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+function normalizeDesktopPath(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (/^[a-zA-Z]:$/.test(trimmed)) {
+    return `${trimmed}\\`;
+  }
+  return path.resolve(trimmed);
+}
+
+function getDesktopParentPath(targetPath) {
+  const clean = normalizeDesktopPath(targetPath);
+  const root = path.parse(clean).root;
+  if (clean.toLowerCase() === root.toLowerCase()) return null;
+  const parent = path.dirname(clean);
+  return parent || null;
+}
+
+async function listDesktopDirectory(targetPath) {
+  const resolved = normalizeDesktopPath(targetPath);
+  const dirents = await fs.promises.readdir(resolved, { withFileTypes: true });
+  const items = [];
+  for (const ent of dirents) {
+    if (
+      ent.name === '$Recycle.Bin' ||
+      ent.name === 'System Volume Information' ||
+      ent.name === 'pagefile.sys' ||
+      ent.name === 'hiberfil.sys' ||
+      ent.name === 'swapfile.sys'
+    ) {
+      continue;
+    }
+    const fullPath = path.join(resolved, ent.name);
+    let isDirectory = ent.isDirectory();
+    let size = 0;
+    let modifiedAt = Date.now();
+    try {
+      const st = await fs.promises.stat(fullPath);
+      isDirectory = st.isDirectory();
+      size = isDirectory ? 0 : st.size;
+      modifiedAt = st.mtimeMs || Date.now();
+    } catch {
+      // Locked OS entry or symlink target inaccessible
+      if (ent.isSymbolicLink()) continue;
+    }
+    const ext = path.extname(ent.name).toLowerCase();
+    items.push({
+      name: ent.name,
+      path: fullPath,
+      isDirectory,
+      size,
+      modifiedAt,
+      mimeType: isDirectory
+        ? 'inode/directory'
+        : MIME_TYPES[ext] || 'application/octet-stream',
+    });
+  }
+  items.sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    return a.name.localeCompare(b.name, 'fr');
+  });
+  return {
+    path: resolved,
+    parentPath: getDesktopParentPath(resolved),
+    items,
+  };
 }
 
 function startWindowsWifiShareServer(port = LAN_SHARE_PORT) {
@@ -1538,6 +1844,110 @@ function startStaticServer() {
           const payload = JSON.parse(raw.toString('utf8'));
           const proxyRes = await handleDesktopHttpProxy(payload);
           sendJson(res, 200, proxyRes);
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/drives') {
+          const drives = await getDesktopStorageDrives();
+          sendJson(res, 200, { drives });
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/list') {
+          const targetPath = reqUrl.searchParams.get('path') || '';
+          if (!targetPath) {
+            sendJson(res, 400, { error: 'Chemin requis.' });
+            return;
+          }
+          try {
+            const listing = await listDesktopDirectory(targetPath);
+            sendJson(res, 200, listing);
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Dossier inaccessible.',
+            });
+          }
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/read') {
+          const rawPath = reqUrl.searchParams.get('path') || '';
+          const targetPath = rawPath ? normalizeDesktopPath(rawPath) : '';
+          if (!targetPath || !fs.existsSync(targetPath)) {
+            res.writeHead(404);
+            res.end('Not Found');
+            return;
+          }
+          const stat = fs.statSync(targetPath);
+          const ext = path.extname(targetPath).toLowerCase();
+          res.writeHead(200, {
+            'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+            'Content-Length': String(stat.size),
+            'Cache-Control': 'no-store',
+          });
+          fs.createReadStream(targetPath).pipe(res);
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/write' && req.method === 'POST') {
+          const raw = await readRequestBody(req, 128 * 1024 * 1024);
+          const payload = JSON.parse(raw.toString('utf8'));
+          const targetPath = payload.path;
+          if (!targetPath) {
+            sendJson(res, 400, { error: 'Chemin fichier requis.' });
+            return;
+          }
+          const bytes = Buffer.from(payload.dataBase64 || '', 'base64');
+          await fs.promises.writeFile(normalizeDesktopPath(targetPath), bytes);
+          sendJson(res, 200, { saved: true, size: bytes.length });
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/mkdir' && req.method === 'POST') {
+          const raw = await readRequestBody(req);
+          const payload = JSON.parse(raw.toString('utf8'));
+          if (!payload.path) {
+            sendJson(res, 400, { error: 'Chemin dossier requis.' });
+            return;
+          }
+          await fs.promises.mkdir(normalizeDesktopPath(payload.path), { recursive: true });
+          sendJson(res, 200, { created: true });
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/rename' && req.method === 'POST') {
+          const raw = await readRequestBody(req);
+          const payload = JSON.parse(raw.toString('utf8'));
+          if (!payload.fromPath || !payload.toPath) {
+            sendJson(res, 400, { error: 'Chemins source et destination requis.' });
+            return;
+          }
+          await fs.promises.rename(
+            normalizeDesktopPath(payload.fromPath),
+            normalizeDesktopPath(payload.toPath)
+          );
+          sendJson(res, 200, { renamed: true });
+          return;
+        }
+
+        if (pathname === '/__pivot_desktop/fs/delete' && req.method === 'POST') {
+          const raw = await readRequestBody(req);
+          const payload = JSON.parse(raw.toString('utf8'));
+          if (!payload.path) {
+            sendJson(res, 400, { error: 'Chemin requis.' });
+            return;
+          }
+          const absPath = normalizeDesktopPath(payload.path);
+          try {
+            await shell.trashItem(absPath);
+          } catch {
+            if (payload.isDirectory) {
+              await fs.promises.rm(absPath, { recursive: true, force: true });
+            } else {
+              await fs.promises.unlink(absPath);
+            }
+          }
+          sendJson(res, 200, { deleted: true });
           return;
         }
 

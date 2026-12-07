@@ -1,5 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import type {
+  DesktopDriveInfo,
+  DesktopFsItem,
   DeviceStorageStats,
   FileEntry,
   FileKind,
@@ -12,8 +14,10 @@ import {
   detectKindFromFilename,
   listSyncRoots,
   saveSyncRoot,
+  uint8ToBase64,
   upsertSyncedEntries,
 } from './fileStore';
+import { isElectronDesktop } from './lanWifiService';
 import {
   type DeviceStorageStatusResult,
   PivotDeviceSync,
@@ -71,6 +75,29 @@ export async function getRealStorageStats(files: FileEntry[]): Promise<DeviceSto
           freeBytes: status.freeBytes ?? 0,
           source: 'android',
         };
+      }
+    } catch {
+      // Fall back below
+    }
+  }
+
+  if (isElectronDesktop()) {
+    try {
+      const drives = await listDesktopDrives();
+      if (drives.length > 0) {
+        const fixedDrives = drives.filter(
+          (d) => d.driveType === 'fixed' || d.driveType === 'removable'
+        );
+        const targetDrives = fixedDrives.length > 0 ? fixedDrives : drives;
+        const totalBytes = targetDrives.reduce((acc, d) => acc + d.totalBytes, 0);
+        const freeBytes = targetDrives.reduce((acc, d) => acc + d.freeBytes, 0);
+        if (totalBytes > 0) {
+          return {
+            totalBytes,
+            freeBytes,
+            source: 'desktop',
+          };
+        }
       }
     } catch {
       // Fall back below
@@ -451,4 +478,110 @@ export async function subscribeToDeviceChanges(
     window.removeEventListener('pageshow', handleResumeLike);
     listenerHandle?.remove().catch(() => {});
   };
+}
+
+export async function listDesktopDrives(): Promise<DesktopDriveInfo[]> {
+  if (!isElectronDesktop()) return [];
+  const res = await fetch('/__pivot_desktop/drives', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error('Impossible de lister les disques de cet ordinateur.');
+  }
+  const data = (await res.json()) as { drives?: DesktopDriveInfo[] };
+  return Array.isArray(data.drives) ? data.drives : [];
+}
+
+export async function listDesktopDirectory(dirPath: string): Promise<{
+  path: string;
+  parentPath: string | null;
+  items: DesktopFsItem[];
+}> {
+  const qs = new URLSearchParams({ path: dirPath });
+  const res = await fetch(`/__pivot_desktop/fs/list?${qs.toString()}`, {
+    cache: 'no-store',
+  });
+  const json = (await res.json()) as {
+    path?: string;
+    parentPath?: string | null;
+    items?: DesktopFsItem[];
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Dossier inaccessible sur ce disque.');
+  }
+  return {
+    path: json.path || dirPath,
+    parentPath: json.parentPath ?? null,
+    items: Array.isArray(json.items) ? json.items : [],
+  };
+}
+
+export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array> {
+  const qs = new URLSearchParams({ path: filePath });
+  const res = await fetch(`/__pivot_desktop/fs/read?${qs.toString()}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error('Impossible de lire ce fichier sur le disque.');
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+export async function writeDesktopFileBytes(
+  filePath: string,
+  bytes: Uint8Array
+): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/write', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      path: filePath,
+      dataBase64: uint8ToBase64(bytes),
+    }),
+  });
+  const json = (await res.json()) as { saved?: boolean; error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible d’enregistrer le fichier sur le disque.');
+  }
+}
+
+export async function createDesktopFolder(dirPath: string): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dirPath }),
+  });
+  const json = (await res.json()) as { created?: boolean; error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de créer le dossier sur le disque.');
+  }
+}
+
+export async function renameDesktopPath(
+  fromPath: string,
+  toPath: string
+): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/rename', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fromPath, toPath }),
+  });
+  const json = (await res.json()) as { renamed?: boolean; error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de renommer cet élément.');
+  }
+}
+
+export async function deleteDesktopPath(
+  targetPath: string,
+  isDirectory: boolean
+): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: targetPath, isDirectory }),
+  });
+  const json = (await res.json()) as { deleted?: boolean; error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de supprimer cet élément.');
+  }
 }
