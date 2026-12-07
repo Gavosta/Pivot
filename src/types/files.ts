@@ -59,6 +59,45 @@ export interface DeviceStorageStats {
   source: 'android' | 'desktop' | 'browser' | 'files';
 }
 
+export interface DesktopSmartAttribute {
+  id: string;
+  name: string;
+  status: 'good' | 'warn' | 'bad';
+  current?: number;
+  worst?: number;
+  threshold?: number;
+  rawHex: string;
+  rawDisplay?: string;
+}
+
+export interface DesktopDriveHealthInfo {
+  diskNumber: number | null;
+  driveLetters: string[];
+  model: string | null;
+  firmware: string | null;
+  serialNumber: string | null;
+  interfaceName: string | null;
+  standard: string | null;
+  partitionStyle: string | null;
+  physicalSizeBytes: number | null;
+  healthStatus: 'Bon' | 'Prudence' | 'Mauvais';
+  healthPercent: number | null;
+  operationalStatus: string | null;
+  temperatureC: number | null;
+  temperatureMaxC: number | null;
+  wearPercent: number | null;
+  spindleSpeedRpm: number | null;
+  powerOnCount: number | null;
+  powerOnHours: number | null;
+  readErrorsTotal: number | null;
+  readErrorsCorrected: number | null;
+  readErrorsUncorrected: number | null;
+  writeErrorsTotal: number | null;
+  features: string[];
+  smartSource?: 'wmi-smart' | 'storage-reliability' | 'basic';
+  smartAttributes: DesktopSmartAttribute[];
+}
+
 export interface DesktopDriveInfo {
   letter: string;
   rootPath: string;
@@ -69,6 +108,7 @@ export interface DesktopDriveInfo {
   totalBytes: number;
   freeBytes: number;
   usedBytes: number;
+  health?: DesktopDriveHealthInfo;
 }
 
 export interface DesktopFsItem {

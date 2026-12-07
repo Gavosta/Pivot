@@ -70,7 +70,35 @@ const winSharedFileIndex = new Map();
 let drivesInFlightPromise = null;
 let cachedDrivesResult = null;
 let cachedDrivesTimestamp = 0;
-const DRIVES_CACHE_TTL_MS = 4000;
+const DRIVES_CACHE_TTL_MS = 12000;
+
+let libraryScanInFlightPromise = null;
+let cachedLibraryScanResult = null;
+let cachedLibraryScanTimestamp = 0;
+let cachedLibraryScanLimit = 0;
+const LIBRARY_SCAN_CACHE_TTL_MS = 20000;
+
+function invalidateDesktopLibraryCache() {
+  cachedLibraryScanResult = null;
+  cachedLibraryScanTimestamp = 0;
+}
+
+async function mapWithConcurrency(items, limit, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const count = Math.min(limit, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 
 function getWindowsExecutable(relPath, fallbackName) {
   const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
@@ -673,71 +701,111 @@ function getDesktopUserFolders() {
   return out;
 }
 
-async function scanDesktopLibrary(maxFiles = 3500) {
-  const userFolders = getDesktopUserFolders();
-  const files = [];
-  const seenPaths = new Set();
-
-  const walk = async (dirPath, rootKey, depth) => {
-    if (depth > 5 || files.length >= maxFiles) return;
-    let entries;
-    try {
-      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const ent of entries) {
-      if (files.length >= maxFiles) break;
-      const name = ent.name;
-      const lower = name.toLowerCase();
-      if (
-        name.startsWith('.') ||
-        lower === 'desktop.ini' ||
-        lower === 'thumbs.db'
-      ) {
-        continue;
-      }
-      const fullPath = path.join(dirPath, name);
-      if (ent.isDirectory()) {
-        if (DESKTOP_LIBRARY_SKIP_DIRS.has(lower)) continue;
-        await walk(fullPath, rootKey, depth + 1);
-      } else if (ent.isFile()) {
-        const dedupKey = fullPath.toLowerCase();
-        if (seenPaths.has(dedupKey)) continue;
-        seenPaths.add(dedupKey);
-        try {
-          const stat = await fs.promises.stat(fullPath);
-          const ext = path.extname(name).toLowerCase();
-          files.push({
-            id: `win-${Buffer.from(fullPath, 'utf8').toString('base64url')}`,
-            name,
-            path: fullPath,
-            parentFolder: path.basename(dirPath),
-            rootKey,
-            kind: classifyExtKind(name),
-            size: stat.size,
-            mimeType: MIME_TYPES[ext] || 'application/octet-stream',
-            modifiedAt: Math.round(stat.mtimeMs || Date.now()),
-          });
-        } catch {
-          // Skip unreadable file
-        }
-      }
-    }
-  };
-
-  for (const uf of userFolders) {
-    if (files.length >= maxFiles) break;
-    await walk(uf.path, uf.key, 0);
+async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedLibraryScanResult &&
+    cachedLibraryScanLimit >= maxFiles &&
+    now - cachedLibraryScanTimestamp < LIBRARY_SCAN_CACHE_TTL_MS
+  ) {
+    return cachedLibraryScanResult;
+  }
+  if (!forceRefresh && libraryScanInFlightPromise) {
+    return libraryScanInFlightPromise;
   }
 
-  files.sort((a, b) => b.modifiedAt - a.modifiedAt);
-  return {
-    userFolders,
-    files,
-    total: files.length,
-  };
+  libraryScanInFlightPromise = (async () => {
+    const userFolders = getDesktopUserFolders();
+    const pendingFiles = [];
+    const seenPaths = new Set();
+
+    const walk = async (dirPath, rootKey, depth) => {
+      if (depth > 5 || pendingFiles.length >= maxFiles) return;
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      const subDirs = [];
+      for (const ent of entries) {
+        if (pendingFiles.length >= maxFiles) break;
+        const name = ent.name;
+        const lower = name.toLowerCase();
+        if (
+          name.startsWith('.') ||
+          lower === 'desktop.ini' ||
+          lower === 'thumbs.db'
+        ) {
+          continue;
+        }
+        const fullPath = path.join(dirPath, name);
+        if (ent.isDirectory()) {
+          if (!DESKTOP_LIBRARY_SKIP_DIRS.has(lower)) {
+            subDirs.push(fullPath);
+          }
+        } else if (ent.isFile()) {
+          const dedupKey = fullPath.toLowerCase();
+          if (seenPaths.has(dedupKey)) continue;
+          seenPaths.add(dedupKey);
+          pendingFiles.push({
+            name,
+            fullPath,
+            parentFolder: path.basename(dirPath),
+            rootKey,
+          });
+        }
+      }
+
+      for (const subDir of subDirs) {
+        if (pendingFiles.length >= maxFiles) break;
+        await walk(subDir, rootKey, depth + 1);
+      }
+    };
+
+    for (const uf of userFolders) {
+      if (pendingFiles.length >= maxFiles) break;
+      await walk(uf.path, uf.key, 0);
+    }
+
+    const statResults = await mapWithConcurrency(pendingFiles, 24, async (item) => {
+      try {
+        const stat = await fs.promises.stat(item.fullPath);
+        const ext = path.extname(item.name).toLowerCase();
+        return {
+          id: `win-${Buffer.from(item.fullPath, 'utf8').toString('base64url')}`,
+          name: item.name,
+          path: item.fullPath,
+          parentFolder: item.parentFolder,
+          rootKey: item.rootKey,
+          kind: classifyExtKind(item.name),
+          size: stat.size,
+          mimeType: MIME_TYPES[ext] || 'application/octet-stream',
+          modifiedAt: Math.round(stat.mtimeMs || Date.now()),
+        };
+      } catch {
+        return null;
+      }
+    });
+
+    const files = statResults.filter(Boolean);
+    files.sort((a, b) => b.modifiedAt - a.modifiedAt);
+    const result = {
+      userFolders,
+      files,
+      total: files.length,
+    };
+    cachedLibraryScanResult = result;
+    cachedLibraryScanTimestamp = Date.now();
+    cachedLibraryScanLimit = maxFiles;
+    return result;
+  })().finally(() => {
+    libraryScanInFlightPromise = null;
+  });
+
+  return libraryScanInFlightPromise;
 }
 
 function readRequestBody(req, maxBytes = 64 * 1024 * 1024) {
@@ -1961,38 +2029,419 @@ function formatDriveFallbackLabel(driveType) {
   return 'Disque local';
 }
 
+const ATA_SMART_NAMES_FR = {
+  '01': "Taux d'erreurs en lecture",
+  '02': 'Performance globale (Throughput)',
+  '03': 'Temps de mise en rotation',
+  '04': 'Décompte des cycles de rotation',
+  '05': 'Nombre de secteurs réalloués',
+  '07': "Taux d'erreurs de recherche",
+  '08': 'Performance des opérations de recherche',
+  '09': 'Heures de fonctionnement',
+  '0A': 'Essais de relance de rotation',
+  '0B': 'Tentatives de recalibrage',
+  '0C': "Nombre d'allumages",
+  '0D': "Taux d'erreurs de lecture logicielle",
+  'AA': 'Blocs réservés disponibles',
+  'AB': 'Échecs de programmation',
+  'AC': "Échecs d'effacement",
+  'AD': "Compte d'usure moyen des blocs",
+  'AE': "Pertes d'alimentation inattendues",
+  'AF': 'Échec de protection perte alimentation',
+  'B0': 'Échecs effacement (puce)',
+  'B1': 'Plage de nivellement d’usure',
+  'B2': 'Blocs réservés utilisés (puce)',
+  'B3': 'Blocs réservés utilisés (total)',
+  'B4': 'Blocs réservés inutilisés (total)',
+  'B5': 'Échecs programmation non alignés',
+  'B6': "Échecs d'effacement (puce)",
+  'B7': 'Rétrogradations interface SATA',
+  'B8': 'Erreurs de bout en bout',
+  'BB': 'Erreurs incorrigibles signalées',
+  'BC': 'Dépassement de délai commande',
+  'BD': 'Écritures à haute vélocité',
+  'BE': "Température du flux d'air",
+  'BF': 'Erreurs détectées par accéléromètre',
+  'C0': 'Rétractations hors tension',
+  'C1': 'Cycles de chargement/déchargement',
+  'C2': 'Température',
+  'C3': 'Récupérations ECC matérielles',
+  'C4': 'Événements de réallocation',
+  'C5': 'Secteurs instables',
+  'C6': 'Secteurs incorrigibles hors ligne',
+  'C7': 'Erreurs CRC UltraDMA',
+  'C8': "Taux d'erreurs d'écriture",
+  'CA': "Erreurs d'adresse de données",
+  'D2': 'Récupérations ECC réussies',
+  'E6': 'Amplitude tête / Usure GMR',
+  'E7': 'Durée de vie SSD restante',
+  'E8': 'Espace réservé disponible',
+  'E9': 'Indicateur d’usure des médias',
+  'EA': 'État thermique',
+  'EB': 'Sauvegarde récupération alimentation',
+  'F1': 'Total écritures hôte (LBA)',
+  'F2': 'Total lectures hôte (LBA)',
+  'F9': 'Écritures NAND totales',
+  'FA': 'Tentatives lecture NAND',
+  'FE': 'Protection chute libre',
+};
+
+const CRITICAL_SMART_IDS = new Set(['05', 'BB', 'C4', 'C5', 'C6']);
+
+function formatRawHex48(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return '000000000000';
+  const big = BigInt(Math.floor(num));
+  return big.toString(16).toUpperCase().padStart(12, '0').slice(-12);
+}
+
+function decodeAtaSmartVendorData(dataB64, threshB64) {
+  if (!dataB64) return null;
+  let dataBuf;
+  try {
+    dataBuf = Buffer.from(String(dataB64), 'base64');
+  } catch {
+    return null;
+  }
+  if (!dataBuf || dataBuf.length < 14) return null;
+
+  let threshBuf = null;
+  if (threshB64) {
+    try {
+      threshBuf = Buffer.from(String(threshB64), 'base64');
+    } catch {
+      threshBuf = null;
+    }
+  }
+
+  const thresholdById = new Map();
+  if (threshBuf && threshBuf.length >= 14) {
+    for (let offset = 2; offset + 12 <= threshBuf.length; offset += 12) {
+      const idNum = threshBuf[offset];
+      if (!idNum) continue;
+      const idHex = idNum.toString(16).toUpperCase().padStart(2, '0');
+      thresholdById.set(idHex, threshBuf[offset + 1]);
+    }
+  }
+
+  const attributes = [];
+  const seenIds = new Set();
+  let temperatureC = null;
+  let powerOnHours = null;
+  let powerOnCount = null;
+  let wearHealthPercent = null;
+  let hasBadThreshold = false;
+  let hasWarningFlag = false;
+
+  for (let offset = 2; offset + 12 <= dataBuf.length; offset += 12) {
+    const idNum = dataBuf[offset];
+    if (!idNum) continue;
+    const idHex = idNum.toString(16).toUpperCase().padStart(2, '0');
+    if (seenIds.has(idHex)) continue;
+    seenIds.add(idHex);
+
+    const current = dataBuf[offset + 3];
+    const worst = dataBuf[offset + 4];
+    const threshold = thresholdById.has(idHex) ? thresholdById.get(idHex) : undefined;
+
+    let rawHex = '';
+    for (let b = 5; b >= 0; b -= 1) {
+      const byteVal = dataBuf[offset + 5 + b];
+      rawHex += byteVal.toString(16).toUpperCase().padStart(2, '0');
+    }
+
+    const rawLow32 =
+      dataBuf[offset + 5] +
+      dataBuf[offset + 6] * 256 +
+      dataBuf[offset + 7] * 65536 +
+      dataBuf[offset + 8] * 16777216;
+    const rawLow16 = dataBuf[offset + 5] + dataBuf[offset + 6] * 256;
+
+    if (idHex === 'C2' || idHex === 'BE') {
+      const tempByte = dataBuf[offset + 5];
+      if (tempByte > 0 && tempByte < 120 && (idHex === 'C2' || temperatureC == null)) {
+        temperatureC = tempByte;
+      }
+    } else if (idHex === '09') {
+      if (rawLow32 >= 0 && rawLow32 < 2000000) {
+        powerOnHours = rawLow32;
+      }
+    } else if (idHex === '0C') {
+      if (rawLow32 >= 0 && rawLow32 < 20000000) {
+        powerOnCount = rawLow32;
+      }
+    } else if (idHex === 'E7') {
+      if (current >= 0 && current <= 100) {
+        wearHealthPercent = current;
+      }
+    }
+
+    let status = 'good';
+    if (threshold != null && threshold > 0 && current > 0 && current <= threshold) {
+      status = 'bad';
+      hasBadThreshold = true;
+    } else if (CRITICAL_SMART_IDS.has(idHex) && rawLow16 > 0) {
+      status = rawLow16 > 10 ? 'bad' : 'warn';
+      hasWarningFlag = true;
+    }
+
+    attributes.push({
+      id: idHex,
+      name: ATA_SMART_NAMES_FR[idHex] || `Attribut spécifique fournisseur (${idHex})`,
+      status,
+      current,
+      worst,
+      threshold,
+      rawHex,
+    });
+  }
+
+  return {
+    attributes,
+    temperatureC,
+    powerOnHours,
+    powerOnCount,
+    wearHealthPercent,
+    hasBadThreshold,
+    hasWarningFlag,
+  };
+}
+
+function normalizeInterfaceLabel(busType, mediaType, wmiInterface) {
+  const raw = String(busType || wmiInterface || '').trim();
+  const upper = raw.toUpperCase();
+  if (upper === 'NVME') return 'NVM Express';
+  if (upper === 'SATA') return 'Serial ATA';
+  if (upper === 'ATA') return 'Parallel ATA';
+  if (upper === 'USB') return 'USB';
+  if (upper === 'SAS') return 'SAS';
+  if (upper === 'RAID') return 'RAID';
+  if (upper === 'ISCSI') return 'iSCSI';
+  if (upper === 'SCSI') {
+    const mt = String(mediaType || '').toUpperCase();
+    if (mt.includes('SSD')) return 'NVM Express / SCSI';
+    return 'SCSI';
+  }
+  return raw || null;
+}
+
+function normalizeStandardLabel(busType) {
+  const upper = String(busType || '').trim().toUpperCase();
+  if (upper === 'NVME') return 'NVM Express';
+  if (upper === 'SATA' || upper === 'ATA') return 'ATA/ATAPI';
+  if (upper === 'USB') return 'USB / UASP';
+  if (upper === 'SAS') return 'SAS / SCSI';
+  return null;
+}
+
+function toNullableFiniteNumber(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : null;
+}
+
+function matchSmartRecordByPnp(list, pnpDeviceId) {
+  if (!Array.isArray(list) || list.length === 0 || !pnpDeviceId) return null;
+  const target = String(pnpDeviceId).trim().toLowerCase();
+  if (!target) return null;
+  return (
+    list.find((item) => {
+      const inst = String(item?.InstanceName || '').trim().toLowerCase();
+      return inst && (inst.startsWith(target) || target.startsWith(inst));
+    }) || null
+  );
+}
+
+function buildReliabilityFallbackAttributes({
+  healthStatus,
+  predictFailure,
+  temperatureC,
+  wearPercent,
+  powerOnHours,
+  powerOnCount,
+  readErrorsTotal,
+  readErrorsCorrected,
+  readErrorsUncorrected,
+  writeErrorsTotal,
+  readLatencyMax,
+  writeLatencyMax,
+  flushLatencyMax,
+}) {
+  const attrs = [];
+  attrs.push({
+    id: '01',
+    name: 'Avertissement critique / État S.M.A.R.T.',
+    status: healthStatus === 'Mauvais' ? 'bad' : healthStatus === 'Prudence' ? 'warn' : 'good',
+    rawHex: formatRawHex48(predictFailure ? 1 : 0),
+  });
+  if (temperatureC !== null) {
+    attrs.push({
+      id: '02',
+      name: 'Température composite du capteur',
+      status: temperatureC >= 70 ? 'bad' : temperatureC >= 55 ? 'warn' : 'good',
+      rawHex: formatRawHex48(temperatureC),
+      rawDisplay: `${temperatureC} °C`,
+    });
+  }
+  if (wearPercent !== null) {
+    const remaining = Math.max(0, Math.min(100, 100 - wearPercent));
+    attrs.push({
+      id: '05',
+      name: "Pourcentage d'usure SSD",
+      status: wearPercent >= 90 ? 'bad' : wearPercent >= 75 ? 'warn' : 'good',
+      current: remaining,
+      rawHex: formatRawHex48(wearPercent),
+      rawDisplay: `${wearPercent} % utilisé (${remaining} % restant)`,
+    });
+  }
+  if (powerOnCount !== null) {
+    attrs.push({
+      id: '0B',
+      name: "Cycles d'alimentation",
+      status: 'good',
+      rawHex: formatRawHex48(powerOnCount),
+      rawDisplay: `${powerOnCount} fois`,
+    });
+  }
+  if (powerOnHours !== null) {
+    attrs.push({
+      id: '0C',
+      name: 'Heures de mise sous tension',
+      status: 'good',
+      rawHex: formatRawHex48(powerOnHours),
+      rawDisplay: `${powerOnHours} heures`,
+    });
+  }
+  if (readErrorsTotal !== null) {
+    attrs.push({
+      id: '10',
+      name: 'Erreurs de lecture totales',
+      status: readErrorsTotal > 0 ? 'warn' : 'good',
+      rawHex: formatRawHex48(readErrorsTotal),
+    });
+  }
+  if (readErrorsCorrected !== null) {
+    attrs.push({
+      id: '11',
+      name: 'Erreurs de lecture corrigées (ECC)',
+      status: 'good',
+      rawHex: formatRawHex48(readErrorsCorrected),
+    });
+  }
+  if (readErrorsUncorrected !== null) {
+    attrs.push({
+      id: '12',
+      name: 'Erreurs de lecture non corrigées',
+      status: readErrorsUncorrected > 0 ? 'bad' : 'good',
+      rawHex: formatRawHex48(readErrorsUncorrected),
+    });
+  }
+  if (writeErrorsTotal !== null) {
+    attrs.push({
+      id: '13',
+      name: "Erreurs d'écriture totales",
+      status: writeErrorsTotal > 0 ? 'bad' : 'good',
+      rawHex: formatRawHex48(writeErrorsTotal),
+    });
+  }
+  if (readLatencyMax !== null) {
+    attrs.push({
+      id: '14',
+      name: 'Latence maximale en lecture',
+      status: 'good',
+      rawHex: formatRawHex48(readLatencyMax),
+      rawDisplay: `${readLatencyMax} ms`,
+    });
+  }
+  if (writeLatencyMax !== null) {
+    attrs.push({
+      id: '15',
+      name: 'Latence maximale en écriture',
+      status: 'good',
+      rawHex: formatRawHex48(writeLatencyMax),
+      rawDisplay: `${writeLatencyMax} ms`,
+    });
+  }
+  if (flushLatencyMax !== null) {
+    attrs.push({
+      id: '16',
+      name: 'Latence maximale de vidage cache',
+      status: 'good',
+      rawHex: formatRawHex48(flushLatencyMax),
+      rawDisplay: `${flushLatencyMax} ms`,
+    });
+  }
+  return attrs;
+}
+
 async function computeDesktopStorageDrivesUncached() {
   if (process.platform === 'win32') {
     const psScript = [
       "$ErrorActionPreference = 'SilentlyContinue'",
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-      '$partMap = @{}',
+      '$physById = @{}',
+      '$physBySerial = @{}',
+      '$physByName = @{}',
+      '$relByPhysId = @{}',
       'try {',
-      '  $physById = @{}',
       '  foreach ($p in @(Get-PhysicalDisk)) {',
-      '    if ($p.DeviceId -ne $null) { $physById[[string]$p.DeviceId] = $p }',
+      '    if ($null -ne $p.DeviceId) {',
+      '      $pidKey = [string]$p.DeviceId',
+      '      $physById[$pidKey] = $p',
+      '      try {',
+      '        $rc = $p | Get-StorageReliabilityCounter',
+      '        if ($rc) { $relByPhysId[$pidKey] = $rc }',
+      '      } catch {}',
+      '    }',
+      '    if ($p.SerialNumber) { $physBySerial[([string]$p.SerialNumber).Trim().ToUpper()] = $p }',
+      '    if ($p.FriendlyName) { $physByName[([string]$p.FriendlyName).Trim().ToUpper()] = $p }',
       '  }',
-      '  $diskByNum = @{}',
+      '} catch {}',
+      '$diskByNum = @{}',
+      'try {',
       '  foreach ($dk in @(Get-Disk)) {',
-      '    if ($dk.Number -ne $null) { $diskByNum[[string]$dk.Number] = $dk }',
+      '    if ($null -ne $dk.Number) { $diskByNum[[string]$dk.Number] = $dk }',
       '  }',
+      '} catch {}',
+      '$wmiDiskByIndex = @{}',
+      'try {',
+      '  foreach ($wd in @(Get-CimInstance Win32_DiskDrive)) {',
+      '    if ($null -ne $wd.Index) { $wmiDiskByIndex[[string]$wd.Index] = $wd }',
+      '  }',
+      '} catch {}',
+      '$partDiskByLetter = @{}',
+      '$lettersByDisk = @{}',
+      'try {',
       '  foreach ($part in @(Get-Partition)) {',
       '    $dlChar = [string]$part.DriveLetter',
       '    if ($dlChar -and $dlChar.Trim().Length -eq 1 -and [char]::IsLetter($dlChar[0])) {',
       "      $dl = ($dlChar.ToUpper() + ':')",
-      '      $dk = $diskByNum[[string]$part.DiskNumber]',
-      '      $pd = $physById[[string]$part.DiskNumber]',
-      "      $bus = if ($dk) { [string]$dk.BusType } else { '' }",
-      '      $pBus = if ($pd) { [string]$pd.BusType } else { $bus }',
-      "      $mt = if ($pd) { [string]$pd.MediaType } else { '' }",
-      "      $kind = 'Disque'",
-      "      if ($pBus -match 'NVMe' -or $bus -match 'NVMe') { $kind = 'NVMe' }",
-      "      elseif ($mt -eq 'SSD') { $kind = 'SSD' }",
-      "      elseif ($mt -eq 'HDD') { $kind = 'HDD' }",
-      "      elseif ($pBus -eq 'USB' -or $bus -eq 'USB') { $kind = 'USB' }",
-      '      $partMap[$dl] = $kind',
+      '      $dNumStr = [string]$part.DiskNumber',
+      '      $partDiskByLetter[$dl] = $dNumStr',
+      '      if (-not $lettersByDisk.ContainsKey($dNumStr)) { $lettersByDisk[$dNumStr] = New-Object System.Collections.ArrayList }',
+      '      if (-not $lettersByDisk[$dNumStr].Contains($dl)) { [void]$lettersByDisk[$dNumStr].Add($dl) }',
       '    }',
       '  }',
+      '} catch {}',
+      '$smartStatus = @()',
+      '$smartData = @()',
+      '$smartThresh = @()',
+      'try {',
+      '  $smartStatus = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus | ForEach-Object {',
+      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; PredictFailure = [bool]$_.PredictFailure; Reason = [int]$_.Reason }',
+      '  })',
+      '} catch {}',
+      'try {',
+      '  $smartData = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictData | ForEach-Object {',
+      "    $b64 = if ($_.VendorSpecific) { [Convert]::ToBase64String([byte[]]$_.VendorSpecific) } else { '' }",
+      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; VendorSpecificB64 = $b64 }',
+      '  })',
+      '} catch {}',
+      'try {',
+      '  $smartThresh = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictThresholds | ForEach-Object {',
+      "    $b64 = if ($_.VendorSpecific) { [Convert]::ToBase64String([byte[]]$_.VendorSpecific) } else { '' }",
+      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; VendorSpecificB64 = $b64 }',
+      '  })',
       '} catch {}',
       '$logical = @()',
       'try { $logical = @(Get-CimInstance Win32_LogicalDisk) } catch {}',
@@ -2006,13 +2455,24 @@ async function computeDesktopStorageDrivesUncached() {
       '  if ($total -le 0) { continue }',
       '  $id = [string]$d.DeviceID',
       '  $dt = [int]$d.DriveType',
-      '  $mk = $partMap[$id]',
-      '  if (-not $mk) {',
-      "    if ($dt -eq 2) { $mk = 'USB' }",
-      "    elseif ($dt -eq 4) { $mk = 'Réseau' }",
-      "    elseif ($dt -eq 5) { $mk = 'Optique' }",
-      "    else { $mk = 'Disque' }",
-      '  }',
+      '  $dNum = $partDiskByLetter[$id]',
+      '  $dk = if ($null -ne $dNum) { $diskByNum[$dNum] } else { $null }',
+      '  $wd = if ($null -ne $dNum) { $wmiDiskByIndex[$dNum] } else { $null }',
+      '  $pd = if ($null -ne $dNum) { $physById[$dNum] } else { $null }',
+      '  if (-not $pd -and $dk -and $dk.SerialNumber) { $pd = $physBySerial[([string]$dk.SerialNumber).Trim().ToUpper()] }',
+      '  if (-not $pd -and $dk -and $dk.FriendlyName) { $pd = $physByName[([string]$dk.FriendlyName).Trim().ToUpper()] }',
+      '  $rc = if ($pd -and $null -ne $pd.DeviceId) { $relByPhysId[[string]$pd.DeviceId] } else { $null }',
+      "  $bus = if ($dk) { [string]$dk.BusType } else { '' }",
+      '  $pBus = if ($pd -and $pd.BusType) { [string]$pd.BusType } else { $bus }',
+      "  $mt = if ($pd) { [string]$pd.MediaType } else { '' }",
+      "  $mk = 'Disque'",
+      "  if ($pBus -match 'NVMe' -or $bus -match 'NVMe') { $mk = 'NVMe' }",
+      "  elseif ($mt -eq 'SSD') { $mk = 'SSD' }",
+      "  elseif ($mt -eq 'HDD') { $mk = 'HDD' }",
+      "  elseif ($pBus -eq 'USB' -or $bus -eq 'USB') { $mk = 'USB' }",
+      "  elseif ($dt -eq 2) { $mk = 'USB' }",
+      "  elseif ($dt -eq 4) { $mk = 'Réseau' }",
+      "  elseif ($dt -eq 5) { $mk = 'Optique' }",
       '  $free = 0.0',
       '  try { $free = [double]$d.FreeSpace } catch {}',
       '  $lbl = [string]$d.VolumeName',
@@ -2029,6 +2489,12 @@ async function computeDesktopStorageDrivesUncached() {
       "  elseif ($dt -eq 6) { $dType = 'ram' }",
       '  $fsName = [string]$d.FileSystem',
       "  if (-not $fsName) { $fsName = 'NTFS' }",
+      '  $model = if ($pd -and $pd.FriendlyName) { [string]$pd.FriendlyName } elseif ($dk -and $dk.FriendlyName) { [string]$dk.FriendlyName } elseif ($wd -and $wd.Model) { [string]$wd.Model } else { $null }',
+      '  $serial = if ($pd -and $pd.SerialNumber) { ([string]$pd.SerialNumber).Trim() } elseif ($dk -and $dk.SerialNumber) { ([string]$dk.SerialNumber).Trim() } elseif ($wd -and $wd.SerialNumber) { ([string]$wd.SerialNumber).Trim() } else { $null }',
+      '  $fw = if ($pd -and $pd.FirmwareVersion) { ([string]$pd.FirmwareVersion).Trim() } elseif ($dk -and $dk.FirmwareVersion) { ([string]$dk.FirmwareVersion).Trim() } elseif ($wd -and $wd.FirmwareRevision) { ([string]$wd.FirmwareRevision).Trim() } else { $null }',
+      '  $physSize = if ($pd -and $pd.Size) { [double]$pd.Size } elseif ($dk -and $dk.Size) { [double]$dk.Size } elseif ($wd -and $wd.Size) { [double]$wd.Size } else { $null }',
+      '  $spindle = if ($pd -and $null -ne $pd.SpindleSpeed) { [int]$pd.SpindleSpeed } else { $null }',
+      '  $diskLetters = if ($null -ne $dNum -and $lettersByDisk.ContainsKey($dNum)) { @($lettersByDisk[$dNum]) } else { @($id) }',
       '  $out += [PSCustomObject]@{',
       '    letter = $id',
       "    rootPath = ($id + '\\')",
@@ -2039,28 +2505,200 @@ async function computeDesktopStorageDrivesUncached() {
       '    totalBytes = $total',
       '    freeBytes = $free',
       '    usedBytes = [Math]::Max(0, $total - $free)',
+      '    diskNumber = if ($null -ne $dNum -and $dNum -ne "") { [int]$dNum } else { $null }',
+      '    driveLetters = $diskLetters',
+      '    model = $model',
+      '    serialNumber = $serial',
+      '    firmware = $fw',
+      '    busType = $pBus',
+      '    mediaType = $mt',
+      '    wmiInterface = if ($wd) { [string]$wd.InterfaceType } else { $null }',
+      '    pnpDeviceId = if ($wd) { [string]$wd.PNPDeviceID } else { $null }',
+      '    physicalSizeBytes = $physSize',
+      '    spindleSpeedRpm = $spindle',
+      '    partitionStyle = if ($dk) { [string]$dk.PartitionStyle } else { $null }',
+      '    healthRaw = if ($pd -and $pd.HealthStatus) { [string]$pd.HealthStatus } elseif ($dk -and $dk.HealthStatus) { [string]$dk.HealthStatus } else { $null }',
+      '    operationalStatus = if ($pd -and $pd.OperationalStatus) { [string]$pd.OperationalStatus } elseif ($dk -and $dk.OperationalStatus) { [string]$dk.OperationalStatus } elseif ($wd -and $wd.Status) { [string]$wd.Status } else { $null }',
+      '    temperatureC = if ($rc -and $null -ne $rc.Temperature) { [int]$rc.Temperature } else { $null }',
+      '    temperatureMaxC = if ($rc -and $null -ne $rc.TemperatureMax) { [int]$rc.TemperatureMax } else { $null }',
+      '    wearPercent = if ($rc -and $null -ne $rc.Wear) { [int]$rc.Wear } else { $null }',
+      '    powerOnHours = if ($rc -and $null -ne $rc.PowerOnHours) { [double]$rc.PowerOnHours } else { $null }',
+      '    powerOnCount = if ($rc -and $null -ne $rc.StartStopCycleCount) { [double]$rc.StartStopCycleCount } else { $null }',
+      '    readErrorsTotal = if ($rc -and $null -ne $rc.ReadErrorsTotal) { [double]$rc.ReadErrorsTotal } else { $null }',
+      '    readErrorsCorrected = if ($rc -and $null -ne $rc.ReadErrorsCorrected) { [double]$rc.ReadErrorsCorrected } else { $null }',
+      '    readErrorsUncorrected = if ($rc -and $null -ne $rc.ReadErrorsUncorrected) { [double]$rc.ReadErrorsUncorrected } else { $null }',
+      '    writeErrorsTotal = if ($rc -and $null -ne $rc.WriteErrorsTotal) { [double]$rc.WriteErrorsTotal } else { $null }',
+      '    readLatencyMax = if ($rc -and $null -ne $rc.ReadLatencyMax) { [double]$rc.ReadLatencyMax } else { $null }',
+      '    writeLatencyMax = if ($rc -and $null -ne $rc.WriteLatencyMax) { [double]$rc.WriteLatencyMax } else { $null }',
+      '    flushLatencyMax = if ($rc -and $null -ne $rc.FlushLatencyMax) { [double]$rc.FlushLatencyMax } else { $null }',
       '  }',
       '}',
-      'ConvertTo-Json -InputObject @($out) -Compress',
+      '$payload = [PSCustomObject]@{',
+      '  drives = @($out)',
+      '  smartStatus = @($smartStatus)',
+      '  smartData = @($smartData)',
+      '  smartThresh = @($smartThresh)',
+      '}',
+      'ConvertTo-Json -InputObject $payload -Depth 5 -Compress',
     ].join('\n');
 
     try {
-      const { stdout } = await runPowerShellScript(psScript, 7000);
+      const { stdout } = await runPowerShellScript(psScript, 11000);
       const parsed = parseJsonFromStdout(stdout);
-      const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && Array.isArray(parsed.drives)
+        ? parsed.drives
+        : parsed && parsed.letter
+        ? [parsed]
+        : [];
+      const smartStatusList = parsed && Array.isArray(parsed.smartStatus) ? parsed.smartStatus : [];
+      const smartDataList = parsed && Array.isArray(parsed.smartData) ? parsed.smartData : [];
+      const smartThreshList = parsed && Array.isArray(parsed.smartThresh) ? parsed.smartThresh : [];
+
       const clean = list
         .filter((d) => d && d.letter && Number(d.totalBytes) > 0)
-        .map((d) => ({
-          letter: String(d.letter),
-          rootPath: String(d.rootPath || `${d.letter}\\`),
-          label: String(d.label || formatDriveFallbackLabel(d.driveType)),
-          driveType: String(d.driveType || 'fixed'),
-          mediaKind: String(d.mediaKind || 'Disque'),
-          fileSystem: String(d.fileSystem || 'NTFS'),
-          totalBytes: Number(d.totalBytes) || 0,
-          freeBytes: Number(d.freeBytes) || 0,
-          usedBytes: Math.max(0, (Number(d.totalBytes) || 0) - (Number(d.freeBytes) || 0)),
-        }));
+        .map((d) => {
+          const matchedStatus = matchSmartRecordByPnp(smartStatusList, d.pnpDeviceId);
+          const matchedData = matchSmartRecordByPnp(smartDataList, d.pnpDeviceId);
+          const matchedThresh = matchSmartRecordByPnp(smartThreshList, d.pnpDeviceId);
+          const decodedAta = decodeAtaSmartVendorData(
+            matchedData?.VendorSpecificB64,
+            matchedThresh?.VendorSpecificB64
+          );
+
+          const wearPercent = toNullableFiniteNumber(d.wearPercent);
+          const temperatureC =
+            toNullableFiniteNumber(d.temperatureC) ?? decodedAta?.temperatureC ?? null;
+          const powerOnHours =
+            toNullableFiniteNumber(d.powerOnHours) ?? decodedAta?.powerOnHours ?? null;
+          const powerOnCount =
+            toNullableFiniteNumber(d.powerOnCount) ?? decodedAta?.powerOnCount ?? null;
+          const readErrorsTotal = toNullableFiniteNumber(d.readErrorsTotal);
+          const readErrorsCorrected = toNullableFiniteNumber(d.readErrorsCorrected);
+          const readErrorsUncorrected = toNullableFiniteNumber(d.readErrorsUncorrected);
+          const writeErrorsTotal = toNullableFiniteNumber(d.writeErrorsTotal);
+          const readLatencyMax = toNullableFiniteNumber(d.readLatencyMax);
+          const writeLatencyMax = toNullableFiniteNumber(d.writeLatencyMax);
+          const flushLatencyMax = toNullableFiniteNumber(d.flushLatencyMax);
+
+          const healthRaw = String(d.healthRaw || '').trim();
+          const predictFailure = Boolean(matchedStatus?.PredictFailure);
+          let healthStatus = 'Bon';
+          if (
+            healthRaw.toLowerCase() === 'unhealthy' ||
+            predictFailure ||
+            decodedAta?.hasBadThreshold ||
+            (readErrorsUncorrected !== null && readErrorsUncorrected > 0) ||
+            (writeErrorsTotal !== null && writeErrorsTotal > 0)
+          ) {
+            healthStatus = 'Mauvais';
+          } else if (
+            healthRaw.toLowerCase() === 'warning' ||
+            decodedAta?.hasWarningFlag ||
+            (wearPercent !== null && wearPercent >= 80)
+          ) {
+            healthStatus = 'Prudence';
+          } else if (!healthRaw && String(d.driveType) === 'network') {
+            healthStatus = 'Bon';
+          }
+
+          let healthPercent = null;
+          if (wearPercent !== null) {
+            healthPercent = Math.max(0, Math.min(100, Math.round(100 - wearPercent)));
+          } else if (decodedAta?.wearHealthPercent != null) {
+            healthPercent = decodedAta.wearHealthPercent;
+          }
+
+          const interfaceName = normalizeInterfaceLabel(d.busType, d.mediaType, d.wmiInterface);
+          const standard = normalizeStandardLabel(d.busType);
+          const features = [];
+          if (
+            matchedStatus ||
+            decodedAta ||
+            temperatureC !== null ||
+            powerOnHours !== null ||
+            wearPercent !== null
+          ) {
+            features.push('S.M.A.R.T.');
+          }
+          const upperMedia = String(d.mediaType || d.mediaKind || '').toUpperCase();
+          const upperBus = String(d.busType || '').toUpperCase();
+          if (upperMedia === 'SSD' || upperBus === 'NVME') {
+            features.push('TRIM');
+          }
+          if (upperBus === 'NVME') {
+            features.push('NVMe');
+          }
+
+          const spindleSpeedRpm = toNullableFiniteNumber(d.spindleSpeedRpm);
+          const smartAttributes =
+            decodedAta && decodedAta.attributes.length > 0
+              ? decodedAta.attributes
+              : buildReliabilityFallbackAttributes({
+                  healthStatus,
+                  predictFailure,
+                  temperatureC,
+                  wearPercent,
+                  powerOnHours,
+                  powerOnCount,
+                  readErrorsTotal,
+                  readErrorsCorrected,
+                  readErrorsUncorrected,
+                  writeErrorsTotal,
+                  readLatencyMax,
+                  writeLatencyMax,
+                  flushLatencyMax,
+                });
+
+          const driveLetters = Array.isArray(d.driveLetters) && d.driveLetters.length > 0
+            ? d.driveLetters.map((l) => String(l))
+            : [String(d.letter)];
+
+          return {
+            letter: String(d.letter),
+            rootPath: String(d.rootPath || `${d.letter}\\`),
+            label: String(d.label || formatDriveFallbackLabel(d.driveType)),
+            driveType: String(d.driveType || 'fixed'),
+            mediaKind: String(d.mediaKind || 'Disque'),
+            fileSystem: String(d.fileSystem || 'NTFS'),
+            totalBytes: Number(d.totalBytes) || 0,
+            freeBytes: Number(d.freeBytes) || 0,
+            usedBytes: Math.max(0, (Number(d.totalBytes) || 0) - (Number(d.freeBytes) || 0)),
+            health: {
+              diskNumber: toNullableFiniteNumber(d.diskNumber),
+              driveLetters,
+              model: d.model ? String(d.model).trim() : null,
+              firmware: d.firmware ? String(d.firmware).trim() : null,
+              serialNumber: d.serialNumber ? String(d.serialNumber).trim() : null,
+              interfaceName,
+              standard,
+              partitionStyle: d.partitionStyle ? String(d.partitionStyle) : null,
+              physicalSizeBytes: toNullableFiniteNumber(d.physicalSizeBytes),
+              healthStatus,
+              healthPercent,
+              operationalStatus: d.operationalStatus ? String(d.operationalStatus) : null,
+              temperatureC,
+              temperatureMaxC: toNullableFiniteNumber(d.temperatureMaxC),
+              wearPercent,
+              spindleSpeedRpm,
+              powerOnCount,
+              powerOnHours,
+              readErrorsTotal,
+              readErrorsCorrected,
+              readErrorsUncorrected,
+              writeErrorsTotal,
+              features,
+              smartSource:
+                decodedAta && decodedAta.attributes.length > 0
+                  ? 'wmi-smart'
+                  : smartAttributes.length > 0
+                  ? 'storage-reliability'
+                  : 'basic',
+              smartAttributes,
+            },
+          };
+        });
       if (clean.length > 0) return clean;
     } catch {
       // Fallback to fs.statfs below
@@ -2171,17 +2809,16 @@ function getDesktopParentPath(targetPath) {
 async function listDesktopDirectory(targetPath) {
   const resolved = normalizeDesktopPath(targetPath);
   const dirents = await fs.promises.readdir(resolved, { withFileTypes: true });
-  const items = [];
-  for (const ent of dirents) {
-    if (
-      ent.name === '$Recycle.Bin' ||
-      ent.name === 'System Volume Information' ||
-      ent.name === 'pagefile.sys' ||
-      ent.name === 'hiberfil.sys' ||
-      ent.name === 'swapfile.sys'
-    ) {
-      continue;
-    }
+  const visibleEntries = dirents.filter(
+    (ent) =>
+      ent.name !== '$Recycle.Bin' &&
+      ent.name !== 'System Volume Information' &&
+      ent.name !== 'pagefile.sys' &&
+      ent.name !== 'hiberfil.sys' &&
+      ent.name !== 'swapfile.sys'
+  );
+
+  const mapped = await mapWithConcurrency(visibleEntries, 32, async (ent) => {
     const fullPath = path.join(resolved, ent.name);
     let isDirectory = ent.isDirectory();
     let size = 0;
@@ -2192,10 +2829,10 @@ async function listDesktopDirectory(targetPath) {
       size = isDirectory ? 0 : st.size;
       modifiedAt = st.mtimeMs || Date.now();
     } catch {
-      if (ent.isSymbolicLink()) continue;
+      if (ent.isSymbolicLink()) return null;
     }
     const ext = path.extname(ent.name).toLowerCase();
-    items.push({
+    return {
       name: ent.name,
       path: fullPath,
       isDirectory,
@@ -2204,8 +2841,10 @@ async function listDesktopDirectory(targetPath) {
       mimeType: isDirectory
         ? 'inode/directory'
         : MIME_TYPES[ext] || 'application/octet-stream',
-    });
-  }
+    };
+  });
+
+  const items = mapped.filter(Boolean);
   items.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
     return a.name.localeCompare(b.name, 'fr');
@@ -3735,8 +4374,10 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
   if (pathname === '/__pivot_desktop/scan-library') {
     try {
       const limitParam = Number.parseInt(reqUrl.searchParams.get('limit') || '3500', 10);
+      const force = reqUrl.searchParams.get('refresh') === '1';
       const result = await scanDesktopLibrary(
-        Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 3500
+        Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 3500,
+        force
       );
       sendJson(res, 200, result);
     } catch (err) {
@@ -3786,6 +4427,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const targetPath = normalizeDesktopPath(rawPath);
     await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
     const written = await pipeStreamToFile(req, targetPath);
+    invalidateDesktopLibraryCache();
     sendJson(res, 200, { saved: true, size: written });
     return true;
   }
@@ -3794,6 +4436,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const payload = await getJsonBody();
     try {
       const result = await handleDesktopRemoteTransfer(payload);
+      invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 400, {
@@ -3812,6 +4455,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     }
     const bytes = Buffer.from(payload.dataBase64 || '', 'base64');
     await fs.promises.writeFile(normalizeDesktopPath(targetPath), bytes);
+    invalidateDesktopLibraryCache();
     sendJson(res, 200, { saved: true, size: bytes.length });
     return true;
   }
@@ -3823,6 +4467,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       return true;
     }
     await fs.promises.mkdir(normalizeDesktopPath(payload.path), { recursive: true });
+    invalidateDesktopLibraryCache();
     sendJson(res, 200, { created: true });
     return true;
   }
@@ -3837,6 +4482,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       normalizeDesktopPath(payload.fromPath),
       normalizeDesktopPath(payload.toPath)
     );
+    invalidateDesktopLibraryCache();
     sendJson(res, 200, { renamed: true });
     return true;
   }
@@ -3849,6 +4495,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         toDirPath: payload.toDirPath,
         mode: 'copy',
       });
+      invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 400, {
@@ -3866,6 +4513,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         toDirPath: payload.toDirPath,
         mode: 'move',
       });
+      invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 400, {
@@ -3898,6 +4546,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         await fs.promises.unlink(absPath);
       }
     }
+    invalidateDesktopLibraryCache();
     sendJson(res, 200, { deleted: true });
     return true;
   }
@@ -3937,5 +4586,7 @@ module.exports = {
   startWindowsWifiShareServer,
   handleDesktopBridgeRoute,
   getDesktopStorageDrives,
+  decodeAtaSmartVendorData,
+  buildReliabilityFallbackAttributes,
   sendJson,
 };

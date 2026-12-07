@@ -98,7 +98,19 @@ function getRuntimeAppInfo() {
   };
 }
 
+let cachedActiveDistDir = null;
+
+function refreshActiveDistDir() {
+  cachedActiveDistDir = resolveActiveDistDir();
+  return cachedActiveDistDir;
+}
+
+function getActiveDistDirFast() {
+  return cachedActiveDistDir || refreshActiveDistDir();
+}
+
 function startStaticServer() {
+  refreshActiveDistDir();
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
       try {
@@ -118,6 +130,7 @@ function startStaticServer() {
               }, 350);
             },
             reloadWindow: async () => {
+              refreshActiveDistDir();
               if (mainWindow && !mainWindow.isDestroyed()) {
                 try {
                   await mainWindow.webContents.session.clearCache();
@@ -133,7 +146,7 @@ function startStaticServer() {
           if (handled) return;
         }
 
-        const activeDistDir = resolveActiveDistDir();
+        const activeDistDir = getActiveDistDirFast();
         if (pathname === '/') pathname = '/index.html';
 
         const safeRelative = path.normalize(pathname).replace(/^([/\\])+/, '');
@@ -148,7 +161,14 @@ function startStaticServer() {
           return;
         }
 
-        if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+        let targetStat = null;
+        try {
+          targetStat = await fs.promises.stat(targetPath);
+        } catch {
+          targetStat = null;
+        }
+
+        if (!targetStat || targetStat.isDirectory()) {
           if (!path.extname(pathname)) {
             targetPath = path.join(activeDistDir, 'index.html');
           } else {
@@ -159,9 +179,10 @@ function startStaticServer() {
         }
 
         const ext = path.extname(targetPath).toLowerCase();
+        const isImmutableAsset = pathname.startsWith('/assets/') && ext !== '.html';
         res.writeHead(200, {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-          'Cache-Control': 'no-store',
+          'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-store',
         });
         fs.createReadStream(targetPath).pipe(res);
       } catch (err) {
@@ -207,10 +228,11 @@ async function createWindow() {
   const appUrl = `http://127.0.0.1:${started.port}`;
 
   mainWindow = new BrowserWindow({
-    width: 1220,
-    height: 820,
-    minWidth: 820,
-    minHeight: 560,
+    width: 1280,
+    height: 840,
+    minWidth: 860,
+    minHeight: 580,
+    show: false,
     title: 'Pivot — Gestionnaire de fichiers, PDF & Docs',
     icon: resolveWindowIcon(),
     autoHideMenuBar: true,
@@ -220,7 +242,15 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: false,
     },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

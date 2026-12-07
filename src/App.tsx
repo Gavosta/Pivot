@@ -271,6 +271,7 @@ export default function App() {
   const [showSystemApps, setShowSystemApps] = useState(false);
   const [isSyncingDevice, setIsSyncingDevice] = useState(false);
   const syncInFlightRef = useRef(false);
+  const lastSilentSyncAtRef = useRef<number>(0);
   const autoStoragePromptedRef = useRef(false);
   const pendingSyncOptsRef = useRef<{
     requestPermission?: boolean;
@@ -302,6 +303,24 @@ export default function App() {
     | null
   >(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
+  const [contextMenuState, setContextMenuState] = useState<{
+    x: number;
+    y: number;
+    target:
+      | { kind: 'desktop-item'; item: DesktopFsItem; items: DesktopFsItem[] }
+      | { kind: 'desktop-bg' }
+      | { kind: 'pivot-item'; entry: FileEntry; entries: FileEntry[] }
+      | { kind: 'pivot-bg'; folderId: string }
+      | {
+          kind: 'mobile-item';
+          itemKey: string;
+          entry: FileEntry;
+          isDirectory: boolean;
+          safTreeUri?: string;
+          rawDir?: { name: string; path?: string; uri?: string; documentId?: string };
+          rawFile?: ScannedDeviceFile;
+        };
+  } | null>(null);
   const [moveModalItems, setMoveModalItems] = useState<FileEntry[] | null>(null);
   const [moveModalDefaultTab, setMoveModalDefaultTab] = useState<
     'mobile' | 'pivot' | 'servers' | 'desktop' | undefined
@@ -643,10 +662,12 @@ export default function App() {
         requestPermission: isNativeAndroidDevice(),
         silent: true,
       });
+      lastSilentSyncAtRef.current = Date.now();
     });
 
     let cleanupSub: (() => void) | null = null;
     subscribeToDeviceChanges(() => {
+      lastSilentSyncAtRef.current = Date.now();
       runDeviceSync({ silent: true });
     }).then((unsub) => {
       cleanupSub = unsub;
@@ -654,6 +675,9 @@ export default function App() {
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
+        const nowTs = Date.now();
+        if (nowTs - lastSilentSyncAtRef.current < 25_000) return;
+        lastSilentSyncAtRef.current = nowTs;
         runDeviceSync({ silent: true });
       }
     };
@@ -904,6 +928,7 @@ export default function App() {
 
   useEffect(() => {
     clearSelection();
+    setContextMenuState(null);
     setPhotoFolderFilter('ALL');
   }, [activeTab, browseView, searchQuery, clearSelection]);
 
@@ -1320,22 +1345,46 @@ export default function App() {
   const handleDirectDelete = useCallback(
     async (ids: string[]) => {
       if (ids.length === 0) return;
-      const res = await permanentlyDeleteMultipleFiles(ids, {
-        syncToDevice: true,
-      });
+      const desktopFsIds = ids.filter((id) => id.startsWith('desktop-fs::'));
+      const normalIds = ids.filter((id) => !id.startsWith('desktop-fs::'));
+
+      let deletedTotal = 0;
+      let needsAllFilesAccess = false;
+      let deviceSyncFailures = 0;
+
+      for (const dId of desktopFsIds) {
+        const rawPath = dId.slice('desktop-fs::'.length);
+        if (!rawPath) continue;
+        try {
+          await deleteDesktopPath(rawPath, false);
+          deletedTotal += 1;
+        } catch {
+          deviceSyncFailures += 1;
+        }
+      }
+
+      if (normalIds.length > 0) {
+        const res = await permanentlyDeleteMultipleFiles(normalIds, {
+          syncToDevice: true,
+        });
+        deletedTotal += res.deletedCount;
+        deviceSyncFailures += res.deviceSyncFailures;
+        needsAllFilesAccess = res.needsAllFilesAccess;
+      }
+
       clearSelection();
       await refreshData();
-      if (res.needsAllFilesAccess && isNativeAndroidDevice()) {
+      if (needsAllFilesAccess && isNativeAndroidDevice()) {
         notify(
           'Activez « Autoriser l’accès pour gérer tous les fichiers » une seule fois pour supprimer sans confirmation.'
         );
         void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
-      } else if (res.deviceSyncFailures > 0) {
+      } else if (deviceSyncFailures > 0) {
         notify(
-          `${res.deletedCount} supprimé(s) (${res.deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
+          `${deletedTotal} supprimé(s) (${deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
         );
       } else {
-        notify(`${res.deletedCount} élément(s) supprimé(s).`);
+        notify(`${deletedTotal} élément(s) supprimé(s).`);
       }
     },
     [clearSelection, notify, refreshData, runDeviceSync]
@@ -3291,132 +3340,385 @@ export default function App() {
     [notify]
   );
 
-  const handlePasteClipboard = useCallback(async () => {
-    if (!clipboardState) return;
-    const isCut = clipboardState.mode === 'cut';
-
-    if (isDesktopDriveView && desktopDriveState) {
-      const targetDir = desktopDriveState.currentPath;
-      try {
-        if (clipboardState.sourceKind === 'desktop') {
-          const res = isCut
-            ? await moveDesktopPaths(clipboardState.paths, targetDir)
-            : await copyDesktopPaths(clipboardState.paths, targetDir);
-          if (isCut) setClipboardState(null);
-          await openDesktopDrivePath(desktopDriveState.drive, targetDir);
-          notify(
-            res.errors.length > 0 && res.processedCount === 0
-              ? res.errors[0]
-              : `${res.processedCount} élément${res.processedCount > 1 ? 's' : ''} ${
-                  isCut ? 'déplacé(s)' : 'collé(s)'
-                }.`
-          );
-        } else {
-          const ids = clipboardState.entries.map((e) => e.id);
-          const dest: MoveDestination = {
-            kind: 'desktop-path',
-            dirPath: targetDir,
-            driveLabel: desktopDriveState.drive.letter,
-            mode: isCut ? 'move' : 'copy',
-          };
-          const res = isCut
-            ? await moveEntriesToDestination(ids, dest)
-            : await copyEntriesToDestination(ids, dest);
-          const count = isCut
-            ? (res as { movedCount: number }).movedCount
-            : (res as { copiedCount: number }).copiedCount;
-          if (isCut) setClipboardState(null);
-          await refreshData();
-          await openDesktopDrivePath(desktopDriveState.drive, targetDir);
-          notify(`${count} élément${count > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
-        }
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Erreur lors du collage.');
-      }
-      return;
+  const desktopBreadcrumbs = useMemo(() => {
+    if (!desktopDriveState) return [] as Array<{ label: string; path: string }>;
+    const rootRaw = desktopDriveState.drive.rootPath || '';
+    const currentRaw = desktopDriveState.currentPath || '';
+    const sep = currentRaw.includes('\\') || rootRaw.includes('\\') ? '\\' : '/';
+    const normRoot = rootRaw.replace(/[\\/]+$/, '');
+    const normCurr = currentRaw.replace(/[\\/]+$/, '');
+    const crumbs: Array<{ label: string; path: string }> = [
+      {
+        label: desktopDriveState.drive.letter || rootRaw || '/',
+        path: rootRaw || (sep === '/' ? '/' : `${normRoot}\\`),
+      },
+    ];
+    if (!normCurr || normCurr.toLowerCase() === normRoot.toLowerCase()) {
+      return crumbs;
     }
+    let remainder = normCurr;
+    if (normRoot && normCurr.toLowerCase().startsWith(normRoot.toLowerCase())) {
+      remainder = normCurr.slice(normRoot.length).replace(/^[\\/]+/, '');
+    }
+    const parts = remainder.split(/[\\/]+/).filter(Boolean);
+    let acc = normRoot;
+    for (const part of parts) {
+      acc = acc ? `${acc}${sep}${part}` : `${sep}${part}`;
+      crumbs.push({ label: part, path: acc });
+    }
+    return crumbs;
+  }, [desktopDriveState]);
 
-    if (browseView.kind === 'folder') {
-      const targetFolderId = browseView.folderId;
-      try {
-        if (clipboardState.sourceKind === 'pivot') {
-          const ids = clipboardState.entries.map((e) => e.id);
-          const dest: MoveDestination = {
-            kind: 'pivot-folder',
-            folderId: targetFolderId,
-            mode: isCut ? 'move' : 'copy',
-          };
-          const res = isCut
-            ? await moveEntriesToDestination(ids, dest)
-            : await copyEntriesToDestination(ids, dest);
-          const count = isCut
-            ? (res as { movedCount: number }).movedCount
-            : (res as { copiedCount: number }).copiedCount;
-          if (isCut) setClipboardState(null);
-          await refreshData();
-          notify(`${count} élément${count > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
-        } else {
-          const importDesktopPathToPivot = async (
-            srcPath: string,
-            name: string,
-            isDir: boolean,
-            mimeType: string,
-            parentFolderId: string
-          ) => {
-            if (isDir) {
-              const created = await createFolder(name, parentFolderId);
-              const listing = await listDesktopDirectory(srcPath);
-              for (const child of listing.items) {
-                await importDesktopPathToPivot(
-                  child.path,
-                  child.name,
-                  child.isDirectory,
-                  child.mimeType,
-                  created.id
-                );
+  const isDesktopPathSelfOrDescendant = useCallback(
+    (srcPath: string, targetDirPath: string): boolean => {
+      const norm = (p: string) => p.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
+      const s = norm(srcPath);
+      const t = norm(targetDirPath);
+      if (!s || !t) return false;
+      return t === s || t.startsWith(`${s}\\`);
+    },
+    []
+  );
+
+  const isPivotFolderSelfOrDescendant = useCallback(
+    (srcId: string, targetFolderId: string): boolean => {
+      if (srcId === targetFolderId) return true;
+      const byId = new Map(files.map((f) => [f.id, f]));
+      let cur: string | null = targetFolderId;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        if (cur === srcId) return true;
+        seen.add(cur);
+        cur = byId.get(cur)?.parentId ?? null;
+      }
+      return false;
+    },
+    [files]
+  );
+
+  const openContextMenu = useCallback(
+    (
+      e: React.MouseEvent,
+      target: NonNullable<typeof contextMenuState>['target']
+    ) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const menuW = 244;
+      const menuH = 336;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const x = Math.max(8, Math.min(e.clientX, vw - menuW - 8));
+      const y = Math.max(8, Math.min(e.clientY, vh - menuH - 8));
+      setContextMenuState({ x, y, target });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!contextMenuState) return;
+    const closeIfOutside = (ev: Event) => {
+      const el = ev.target as HTMLElement | null;
+      if (el && el.closest('[data-pivot-context-menu="true"]')) return;
+      setContextMenuState(null);
+    };
+    const closeOnScroll = () => setContextMenuState(null);
+    window.addEventListener('pointerdown', closeIfOutside, true);
+    window.addEventListener('scroll', closeOnScroll, true);
+    return () => {
+      window.removeEventListener('pointerdown', closeIfOutside, true);
+      window.removeEventListener('scroll', closeOnScroll, true);
+    };
+  }, [contextMenuState]);
+
+  const handlePasteClipboard = useCallback(
+    async (
+      overrideTarget?:
+        | { kind: 'desktop'; dirPath: string; driveLabel?: string }
+        | { kind: 'pivot'; folderId: string }
+    ) => {
+      if (!clipboardState) return;
+      const clipSnapshot = clipboardState;
+      const isCut = clipSnapshot.mode === 'cut';
+
+      const desktopTargetDir =
+        overrideTarget?.kind === 'desktop'
+          ? overrideTarget.dirPath
+          : isDesktopDriveView && desktopDriveState
+          ? desktopDriveState.currentPath
+          : null;
+
+      if (desktopTargetDir) {
+        const targetDrive = desktopDriveState?.drive ?? desktopDrives[0];
+        const destLabel =
+          overrideTarget?.kind === 'desktop' && overrideTarget.driveLabel
+            ? overrideTarget.driveLabel
+            : desktopTargetDir.split(/[\\/]+/).filter(Boolean).pop() ||
+              targetDrive?.letter ||
+              'Disque PC';
+        if (isCut) setClipboardState(null);
+
+        const countSnapshot =
+          clipSnapshot.sourceKind === 'desktop'
+            ? clipSnapshot.paths.length
+            : clipSnapshot.entries.length;
+        const title =
+          countSnapshot === 1
+            ? `${isCut ? 'Déplacement' : 'Copie'} de « ${
+                clipSnapshot.sourceKind === 'desktop'
+                  ? clipSnapshot.items[0]?.name || 'élément'
+                  : clipSnapshot.entries[0]?.name || 'élément'
+              } »`
+            : `${isCut ? 'Déplacement' : 'Copie'} de ${countSnapshot} éléments`;
+
+        const activeCurrentPath = desktopDriveState?.currentPath;
+
+        startBackgroundTransfer({
+          title,
+          destinationLabel: destLabel,
+          totalItems: Math.max(1, countSnapshot),
+          run: async (reporter) => {
+            if (clipSnapshot.sourceKind === 'desktop') {
+              const validPaths = clipSnapshot.paths.filter(
+                (p) => !isDesktopPathSelfOrDescendant(p, desktopTargetDir)
+              );
+              if (validPaths.length === 0) {
+                throw new Error('Impossible de coller un dossier dans lui-même.');
               }
-              if (isCut) await deleteDesktopPath(srcPath, true);
-              return;
-            }
-            const bytes = await readDesktopFileBytes(srcPath);
-            await saveNewFile({
-              name,
-              parentId: parentFolderId,
-              mimeType,
-              kind: detectKindFromFilename(name, mimeType),
-              data: bytes,
-            });
-            if (isCut) await deleteDesktopPath(srcPath, false);
-          };
+              const countTree = async (
+                p: string,
+                isDir: boolean,
+                size: number
+              ): Promise<{ items: number; bytes: number }> => {
+                if (!isDir) return { items: 1, bytes: size || 0 };
+                const listing = await listDesktopDirectory(p).catch(() => ({
+                  items: [] as DesktopFsItem[],
+                }));
+                let items = 1;
+                let bytes = 0;
+                for (const ch of listing.items || []) {
+                  const sub = await countTree(ch.path, ch.isDirectory, ch.size);
+                  items += sub.items;
+                  bytes += sub.bytes;
+                }
+                return { items, bytes };
+              };
+              const counts = new Map<string, { items: number; bytes: number }>();
+              let totalItems = 0;
+              let totalBytes = 0;
+              for (const item of clipSnapshot.items) {
+                if (!validPaths.includes(item.path)) continue;
+                const c = await countTree(item.path, item.isDirectory, item.size);
+                counts.set(item.path, c);
+                totalItems += c.items;
+                totalBytes += c.bytes;
+              }
+              reporter.setTotals(Math.max(1, totalItems), totalBytes);
 
-          let processed = 0;
-          for (const item of clipboardState.items) {
-            await importDesktopPathToPivot(
-              item.path,
-              item.name,
-              item.isDirectory,
-              item.mimeType,
-              targetFolderId
-            );
-            processed += 1;
-          }
-          if (isCut) setClipboardState(null);
-          await refreshData();
-          notify(`${processed} élément${processed > 1 ? 's' : ''} ${isCut ? 'déplacé(s)' : 'collé(s)'}.`);
-        }
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Erreur lors du collage.');
+              let processed = 0;
+              const errors: string[] = [];
+              for (const p of validPaths) {
+                const name = p.split(/[\\/]+/).filter(Boolean).pop() || p;
+                reporter.setCurrentItem(name);
+                const res = isCut
+                  ? await moveDesktopPaths([p], desktopTargetDir)
+                  : await copyDesktopPaths([p], desktopTargetDir);
+                processed += res.processedCount;
+                if (res.errors.length > 0) errors.push(...res.errors);
+                const c = counts.get(p) ?? { items: 1, bytes: 0 };
+                reporter.advance({ items: c.items, bytes: c.bytes, currentItemName: name });
+              }
+              if (targetDrive && activeCurrentPath) {
+                await openDesktopDrivePath(targetDrive, activeCurrentPath);
+              }
+              await refreshData();
+              if (errors.length > 0 && processed === 0) {
+                throw new Error(errors[0]);
+              }
+              const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+                isCut ? 'déplacé(s)' : 'collé(s)'
+              }.`;
+              notify(summary);
+              return summary;
+            } else {
+              const ids = clipSnapshot.entries.map((e) => e.id);
+              const dest: MoveDestination = {
+                kind: 'desktop-path',
+                dirPath: desktopTargetDir,
+                driveLabel: destLabel,
+                mode: isCut ? 'move' : 'copy',
+              };
+              let processed = 0;
+              for (const entry of clipSnapshot.entries) {
+                reporter.setCurrentItem(entry.name);
+                const res = isCut
+                  ? await moveEntriesToDestination([entry.id], dest)
+                  : await copyEntriesToDestination([entry.id], dest);
+                processed += isCut
+                  ? (res as { movedCount: number }).movedCount
+                  : (res as { copiedCount: number }).copiedCount;
+                reporter.advance({
+                  items: 1,
+                  bytes: entry.size || 0,
+                  currentItemName: entry.name,
+                });
+              }
+              if (ids.length > 0 && targetDrive && activeCurrentPath) {
+                await openDesktopDrivePath(targetDrive, activeCurrentPath);
+              }
+              await refreshData();
+              const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+                isCut ? 'déplacé(s)' : 'collé(s)'
+              }.`;
+              notify(summary);
+              return summary;
+            }
+          },
+        });
+        return;
       }
-    }
-  }, [
-    browseView,
-    clipboardState,
-    desktopDriveState,
-    isDesktopDriveView,
-    notify,
-    openDesktopDrivePath,
-    refreshData,
-  ]);
+
+      const pivotTargetFolderId =
+        overrideTarget?.kind === 'pivot'
+          ? overrideTarget.folderId
+          : browseView.kind === 'folder'
+          ? browseView.folderId
+          : null;
+
+      if (pivotTargetFolderId) {
+        if (isCut) setClipboardState(null);
+        const targetFolderName =
+          files.find((f) => f.id === pivotTargetFolderId)?.name || 'dossier Pivot';
+        const countSnapshot =
+          clipSnapshot.sourceKind === 'desktop'
+            ? clipSnapshot.paths.length
+            : clipSnapshot.entries.length;
+        const title =
+          countSnapshot === 1
+            ? `${isCut ? 'Déplacement' : 'Copie'} de « ${
+                clipSnapshot.sourceKind === 'desktop'
+                  ? clipSnapshot.items[0]?.name || 'élément'
+                  : clipSnapshot.entries[0]?.name || 'élément'
+              } »`
+            : `${isCut ? 'Déplacement' : 'Copie'} de ${countSnapshot} éléments`;
+
+        startBackgroundTransfer({
+          title,
+          destinationLabel: targetFolderName,
+          totalItems: Math.max(1, countSnapshot),
+          run: async (reporter) => {
+            if (clipSnapshot.sourceKind === 'pivot') {
+              const validEntries = clipSnapshot.entries.filter(
+                (e) =>
+                  e.kind !== 'folder' ||
+                  !isPivotFolderSelfOrDescendant(e.id, pivotTargetFolderId)
+              );
+              if (validEntries.length === 0) {
+                throw new Error('Impossible de coller un dossier dans lui-même.');
+              }
+              const dest: MoveDestination = {
+                kind: 'pivot-folder',
+                folderId: pivotTargetFolderId,
+                mode: isCut ? 'move' : 'copy',
+              };
+              let processed = 0;
+              for (const entry of validEntries) {
+                reporter.setCurrentItem(entry.name);
+                const res = isCut
+                  ? await moveEntriesToDestination([entry.id], dest)
+                  : await copyEntriesToDestination([entry.id], dest);
+                processed += isCut
+                  ? (res as { movedCount: number }).movedCount
+                  : (res as { copiedCount: number }).copiedCount;
+                reporter.advance({
+                  items: 1,
+                  bytes: entry.size || 0,
+                  currentItemName: entry.name,
+                });
+              }
+              await refreshData();
+              const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+                isCut ? 'déplacé(s)' : 'collé(s)'
+              }.`;
+              notify(summary);
+              return summary;
+            } else {
+              const importDesktopPathToPivot = async (
+                srcPath: string,
+                name: string,
+                isDir: boolean,
+                mimeType: string,
+                parentFolderId: string
+              ) => {
+                if (isDir) {
+                  reporter.setCurrentItem(name);
+                  const created = await createFolder(name, parentFolderId);
+                  const listing = await listDesktopDirectory(srcPath);
+                  for (const child of listing.items) {
+                    await importDesktopPathToPivot(
+                      child.path,
+                      child.name,
+                      child.isDirectory,
+                      child.mimeType,
+                      created.id
+                    );
+                  }
+                  if (isCut) await deleteDesktopPath(srcPath, true);
+                  reporter.advance({ items: 1, bytes: 0, currentItemName: name });
+                  return;
+                }
+                reporter.setCurrentItem(name);
+                const bytes = await readDesktopFileBytes(srcPath);
+                await saveNewFile({
+                  name,
+                  parentId: parentFolderId,
+                  mimeType,
+                  kind: detectKindFromFilename(name, mimeType),
+                  data: bytes,
+                });
+                if (isCut) await deleteDesktopPath(srcPath, false);
+                reporter.advance({
+                  items: 1,
+                  bytes: bytes.byteLength,
+                  currentItemName: name,
+                });
+              };
+
+              let processed = 0;
+              for (const item of clipSnapshot.items) {
+                await importDesktopPathToPivot(
+                  item.path,
+                  item.name,
+                  item.isDirectory,
+                  item.mimeType,
+                  pivotTargetFolderId
+                );
+                processed += 1;
+              }
+              await refreshData();
+              const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+                isCut ? 'déplacé(s)' : 'collé(s)'
+              }.`;
+              notify(summary);
+              return summary;
+            }
+          },
+        });
+      }
+    },
+    [
+      browseView,
+      clipboardState,
+      desktopDriveState,
+      desktopDrives,
+      files,
+      isDesktopDriveView,
+      isDesktopPathSelfOrDescendant,
+      isPivotFolderSelfOrDescendant,
+      notify,
+      openDesktopDrivePath,
+      refreshData,
+    ]
+  );
 
   const handleBatchDeleteDesktop = useCallback(
     async (paths: string[]) => {
@@ -3499,27 +3801,98 @@ export default function App() {
         setDragPayload(null);
         return;
       }
-      const paths = dragPayload.paths;
+      const validPaths = dragPayload.paths.filter(
+        (p) => !isDesktopPathSelfOrDescendant(p, targetDirPath)
+      );
+      const itemsSnapshot = desktopDriveState.items;
+      const activeDrive = desktopDriveState.drive;
+      const activeCurrentPath = desktopDriveState.currentPath;
       setDragPayload(null);
-      if (paths.length === 0 || paths.includes(targetDirPath)) return;
-      try {
-        const res = copyInsteadOfMove
-          ? await copyDesktopPaths(paths, targetDirPath)
-          : await moveDesktopPaths(paths, targetDirPath);
-        clearSelection();
-        await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
-        notify(
-          res.errors.length > 0 && res.processedCount === 0
-            ? res.errors[0]
-            : `${res.processedCount} élément${res.processedCount > 1 ? 's' : ''} ${
-                copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
-              }.`
-        );
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Glisser-déposer impossible.');
-      }
+      if (validPaths.length === 0) return;
+
+      clearSelection();
+      const destLabel =
+        targetDirPath.split(/[\\/]+/).filter(Boolean).pop() || targetDirPath;
+      const title =
+        validPaths.length === 1
+          ? `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de « ${
+              validPaths[0].split(/[\\/]+/).filter(Boolean).pop() || validPaths[0]
+            } »`
+          : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${validPaths.length} éléments`;
+
+      startBackgroundTransfer({
+        title,
+        destinationLabel: destLabel,
+        totalItems: Math.max(1, validPaths.length),
+        run: async (reporter) => {
+          const itemMap = new Map(itemsSnapshot.map((i) => [i.path, i]));
+          const countTree = async (
+            p: string,
+            isDir: boolean,
+            size: number
+          ): Promise<{ items: number; bytes: number }> => {
+            if (!isDir) return { items: 1, bytes: size || 0 };
+            const listing = await listDesktopDirectory(p).catch(() => ({
+              items: [] as DesktopFsItem[],
+            }));
+            let items = 1;
+            let bytes = 0;
+            for (const ch of listing.items || []) {
+              const sub = await countTree(ch.path, ch.isDirectory, ch.size);
+              items += sub.items;
+              bytes += sub.bytes;
+            }
+            return { items, bytes };
+          };
+          const counts = new Map<string, { items: number; bytes: number }>();
+          let totalItems = 0;
+          let totalBytes = 0;
+          for (const p of validPaths) {
+            const meta = itemMap.get(p);
+            const c = await countTree(p, meta?.isDirectory ?? true, meta?.size ?? 0);
+            counts.set(p, c);
+            totalItems += c.items;
+            totalBytes += c.bytes;
+          }
+          reporter.setTotals(Math.max(1, totalItems), totalBytes);
+
+          let processed = 0;
+          const errors: string[] = [];
+          for (const p of validPaths) {
+            const name = p.split(/[\\/]+/).filter(Boolean).pop() || p;
+            reporter.setCurrentItem(name);
+            const res = copyInsteadOfMove
+              ? await copyDesktopPaths([p], targetDirPath)
+              : await moveDesktopPaths([p], targetDirPath);
+            processed += res.processedCount;
+            if (res.errors.length > 0) errors.push(...res.errors);
+            const c = counts.get(p) ?? { items: 1, bytes: 0 };
+            reporter.advance({ items: c.items, bytes: c.bytes, currentItemName: name });
+          }
+
+          await openDesktopDrivePath(activeDrive, activeCurrentPath);
+          await refreshData();
+          if (errors.length > 0 && processed === 0) {
+            notify(errors[0]);
+            throw new Error(errors[0]);
+          }
+          const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+            copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
+          }.`;
+          notify(summary);
+          return summary;
+        },
+      });
     },
-    [clearSelection, desktopDriveState, dragPayload, notify, openDesktopDrivePath]
+    [
+      clearSelection,
+      desktopDriveState,
+      dragPayload,
+      isDesktopPathSelfOrDescendant,
+      notify,
+      openDesktopDrivePath,
+      refreshData,
+    ]
   );
 
   const handlePivotDropToTarget = useCallback(
@@ -3529,36 +3902,95 @@ export default function App() {
         setDragPayload(null);
         return;
       }
-      const ids = dragPayload.ids.filter((id) => id !== targetFolderId);
+      const ids = dragPayload.ids.filter(
+        (id) => !isPivotFolderSelfOrDescendant(id, targetFolderId)
+      );
+      const filesSnapshot = [...files];
       setDragPayload(null);
       if (ids.length === 0) return;
-      try {
-        const dest: MoveDestination = {
-          kind: 'pivot-folder',
-          folderId: targetFolderId,
-          mode: copyInsteadOfMove ? 'copy' : 'move',
-        };
-        const res = copyInsteadOfMove
-          ? await copyEntriesToDestination(ids, dest)
-          : await moveEntriesToDestination(ids, dest);
-        const count = copyInsteadOfMove
-          ? (res as { copiedCount: number }).copiedCount
-          : (res as { movedCount: number }).movedCount;
-        clearSelection();
-        await refreshData();
-        notify(
-          `${count} élément${count > 1 ? 's' : ''} ${
+
+      clearSelection();
+      const targetName =
+        filesSnapshot.find((f) => f.id === targetFolderId)?.name || 'dossier Pivot';
+      const title =
+        ids.length === 1
+          ? `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de « ${
+              filesSnapshot.find((f) => f.id === ids[0])?.name || 'élément'
+            } »`
+          : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${ids.length} éléments`;
+
+      startBackgroundTransfer({
+        title,
+        destinationLabel: targetName,
+        totalItems: Math.max(1, ids.length),
+        run: async (reporter) => {
+          const countTree = (entry: FileEntry): { items: number; bytes: number } => {
+            if (entry.kind !== 'folder') return { items: 1, bytes: entry.size || 0 };
+            const children = filesSnapshot.filter(
+              (f) => !f.trashed && f.parentId === entry.id
+            );
+            let items = 1;
+            let bytes = 0;
+            for (const ch of children) {
+              const sub = countTree(ch);
+              items += sub.items;
+              bytes += sub.bytes;
+            }
+            return { items, bytes };
+          };
+          const byId = new Map(filesSnapshot.map((f) => [f.id, f]));
+          const counts = new Map<string, { items: number; bytes: number }>();
+          let totalItems = 0;
+          let totalBytes = 0;
+          for (const id of ids) {
+            const entry = byId.get(id);
+            const c = entry ? countTree(entry) : { items: 1, bytes: 0 };
+            counts.set(id, c);
+            totalItems += c.items;
+            totalBytes += c.bytes;
+          }
+          reporter.setTotals(Math.max(1, totalItems), totalBytes);
+
+          const dest: MoveDestination = {
+            kind: 'pivot-folder',
+            folderId: targetFolderId,
+            mode: copyInsteadOfMove ? 'copy' : 'move',
+          };
+          let count = 0;
+          for (const id of ids) {
+            const entry = byId.get(id);
+            const name = entry?.name || 'élément';
+            reporter.setCurrentItem(name);
+            const res = copyInsteadOfMove
+              ? await copyEntriesToDestination([id], dest)
+              : await moveEntriesToDestination([id], dest);
+            count += copyInsteadOfMove
+              ? (res as { copiedCount: number }).copiedCount
+              : (res as { movedCount: number }).movedCount;
+            const c = counts.get(id) ?? { items: 1, bytes: 0 };
+            reporter.advance({ items: c.items, bytes: c.bytes, currentItemName: name });
+          }
+
+          await refreshData();
+          const summary = `${count} élément${count > 1 ? 's' : ''} ${
             copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
-          }.`
-        );
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Glisser-déposer impossible.');
-      }
+          }.`;
+          notify(summary);
+          return summary;
+        },
+      });
     },
-    [clearSelection, dragPayload, notify, refreshData]
+    [
+      clearSelection,
+      dragPayload,
+      files,
+      isPivotFolderSelfOrDescendant,
+      notify,
+      refreshData,
+    ]
   );
 
-  // Global keyboard shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Escape, Delete) for Desktop & Pivot
+  // Global keyboard shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Escape, Delete) for Desktop, Mobile & Pivot
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -3591,7 +4023,14 @@ export default function App() {
       const key = e.key.toLowerCase();
 
       if (e.key === 'Escape') {
-        if (selectedDesktopPaths.size > 0 || selectedIds.size > 0 || selectedMobileKeys.size > 0) {
+        if (contextMenuState) {
+          setContextMenuState(null);
+          e.preventDefault();
+        } else if (
+          selectedDesktopPaths.size > 0 ||
+          selectedIds.size > 0 ||
+          selectedMobileKeys.size > 0
+        ) {
           clearSelection();
           e.preventDefault();
         } else if (clipboardState) {
@@ -3637,7 +4076,7 @@ export default function App() {
             selectedDesktopPaths.has(i.path)
           );
           handleCopyOrCutDesktopItems(chosen, mode);
-        } else if (isExploring && selectedIds.size > 0) {
+        } else if ((isExploring || browseView.kind === 'home') && selectedIds.size > 0) {
           e.preventDefault();
           const chosen = files.filter((f) => selectedIds.has(f.id));
           handleCopyOrCutPivotItems(chosen, mode);
@@ -3653,11 +4092,39 @@ export default function App() {
         return;
       }
 
+      if (e.key === 'F5') {
+        if (isDesktopDriveView && desktopDriveState) {
+          e.preventDefault();
+          void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+          return;
+        }
+        if (isElectronDesktop() && activeTab === 'local' && browseView.kind === 'home') {
+          e.preventDefault();
+          void refreshDesktopDrivesList();
+          return;
+        }
+      }
+
+      if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft')) {
+        if (isDesktopDriveView && desktopDriveState) {
+          e.preventDefault();
+          if (desktopDriveState.parentPath) {
+            void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.parentPath);
+          } else {
+            setBrowseView({ kind: 'home' });
+          }
+          return;
+        }
+      }
+
       if (e.key === 'Delete') {
         if (isDesktopDriveView && selectedDesktopPaths.size > 0) {
           e.preventDefault();
           void handleBatchDeleteDesktop(Array.from(selectedDesktopPaths));
-        } else if (isExploring && selectedIds.size > 0) {
+        } else if (isMobileFolderView && selectedMobileKeys.size > 0) {
+          e.preventDefault();
+          void handleBatchDeleteMobile(Array.from(selectedMobileKeys));
+        } else if ((isExploring || browseView.kind === 'home') && selectedIds.size > 0) {
           e.preventDefault();
           void handleDirectDelete(Array.from(selectedIds));
         }
@@ -3672,15 +4139,18 @@ export default function App() {
     activeLanBrowser,
     activePdf,
     activePreview,
+    activeTab,
     browseView.kind,
     cleanerOpen,
     clearSelection,
     clipboardState,
     cloudConnectOpen,
+    contextMenuState,
     desktopDriveState,
     displayedItems,
     files,
     handleBatchDeleteDesktop,
+    handleBatchDeleteMobile,
     handleCopyOrCutDesktopItems,
     handleCopyOrCutPivotItems,
     handleDirectDelete,
@@ -3692,10 +4162,12 @@ export default function App() {
     moveModalItems,
     networkModalOpen,
     notify,
+    openDesktopDrivePath,
     promptDialog,
+    refreshDesktopDrivesList,
     selectedDesktopPaths,
     selectedIds,
-    selectedMobileKeys.size,
+    selectedMobileKeys,
     sortedDesktopItems,
     updateModalOpen,
   ]);
@@ -3742,6 +4214,12 @@ export default function App() {
         onOpenAppUpdate={() => openAppUpdateDialog(false)}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
         isUpdatingApp={updateModalOpen}
+        isDesktopApp={isElectronDesktop()}
+        activeTab={activeTab}
+        desktopDrives={desktopDrives}
+        loadingDesktopDrives={loadingDesktopDrives || loading}
+        onRefreshDesktopDrives={() => void refreshDesktopDrivesList()}
+        onOpenDesktopDrive={(drive) => void openDesktopDrivePath(drive, drive.rootPath)}
       />
 
       {updateCheckResult?.hasUpdate && (
@@ -3768,14 +4246,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
+      {/* Primary 3-Tab Navigation (Local / Bibliothèque / Réseau) */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-        <div className="max-w-6xl mx-auto grid grid-cols-3">
+        <div
+          className={`mx-auto grid grid-cols-3 ${
+            isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
+          }`}
+        >
           {(
             [
-              { id: 'local', label: 'LOCAL' },
-              { id: 'library', label: 'BIBLIOTHÈQUE' },
-              { id: 'network', label: 'RÉSEAU' },
+              { id: 'local', label: isElectronDesktop() ? 'Local' : 'LOCAL' },
+              { id: 'library', label: isElectronDesktop() ? 'Bibliothèque' : 'BIBLIOTHÈQUE' },
+              { id: 'network', label: isElectronDesktop() ? 'Réseau' : 'RÉSEAU' },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -3788,13 +4270,13 @@ export default function App() {
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
                 }}
-                className={`relative h-12 text-xs sm:text-sm font-semibold tracking-wider transition-colors whitespace-nowrap ${
+                className={`relative h-11 sm:h-12 text-xs sm:text-sm font-display font-semibold tracking-wide transition-colors whitespace-nowrap ${
                   active ? 'text-[#0284C7]' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {tab.label}
                 {active && (
-                  <span className="absolute bottom-0 left-6 right-6 sm:left-12 sm:right-12 h-[3px] bg-[#0284C7] rounded-t-full" />
+                  <span className="absolute bottom-0 left-8 right-8 sm:left-16 sm:right-16 h-[2.5px] bg-[#0284C7] rounded-t-full" />
                 )}
               </button>
             );
@@ -3803,7 +4285,11 @@ export default function App() {
       </nav>
 
       {/* Main Content Area */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 pb-20">
+      <main
+        className={`flex-1 w-full mx-auto px-4 sm:px-6 py-5 pb-20 ${
+          isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
+        }`}
+      >
         {loading ? (
           <div className="py-16 text-center text-sm text-slate-500">
             Initialisation du stockage et des documents Pivot...
@@ -3963,7 +4449,12 @@ export default function App() {
           </section>
         ) : isDesktopDriveView && desktopDriveState ? (
           /* WINDOWS PC HARD DRIVE FILE BROWSER */
-          <section className="space-y-4">
+          <section
+            onContextMenu={(e) => {
+              openContextMenu(e, { kind: 'desktop-bg' });
+            }}
+            className="space-y-4 min-h-[55vh]"
+          >
             <div className="space-y-3 pb-3 border-b border-slate-200/80">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -3980,7 +4471,13 @@ export default function App() {
                       }
                     }}
                     onDragOver={(e) => {
-                      if (dragPayload?.sourceKind === 'desktop' && desktopDriveState.parentPath) {
+                      if (
+                        dragPayload?.sourceKind === 'desktop' &&
+                        desktopDriveState.parentPath &&
+                        !dragPayload.paths.some((p) =>
+                          isDesktopPathSelfOrDescendant(p, desktopDriveState.parentPath!)
+                        )
+                      ) {
                         e.preventDefault();
                         e.dataTransfer.dropEffect =
                           e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
@@ -4018,19 +4515,66 @@ export default function App() {
                       <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
                         {desktopDriveState.drive.label} ({desktopDriveState.drive.letter})
                       </h2>
-                      <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 text-[11px] font-semibold shrink-0">
-                        {desktopDriveState.drive.mediaKind}
-                      </span>
                       <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
-                        {sortedDesktopItems.length} élément{sortedDesktopItems.length > 1 ? 's' : ''}
+                        · {desktopDriveState.drive.mediaKind} · {sortedDesktopItems.length} élément{sortedDesktopItems.length > 1 ? 's' : ''}
                       </span>
                     </div>
-                    <p className="text-xs font-mono text-slate-500 truncate mt-0.5">
-                      {desktopDriveState.currentPath} · Utilisé :{' '}
-                      {formatBytes(desktopDriveState.drive.usedBytes)} · Restant :{' '}
-                      {formatBytes(desktopDriveState.drive.freeBytes)} /{' '}
-                      {formatBytes(desktopDriveState.drive.totalBytes)}
-                    </p>
+                    <div className="flex items-center gap-1 text-xs font-mono text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
+                      {desktopBreadcrumbs.map((crumb, cIdx) => {
+                        const crumbKey = `desktop-crumb::${crumb.path}`;
+                        const isCrumbDrop = dropTargetKey === crumbKey;
+                        const canDrop =
+                          dragPayload?.sourceKind === 'desktop' &&
+                          crumb.path.replace(/[\\/]+$/, '').toLowerCase() !==
+                            desktopDriveState.currentPath.replace(/[\\/]+$/, '').toLowerCase() &&
+                          !dragPayload.paths.some((p) =>
+                            isDesktopPathSelfOrDescendant(p, crumb.path)
+                          );
+                        return (
+                          <React.Fragment key={crumb.path}>
+                            {cIdx > 0 && <span className="text-slate-300">/</span>}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openDesktopDrivePath(desktopDriveState.drive, crumb.path)
+                              }
+                              onDragOver={(e) => {
+                                if (canDrop) {
+                                  e.preventDefault();
+                                  e.dataTransfer.dropEffect =
+                                    e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                                  setDropTargetKey(crumbKey);
+                                }
+                              }}
+                              onDragLeave={() => {
+                                if (dropTargetKey === crumbKey) setDropTargetKey(null);
+                              }}
+                              onDrop={(e) => {
+                                if (canDrop) {
+                                  e.preventDefault();
+                                  void handleDesktopDropToTarget(
+                                    crumb.path,
+                                    e.ctrlKey || e.metaKey || e.altKey
+                                  );
+                                }
+                              }}
+                              className={`whitespace-nowrap rounded px-1 transition-colors ${
+                                isCrumbDrop
+                                  ? 'bg-sky-100 text-sky-800 font-semibold ring-1 ring-sky-400'
+                                  : cIdx === desktopBreadcrumbs.length - 1
+                                  ? 'text-slate-800 font-semibold'
+                                  : 'hover:text-sky-600'
+                              }`}
+                            >
+                              {crumb.label}
+                            </button>
+                          </React.Fragment>
+                        );
+                      })}
+                      <span className="text-slate-400 shrink-0 pl-1.5 font-sans">
+                        · Restant : {formatBytes(desktopDriveState.drive.freeBytes)}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -4159,6 +4703,98 @@ export default function App() {
                 </button>
               </div>
 
+              {dragPayload?.sourceKind === 'desktop' &&
+                (desktopDrives.length > 1 || desktopUserFolders.length > 0) && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar px-3 py-2 rounded-xl bg-sky-50/90 border border-dashed border-sky-300 text-xs">
+                    <span className="font-semibold text-sky-900 shrink-0 pr-1">
+                      Déposer vers :
+                    </span>
+                    {desktopUserFolders.map((uf) => {
+                      const dKey = `desktop-quick::${uf.path}`;
+                      const isOver = dropTargetKey === dKey;
+                      const canDrop = !dragPayload.paths.some((p) =>
+                        isDesktopPathSelfOrDescendant(p, uf.path)
+                      );
+                      return (
+                        <div
+                          key={uf.key}
+                          onDragOver={(e) => {
+                            if (canDrop) {
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect =
+                                e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                              setDropTargetKey(dKey);
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (dropTargetKey === dKey) setDropTargetKey(null);
+                          }}
+                          onDrop={(e) => {
+                            if (canDrop) {
+                              e.preventDefault();
+                              void handleDesktopDropToTarget(
+                                uf.path,
+                                e.ctrlKey || e.metaKey || e.altKey
+                              );
+                            }
+                          }}
+                          className={`h-7 px-2.5 rounded-lg border flex items-center gap-1 shrink-0 transition-colors ${
+                            isOver
+                              ? 'bg-sky-600 text-white border-sky-600 font-semibold'
+                              : 'bg-white text-slate-700 border-sky-200'
+                          }`}
+                        >
+                          <Folder className="w-3 h-3" />
+                          <span>{uf.label}</span>
+                        </div>
+                      );
+                    })}
+                    {desktopDrives.map((drv) => {
+                      const dKey = `desktop-drive-drop::${drv.rootPath}`;
+                      const isOver = dropTargetKey === dKey;
+                      const canDrop = !dragPayload.paths.some((p) =>
+                        isDesktopPathSelfOrDescendant(p, drv.rootPath)
+                      );
+                      return (
+                        <div
+                          key={drv.rootPath}
+                          onDragOver={(e) => {
+                            if (canDrop) {
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect =
+                                e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                              setDropTargetKey(dKey);
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (dropTargetKey === dKey) setDropTargetKey(null);
+                          }}
+                          onDrop={(e) => {
+                            if (canDrop) {
+                              e.preventDefault();
+                              void handleDesktopDropToTarget(
+                                drv.rootPath,
+                                e.ctrlKey || e.metaKey || e.altKey
+                              );
+                            }
+                          }}
+                          className={`h-7 px-2.5 rounded-lg border flex items-center gap-1 shrink-0 transition-colors ${
+                            isOver
+                              ? 'bg-sky-600 text-white border-sky-600 font-semibold'
+                              : 'bg-white text-slate-700 border-sky-200'
+                          }`}
+                        >
+                          <HardDrive className="w-3 h-3" />
+                          <span>{drv.letter}</span>
+                        </div>
+                      );
+                    })}
+                    <span className="text-[11px] text-sky-700 shrink-0 pl-1">
+                      (Ctrl + glisser pour copier)
+                    </span>
+                  </div>
+                )}
+
               {clipboardState && (
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
                   <span className="truncate font-medium">
@@ -4202,9 +4838,18 @@ export default function App() {
               <div className="py-14 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
                 <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
                 <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
+                <p className="text-xs text-slate-500">
+                  Clic droit pour coller ou créer un nouveau dossier.
+                </p>
               </div>
             ) : viewMode === 'list' ? (
-              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              <div className="divide-y divide-slate-100 border border-slate-200/90 rounded-xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                <div className="hidden sm:flex items-center justify-between gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
+                  <div className="flex items-center gap-2.5 flex-1 min-w-0 pl-9">
+                    <span>Nom · Taille · Modifié</span>
+                  </div>
+                  <span className="pr-2">Actions</span>
+                </div>
                 {sortedDesktopItems.map((item, idx) => {
                   const previewEntry = desktopItemToEntry(item);
                   const orderedDesktopPaths = sortedDesktopItems.map((i) => i.path);
@@ -4232,7 +4877,9 @@ export default function App() {
                         if (
                           item.isDirectory &&
                           dragPayload?.sourceKind === 'desktop' &&
-                          !dragPayload.paths.includes(item.path)
+                          !dragPayload.paths.some((p) =>
+                            isDesktopPathSelfOrDescendant(p, item.path)
+                          )
                         ) {
                           e.preventDefault();
                           e.dataTransfer.dropEffect =
@@ -4251,6 +4898,22 @@ export default function App() {
                             e.ctrlKey || e.metaKey || e.altKey
                           );
                         }
+                      }}
+                      onContextMenu={(e) => {
+                        const chosen =
+                          selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
+                            ? sortedDesktopItems.filter((i) =>
+                                selectedDesktopPaths.has(i.path)
+                              )
+                            : [item];
+                        if (!selectedDesktopPaths.has(item.path)) {
+                          setSelectedDesktopPaths(new Set([item.path]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'desktop-item',
+                          item,
+                          items: chosen,
+                        });
                       }}
                       className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
                         isDropTarget
@@ -4416,7 +5079,9 @@ export default function App() {
                         if (
                           item.isDirectory &&
                           dragPayload?.sourceKind === 'desktop' &&
-                          !dragPayload.paths.includes(item.path)
+                          !dragPayload.paths.some((p) =>
+                            isDesktopPathSelfOrDescendant(p, item.path)
+                          )
                         ) {
                           e.preventDefault();
                           e.dataTransfer.dropEffect =
@@ -4435,6 +5100,22 @@ export default function App() {
                             e.ctrlKey || e.metaKey || e.altKey
                           );
                         }
+                      }}
+                      onContextMenu={(e) => {
+                        const chosen =
+                          selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
+                            ? sortedDesktopItems.filter((i) =>
+                                selectedDesktopPaths.has(i.path)
+                              )
+                            : [item];
+                        if (!selectedDesktopPaths.has(item.path)) {
+                          setSelectedDesktopPaths(new Set([item.path]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'desktop-item',
+                          item,
+                          items: chosen,
+                        });
                       }}
                       className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
                         isDropTarget
@@ -4800,28 +5481,54 @@ export default function App() {
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
-                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                      onContextMenu={(e) => {
+                        if (!selectedMobileKeys.has(dirKey)) {
+                          setSelectedMobileKeys(new Set([dirKey]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'mobile-item',
+                          itemKey: dirKey,
+                          entry: dirEntry,
+                          isDirectory: true,
+                          safTreeUri: dir.safTreeUri,
+                          rawDir: {
+                            name: dir.name,
+                            path: dir.path,
+                            uri: dir.uri,
+                            documentId: dir.documentId,
+                          },
+                        });
+                      }}
+                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
                         isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
                       }`}
                     >
-                      {mobileSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={() => toggleMobileSelect(dirKey)}
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4" />
-                          ) : (
-                            <Square className="w-4 h-4 text-slate-300" />
-                          )}
-                        </button>
-                      )}
                       <button
                         type="button"
-                        onClick={() => {
-                          if (mobileSelectionMode) {
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleMobileSelect(dirKey);
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                          isSelected
+                            ? 'text-sky-600 opacity-100'
+                            : mobileSelectionMode || selectedMobileKeys.size > 0
+                            ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                            : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                            e.preventDefault();
                             toggleMobileSelect(dirKey);
                             return;
                           }
@@ -4913,28 +5620,48 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
-                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                      onContextMenu={(e) => {
+                        if (!selectedMobileKeys.has(fileKey)) {
+                          setSelectedMobileKeys(new Set([fileKey]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'mobile-item',
+                          itemKey: fileKey,
+                          entry: fileEntry,
+                          isDirectory: false,
+                          rawFile: file,
+                        });
+                      }}
+                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
                         isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
                       }`}
                     >
-                      {mobileSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={() => toggleMobileSelect(fileKey)}
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4" />
-                          ) : (
-                            <Square className="w-4 h-4 text-slate-300" />
-                          )}
-                        </button>
-                      )}
                       <button
                         type="button"
-                        onClick={() => {
-                          if (mobileSelectionMode) {
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleMobileSelect(fileKey);
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                          isSelected
+                            ? 'text-sky-600 opacity-100'
+                            : mobileSelectionMode || selectedMobileKeys.size > 0
+                            ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                            : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                            e.preventDefault();
                             toggleMobileSelect(fileKey);
                             return;
                           }
@@ -5020,30 +5747,56 @@ export default function App() {
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
-                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                      onContextMenu={(e) => {
+                        if (!selectedMobileKeys.has(dirKey)) {
+                          setSelectedMobileKeys(new Set([dirKey]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'mobile-item',
+                          itemKey: dirKey,
+                          entry: dirEntry,
+                          isDirectory: true,
+                          safTreeUri: dir.safTreeUri,
+                          rawDir: {
+                            name: dir.name,
+                            path: dir.path,
+                            uri: dir.uri,
+                            documentId: dir.documentId,
+                          },
+                        });
+                      }}
+                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
                         isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                           : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
-                      {mobileSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={() => toggleMobileSelect(dirKey)}
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                          ) : (
-                            <Square className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                        </button>
-                      )}
                       <button
                         type="button"
-                        onClick={() => {
-                          if (mobileSelectionMode) {
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleMobileSelect(dirKey);
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                          isSelected
+                            ? 'border-sky-500 opacity-100'
+                            : mobileSelectionMode || selectedMobileKeys.size > 0
+                            ? 'border-slate-200 opacity-100'
+                            : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                            e.preventDefault();
                             toggleMobileSelect(dirKey);
                             return;
                           }
@@ -5135,30 +5888,50 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
-                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                      onContextMenu={(e) => {
+                        if (!selectedMobileKeys.has(fileKey)) {
+                          setSelectedMobileKeys(new Set([fileKey]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'mobile-item',
+                          itemKey: fileKey,
+                          entry: fileEntry,
+                          isDirectory: false,
+                          rawFile: file,
+                        });
+                      }}
+                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
                         isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                           : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
-                      {mobileSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={() => toggleMobileSelect(fileKey)}
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                          ) : (
-                            <Square className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                        </button>
-                      )}
                       <button
                         type="button"
-                        onClick={() => {
-                          if (mobileSelectionMode) {
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleMobileSelect(fileKey);
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                          isSelected
+                            ? 'border-sky-500 opacity-100'
+                            : mobileSelectionMode || selectedMobileKeys.size > 0
+                            ? 'border-slate-200 opacity-100'
+                            : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                            e.preventDefault();
                             toggleMobileSelect(fileKey);
                             return;
                           }
@@ -5760,7 +6533,14 @@ export default function App() {
                 </div>
               )
             ) : viewMode === 'list' ? (
-              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              <div
+                onContextMenu={(e) => {
+                  if (browseView.kind === 'folder') {
+                    openContextMenu(e, { kind: 'pivot-bg', folderId: browseView.folderId });
+                  }
+                }}
+                className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden"
+              >
                 {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
@@ -5792,7 +6572,9 @@ export default function App() {
                           item.kind === 'folder' &&
                           !item.trashed &&
                           dragPayload?.sourceKind === 'pivot' &&
-                          !dragPayload.ids.includes(item.id)
+                          !dragPayload.ids.some((id) =>
+                            isPivotFolderSelfOrDescendant(id, item.id)
+                          )
                         ) {
                           e.preventDefault();
                           e.dataTransfer.dropEffect =
@@ -5815,6 +6597,21 @@ export default function App() {
                             e.ctrlKey || e.metaKey || e.altKey
                           );
                         }
+                      }}
+                      onContextMenu={(e) => {
+                        if (item.isSystem) return;
+                        const chosen =
+                          selectedIds.has(item.id) && selectedIds.size > 0
+                            ? files.filter((f) => selectedIds.has(f.id) && !f.isSystem)
+                            : [item];
+                        if (!selectedIds.has(item.id)) {
+                          setSelectedIds(new Set([item.id]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'pivot-item',
+                          entry: item,
+                          entries: chosen.length > 0 ? chosen : [item],
+                        });
                       }}
                       className={`group flex items-center justify-between gap-2.5 px-3 py-2 transition-colors min-h-[52px] ${
                         isDropTarget
@@ -5986,7 +6783,14 @@ export default function App() {
                 })}
               </div>
             ) : (
-              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+              <div
+                onContextMenu={(e) => {
+                  if (browseView.kind === 'folder') {
+                    openContextMenu(e, { kind: 'pivot-bg', folderId: browseView.folderId });
+                  }
+                }}
+                className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5"
+              >
                 {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
@@ -6018,7 +6822,9 @@ export default function App() {
                           item.kind === 'folder' &&
                           !item.trashed &&
                           dragPayload?.sourceKind === 'pivot' &&
-                          !dragPayload.ids.includes(item.id)
+                          !dragPayload.ids.some((id) =>
+                            isPivotFolderSelfOrDescendant(id, item.id)
+                          )
                         ) {
                           e.preventDefault();
                           e.dataTransfer.dropEffect =
@@ -6041,6 +6847,21 @@ export default function App() {
                             e.ctrlKey || e.metaKey || e.altKey
                           );
                         }
+                      }}
+                      onContextMenu={(e) => {
+                        if (item.isSystem) return;
+                        const chosen =
+                          selectedIds.has(item.id) && selectedIds.size > 0
+                            ? files.filter((f) => selectedIds.has(f.id) && !f.isSystem)
+                            : [item];
+                        if (!selectedIds.has(item.id)) {
+                          setSelectedIds(new Set([item.id]));
+                        }
+                        openContextMenu(e, {
+                          kind: 'pivot-item',
+                          entry: item,
+                          entries: chosen.length > 0 ? chosen : [item],
+                        });
                       }}
                       className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
                         isDropTarget
@@ -6287,7 +7108,7 @@ export default function App() {
         ) : activeTab === 'local' ? (
           /* LOCAL TAB — Pivot Home Shortcuts */
           <section className="space-y-6">
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-1">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={() =>
@@ -6297,16 +7118,16 @@ export default function App() {
                     title: 'Toutes les photos',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-purple-300 hover:bg-purple-50/20 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shrink-0">
                   <ImageIcon className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Photos
                   </p>
-                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.imagesCount} photo{categoryStats.imagesCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -6321,16 +7142,16 @@ export default function App() {
                     title: 'Stockage principal',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-amber-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-amber-300 hover:bg-amber-50/20 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
                   <Smartphone className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Stockage principal
                   </p>
-                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.primaryCount} élément{categoryStats.primaryCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -6345,16 +7166,16 @@ export default function App() {
                     title: 'Téléchargements',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/20 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
                   <Download className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Téléchargements
                   </p>
-                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.downloadsCount} fichier{categoryStats.downloadsCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -6369,16 +7190,16 @@ export default function App() {
                     title: 'Applications APK',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-lime-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-lime-300 hover:bg-lime-50/20 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-lime-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-8 h-8 rounded-lg bg-lime-600 text-white flex items-center justify-center shrink-0">
                   <Package className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Applications
                   </p>
-                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {installedApps.length > 0
                       ? `${installedApps.filter((a) => !a.isSystem).length} installées`
                       : `${categoryStats.appsCount} APK`}
@@ -6395,16 +7216,16 @@ export default function App() {
                     title: 'Corbeille',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                <div className="w-8 h-8 rounded-lg bg-slate-600 text-white flex items-center justify-center shrink-0">
                   <Trash2 className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Corbeille
                   </p>
-                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.trashCount} élément{categoryStats.trashCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -6422,21 +7243,69 @@ export default function App() {
                     loadDriveDocs(googleToken);
                   }
                 }}
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
+                className="group rounded-xl bg-white border border-slate-200/90 hover:border-blue-300 hover:bg-blue-50/20 transition-colors p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
                   <Cloud className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Google Docs
                   </p>
-                  <p className="text-[10px] text-slate-500 truncate mt-0.5">
+                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
                     {googleUser ? googleUser.email || 'Connecté' : 'Drive & Docs'}
                   </p>
                 </div>
               </button>
             </div>
+
+            {/* Windows Personal Folders Quick Access */}
+            {isElectronDesktop() && desktopUserFolders.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
+                    Dossiers utilisateur Windows
+                  </h2>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                  {desktopUserFolders.map((uf) => {
+                    const targetDrive =
+                      desktopDrives.find((d) =>
+                        uf.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
+                      ) ||
+                      desktopDrives[0] || {
+                        letter: uf.path.slice(0, 2) || 'C:',
+                        rootPath: uf.path.slice(0, 3) || 'C:\\',
+                        label: 'Disque local',
+                        driveType: 'fixed',
+                        mediaKind: 'SSD',
+                        fileSystem: 'NTFS',
+                        totalBytes: 0,
+                        freeBytes: 0,
+                        usedBytes: 0,
+                      };
+                    return (
+                      <button
+                        key={uf.key}
+                        type="button"
+                        onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
+                        className="rounded-xl bg-white border border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/30 transition-colors px-3 py-2.5 text-left flex items-center gap-2.5"
+                      >
+                        <Folder className="w-4 h-4 text-amber-600 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 truncate">
+                            {uf.label}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-500 truncate">
+                            {targetDrive.letter}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* PC Hard Drives (HDD / SSD / NVMe / USB) on Windows Desktop & Web */}
             {!isNativeAndroidDevice() && (
@@ -6454,7 +7323,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void refreshDesktopDrivesList()}
-                        className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5"
+                        className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <RefreshCw
                           className={`w-3.5 h-3.5 ${loadingDesktopDrives ? 'animate-spin' : ''}`}
@@ -6481,7 +7350,7 @@ export default function App() {
                             }
                           }
                         }}
-                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5"
+                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         Connecter un disque / dossier
@@ -6535,12 +7404,12 @@ export default function App() {
                             key={drive.rootPath}
                             type="button"
                             onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
-                            className="group rounded-xl bg-white border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.99] transition-all p-3.5 text-left space-y-2.5"
+                            className="group rounded-xl bg-white border border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/20 transition-colors p-3.5 text-left space-y-2.5"
                           >
                             <div className="flex items-start justify-between gap-2.5">
                               <div className="flex items-center gap-2.5 min-w-0">
                                 <div
-                                  className={`w-9 h-9 rounded-lg ${iconBg} text-white flex items-center justify-center shrink-0 shadow-xs group-hover:scale-105 transition-transform`}
+                                  className={`w-9 h-9 rounded-lg ${iconBg} text-white flex items-center justify-center shrink-0`}
                                 >
                                   <HardDrive className="w-4 h-4" />
                                 </div>
@@ -6549,8 +7418,10 @@ export default function App() {
                                     {drive.label} ({drive.letter})
                                   </p>
                                   <p className="text-[11px] text-slate-500 truncate">
-                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'} · Capacité{' '}
-                                    {formatBytes(drive.totalBytes)}
+                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'} · {formatBytes(drive.totalBytes)}
+                                    {drive.health?.temperatureC != null
+                                      ? ` · ${drive.health.temperatureC} °C`
+                                      : ''}
                                   </p>
                                 </div>
                               </div>
@@ -6559,7 +7430,7 @@ export default function App() {
                               </span>
                             </div>
 
-                            <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden">
+                            <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
                               <div
                                 className={`h-full ${barColor} rounded-full transition-all`}
                                 style={{ width: `${pct}%` }}
@@ -6700,40 +7571,81 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
-                  {recentPreviewItems.map((docItem) => {
+                  {recentPreviewItems.map((docItem, idx) => {
                     const isSelected = selectedIds.has(docItem.id);
+                    const orderedRecentIds = recentPreviewItems.map((r) => r.id);
                     return (
-                      <button
+                      <div
                         key={docItem.id}
-                        type="button"
-                        onClick={() => handleItemClick(docItem)}
-                        {...getMediaHoldProps(docItem)}
-                        style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
-                        className={`relative p-1.5 rounded-xl border bg-white transition-all text-left flex flex-col gap-1.5 ${
+                        onContextMenu={(e) => {
+                          if (docItem.isSystem) return;
+                          const chosen =
+                            selectedIds.has(docItem.id) && selectedIds.size > 0
+                              ? files.filter((f) => selectedIds.has(f.id) && !f.isSystem)
+                              : [docItem];
+                          if (!selectedIds.has(docItem.id)) {
+                            setSelectedIds(new Set([docItem.id]));
+                          }
+                          openContextMenu(e, {
+                            kind: 'pivot-item',
+                            entry: docItem,
+                            entries: chosen.length > 0 ? chosen : [docItem],
+                          });
+                        }}
+                        className={`group relative rounded-xl border bg-white transition-all flex flex-col ${
                           isSelected
                             ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                             : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
-                        } ${isHoldPreviewable(docItem) ? 'select-none' : ''}`}
+                        }`}
                       >
-                        {selectionMode && (
-                          <span className="absolute top-2 left-2 z-10 w-4 h-4 rounded bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
+                        {!docItem.isSystem && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleItemClick(
+                                docItem,
+                                { ...e, ctrlKey: true },
+                                idx,
+                                orderedRecentIds
+                              );
+                            }}
+                            aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                            className={`absolute top-1.5 left-1.5 z-10 w-5 h-5 rounded bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                              isSelected
+                                ? 'border-sky-500 opacity-100'
+                                : selectionMode || selectedIds.size > 0
+                                ? 'border-slate-200 opacity-100'
+                                : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                            }`}
+                          >
                             {isSelected ? (
                               <CheckSquare className="w-3 h-3 text-sky-600" />
                             ) : (
                               <Square className="w-3 h-3 text-slate-400" />
                             )}
-                          </span>
+                          </button>
                         )}
-                        <FileThumbnail entry={docItem} variant="mini-tile" />
-                        <div className="min-w-0 px-0.5">
-                          <p className="text-[10px] font-semibold text-slate-900 truncate">
-                            {docItem.name}
-                          </p>
-                          <p className="text-[9px] text-slate-500 tabular-nums truncate mt-0.5">
-                            {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
-                          </p>
-                        </div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={(e) => handleItemClick(docItem, e, idx, orderedRecentIds)}
+                          {...getMediaHoldProps(docItem)}
+                          style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
+                          className={`p-1.5 text-left flex flex-col gap-1.5 flex-1 ${
+                            isHoldPreviewable(docItem) ? 'select-none' : ''
+                          }`}
+                        >
+                          <FileThumbnail entry={docItem} variant="mini-tile" />
+                          <div className="min-w-0 px-0.5">
+                            <p className="text-[10px] font-semibold text-slate-900 truncate">
+                              {docItem.name}
+                            </p>
+                            <p className="text-[9px] text-slate-500 tabular-nums truncate mt-0.5">
+                              {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
+                            </p>
+                          </div>
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -8527,6 +9439,434 @@ export default function App() {
               Supprimer
             </button>
           </div>
+        </div>
+      )}
+
+      {contextMenuState && (
+        <div
+          data-pivot-context-menu="true"
+          style={{ left: contextMenuState.x, top: contextMenuState.y }}
+          className="fixed z-[70] w-60 rounded-2xl bg-white/98 backdrop-blur-md border border-slate-200/90 shadow-2xl py-1.5 text-xs text-slate-800 select-none"
+        >
+          {contextMenuState.target.kind === 'desktop-item' && (() => {
+            const { item, items } = contextMenuState.target;
+            const single = items.length === 1;
+            const labelCount = items.length > 1 ? ` (${items.length})` : '';
+            return (
+              <>
+                <div className="px-3 py-1.5 border-b border-slate-100 text-[11px] font-semibold text-slate-500 truncate">
+                  {single ? item.name : `${items.length} éléments sélectionnés`}
+                </div>
+                {single && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenuState(null);
+                      void handleOpenDesktopFsItem(item);
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Ouvrir</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleCopyOrCutDesktopItems(items, 'copy');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Copier{labelCount}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleCopyOrCutDesktopItems(items, 'cut');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Couper / Déplacer{labelCount}</span>
+                </button>
+                {single && item.isDirectory && clipboardState && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenuState(null);
+                      void handlePasteClipboard({
+                        kind: 'desktop',
+                        dirPath: item.path,
+                        driveLabel: item.name,
+                      });
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5 text-sky-600" />
+                    <span className="truncate">Coller dans « {item.name} »</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleOpenMoveModal(items.map(desktopItemToEntry));
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <FolderInput className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Copier / Déplacer vers...</span>
+                </button>
+                {single && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenuState(null);
+                      handleRenameDesktopItem(item);
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Renommer</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    void handleBatchDeleteDesktop(items.map((i) => i.path));
+                  }}
+                  className="w-full px-3 py-2 text-left text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 font-semibold"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Supprimer{labelCount}</span>
+                </button>
+              </>
+            );
+          })()}
+
+          {contextMenuState.target.kind === 'desktop-bg' && desktopDriveState && (
+            <>
+              {clipboardState && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    void handlePasteClipboard();
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-semibold text-sky-700"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  <span>Coller ici</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenuState(null);
+                  handleCreateDesktopFolder();
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-slate-500" />
+                <span>Nouveau dossier</span>
+              </button>
+              {sortedDesktopItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    setDesktopSelectionMode(true);
+                    setSelectedDesktopPaths(new Set(sortedDesktopItems.map((i) => i.path)));
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+                >
+                  <CheckSquare className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Tout sélectionner</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenuState(null);
+                  void openDesktopDrivePath(
+                    desktopDriveState.drive,
+                    desktopDriveState.currentPath
+                  );
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+                <span>Actualiser</span>
+              </button>
+            </>
+          )}
+
+          {contextMenuState.target.kind === 'pivot-item' && (() => {
+            const { entry, entries } = contextMenuState.target;
+            const single = entries.length === 1;
+            const labelCount = entries.length > 1 ? ` (${entries.length})` : '';
+            return (
+              <>
+                <div className="px-3 py-1.5 border-b border-slate-100 text-[11px] font-semibold text-slate-500 truncate">
+                  {single ? entry.name : `${entries.length} éléments sélectionnés`}
+                </div>
+                {entry.trashed ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setContextMenuState(null);
+                        for (const item of entries) await restoreFileEntry(item.id);
+                        clearSelection();
+                        await refreshData();
+                        notify('Restauré.');
+                      }}
+                      className="w-full px-3 py-2 text-left text-emerald-700 hover:bg-emerald-50 flex items-center gap-2.5 font-semibold"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Restaurer{labelCount}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        void handleDirectDelete(entries.map((e) => e.id));
+                      }}
+                      className="w-full px-3 py-2 text-left text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Supprimer définitivement{labelCount}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {single && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setContextMenuState(null);
+                          void handleOpenFile(entry);
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Ouvrir</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        handleCopyOrCutPivotItems(entries, 'copy');
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Copier{labelCount}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        handleCopyOrCutPivotItems(entries, 'cut');
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                    >
+                      <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Couper / Déplacer{labelCount}</span>
+                    </button>
+                    {single && entry.kind === 'folder' && clipboardState && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setContextMenuState(null);
+                          void handlePasteClipboard({ kind: 'pivot', folderId: entry.id });
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5 text-sky-600" />
+                        <span className="truncate">Coller dans « {entry.name} »</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        handleOpenMoveModal(entries);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                    >
+                      <FolderInput className="w-3.5 h-3.5 text-sky-600" />
+                      <span>Copier / Déplacer vers...</span>
+                    </button>
+                    {single && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setContextMenuState(null);
+                          handleRenameEntry(entry);
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+                      >
+                        <Pencil className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Renommer</span>
+                      </button>
+                    )}
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        void handleDirectDelete(entries.map((e) => e.id));
+                      }}
+                      className="w-full px-3 py-2 text-left text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Supprimer{labelCount}</span>
+                    </button>
+                  </>
+                )}
+              </>
+            );
+          })()}
+
+          {contextMenuState.target.kind === 'pivot-bg' && (
+            <>
+              {clipboardState && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const folderId =
+                      contextMenuState.target.kind === 'pivot-bg'
+                        ? contextMenuState.target.folderId
+                        : '';
+                    setContextMenuState(null);
+                    if (folderId) void handlePasteClipboard({ kind: 'pivot', folderId });
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-semibold text-sky-700"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  <span>Coller ici</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenuState(null);
+                  handleCreateFolder();
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-slate-500" />
+                <span>Nouveau dossier</span>
+              </button>
+              {displayedItems.some((i) => !i.isSystem) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    setSelectionMode(true);
+                    setSelectedIds(
+                      new Set(displayedItems.filter((i) => !i.isSystem).map((i) => i.id))
+                    );
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+                >
+                  <CheckSquare className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Tout sélectionner</span>
+                </button>
+              )}
+            </>
+          )}
+
+          {contextMenuState.target.kind === 'mobile-item' && (() => {
+            const { entry, isDirectory, safTreeUri, rawDir, rawFile } = contextMenuState.target;
+            return (
+              <>
+                <div className="px-3 py-1.5 border-b border-slate-100 text-[11px] font-semibold text-slate-500 truncate">
+                  {entry.name}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    if (isDirectory && rawDir && mobileFolderState) {
+                      void openMobileFolderPath({
+                        dirPath: safTreeUri ? undefined : rawDir.path,
+                        safTreeUri,
+                        documentId: rawDir.documentId,
+                        rootLabel: mobileFolderState.rootLabel,
+                      });
+                    } else if (rawFile) {
+                      void handleOpenMobileFolderFile(rawFile);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Ouvrir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleOpenMoveModal([entry]);
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <FolderInput className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Copier / Déplacer vers...</span>
+                </button>
+                {!safTreeUri && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        handleRenameMobileFolderItem({
+                          name: entry.name,
+                          path: entry.devicePath,
+                          uri: entry.deviceUri,
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-slate-100 flex items-center gap-2.5 font-medium"
+                    >
+                      <Pencil className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Renommer</span>
+                    </button>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        if (selectedMobileKeys.size > 1) {
+                          void handleBatchDeleteMobile(Array.from(selectedMobileKeys));
+                        } else {
+                          void handleDeleteMobileFolderItem({
+                            name: entry.name,
+                            path: entry.devicePath,
+                            uri: entry.deviceUri,
+                          });
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-left text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>
+                        Supprimer
+                        {selectedMobileKeys.size > 1 ? ` (${selectedMobileKeys.size})` : ''}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
 
