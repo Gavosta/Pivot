@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import type {
+  CloudAccount,
   FileEntry,
   FileKind,
   NetworkConnection,
@@ -158,25 +159,40 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
   if (
     lower.endsWith('.docx') ||
     lower.endsWith('.doc') ||
+    lower.endsWith('.rtf') ||
+    lower.endsWith('.odt') ||
     mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
     mimeType === 'application/msword'
   ) {
     return 'word';
   }
-  if (lower.endsWith('.apk') || mimeType === 'application/vnd.android.package-archive') return 'apk';
   if (
-    /\.(png|jpe?g|webp|gif|svg|bmp|heic)$/.test(lower) ||
+    lower.endsWith('.apk') ||
+    lower.endsWith('.xapk') ||
+    lower.endsWith('.aab') ||
+    mimeType === 'application/vnd.android.package-archive'
+  ) {
+    return 'apk';
+  }
+  if (
+    /\.(png|jpe?g|webp|gif|svg|bmp|heic|heif|avif|raw|dng|ico|tiff?)$/.test(lower) ||
     mimeType.startsWith('image/')
   ) {
     return 'image';
   }
-  if (/\.(mp3|wav|ogg|m4a|flac|aac)$/.test(lower) || mimeType.startsWith('audio/')) {
+  if (
+    /\.(mp3|wav|ogg|opus|m4a|flac|aac|wma|aiff|midi?|amr)$/.test(lower) ||
+    mimeType.startsWith('audio/')
+  ) {
     return 'audio';
   }
-  if (/\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(lower) || mimeType.startsWith('video/')) {
+  if (
+    /\.(mp4|mkv|webm|mov|avi|3gp|m4v|ts|m2ts|vob|wmv|flv|mpeg|mpg)$/.test(lower) ||
+    mimeType.startsWith('video/')
+  ) {
     return 'video';
   }
-  if (/\.(zip|rar|7z|tar|gz)$/.test(lower)) return 'archive';
+  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|dmg|cab|zst)$/.test(lower)) return 'archive';
   return 'document';
 }
 
@@ -656,95 +672,301 @@ export async function moveFileEntry(id: string, newParentId: string): Promise<vo
   });
 }
 
-export async function transferEntriesToPivotFolder(
-  entries: FileEntry[],
-  targetParentId: string,
-  mode: 'move' | 'copy'
-): Promise<number> {
-  let count = 0;
-  for (const entry of entries) {
-    if (entry.isSystem || entry.id === targetParentId) continue;
-    if (mode === 'move') {
-      await moveFileEntry(entry.id, targetParentId);
-      count += 1;
-    } else if (entry.kind !== 'folder') {
-      const bytes = await getFileBlob(entry.id);
-      if (!bytes) continue;
-      await saveNewFile({
-        name: entry.name,
-        parentId: targetParentId,
-        mimeType: entry.mimeType,
-        kind: entry.kind,
-        data: bytes,
-      });
-      count += 1;
+export type MoveDestination =
+  | {
+      kind: 'android-path';
+      dirPath: string;
+      folderName: string;
+      pivotParentId?: string;
     }
+  | {
+      kind: 'pivot-folder';
+      folderId: string;
+    }
+  | {
+      kind: 'lan-server';
+      connection: NetworkConnection;
+      subPath: string;
+      deleteSource?: boolean;
+    }
+  | {
+      kind: 'cloud-account';
+      account: CloudAccount;
+      folderPathOrId: string;
+      deleteSource?: boolean;
+    };
+
+export function mapDeviceDirPathToPivotRoot(
+  dirPath: string,
+  kind: FileKind
+): string {
+  const lower = dirPath.toLowerCase();
+  if (kind === 'apk') return ROOT_IDS.APPS;
+  if (lower.includes('/download')) return ROOT_IDS.DOWNLOADS;
+  if (lower.includes('/dcim') || lower.includes('/pictures') || kind === 'image') {
+    return ROOT_IDS.DCIM;
   }
-  return count;
+  if (lower.includes('/movies') || kind === 'video') return ROOT_IDS.VIDEOS;
+  if (lower.includes('/music') || lower.includes('/audiobooks') || lower.includes('/podcasts') || kind === 'audio') {
+    return ROOT_IDS.MUSIC;
+  }
+  return ROOT_IDS.DOCUMENTS;
 }
 
-export async function transferEntriesToDeviceDir(
-  entries: FileEntry[],
-  targetDirPath: string,
-  targetFolderLabel: string,
-  mode: 'move' | 'copy'
-): Promise<number> {
-  if (!Capacitor.isNativePlatform()) {
-    throw new Error('Le déplacement dans le stockage mobile nécessite l’application Android Pivot.');
+function isDescendantFolder(
+  allFiles: FileEntry[],
+  candidateParentId: string,
+  movingFolderId: string
+): boolean {
+  const byId = new Map(allFiles.map((f) => [f.id, f]));
+  let cur: string | null = candidateParentId;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur)) {
+    if (cur === movingFolderId) return true;
+    visited.add(cur);
+    cur = byId.get(cur)?.parentId ?? null;
   }
-  let count = 0;
-  for (const entry of entries) {
-    if (entry.kind === 'folder' || entry.isSystem) continue;
-    let fallbackB64: string | undefined;
-    if (!entry.devicePath && !entry.deviceUri) {
-      const bytes = await getFileBlob(entry.id);
-      if (!bytes) continue;
-      fallbackB64 = uint8ToBase64(bytes);
-    } else {
-      const bytes = await getFileBlob(entry.id);
-      if (bytes) {
-        fallbackB64 = uint8ToBase64(bytes);
+  return false;
+}
+
+export async function moveEntriesToDestination(
+  ids: string[],
+  destination: MoveDestination
+): Promise<{
+  movedCount: number;
+  failedCount: number;
+  needsAllFilesAccess: boolean;
+}> {
+  if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
+    return { movedCount: 0, failedCount: ids.length, needsAllFilesAccess: false };
+  }
+
+  const allFiles = await idbGetAll<FileEntry>('files');
+  const byId = new Map(allFiles.map((f) => [f.id, f]));
+  let movedCount = 0;
+  let failedCount = 0;
+  let needsAllFilesAccess = false;
+
+  for (const id of ids) {
+    const entry = byId.get(id);
+    if (!entry || entry.isSystem) continue;
+
+    if (destination.kind === 'android-path') {
+      if (entry.kind === 'folder') {
+        const targetPivotId =
+          destination.pivotParentId ||
+          mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+        if (!isDescendantFolder(allFiles, targetPivotId, entry.id)) {
+          await idbPut('files', {
+            ...entry,
+            parentId: targetPivotId,
+            parentFolderName: destination.folderName,
+            modifiedAt: Date.now(),
+          });
+          movedCount += 1;
+        }
+        continue;
+      }
+
+      if (Capacitor.isNativePlatform()) {
+        if (entry.source === 'android-device' && (entry.devicePath || entry.deviceUri)) {
+          try {
+            const res = await PivotDeviceSync.moveDeviceFile({
+              sourcePath: entry.devicePath,
+              sourceUri: entry.deviceUri,
+              targetDirPath: destination.dirPath,
+              fileName: entry.name,
+            });
+            if (res.moved && res.newPath) {
+              const nextParentId =
+                destination.pivotParentId ||
+                mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+              await idbPut('files', {
+                ...entry,
+                parentId: nextParentId,
+                devicePath: res.newPath,
+                deviceUri: res.newUri || entry.deviceUri,
+                parentFolderName: res.parentFolderName || destination.folderName,
+                modifiedAt: res.modifiedAt || Date.now(),
+              });
+              movedCount += 1;
+              continue;
+            }
+            if (res.needsAllFilesAccess) {
+              needsAllFilesAccess = true;
+            }
+            failedCount += 1;
+            continue;
+          } catch {
+            failedCount += 1;
+            continue;
+          }
+        }
+
+        // Non-android entry (e.g. local Pivot file) -> write to target Android directory
+        const bytes = await getFileBlob(entry.id);
+        if (bytes) {
+          try {
+            const targetFilePath = `${destination.dirPath.replace(/\/+$/, '')}/${entry.name}`;
+            const written = await PivotDeviceSync.writeDeviceFile({
+              path: targetFilePath,
+              name: entry.name,
+              dataBase64: uint8ToBase64(bytes),
+            });
+            if (written?.path) {
+              const nextParentId =
+                destination.pivotParentId ||
+                mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+              await idbPut('files', {
+                ...entry,
+                source: 'android-device',
+                parentId: nextParentId,
+                devicePath: written.path,
+                deviceUri: written.uri,
+                parentFolderName: destination.folderName,
+                modifiedAt: written.modifiedAt || Date.now(),
+              });
+              movedCount += 1;
+              continue;
+            }
+          } catch {
+            failedCount += 1;
+            continue;
+          }
+        }
+        failedCount += 1;
+        continue;
       }
     }
 
-    const res = await PivotDeviceSync.moveOrCopyDeviceFile({
-      sourcePath: entry.devicePath,
-      sourceUri: entry.deviceUri,
-      targetDirPath,
-      fileName: entry.name,
-      mode,
-      dataBase64: fallbackB64,
+    // Pivot folder destination (or Web folder-sync)
+    const targetFolderId =
+      destination.kind === 'pivot-folder'
+        ? destination.folderId
+        : destination.pivotParentId || mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+
+    if (entry.id === targetFolderId) continue;
+    if (entry.kind === 'folder' && isDescendantFolder(allFiles, targetFolderId, entry.id)) {
+      failedCount += 1;
+      continue;
+    }
+
+    const targetFolder = byId.get(targetFolderId);
+    const targetFolderName = targetFolder?.name || entry.parentFolderName;
+
+    if (
+      !Capacitor.isNativePlatform() &&
+      entry.kind !== 'folder' &&
+      targetFolder?.syncRootId
+    ) {
+      const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', targetFolder.syncRootId);
+      const bytes = await getFileBlob(entry.id);
+      if (syncRoot?.handle && bytes) {
+        const relPrefix = targetFolder.relativePath ? `${targetFolder.relativePath}/` : '';
+        const nextRelPath = `${relPrefix}${entry.name}`;
+        const ok = await writeToFolderSyncHandle(syncRoot.handle, nextRelPath, bytes);
+        if (ok) {
+          if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+            const oldRoot =
+              entry.syncRootId === syncRoot.id
+                ? syncRoot
+                : await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+            if (oldRoot?.handle && entry.relativePath !== nextRelPath) {
+              await deleteFromFolderSyncHandle(oldRoot.handle, entry.relativePath).catch(() => {});
+            }
+          }
+          await idbPut('files', {
+            ...entry,
+            parentId: targetFolderId,
+            source: 'folder-sync',
+            syncRootId: syncRoot.id,
+            relativePath: nextRelPath,
+            parentFolderName: targetFolderName,
+            modifiedAt: Date.now(),
+          });
+          movedCount += 1;
+          continue;
+        }
+      }
+    }
+
+    await idbPut('files', {
+      ...entry,
+      parentId: targetFolderId,
+      parentFolderName: targetFolderName || entry.parentFolderName,
+      modifiedAt: Date.now(),
     });
-
-    if (mode === 'move') {
-      await idbPut('files', {
-        ...entry,
-        source: 'android-device',
-        devicePath: res.path || entry.devicePath,
-        deviceUri: res.uri || entry.deviceUri,
-        parentFolderName: targetFolderLabel,
-        modifiedAt: res.modifiedAt || Date.now(),
-      });
-    } else {
-      const bytes = fallbackB64 ? base64ToUint8(fallbackB64) : null;
-      const newId = `file-${crypto.randomUUID()}`;
-      await idbPut('files', {
-        ...entry,
-        id: newId,
-        source: 'android-device',
-        devicePath: res.path || '',
-        deviceUri: res.uri || '',
-        parentFolderName: targetFolderLabel,
-        createdAt: Date.now(),
-        modifiedAt: res.modifiedAt || Date.now(),
-      });
-      if (bytes) {
-        await idbPut('blobs', bytes, newId);
-      }
-    }
-    count += 1;
+    movedCount += 1;
   }
-  return count;
+
+  return { movedCount, failedCount, needsAllFilesAccess };
+}
+
+export async function saveBytesToDestination(params: {
+  name: string;
+  bytes: Uint8Array;
+  mimeType?: string;
+  destination: MoveDestination;
+}): Promise<FileEntry> {
+  const kind = detectKindFromFilename(params.name, params.mimeType);
+  const now = Date.now();
+
+  if (params.destination.kind === 'android-path' && Capacitor.isNativePlatform()) {
+    const cleanDir = params.destination.dirPath.replace(/\/+$/, '');
+    const targetPath = `${cleanDir}/${params.name}`;
+    try {
+      const written = await PivotDeviceSync.writeDeviceFile({
+        path: targetPath,
+        name: params.name,
+        dataBase64: uint8ToBase64(params.bytes),
+      });
+      if (written?.path) {
+        const pivotParentId =
+          params.destination.pivotParentId ||
+          mapDeviceDirPathToPivotRoot(cleanDir, kind);
+        const entry: FileEntry = {
+          id: `file-${crypto.randomUUID()}`,
+          name: params.name,
+          parentId: pivotParentId,
+          kind,
+          size: params.bytes.byteLength,
+          mimeType:
+            params.mimeType ||
+            (kind === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+          createdAt: now,
+          modifiedAt: written.modifiedAt || now,
+          trashed: false,
+          source: 'android-device',
+          devicePath: written.path,
+          deviceUri: written.uri,
+          parentFolderName: params.destination.folderName,
+        };
+        await idbPut('files', entry);
+        if (params.bytes.byteLength <= 6 * 1024 * 1024) {
+          await idbPut('blobs', params.bytes, entry.id).catch(() => {});
+        }
+        return entry;
+      }
+    } catch {
+      // Fall back to standard saveNewFile below
+    }
+  }
+
+  const targetParentId =
+    params.destination.kind === 'pivot-folder'
+      ? params.destination.folderId
+      : params.destination.kind === 'android-path'
+      ? params.destination.pivotParentId ||
+        mapDeviceDirPathToPivotRoot(params.destination.dirPath, kind)
+      : ROOT_IDS.DOWNLOADS;
+
+  return saveNewFile({
+    name: params.name,
+    parentId: targetParentId,
+    mimeType: params.mimeType,
+    kind,
+    data: params.bytes,
+  });
 }
 
 export async function trashFileEntry(id: string): Promise<void> {
@@ -775,72 +997,93 @@ export async function restoreFileEntry(id: string): Promise<void> {
   });
 }
 
-async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<boolean> {
-  if (entry.kind === 'folder') return true;
+async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<{
+  deleted: boolean;
+  needsAllFilesAccess?: boolean;
+}> {
+  if (entry.kind === 'folder') return { deleted: true };
   if (entry.source === 'android-device' && Capacitor.isNativePlatform()) {
     try {
       const res = await PivotDeviceSync.deleteDeviceFile({
         path: entry.devicePath,
         uri: entry.deviceUri,
       });
-      return Boolean(res?.deleted);
+      return {
+        deleted: Boolean(res?.deleted),
+        needsAllFilesAccess: Boolean(res?.needsAllFilesAccess),
+      };
     } catch {
-      return false;
+      return { deleted: false };
     }
   }
   if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
     if (syncRoot?.handle) {
-      return deleteFromFolderSyncHandle(syncRoot.handle, entry.relativePath);
+      return { deleted: await deleteFromFolderSyncHandle(syncRoot.handle, entry.relativePath) };
     }
   }
-  return true;
+  return { deleted: true };
 }
 
 export async function permanentlyDeleteFile(
   id: string,
   options: { syncToDevice?: boolean } = { syncToDevice: true }
-): Promise<{ deletedFromDevice: boolean }> {
+): Promise<{ deletedFromDevice: boolean; needsAllFilesAccess?: boolean }> {
   const all = await idbGetAll<FileEntry>('files');
   const target = all.find((f) => f.id === id);
   const children = all.filter((f) => f.parentId === id);
 
   let deviceDeleted = true;
+  let needsAllFilesAccess = false;
   for (const child of children) {
     const res = await permanentlyDeleteFile(child.id, options);
     if (!res.deletedFromDevice) deviceDeleted = false;
+    if (res.needsAllFilesAccess) needsAllFilesAccess = true;
   }
 
   if (target && !target.isSystem) {
     if (options.syncToDevice !== false) {
-      const ok = await deleteEntryFromPhysicalDevice(target);
-      if (!ok) deviceDeleted = false;
+      const res = await deleteEntryFromPhysicalDevice(target);
+      if (!res.deleted) deviceDeleted = false;
+      if (res.needsAllFilesAccess) needsAllFilesAccess = true;
     }
-    await idbDelete('files', id);
-    await idbDelete('blobs', id);
+    if (deviceDeleted || !needsAllFilesAccess) {
+      await idbDelete('files', id);
+      await idbDelete('blobs', id);
+    }
   }
 
-  return { deletedFromDevice: deviceDeleted };
+  return { deletedFromDevice: deviceDeleted, needsAllFilesAccess };
 }
 
 export async function permanentlyDeleteMultipleFiles(
   ids: string[],
   options: { syncToDevice?: boolean } = { syncToDevice: true }
-): Promise<{ deletedCount: number; deviceSyncFailures: number }> {
+): Promise<{
+  deletedCount: number;
+  deviceSyncFailures: number;
+  needsAllFilesAccess: boolean;
+}> {
   let deletedCount = 0;
   let deviceSyncFailures = 0;
+  let needsAllFilesAccess = false;
 
   for (const id of ids) {
     const item = await idbGetOne<FileEntry>('files', id);
     if (!item || item.isSystem) continue;
     const res = await permanentlyDeleteFile(id, options);
-    deletedCount += 1;
+    if (res.deletedFromDevice || !res.needsAllFilesAccess) {
+      deletedCount += 1;
+    }
     if (!res.deletedFromDevice) {
       deviceSyncFailures += 1;
     }
+    if (res.needsAllFilesAccess) {
+      needsAllFilesAccess = true;
+    }
   }
 
-  return { deletedCount, deviceSyncFailures };
+  return { deletedCount, deviceSyncFailures, needsAllFilesAccess };
 }
 
 export async function upsertSyncedEntries(
@@ -855,6 +1098,16 @@ export async function upsertSyncedEntries(
   const staleBlobIdsToClear: string[] = [];
   for (const entry of entries) {
     const prev = existingById.get(entry.id);
+    const metaChanged =
+      !prev ||
+      prev.modifiedAt !== entry.modifiedAt ||
+      prev.size !== entry.size ||
+      prev.name !== entry.name ||
+      prev.parentId !== entry.parentId ||
+      prev.devicePath !== entry.devicePath ||
+      prev.deviceUri !== entry.deviceUri ||
+      prev.parentFolderName !== entry.parentFolderName;
+
     if (
       prev &&
       (!blobsById || !blobsById.has(entry.id)) &&
@@ -866,12 +1119,15 @@ export async function upsertSyncedEntries(
     ) {
       staleBlobIdsToClear.push(entry.id);
     }
-    toPut.push({
-      ...entry,
-      createdAt: prev?.createdAt ?? entry.createdAt,
-      trashed: prev?.trashed ?? false,
-      originalParentId: prev?.originalParentId ?? entry.originalParentId,
-    });
+
+    if (metaChanged) {
+      toPut.push({
+        ...entry,
+        createdAt: prev?.createdAt ?? entry.createdAt,
+        trashed: prev?.trashed ?? false,
+        originalParentId: prev?.originalParentId ?? entry.originalParentId,
+      });
+    }
   }
 
   if (toPut.length > 0) {

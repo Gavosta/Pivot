@@ -54,7 +54,28 @@ export interface SyncRootRecord {
 export interface DeviceStorageStats {
   totalBytes: number;
   freeBytes: number;
-  source: 'android' | 'browser' | 'files';
+  source: 'android' | 'desktop' | 'browser' | 'files';
+}
+
+export interface DesktopDriveInfo {
+  letter: string;
+  rootPath: string;
+  label: string;
+  driveType: string;
+  mediaKind: string;
+  fileSystem: string;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+}
+
+export interface DesktopFsItem {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  mimeType: string;
 }
 
 export interface SavedSignature {
@@ -133,6 +154,7 @@ export interface NetworkConnection {
   username: string;
   password?: string;
   anonymous?: boolean;
+  shareName?: string;
   connected: boolean;
   lastSyncedAt?: number;
 }

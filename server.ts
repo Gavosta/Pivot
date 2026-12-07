@@ -2,12 +2,76 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const requireCjs = createRequire(import.meta.url);
+const desktopBridge = requireCjs('./electron/desktopBridge.cjs') as {
+  LAN_SHARE_PORT: number;
+  startWindowsWifiShareServer: (
+    port?: number,
+    onActivePort?: (port: number) => void
+  ) => Promise<http.Server | null>;
+  handleDesktopBridgeRoute: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    reqUrl: URL,
+    options?: {
+      wifiShareRunning?: boolean;
+      wifiShareActivePort?: number;
+      preParsedBody?: unknown;
+    }
+  ) => Promise<boolean>;
+};
+
+let localWifiShareRunning = false;
+let localWifiSharePort = desktopBridge.LAN_SHARE_PORT || 8765;
+
+function getOwnLocalHostAddresses(): Set<string> {
+  const ips = new Set<string>(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const addrs of Object.values(ifaces)) {
+      if (!Array.isArray(addrs)) continue;
+      for (const addr of addrs) {
+        if (!addr?.address) continue;
+        const clean = addr.address.toLowerCase();
+        ips.add(clean);
+        if (addr.family === 'IPv4') {
+          ips.add(`::ffff:${clean}`);
+        }
+      }
+    }
+  } catch {
+    // Ignore interface lookup errors
+  }
+  return ips;
+}
+
+function isLocalLoopbackDesktopRequest(req: Request): boolean {
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['forwarded'] ||
+    req.headers['cf-connecting-ip']
+  ) {
+    return false;
+  }
+  const remote = String(req.socket?.remoteAddress || '')
+    .trim()
+    .toLowerCase();
+  const zoneIdx = remote.indexOf('%');
+  const cleanRemote = zoneIdx >= 0 ? remote.slice(0, zoneIdx) : remote;
+  const ownAddrs = getOwnLocalHostAddresses();
+  return ownAddrs.has(cleanRemote);
+}
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
 const ALLOWED_WEBDAV_METHODS = new Set([
@@ -120,8 +184,46 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+  // ============================================================================
+  // Local Loopback Desktop Bridge (active only when running directly on user's PC)
+  // ============================================================================
+  app.use('/__pivot_desktop', async (req: Request, res: Response, next) => {
+    const pathname = `/__pivot_desktop${req.path === '/' ? '' : req.path}`;
+    if (!isLocalLoopbackDesktopRequest(req)) {
+      if (pathname === '/__pivot_desktop/capabilities') {
+        res.json({ available: false });
+        return;
+      }
+      res.status(403).json({
+        error: 'Le pont système local est uniquement accessible en local (localhost).',
+      });
+      return;
+    }
+    try {
+      const reqUrl = new URL(req.originalUrl || req.url || '/', 'http://127.0.0.1');
+      const handled = await desktopBridge.handleDesktopBridgeRoute(
+        req,
+        res,
+        pathname,
+        reqUrl,
+        {
+          wifiShareRunning: localWifiShareRunning,
+          wifiShareActivePort: localWifiSharePort,
+          preParsedBody: req.method === 'POST' ? req.body : undefined,
+        }
+      );
+      if (!handled) next();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erreur pont bureau local',
+        });
+      }
+    }
+  });
 
   // ============================================================================
   // OAuth Callback Popup Landing Page (postMessage bridge for AI Studio iframe)
@@ -764,13 +866,98 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   // ============================================================================
   // Vite Middleware (Dev) or Static Dist Serving (Prod)
   // ============================================================================
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr =
+      process.env.DISABLE_HMR === 'true' ||
+      process.env.DISABLE_HMR === '1' ||
+      Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+
+    if (disableHmr) {
+      app.get('/@vite/client', (_req: Request, res: Response) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined' || linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (typeof document === 'undefined') return;
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll(\`link[rel="stylesheet"][data-vite-dev-id="\${CSS.escape(id)}"]\`).forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return \`\${pathname}?\${queryToInject}\${search ? '&' + search.slice(1) : ''}\${hash || ''}\`;
+}
+export class ErrorOverlay {}
+`);
+      });
+    }
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
+        watch: disableHmr ? null : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -782,7 +969,19 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    desktopBridge
+      .startWindowsWifiShareServer(localWifiSharePort, (activePort) => {
+        localWifiSharePort = activePort;
+        localWifiShareRunning = true;
+      })
+      .then((srv) => {
+        if (srv) localWifiShareRunning = true;
+      })
+      .catch(() => {});
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Pivot server listening on http://0.0.0.0:${PORT}`);
   });
 }
