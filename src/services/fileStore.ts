@@ -656,6 +656,220 @@ export async function moveFileEntry(id: string, newParentId: string): Promise<vo
   });
 }
 
+export type MoveDestination =
+  | {
+      kind: 'android-path';
+      dirPath: string;
+      folderName: string;
+      pivotParentId?: string;
+    }
+  | {
+      kind: 'pivot-folder';
+      folderId: string;
+    };
+
+export function mapDeviceDirPathToPivotRoot(
+  dirPath: string,
+  kind: FileKind
+): string {
+  const lower = dirPath.toLowerCase();
+  if (kind === 'apk') return ROOT_IDS.APPS;
+  if (lower.includes('/download')) return ROOT_IDS.DOWNLOADS;
+  if (lower.includes('/dcim') || lower.includes('/pictures') || kind === 'image') {
+    return ROOT_IDS.DCIM;
+  }
+  if (lower.includes('/movies') || kind === 'video') return ROOT_IDS.VIDEOS;
+  if (lower.includes('/music') || lower.includes('/audiobooks') || lower.includes('/podcasts') || kind === 'audio') {
+    return ROOT_IDS.MUSIC;
+  }
+  return ROOT_IDS.DOCUMENTS;
+}
+
+function isDescendantFolder(
+  allFiles: FileEntry[],
+  candidateParentId: string,
+  movingFolderId: string
+): boolean {
+  const byId = new Map(allFiles.map((f) => [f.id, f]));
+  let cur: string | null = candidateParentId;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur)) {
+    if (cur === movingFolderId) return true;
+    visited.add(cur);
+    cur = byId.get(cur)?.parentId ?? null;
+  }
+  return false;
+}
+
+export async function moveEntriesToDestination(
+  ids: string[],
+  destination: MoveDestination
+): Promise<{
+  movedCount: number;
+  failedCount: number;
+  needsAllFilesAccess: boolean;
+}> {
+  const allFiles = await idbGetAll<FileEntry>('files');
+  const byId = new Map(allFiles.map((f) => [f.id, f]));
+  let movedCount = 0;
+  let failedCount = 0;
+  let needsAllFilesAccess = false;
+
+  for (const id of ids) {
+    const entry = byId.get(id);
+    if (!entry || entry.isSystem) continue;
+
+    if (destination.kind === 'android-path') {
+      if (entry.kind === 'folder') {
+        const targetPivotId =
+          destination.pivotParentId ||
+          mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+        if (!isDescendantFolder(allFiles, targetPivotId, entry.id)) {
+          await idbPut('files', {
+            ...entry,
+            parentId: targetPivotId,
+            parentFolderName: destination.folderName,
+            modifiedAt: Date.now(),
+          });
+          movedCount += 1;
+        }
+        continue;
+      }
+
+      if (Capacitor.isNativePlatform()) {
+        if (entry.source === 'android-device' && (entry.devicePath || entry.deviceUri)) {
+          try {
+            const res = await PivotDeviceSync.moveDeviceFile({
+              sourcePath: entry.devicePath,
+              sourceUri: entry.deviceUri,
+              targetDirPath: destination.dirPath,
+              fileName: entry.name,
+            });
+            if (res.moved && res.newPath) {
+              const nextParentId =
+                destination.pivotParentId ||
+                mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+              await idbPut('files', {
+                ...entry,
+                parentId: nextParentId,
+                devicePath: res.newPath,
+                deviceUri: res.newUri || entry.deviceUri,
+                parentFolderName: res.parentFolderName || destination.folderName,
+                modifiedAt: res.modifiedAt || Date.now(),
+              });
+              movedCount += 1;
+              continue;
+            }
+            if (res.needsAllFilesAccess) {
+              needsAllFilesAccess = true;
+            }
+            failedCount += 1;
+            continue;
+          } catch {
+            failedCount += 1;
+            continue;
+          }
+        }
+
+        // Non-android entry (e.g. local Pivot file) -> write to target Android directory
+        const bytes = await getFileBlob(entry.id);
+        if (bytes) {
+          try {
+            const targetFilePath = `${destination.dirPath.replace(/\/+$/, '')}/${entry.name}`;
+            const written = await PivotDeviceSync.writeDeviceFile({
+              path: targetFilePath,
+              name: entry.name,
+              dataBase64: uint8ToBase64(bytes),
+            });
+            if (written?.path) {
+              const nextParentId =
+                destination.pivotParentId ||
+                mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+              await idbPut('files', {
+                ...entry,
+                source: 'android-device',
+                parentId: nextParentId,
+                devicePath: written.path,
+                deviceUri: written.uri,
+                parentFolderName: destination.folderName,
+                modifiedAt: written.modifiedAt || Date.now(),
+              });
+              movedCount += 1;
+              continue;
+            }
+          } catch {
+            failedCount += 1;
+            continue;
+          }
+        }
+        failedCount += 1;
+        continue;
+      }
+    }
+
+    // Pivot folder destination (or Web folder-sync)
+    const targetFolderId =
+      destination.kind === 'pivot-folder'
+        ? destination.folderId
+        : destination.pivotParentId || mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+
+    if (entry.id === targetFolderId) continue;
+    if (entry.kind === 'folder' && isDescendantFolder(allFiles, targetFolderId, entry.id)) {
+      failedCount += 1;
+      continue;
+    }
+
+    const targetFolder = byId.get(targetFolderId);
+    const targetFolderName = targetFolder?.name || entry.parentFolderName;
+
+    if (
+      !Capacitor.isNativePlatform() &&
+      entry.kind !== 'folder' &&
+      targetFolder?.syncRootId
+    ) {
+      const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', targetFolder.syncRootId);
+      const bytes = await getFileBlob(entry.id);
+      if (syncRoot?.handle && bytes) {
+        const relPrefix = targetFolder.relativePath ? `${targetFolder.relativePath}/` : '';
+        const nextRelPath = `${relPrefix}${entry.name}`;
+        const ok = await writeToFolderSyncHandle(syncRoot.handle, nextRelPath, bytes);
+        if (ok) {
+          if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+            const oldRoot =
+              entry.syncRootId === syncRoot.id
+                ? syncRoot
+                : await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+            if (oldRoot?.handle && entry.relativePath !== nextRelPath) {
+              await deleteFromFolderSyncHandle(oldRoot.handle, entry.relativePath).catch(() => {});
+            }
+          }
+          await idbPut('files', {
+            ...entry,
+            parentId: targetFolderId,
+            source: 'folder-sync',
+            syncRootId: syncRoot.id,
+            relativePath: nextRelPath,
+            parentFolderName: targetFolderName,
+            modifiedAt: Date.now(),
+          });
+          movedCount += 1;
+          continue;
+        }
+      }
+    }
+
+    await idbPut('files', {
+      ...entry,
+      parentId: targetFolderId,
+      parentFolderName: targetFolderName || entry.parentFolderName,
+      modifiedAt: Date.now(),
+    });
+    movedCount += 1;
+  }
+
+  return { movedCount, failedCount, needsAllFilesAccess };
+}
+
 export async function trashFileEntry(id: string): Promise<void> {
   const item = await idbGetOne<FileEntry>('files', id);
   if (!item) return;

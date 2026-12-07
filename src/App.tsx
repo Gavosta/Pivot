@@ -11,6 +11,7 @@ import {
   FilePlus2,
   FileText,
   FileVideo,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   Grid2x2,
@@ -54,9 +55,11 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  type MoveDestination,
   listAllFiles,
   listNetworkConnections,
   listSavedSignatures,
+  moveEntriesToDestination,
   permanentlyDeleteMultipleFiles,
   renameFileEntry,
   restoreFileEntry,
@@ -100,6 +103,7 @@ import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
+import { MoveFilesModal } from './components/MoveFilesModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import {
   type UpdateCheckResult,
@@ -191,6 +195,7 @@ export default function App() {
   } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [moveModalItems, setMoveModalItems] = useState<FileEntry[] | null>(null);
 
   // Automatic Local Wi-Fi (LAN) scan & device share state
   const [lanScanning, setLanScanning] = useState(false);
@@ -1016,6 +1021,63 @@ export default function App() {
     [clearSelection, notify, refreshData, runDeviceSync]
   );
 
+  const handleOpenMoveModal = useCallback((items: FileEntry[]) => {
+    const movable = items.filter((item) => !item.isSystem && !item.trashed);
+    if (movable.length === 0) return;
+    setMoveModalItems(movable);
+  }, []);
+
+  const handleConfirmMove = useCallback(
+    async (destination: MoveDestination) => {
+      if (!moveModalItems || moveModalItems.length === 0) return;
+      const ids = moveModalItems.map((i) => i.id);
+      const res = await moveEntriesToDestination(ids, destination);
+      setMoveModalItems(null);
+      clearSelection();
+      await refreshData();
+
+      if (res.needsAllFilesAccess && isNativeAndroidDevice()) {
+        notify(
+          'Autorisez « Accès pour gérer tous les fichiers » pour déplacer les fichiers sur tout le mobile.'
+        );
+        void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+      } else if (res.failedCount > 0 && res.movedCount === 0) {
+        notify('Impossible de déplacer vers cet emplacement.');
+      } else if (res.failedCount > 0) {
+        notify(
+          `${res.movedCount} déplacé(s), ${res.failedCount} non déplacé(s).`
+        );
+      } else {
+        notify(
+          res.movedCount === 1
+            ? 'Fichier déplacé.'
+            : `${res.movedCount} éléments déplacés.`
+        );
+      }
+    },
+    [clearSelection, moveModalItems, notify, refreshData, runDeviceSync]
+  );
+
+  const handleRenameNetworkConnection = (conn: NetworkConnection) => {
+    setPromptInput(conn.name);
+    setPromptDialog({
+      title: 'Renommer la connexion réseau',
+      placeholder: 'Nom de l’appareil ou serveur',
+      initialValue: conn.name,
+      confirmLabel: 'Renommer',
+      onConfirm: async (val) => {
+        const clean = val.trim();
+        if (!clean) return;
+        await saveNetworkConnection({
+          ...conn,
+          name: clean,
+        });
+        await refreshData();
+        notify(`Connexion renommée en « ${clean} ».`);
+      },
+    });
+  };
+
   const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
     const childCounts = new Map<string, number>();
     const stats = {
@@ -1068,15 +1130,7 @@ export default function App() {
         stats.appsCount += 1;
       }
 
-      if (
-        f.kind === 'pdf' ||
-        f.kind === 'word' ||
-        f.kind === 'image' ||
-        f.kind === 'video' ||
-        f.kind === 'audio'
-      ) {
-        previewCandidates.push(f);
-      }
+      previewCandidates.push(f);
     }
 
     previewCandidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
@@ -1084,7 +1138,7 @@ export default function App() {
     return {
       folderChildCountMap: childCounts,
       categoryStats: stats,
-      recentPreviewItems: previewCandidates.slice(0, 12),
+      recentPreviewItems: previewCandidates.slice(0, 20),
     };
   }, [files]);
 
@@ -1603,39 +1657,43 @@ export default function App() {
 
               {/* Single-line Horizontal Scrollable Toolbar Actions */}
               <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  Importer
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCreateBlankWordDoc}
-                  className="h-9 px-3.5 rounded-xl bg-white border border-blue-200/80 text-blue-700 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5" />
-                  Nouveau Doc
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCreateBlankPdf}
-                  className="h-9 px-3.5 rounded-xl bg-white border border-rose-200/80 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5" />
-                  Nouveau PDF
-                </button>
-                {browseView.kind === 'folder' && (
-                  <button
-                    type="button"
-                    onClick={handleCreateFolder}
-                    className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <FolderPlus className="w-3.5 h-3.5" />
-                    Dossier
-                  </button>
+                {activeTab !== 'local' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Importer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateBlankWordDoc}
+                      className="h-9 px-3.5 rounded-xl bg-white border border-blue-200/80 text-blue-700 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <FilePlus2 className="w-3.5 h-3.5" />
+                      Nouveau Doc
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateBlankPdf}
+                      className="h-9 px-3.5 rounded-xl bg-white border border-rose-200/80 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <FilePlus2 className="w-3.5 h-3.5" />
+                      Nouveau PDF
+                    </button>
+                    {browseView.kind === 'folder' && (
+                      <button
+                        type="button"
+                        onClick={handleCreateFolder}
+                        className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                        Dossier
+                      </button>
+                    )}
+                  </>
                 )}
 
                 {displayedItems.some((i) => !i.isSystem) && (
@@ -1743,13 +1801,15 @@ export default function App() {
                       : 'Importez vos fichiers ou ouvrez l’APK Android Pivot pour accéder automatiquement à tout le stockage du téléphone.'}
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
-                    >
-                      Importer
-                    </button>
+                    {activeTab !== 'local' && (
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
+                      >
+                        Importer
+                      </button>
+                    )}
                     {isNativeAndroidDevice() && (!deviceAccessStatus?.hasAllMedia || deviceAccessStatus?.persistedTrees === 0) && (
                       <>
                         {!deviceAccessStatus?.hasAllMedia && (
@@ -1920,6 +1980,15 @@ export default function App() {
                                 <>
                                   <button
                                     type="button"
+                                    onClick={() => handleOpenMoveModal([item])}
+                                    aria-label="Déplacer"
+                                    title="Déplacer"
+                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                                  >
+                                    <FolderInput className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => handleRenameEntry(item)}
                                     aria-label="Renommer"
                                     className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
@@ -2041,6 +2110,15 @@ export default function App() {
                                   <Download className="w-3 h-3" />
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenMoveModal([item])}
+                                aria-label="Déplacer"
+                                title="Déplacer"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                              >
+                                <FolderInput className="w-3 h-3" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleRenameEntry(item)}
@@ -2944,6 +3022,15 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => handleRenameNetworkConnection(conn)}
+                      aria-label="Renommer le serveur"
+                      title="Renommer"
+                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={async () => {
                         await deleteNetworkConnection(conn.id);
                         await refreshData();
@@ -3009,11 +3096,22 @@ export default function App() {
           connection={activeLanBrowser}
           onClose={() => setActiveLanBrowser(null)}
           onUpdateConnection={async (updated) => {
-            setActiveLanBrowser(updated);
-            if (!updated.id.startsWith('discovered-')) {
-              await saveNetworkConnection(updated);
-              await refreshData();
+            let finalConn = updated;
+            if (updated.id.startsWith('discovered-')) {
+              const existingSaved = networks.find(
+                (n) =>
+                  n.host === updated.host &&
+                  n.port === updated.port &&
+                  n.protocol === updated.protocol
+              );
+              finalConn = {
+                ...updated,
+                id: existingSaved?.id || `net-${crypto.randomUUID()}`,
+              };
             }
+            setActiveLanBrowser(finalConn);
+            await saveNetworkConnection(finalConn);
+            await refreshData();
           }}
           onImportRemoteFile={async (name, bytes, mimeType) => {
             const saved = await saveNewFile({
@@ -3221,14 +3319,27 @@ export default function App() {
         </div>
       )}
 
+      {moveModalItems && moveModalItems.length > 0 && (
+        <MoveFilesModal
+          itemsToMove={moveModalItems}
+          allFiles={files}
+          onClose={() => setMoveModalItems(null)}
+          onConfirmMove={handleConfirmMove}
+          onRequestAllFilesAccess={async () => {
+            await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+          }}
+          onFolderCreated={refreshData}
+        />
+      )}
+
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-3">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-lg bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-2.5">
           <div className="min-w-0">
-            <p className="text-xs sm:text-sm font-semibold tabular-nums">
-              {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''} sélectionné{selectedIds.size > 1 ? 's' : ''}
+            <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
+              {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={clearSelection}
@@ -3238,8 +3349,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => {
+                const chosen = files.filter((f) => selectedIds.has(f.id));
+                handleOpenMoveModal(chosen);
+              }}
+              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+              Déplacer
+            </button>
+            <button
+              type="button"
               onClick={() => void handleDirectDelete(Array.from(selectedIds))}
-              className="h-9 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
               Supprimer

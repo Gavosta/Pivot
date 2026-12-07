@@ -1,17 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Download,
+  FileArchive,
+  FileSpreadsheet,
   FileText,
+  Film,
   Folder,
+  Grid2x2,
+  Image as ImageIcon,
   KeyRound,
+  List,
+  Music,
+  Package,
+  Pencil,
+  Play,
   RefreshCw,
   Upload,
   UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
-import type { NetworkConnection } from '../types/files';
+import type { FileKind, NetworkConnection } from '../types/files';
 import {
   type LanRemoteItem,
   browseFtpShare,
@@ -23,7 +34,7 @@ import {
   formatConnectionAddress,
   uploadWifiLanFile,
 } from '../services/lanWifiService';
-import { formatBytes } from '../services/fileStore';
+import { detectKindFromFilename, formatBytes } from '../services/fileStore';
 
 interface WifiLanBrowserModalProps {
   connection: NetworkConnection;
@@ -35,6 +46,318 @@ interface WifiLanBrowserModalProps {
     mimeType: string
   ) => Promise<void>;
 }
+
+type RemoteVisualCategory =
+  | 'folder'
+  | 'image'
+  | 'pdf'
+  | 'word'
+  | 'sheet'
+  | 'ppt'
+  | 'video'
+  | 'audio'
+  | 'archive'
+  | 'apk'
+  | 'document';
+
+interface FolderPeekSummary {
+  totalCount: number;
+  sampleKinds: RemoteVisualCategory[];
+  summaryText: string;
+}
+
+function classifyRemoteItem(item: LanRemoteItem): {
+  category: RemoteVisualCategory;
+  extLabel: string;
+  baseKind: FileKind;
+} {
+  if (item.isDirectory) {
+    return {
+      category: 'folder',
+      extLabel: item.isShare ? 'SMB' : 'DOSSIER',
+      baseKind: 'folder',
+    };
+  }
+  const lower = item.name.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const rawExt = dot > 0 && dot < lower.length - 1 ? lower.slice(dot + 1, dot + 6).toUpperCase() : 'FICHIER';
+  const baseKind = detectKindFromFilename(item.name);
+
+  if (/\.(xlsx?|ods|csv)$/.test(lower)) {
+    return { category: 'sheet', extLabel: rawExt, baseKind: 'document' };
+  }
+  if (/\.(pptx?|odp)$/.test(lower)) {
+    return { category: 'ppt', extLabel: rawExt, baseKind: 'document' };
+  }
+  if (baseKind === 'image') return { category: 'image', extLabel: rawExt, baseKind };
+  if (baseKind === 'pdf') return { category: 'pdf', extLabel: 'PDF', baseKind };
+  if (baseKind === 'word') return { category: 'word', extLabel: rawExt, baseKind };
+  if (baseKind === 'video') return { category: 'video', extLabel: rawExt, baseKind };
+  if (baseKind === 'audio') return { category: 'audio', extLabel: rawExt, baseKind };
+  if (baseKind === 'archive') return { category: 'archive', extLabel: rawExt, baseKind };
+  if (baseKind === 'apk') return { category: 'apk', extLabel: 'APK', baseKind };
+  return { category: 'document', extLabel: rawExt, baseKind };
+}
+
+function getRemoteItemKey(item: LanRemoteItem): string {
+  return item.smbPath || item.ftpPath || item.url || item.name;
+}
+
+function formatCategoryWord(cat: RemoteVisualCategory): string {
+  switch (cat) {
+    case 'folder':
+      return 'Dossiers';
+    case 'image':
+      return 'Photos';
+    case 'pdf':
+      return 'PDF';
+    case 'word':
+      return 'Word';
+    case 'sheet':
+      return 'Tableurs';
+    case 'ppt':
+      return 'Présentations';
+    case 'video':
+      return 'Vidéos';
+    case 'audio':
+      return 'Audio';
+    case 'archive':
+      return 'Archives';
+    case 'apk':
+      return 'APK';
+    default:
+      return 'Documents';
+  }
+}
+
+function buildSubPathForDirectory(
+  conn: NetworkConnection,
+  currentSubPath: string,
+  item: LanRemoteItem
+): string {
+  if (conn.protocol === 'SMB' && item.smbPath) {
+    return item.smbPath.replace(/^\/+/, '');
+  }
+  if (conn.protocol === 'FTP' && item.ftpPath) {
+    return item.ftpPath.replace(/^\/+/, '');
+  }
+  try {
+    const parsed = new URL(item.url);
+    const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    if (rel) return rel;
+  } catch {
+    // Fallback
+  }
+  return currentSubPath
+    ? `${currentSubPath.replace(/\/$/, '')}/${item.name}`
+    : item.name;
+}
+
+const MiniCellIcon: React.FC<{ cat: RemoteVisualCategory }> = ({ cat }) => {
+  switch (cat) {
+    case 'folder':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-amber-100 text-amber-600 flex items-center justify-center">
+          <Folder className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'image':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-purple-100 text-purple-600 flex items-center justify-center">
+          <ImageIcon className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'pdf':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-rose-100 text-rose-600 flex items-center justify-center">
+          <FileText className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'word':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-blue-100 text-blue-600 flex items-center justify-center">
+          <FileText className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'sheet':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-emerald-100 text-emerald-600 flex items-center justify-center">
+          <FileSpreadsheet className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'video':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-rose-100 text-rose-700 flex items-center justify-center">
+          <Film className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'audio':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-teal-100 text-teal-600 flex items-center justify-center">
+          <Music className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'archive':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-amber-100 text-amber-700 flex items-center justify-center">
+          <FileArchive className="w-2.5 h-2.5" />
+        </div>
+      );
+    case 'apk':
+      return (
+        <div className="w-full h-full rounded-[3px] bg-lime-100 text-lime-700 flex items-center justify-center">
+          <Package className="w-2.5 h-2.5" />
+        </div>
+      );
+    default:
+      return (
+        <div className="w-full h-full rounded-[3px] bg-slate-100 text-slate-600 flex items-center justify-center">
+          <FileText className="w-2.5 h-2.5" />
+        </div>
+      );
+  }
+};
+
+interface RemoteItemIconProps {
+  item: LanRemoteItem;
+  variant: 'list' | 'grid';
+  thumbUrl?: string;
+  folderPeek?: FolderPeekSummary;
+}
+
+const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
+  item,
+  variant,
+  thumbUrl,
+  folderPeek,
+}) => {
+  const { category, extLabel } = classifyRemoteItem(item);
+  const isGrid = variant === 'grid';
+
+  if (category === 'folder') {
+    const samples = folderPeek?.sampleKinds.slice(0, 4) || [];
+    return (
+      <div
+        className={`relative rounded-xl bg-amber-50 border border-amber-200/80 flex flex-col items-center justify-center shrink-0 overflow-hidden ${
+          isGrid ? 'w-full aspect-square p-2' : 'w-10 h-10 p-1'
+        }`}
+      >
+        {samples.length > 0 ? (
+          <div
+            className={`w-full h-full grid grid-cols-2 grid-rows-2 bg-white/85 rounded-lg border border-amber-200/60 ${
+              isGrid ? 'gap-1 p-1.5' : 'gap-0.5 p-0.5'
+            }`}
+          >
+            {samples.map((s, idx) => (
+              <MiniCellIcon key={`${s}-${idx}`} cat={s} />
+            ))}
+          </div>
+        ) : (
+          <Folder
+            className={`${isGrid ? 'w-9 h-9' : 'w-5 h-5'} text-amber-500`}
+          />
+        )}
+        {isGrid && folderPeek && (
+          <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-amber-600 text-white text-[9px] font-bold tabular-nums shadow-xs">
+            {folderPeek.totalCount}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (category === 'image' && thumbUrl) {
+    return (
+      <div
+        className={`relative rounded-xl overflow-hidden bg-slate-100 border border-slate-200/80 shrink-0 ${
+          isGrid ? 'w-full aspect-square' : 'w-10 h-10'
+        }`}
+      >
+        <img
+          src={thumbUrl}
+          alt={item.name}
+          loading="lazy"
+          className="w-full h-full object-cover"
+        />
+        {isGrid && (
+          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-900/70 text-white text-[8px] font-bold">
+            {extLabel}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const palette: Record<
+    Exclude<RemoteVisualCategory, 'folder'>,
+    { bg: string; badge: string; iconColor: string }
+  > = {
+    image: { bg: 'bg-purple-50 border-purple-200/80', badge: 'bg-purple-600', iconColor: 'text-purple-600' },
+    pdf: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-600', iconColor: 'text-rose-600' },
+    word: { bg: 'bg-blue-50 border-blue-200/80', badge: 'bg-blue-600', iconColor: 'text-blue-600' },
+    sheet: { bg: 'bg-emerald-50 border-emerald-200/80', badge: 'bg-emerald-600', iconColor: 'text-emerald-600' },
+    ppt: { bg: 'bg-orange-50 border-orange-200/80', badge: 'bg-orange-600', iconColor: 'text-orange-600' },
+    video: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-700', iconColor: 'text-rose-600' },
+    audio: { bg: 'bg-teal-50 border-teal-200/80', badge: 'bg-teal-600', iconColor: 'text-teal-600' },
+    archive: { bg: 'bg-amber-50 border-amber-200/80', badge: 'bg-amber-600', iconColor: 'text-amber-600' },
+    apk: { bg: 'bg-lime-50 border-lime-200/80', badge: 'bg-lime-600', iconColor: 'text-lime-700' },
+    document: { bg: 'bg-slate-50 border-slate-200/80', badge: 'bg-slate-600', iconColor: 'text-slate-600' },
+  };
+
+  const style = palette[category];
+  const iconSize = isGrid ? 'w-7 h-7' : 'w-4 h-4';
+
+  const renderGlyph = () => {
+    switch (category) {
+      case 'image':
+        return <ImageIcon className={`${iconSize} ${style.iconColor}`} />;
+      case 'sheet':
+        return <FileSpreadsheet className={`${iconSize} ${style.iconColor}`} />;
+      case 'video':
+        return (
+          <div className="relative flex items-center justify-center">
+            <Film className={`${iconSize} ${style.iconColor}`} />
+            {isGrid && (
+              <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs">
+                <Play className="w-2.5 h-2.5 fill-current" />
+              </span>
+            )}
+          </div>
+        );
+      case 'audio':
+        return <Music className={`${iconSize} ${style.iconColor}`} />;
+      case 'archive':
+        return <FileArchive className={`${iconSize} ${style.iconColor}`} />;
+      case 'apk':
+        return <Package className={`${iconSize} ${style.iconColor}`} />;
+      default:
+        return <FileText className={`${iconSize} ${style.iconColor}`} />;
+    }
+  };
+
+  return (
+    <div
+      className={`relative rounded-xl border flex flex-col items-center justify-center shrink-0 ${
+        style.bg
+      } ${isGrid ? 'w-full aspect-square gap-1.5 p-2' : 'w-10 h-10'}`}
+    >
+      {renderGlyph()}
+      {isGrid ? (
+        <span
+          className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-white uppercase tracking-wide ${style.badge}`}
+        >
+          {extLabel}
+        </span>
+      ) : (
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 px-1 rounded text-[7px] font-bold text-white uppercase ${style.badge}`}
+        >
+          {extLabel.slice(0, 3)}
+        </span>
+      )}
+    </div>
+  );
+};
 
 export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   connection,
@@ -55,7 +378,37 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const [warningNote, setWarningNote] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
+  const [browserViewMode, setBrowserViewMode] = useState<'grid' | 'list'>('grid');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Rename connection state
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(connection.name);
+
+  // Content previews inside network folders
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  const [folderPeeks, setFolderPeeks] = useState<Record<string, FolderPeekSummary>>({});
+  const objectUrlsRef = useRef<string[]>([]);
+  const thumbUrlsRef = useRef<Record<string, string>>({});
+  const folderPeeksRef = useRef<Record<string, FolderPeekSummary>>({});
+  const browseGenRef = useRef(0);
+
+  useEffect(() => {
+    thumbUrlsRef.current = thumbUrls;
+  }, [thumbUrls]);
+
+  useEffect(() => {
+    folderPeeksRef.current = folderPeeks;
+  }, [folderPeeks]);
+
+  useEffect(() => {
+    return () => {
+      for (const u of objectUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+      objectUrlsRef.current = [];
+    };
+  }, []);
 
   const initialAnon =
     typeof connection.anonymous === 'boolean'
@@ -75,6 +428,8 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
 
   useEffect(() => {
     setActiveConn(connection);
+    setDraftName(connection.name);
+    setEditingName(false);
     const anon =
       typeof connection.anonymous === 'boolean'
         ? connection.anonymous
@@ -99,33 +454,50 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     activeConn.protocol === 'FTP' ||
     activeConn.protocol === 'SMB';
 
+  const fetchDirectoryItems = useCallback(
+    async (
+      targetConn: NetworkConnection,
+      pathToLoad: string
+    ): Promise<{ items: LanRemoteItem[]; warning?: string }> => {
+      if (targetConn.protocol === 'SMB') {
+        const res = await browseSmbShare(targetConn, pathToLoad);
+        return { items: res.items, warning: res.shareListingWarning };
+      }
+      if (targetConn.protocol === 'FTP') {
+        const res = await browseFtpShare(targetConn, pathToLoad);
+        return { items: res };
+      }
+      const res = await browseWifiLanShare(
+        targetConn.host,
+        targetConn.port,
+        pathToLoad,
+        targetConn.username,
+        targetConn.password,
+        targetConn.anonymous
+      );
+      return { items: res };
+    },
+    []
+  );
+
   const loadDirectory = useCallback(
     async (pathToLoad: string, connOverride?: NetworkConnection) => {
       const targetConn = connOverride || activeConn;
+      browseGenRef.current += 1;
       setLoading(true);
       setError(null);
       setWarningNote(null);
       try {
-        if (targetConn.protocol === 'SMB') {
-          const res = await browseSmbShare(targetConn, pathToLoad);
-          setItems(res.items);
-          if (res.shareListingWarning) {
-            setWarningNote(res.shareListingWarning);
-            setShowAuthBar(true);
-          }
-        } else if (targetConn.protocol === 'FTP') {
-          const res = await browseFtpShare(targetConn, pathToLoad);
-          setItems(res);
-        } else {
-          const res = await browseWifiLanShare(
-            targetConn.host,
-            targetConn.port,
-            pathToLoad,
-            targetConn.username,
-            targetConn.password,
-            targetConn.anonymous
-          );
-          setItems(res);
+        const res = await fetchDirectoryItems(targetConn, pathToLoad);
+        const sorted = [...res.items].sort((a, b) => {
+          if (a.isDirectory && !b.isDirectory) return -1;
+          if (!a.isDirectory && b.isDirectory) return 1;
+          return a.name.localeCompare(b.name, 'fr');
+        });
+        setItems(sorted);
+        if (res.warning) {
+          setWarningNote(res.warning);
+          setShowAuthBar(true);
         }
       } catch (err) {
         const msg =
@@ -148,7 +520,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         setLoading(false);
       }
     },
-    [activeConn]
+    [activeConn, fetchDirectoryItems]
   );
 
   useEffect(() => {
@@ -161,6 +533,130 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       );
     }
   }, [activeConn, subPath, loadDirectory, supportsTransfer]);
+
+  // Background preview loader: populates live thumbnails for images AND 2x2 interior icons for folders
+  useEffect(() => {
+    if (loading || error || items.length === 0 || !supportsTransfer) return;
+
+    const myGen = browseGenRef.current;
+    let cancelled = false;
+    const isCancelled = () => cancelled || browseGenRef.current !== myGen;
+
+    const imageCandidates = items
+      .filter((item) => {
+        if (item.isDirectory) return false;
+        const { category } = classifyRemoteItem(item);
+        if (category !== 'image') return false;
+        if (item.size !== undefined && item.size > 6 * 1024 * 1024) return false;
+        const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
+        return !thumbUrlsRef.current[key];
+      })
+      .slice(0, 24);
+
+    const folderCandidates = items
+      .filter((item) => {
+        if (!item.isDirectory) return false;
+        const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
+        return !folderPeeksRef.current[key];
+      })
+      .slice(0, 18);
+
+    const runPreviews = async () => {
+      // 1. Peek subfolder contents sequentially (strict concurrency 1 so UI navigation stays snappy)
+      for (const dirItem of folderCandidates) {
+        if (isCancelled()) return;
+        const key = `${activeConn.id}::${getRemoteItemKey(dirItem)}`;
+        const dirPath = buildSubPathForDirectory(activeConn, subPath, dirItem);
+        try {
+          const res = await fetchDirectoryItems(activeConn, dirPath);
+          if (isCancelled()) return;
+          const children = res.items || [];
+          const sampleKinds: RemoteVisualCategory[] = [];
+          const distinctLabels: string[] = [];
+          for (const child of children) {
+            const { category } = classifyRemoteItem(child);
+            if (sampleKinds.length < 4) sampleKinds.push(category);
+            const word = formatCategoryWord(category);
+            if (!distinctLabels.includes(word) && distinctLabels.length < 3) {
+              distinctLabels.push(word);
+            }
+          }
+          const count = children.length;
+          const summaryText =
+            count === 0
+              ? 'Dossier vide'
+              : `${count} élément${count > 1 ? 's' : ''}${
+                  distinctLabels.length > 0 ? ` · ${distinctLabels.join(', ')}` : ''
+                }`;
+          setFolderPeeks((prev) => ({
+            ...prev,
+            [key]: { totalCount: count, sampleKinds, summaryText },
+          }));
+        } catch {
+          // Ignore unreadable folders cleanly
+        }
+      }
+
+      // 2. Load real image previews (2 concurrent)
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < imageCandidates.length && !isCancelled()) {
+          const imgItem = imageCandidates[cursor++];
+          const key = `${activeConn.id}::${getRemoteItemKey(imgItem)}`;
+          try {
+            const { bytes, mimeType } =
+              activeConn.protocol === 'SMB' && imgItem.smbPath
+                ? await downloadSmbShareBytes(activeConn, imgItem.smbPath)
+                : activeConn.protocol === 'FTP' && imgItem.ftpPath
+                ? await downloadFtpShareBytes(activeConn, imgItem.ftpPath)
+                : await fetchWifiLanFileBytes(
+                    imgItem.url,
+                    activeConn.username,
+                    activeConn.password,
+                    activeConn.anonymous
+                  );
+            if (isCancelled() || bytes.byteLength === 0) return;
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            const blob = new Blob([copy.buffer], {
+              type: mimeType || 'image/jpeg',
+            });
+            const url = URL.createObjectURL(blob);
+            objectUrlsRef.current.push(url);
+            setThumbUrls((prev) => ({ ...prev, [key]: url }));
+          } catch {
+            // Keep placeholder icon if remote image fails
+          }
+        }
+      };
+
+      if (imageCandidates.length > 0 && !isCancelled()) {
+        await Promise.all([worker(), worker()]);
+      }
+    };
+
+    void runPreviews();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConn, error, fetchDirectoryItems, items, loading, subPath, supportsTransfer]);
+
+  const handleSaveRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = draftName.trim();
+    if (!trimmed) return;
+    const updated: NetworkConnection = {
+      ...activeConn,
+      name: trimmed,
+    };
+    setActiveConn(updated);
+    setEditingName(false);
+    if (onUpdateConnection) {
+      await onUpdateConnection(updated).catch(() => {});
+    }
+    setStatusNote(`Connexion renommée en « ${trimmed} ».`);
+  };
 
   const handleApplyAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -208,26 +704,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
 
   const handleItemClick = async (item: LanRemoteItem) => {
     if (item.isDirectory) {
-      if (activeConn.protocol === 'SMB' && item.smbPath) {
-        setSubPath(item.smbPath.replace(/^\/+/, ''));
-        return;
-      }
-      if (activeConn.protocol === 'FTP' && item.ftpPath) {
-        setSubPath(item.ftpPath.replace(/^\/+/, ''));
-        return;
-      }
-      try {
-        const parsed = new URL(item.url);
-        const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
-        if (rel) {
-          setSubPath(rel);
-          return;
-        }
-      } catch {
-        // Fallback to appending folder name
-      }
-      const next = subPath ? `${subPath.replace(/\/$/, '')}/${item.name}` : item.name;
-      setSubPath(next);
+      setSubPath(buildSubPathForDirectory(activeConn, subPath, item));
       return;
     }
 
@@ -296,14 +773,62 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         onChange={handleUploadFiles}
         className="hidden"
       />
-      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <Wifi className="w-5 h-5 text-sky-600 shrink-0" />
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold text-slate-900 truncate">
-                {activeConn.name}
-              </h2>
+            <div className="min-w-0 flex-1">
+              {editingName ? (
+                <form
+                  onSubmit={handleSaveRename}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    placeholder="Nom de l'appareil"
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-sky-300 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Enregistrer le nom"
+                    className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center hover:bg-sky-700 shrink-0"
+                  >
+                    <Check className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftName(activeConn.name);
+                      setEditingName(false);
+                    }}
+                    aria-label="Annuler le renommage"
+                    className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center hover:bg-slate-200 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </form>
+              ) : (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <h2 className="text-base font-semibold text-slate-900 truncate">
+                    {activeConn.name}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftName(activeConn.name);
+                      setEditingName(true);
+                    }}
+                    aria-label="Modifier le nom"
+                    title="Modifier le nom"
+                    className="w-7 h-7 rounded-lg text-slate-400 hover:text-sky-700 hover:bg-sky-50 flex items-center justify-center shrink-0"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
               <p className="text-xs font-mono text-slate-500 truncate">
                 {formatConnectionAddress(activeConn, subPath)}
               </p>
@@ -340,7 +865,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   className="h-9 px-3 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  {uploading ? 'Envoi...' : 'Envoyer'}
+                  <span className="hidden sm:inline">
+                    {uploading ? 'Envoi...' : 'Envoyer'}
+                  </span>
                 </button>
               </>
             )}
@@ -428,20 +955,54 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         )}
 
         <div className="p-4 overflow-y-auto flex-1 space-y-3">
-          {subPath && (
-            <button
-              type="button"
-              onClick={() => {
-                const parts = subPath.split('/').filter(Boolean);
-                parts.pop();
-                setSubPath(parts.join('/'));
-              }}
-              className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              Dossier parent
-            </button>
-          )}
+          {/* Navigation & View switcher row */}
+          <div className="flex items-center justify-between gap-2">
+            {subPath ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const parts = subPath.split('/').filter(Boolean);
+                  parts.pop();
+                  setSubPath(parts.join('/'));
+                }}
+                className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Dossier parent
+              </button>
+            ) : (
+              <span className="text-xs font-medium text-slate-500">
+                {items.length} élément{items.length > 1 ? 's' : ''}
+              </span>
+            )}
+
+            <div className="inline-flex items-center bg-slate-100 rounded-xl p-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setBrowserViewMode('grid')}
+                className={`h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all ${
+                  browserViewMode === 'grid'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Grid2x2 className="w-3.5 h-3.5" />
+                Icônes
+              </button>
+              <button
+                type="button"
+                onClick={() => setBrowserViewMode('list')}
+                className={`h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all ${
+                  browserViewMode === 'list'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                Liste
+              </button>
+            </div>
+          </div>
 
           {statusNote && (
             <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
@@ -492,43 +1053,92 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             <div className="py-12 text-center text-sm text-slate-500">
               Aucun fichier trouvé ici. Utilisez « Envoyer » pour transférer un fichier vers cet appareil.
             </div>
-          ) : (
-            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
-              {items.map((item) => (
-                <button
-                  key={`${item.url}-${item.name}`}
-                  type="button"
-                  disabled={downloadingName === item.name}
-                  onClick={() => handleItemClick(item)}
-                  className="w-full flex items-center justify-between gap-3 px-3.5 py-3 hover:bg-slate-50 text-left transition-colors"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    {item.isDirectory ? (
-                      <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                    ) : (
-                      <FileText className="w-5 h-5 text-sky-600 shrink-0" />
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 truncate">
+          ) : browserViewMode === 'grid' ? (
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+              {items.map((item) => {
+                const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
+                const peek = folderPeeks[key];
+                const thumbUrl = thumbUrls[key];
+                const isDownloading = downloadingName === item.name;
+                return (
+                  <button
+                    key={`${item.url}-${item.name}`}
+                    type="button"
+                    disabled={isDownloading}
+                    onClick={() => handleItemClick(item)}
+                    className="group rounded-xl border border-slate-200/80 bg-white hover:border-sky-300 hover:shadow-sm p-2 text-left flex flex-col gap-1.5 transition-all"
+                  >
+                    <RemoteItemIcon
+                      item={item}
+                      variant="grid"
+                      thumbUrl={thumbUrl}
+                      folderPeek={peek}
+                    />
+                    <div className="min-w-0 px-0.5">
+                      <p className="text-xs font-medium text-slate-900 truncate">
                         {item.name}
                       </p>
-                      {item.isShare ? (
-                        <p className="text-xs text-slate-500">Partage réseau SMB</p>
-                      ) : item.size !== undefined && !item.isDirectory ? (
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          {formatBytes(item.size)}
-                        </p>
-                      ) : null}
+                      <p className="text-[10px] text-slate-500 truncate mt-0.5 tabular-nums">
+                        {isDownloading
+                          ? 'Transfert...'
+                          : item.isDirectory
+                          ? peek?.summaryText ||
+                            (item.isShare ? 'Partage réseau SMB' : 'Dossier')
+                          : item.size !== undefined
+                          ? formatBytes(item.size)
+                          : 'Fichier réseau'}
+                      </p>
                     </div>
-                  </div>
-                  {!item.isDirectory && (
-                    <span className="text-xs font-semibold text-sky-600 flex items-center gap-1 shrink-0">
-                      <Download className="w-3.5 h-3.5" />
-                      {downloadingName === item.name ? 'Transfert...' : 'Ouvrir'}
-                    </span>
-                  )}
-                </button>
-              ))}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+              {items.map((item) => {
+                const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
+                const peek = folderPeeks[key];
+                const thumbUrl = thumbUrls[key];
+                return (
+                  <button
+                    key={`${item.url}-${item.name}`}
+                    type="button"
+                    disabled={downloadingName === item.name}
+                    onClick={() => handleItemClick(item)}
+                    className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <RemoteItemIcon
+                        item={item}
+                        variant="list"
+                        thumbUrl={thumbUrl}
+                        folderPeek={peek}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-slate-900 truncate">
+                          {item.name}
+                        </p>
+                        {item.isDirectory ? (
+                          <p className="text-xs text-slate-500 truncate">
+                            {peek?.summaryText ||
+                              (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')}
+                          </p>
+                        ) : item.size !== undefined ? (
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            {formatBytes(item.size)}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                    {!item.isDirectory && (
+                      <span className="text-xs font-semibold text-sky-600 flex items-center gap-1 shrink-0">
+                        <Download className="w-3.5 h-3.5" />
+                        {downloadingName === item.name ? 'Transfert...' : 'Ouvrir'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>

@@ -52,6 +52,13 @@ export interface WifiShareStatusResult {
   error?: string;
 }
 
+export interface DeviceDirectoryItem {
+  name: string;
+  path: string;
+  childDirCount: number;
+  fileCount: number;
+}
+
 export interface PivotDeviceSyncPlugin {
   getStorageStatus(): Promise<DeviceStorageStatusResult>;
   requestStorageAccess(options?: {
@@ -91,6 +98,37 @@ export interface PivotDeviceSyncPlugin {
     path?: string;
     uri?: string;
   }): Promise<{ deleted: boolean; needsAllFilesAccess?: boolean }>;
+  listDeviceDirectories(options?: {
+    parentPath?: string;
+  }): Promise<{
+    rootPath: string;
+    currentPath: string;
+    parentPath: string;
+    allFilesAccess: boolean;
+    directories: DeviceDirectoryItem[];
+  }>;
+  createDeviceDirectory(options: {
+    parentPath?: string;
+    name: string;
+  }): Promise<{
+    created: boolean;
+    name?: string;
+    path?: string;
+    needsAllFilesAccess?: boolean;
+  }>;
+  moveDeviceFile(options: {
+    sourcePath?: string;
+    sourceUri?: string;
+    targetDirPath: string;
+    fileName: string;
+  }): Promise<{
+    moved: boolean;
+    newPath?: string;
+    newUri?: string;
+    parentFolderName?: string;
+    modifiedAt?: number;
+    needsAllFilesAccess?: boolean;
+  }>;
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;
