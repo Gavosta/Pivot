@@ -5,7 +5,7 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
-  const pkgPath = path.resolve(__dirname, 'package.json');
+  const pkgPath = path.resolve(import.meta.dirname, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
   const buildTime = new Date().toISOString();
   const appVersion =
@@ -40,7 +40,7 @@ export default defineConfig(() => {
         },
         closeBundle(error?: Error): void {
           if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
           if (fs.existsSync(distDir)) {
             fs.writeFileSync(
               path.join(distDir, 'version.json'),
@@ -60,8 +60,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -69,9 +69,40 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      chunkSizeWarningLimit: 1500,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'pdf-vendor',
+                test: /node_modules[/\\](pdfjs-dist|pdf-lib)/,
+                priority: 30,
+              },
+              {
+                name: 'office-vendor',
+                test: /node_modules[/\\](docx|mammoth|jszip)/,
+                priority: 25,
+              },
+              {
+                name: 'ui-vendor',
+                test: /node_modules[/\\](react|react-dom|motion|lucide-react)/,
+                priority: 20,
+              },
+              {
+                name: 'vendor',
+                test: /node_modules/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

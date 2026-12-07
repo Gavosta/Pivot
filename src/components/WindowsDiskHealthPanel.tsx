@@ -319,6 +319,11 @@ export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = Rea
               <div className="font-display text-lg font-bold tabular-nums mt-1">
                 {tempC !== null ? `${tempC} °C` : '— °C'}
               </div>
+              {health?.temperatureMaxC != null && (
+                <div className="font-mono text-[10px] text-slate-500 tabular-nums mt-0.5">
+                  Seuil max : {health.temperatureMaxC} °C
+                </div>
+              )}
             </div>
           </div>
 
@@ -331,6 +336,10 @@ export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = Rea
                 <SpecRow
                   label="Interface"
                   value={health?.interfaceName || drv.mediaKind || '—'}
+                />
+                <SpecRow
+                  label="Mode de transfert"
+                  value={health?.transferMode || health?.interfaceName || '—'}
                 />
                 <SpecRow
                   label="Partition / Format"
@@ -363,6 +372,24 @@ export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = Rea
                   value={formatBytes(totalPartitionFree)}
                   mono
                 />
+                <SpecRow
+                  label="Total lecture hôte"
+                  value={
+                    health?.hostReadsBytes != null && health.hostReadsBytes > 0
+                      ? formatBytes(health.hostReadsBytes)
+                      : '—'
+                  }
+                  mono
+                />
+                <SpecRow
+                  label="Total écriture hôte"
+                  value={
+                    health?.hostWritesBytes != null && health.hostWritesBytes > 0
+                      ? formatBytes(health.hostWritesBytes)
+                      : '—'
+                  }
+                  mono
+                />
                 <SpecRow label="Vitesse de rotation" value={spindleLabel} mono />
                 <SpecRow
                   label="Nombre d'allumages"
@@ -377,10 +404,6 @@ export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = Rea
                     health?.powerOnHours != null ? `${health.powerOnHours} heures` : '—'
                   }
                   mono
-                />
-                <SpecRow
-                  label="État opérationnel"
-                  value={health?.operationalStatus || 'OK'}
                 />
                 <SpecRow label="Erreurs (Lect. / Écr.)" value={errorCountersText} mono />
               </div>

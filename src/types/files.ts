@@ -78,6 +78,7 @@ export interface DesktopDriveHealthInfo {
   serialNumber: string | null;
   interfaceName: string | null;
   standard: string | null;
+  transferMode?: string | null;
   partitionStyle: string | null;
   physicalSizeBytes: number | null;
   healthStatus: 'Bon' | 'Prudence' | 'Mauvais';
@@ -89,6 +90,8 @@ export interface DesktopDriveHealthInfo {
   spindleSpeedRpm: number | null;
   powerOnCount: number | null;
   powerOnHours: number | null;
+  hostReadsBytes?: number | null;
+  hostWritesBytes?: number | null;
   readErrorsTotal: number | null;
   readErrorsCorrected: number | null;
   readErrorsUncorrected: number | null;

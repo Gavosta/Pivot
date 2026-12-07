@@ -1,6 +1,7 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { CloudAccount, CloudProviderId, CloudRemoteItem } from '../types/files';
 import { PivotDeviceSync } from './pivotDevicePlugin';
+import { schedulePersistentBackup } from './persistenceBackupService';
 
 const CLOUD_ACCOUNTS_KEY = 'pivot_cloud_accounts_v1';
 
@@ -120,12 +121,14 @@ export function saveCloudAccount(account: CloudAccount): CloudAccount[] {
       ? existing.map((a) => (a.id === account.id ? account : a))
       : [account, ...existing];
   localStorage.setItem(CLOUD_ACCOUNTS_KEY, JSON.stringify(next));
+  schedulePersistentBackup();
   return next;
 }
 
 export function deleteCloudAccount(id: string): CloudAccount[] {
   const next = listCloudAccounts().filter((a) => a.id !== id);
   localStorage.setItem(CLOUD_ACCOUNTS_KEY, JSON.stringify(next));
+  schedulePersistentBackup();
   return next;
 }
 

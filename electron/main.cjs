@@ -141,6 +141,7 @@ function startStaticServer() {
               }
             },
             otaDistDir: getOtaDistDir(),
+            userDataDir: app.getPath('userData'),
             appInfo: getRuntimeAppInfo(),
           });
           if (handled) return;
@@ -192,8 +193,23 @@ function startStaticServer() {
       }
     });
 
-    server.once('error', (err) => {
+    let retriesLeft = 15;
+    const tryListenFixed = () => {
+      server.listen(FIXED_PORT, '127.0.0.1', () => {
+        const addr = server.address();
+        resolve({ server, port: addr.port });
+      });
+    };
+
+    server.on('error', (err) => {
       if (err && err.code === 'EADDRINUSE') {
+        if (retriesLeft > 0) {
+          retriesLeft -= 1;
+          setTimeout(() => {
+            tryListenFixed();
+          }, 200);
+          return;
+        }
         const fallback = server.listen(0, '127.0.0.1', () => {
           const addr = fallback.address();
           resolve({ server: fallback, port: addr.port });
@@ -203,10 +219,7 @@ function startStaticServer() {
       }
     });
 
-    server.listen(FIXED_PORT, '127.0.0.1', () => {
-      const addr = server.address();
-      resolve({ server, port: addr.port });
-    });
+    tryListenFixed();
   });
 }
 

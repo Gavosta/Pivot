@@ -34,6 +34,7 @@
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
+    "deleteAppDataOnUninstall": false,
     "shortcutName": "Pivot"
   }
 }

@@ -10,6 +10,7 @@ import type {
   SyncRootRecord,
 } from '../types/files';
 import { PivotDeviceSync } from './pivotDevicePlugin';
+import { schedulePersistentBackup } from './persistenceBackupService';
 
 const DB_NAME = 'pivot_explorateur_db';
 const DB_VERSION = 2;
@@ -605,6 +606,7 @@ export async function saveNewFile(params: {
 
   await idbPut('files', entry);
   await idbPut('blobs', params.data, entry.id);
+  schedulePersistentBackup();
   return entry;
 }
 
@@ -678,6 +680,7 @@ export async function updateFileBlob(
 
   await idbPut('files', updated);
   await idbPut('blobs', data, id);
+  schedulePersistentBackup();
   return updated;
 }
 
@@ -696,6 +699,7 @@ export async function createFolder(name: string, parentId: string): Promise<File
     source: 'local',
   };
   await idbPut('files', folder);
+  schedulePersistentBackup();
   return folder;
 }
 
@@ -727,6 +731,7 @@ export async function renameFileEntry(id: string, newName: string): Promise<void
     devicePath: nextDevicePath,
     modifiedAt: Date.now(),
   });
+  schedulePersistentBackup();
 }
 
 export async function moveFileEntry(id: string, newParentId: string): Promise<void> {
@@ -1602,6 +1607,7 @@ export async function permanentlyDeleteFile(
     if (deviceDeleted || !needsAllFilesAccess) {
       await idbDelete('files', id);
       await idbDelete('blobs', id);
+      schedulePersistentBackup();
     }
   }
 
@@ -1759,10 +1765,12 @@ export async function listSavedSignatures(): Promise<SavedSignature[]> {
 
 export async function saveSignatureProfile(sig: SavedSignature): Promise<void> {
   await idbPut('signatures', sig);
+  schedulePersistentBackup();
 }
 
 export async function deleteSignatureProfile(id: string): Promise<void> {
   await idbDelete('signatures', id);
+  schedulePersistentBackup();
 }
 
 export async function listNetworkConnections(): Promise<NetworkConnection[]> {
@@ -1772,10 +1780,12 @@ export async function listNetworkConnections(): Promise<NetworkConnection[]> {
 
 export async function saveNetworkConnection(conn: NetworkConnection): Promise<void> {
   await idbPut('networks', conn);
+  schedulePersistentBackup();
 }
 
 export async function deleteNetworkConnection(id: string): Promise<void> {
   await idbDelete('networks', id);
+  schedulePersistentBackup();
 }
 
 export async function downloadOrShareFile(entry: FileEntry, bytes: Uint8Array): Promise<void> {

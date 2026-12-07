@@ -3,6 +3,7 @@ import { Directory, Filesystem } from '@capacitor/filesystem';
 import { uint8ToBase64 } from './fileStore';
 import { PivotDeviceSync } from './pivotDevicePlugin';
 import { extractZipArchive } from './zipExtractor';
+import { backupPersistentStateNow } from './persistenceBackupService';
 
 const GITHUB_REPO = 'Gavosta/Pivot';
 const OTA_BUNDLE_DIR = 'ota-bundles';
@@ -660,6 +661,8 @@ export async function applyOneClickAppUpdate(
   checkResult: UpdateCheckResult,
   onProgress?: (ev: UpdateProgressEvent) => void
 ): Promise<void> {
+  await backupPersistentStateNow().catch(() => false);
+
   // 1. Windows Electron Desktop update (.EXE portable swap, NSIS installer, or OTA zip fallback)
   if (!Capacitor.isNativePlatform() && (checkResult.current.isElectron || isElectronContext())) {
     const caps = await fetchDesktopCapabilities();

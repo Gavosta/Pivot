@@ -190,6 +190,10 @@ import {
   uploadWifiLanFile,
 } from './services/lanWifiService';
 import { startBackgroundTransfer } from './services/transferManager';
+import {
+  restorePersistentStateIfNeeded,
+  schedulePersistentBackup,
+} from './services/persistenceBackupService';
 
 type BrowseView =
   | { kind: 'home' }
@@ -227,9 +231,35 @@ export default function App() {
   const [loading, setLoading] = useState(true);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortField, setSortField] = useState<SortField>('modifiedAt');
-  const [sortDir, setSortDir] = useState<SortDirection>('desc');
-  const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
+  const [sortField, setSortField] = useState<SortField>(() => {
+    try {
+      const saved = localStorage.getItem('pivot_ui_sort_field_v1');
+      if (saved === 'name' || saved === 'modifiedAt' || saved === 'size' || saved === 'kind') {
+        return saved;
+      }
+    } catch {
+      // Ignore
+    }
+    return 'modifiedAt';
+  });
+  const [sortDir, setSortDir] = useState<SortDirection>(() => {
+    try {
+      const saved = localStorage.getItem('pivot_ui_sort_dir_v1');
+      if (saved === 'asc' || saved === 'desc') return saved;
+    } catch {
+      // Ignore
+    }
+    return 'desc';
+  });
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>(() => {
+    try {
+      const saved = localStorage.getItem('pivot_ui_view_mode_v1');
+      if (saved === 'list' || saved === 'grid') return saved;
+    } catch {
+      // Ignore
+    }
+    return 'grid';
+  });
   const [photoFolderFilter, setPhotoFolderFilter] = useState<string>('ALL');
 
   const [cleanerOpen, setCleanerOpen] = useState(false);
@@ -634,8 +664,27 @@ export default function App() {
       });
     }
 
-    refreshData().then(async () => {
-      if (isNativeAndroidDevice() && !autoStoragePromptedRef.current) {
+    restorePersistentStateIfNeeded()
+      .catch(() => false)
+      .then((restored) => {
+        if (restored) {
+          try {
+            const rf = localStorage.getItem('pivot_ui_sort_field_v1');
+            if (rf === 'name' || rf === 'modifiedAt' || rf === 'size' || rf === 'kind') {
+              setSortField(rf);
+            }
+            const rd = localStorage.getItem('pivot_ui_sort_dir_v1');
+            if (rd === 'asc' || rd === 'desc') setSortDir(rd);
+            const rv = localStorage.getItem('pivot_ui_view_mode_v1');
+            if (rv === 'list' || rv === 'grid') setViewMode(rv);
+          } catch {
+            // Ignore
+          }
+        }
+        return refreshData();
+      })
+      .then(async () => {
+        if (isNativeAndroidDevice() && !autoStoragePromptedRef.current) {
         let alreadyPrompted = false;
         try {
           alreadyPrompted = sessionStorage.getItem('pivot_auto_storage_prompted') === '1';
@@ -689,6 +738,17 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [refreshData, runDeviceSync]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('pivot_ui_sort_field_v1', sortField);
+      localStorage.setItem('pivot_ui_sort_dir_v1', sortDir);
+      localStorage.setItem('pivot_ui_view_mode_v1', viewMode);
+      schedulePersistentBackup(1400);
+    } catch {
+      // Ignore storage error
+    }
+  }, [sortField, sortDir, viewMode]);
 
   useEffect(() => {
     let cancelled = false;
