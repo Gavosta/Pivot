@@ -52,44 +52,6 @@ export interface WifiShareStatusResult {
   error?: string;
 }
 
-export interface DeviceDirectoryItem {
-  name: string;
-  path: string;
-  uri?: string;
-  safTreeUri?: string;
-  documentId?: string;
-  childDirCount: number;
-  fileCount: number;
-}
-
-export interface DeviceStorageRoot {
-  id: string;
-  label: string;
-  path: string;
-  kind: 'internal' | 'external';
-  totalBytes: number;
-  freeBytes: number;
-}
-
-export interface SafTreeRoot {
-  uri: string;
-  documentId: string;
-  label: string;
-}
-
-export interface RemoteTransferEndpoint {
-  protocol: 'wifi-lan' | 'webdav' | 'ftp' | 'smb' | 'http';
-  url?: string;
-  method?: string;
-  headers?: Record<string, string>;
-  host?: string;
-  port?: number;
-  username?: string;
-  password?: string;
-  anonymous?: boolean;
-  path?: string;
-}
-
 export interface PivotDeviceSyncPlugin {
   getStorageStatus(): Promise<DeviceStorageStatusResult>;
   requestStorageAccess(options?: {
@@ -128,108 +90,62 @@ export interface PivotDeviceSyncPlugin {
   deleteDeviceFile(options: {
     path?: string;
     uri?: string;
-  }): Promise<{ deleted: boolean; needsAllFilesAccess?: boolean }>;
-  renameDeviceFile(options: {
-    path?: string;
-    uri?: string;
-    newName: string;
-  }): Promise<{
-    renamed: boolean;
-    newPath?: string;
-    newUri?: string;
-    needsAllFilesAccess?: boolean;
-  }>;
-  getDeviceStorageRoots(): Promise<{
-    roots: DeviceStorageRoot[];
-    safTrees: SafTreeRoot[];
-    allFilesAccess: boolean;
-    persistedTrees: number;
-  }>;
-  listDeviceDirectoryContents(options?: {
-    dirPath?: string;
-    safTreeUri?: string;
-    documentId?: string;
-  }): Promise<{
-    rootPath: string;
+  }): Promise<{ deleted: boolean }>;
+  listDeviceDirectories(options?: { path?: string }): Promise<{
     currentPath: string;
-    parentPath: string;
-    allFilesAccess: boolean;
-    directories: DeviceDirectoryItem[];
-    files: ScannedDeviceFile[];
-  }>;
-  listDeviceDirectories(options?: {
-    parentPath?: string;
-  }): Promise<{
-    rootPath: string;
-    currentPath: string;
-    parentPath: string;
-    allFilesAccess: boolean;
-    directories: DeviceDirectoryItem[];
+    displayName: string;
+    canCreate: boolean;
+    directories: Array<{
+      name: string;
+      path: string;
+      dirCount: number;
+      fileCount: number;
+    }>;
   }>;
   createDeviceDirectory(options: {
     parentPath?: string;
     name: string;
   }): Promise<{
-    created: boolean;
-    name?: string;
-    path?: string;
-    needsAllFilesAccess?: boolean;
+    name: string;
+    path: string;
   }>;
-  moveDeviceFile(options: {
+  moveOrCopyDeviceFile(options: {
     sourcePath?: string;
     sourceUri?: string;
     targetDirPath: string;
     fileName: string;
+    mode?: 'move' | 'copy';
+    dataBase64?: string;
   }): Promise<{
+    path: string;
+    uri: string;
+    size: number;
+    modifiedAt: number;
     moved: boolean;
-    newPath?: string;
-    newUri?: string;
-    parentFolderName?: string;
-    modifiedAt?: number;
-    needsAllFilesAccess?: boolean;
   }>;
-  transferDeviceToRemote(options: {
-    sourcePath?: string;
-    sourceUri?: string;
-    dest: RemoteTransferEndpoint;
-  }): Promise<{ transferred: boolean; bytes: number }>;
-  transferRemoteToDevice(options: {
-    source: RemoteTransferEndpoint;
-    targetDirPath: string;
-    fileName: string;
-  }): Promise<{ transferred: boolean; path: string; uri: string; bytes: number }>;
-  transferRemoteToRemote(options: {
-    source: RemoteTransferEndpoint;
-    dest: RemoteTransferEndpoint;
-  }): Promise<{ transferred: boolean; bytes: number }>;
+  installOtaBundle(options: {
+    url: string;
+    tag: string;
+  }): Promise<{
+    installed: boolean;
+    bundlePath: string;
+    version?: string;
+    buildId?: string;
+    releaseTag?: string;
+  }>;
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;
-  getLocalNetworkInfo(): Promise<{
-    localIp: string | null;
-    subnet: string | null;
-  }>;
   discoverLanDevices(options?: { timeoutMs?: number }): Promise<{
     localIp: string | null;
     subnet: string | null;
     devices: NativeDiscoveredDevice[];
-    permissionDenied?: boolean;
-  }>;
-  probeTcpPort(options: {
-    host: string;
-    port: number;
-    timeoutMs?: number;
-  }): Promise<{
-    reachable: boolean;
-    latencyMs: number;
-    name?: string;
   }>;
   browseFtp(options: {
     host: string;
     port?: number;
     username?: string;
     password?: string;
-    anonymous?: boolean;
     path?: string;
   }): Promise<{
     items: Array<{
@@ -244,7 +160,6 @@ export interface PivotDeviceSyncPlugin {
     port?: number;
     username?: string;
     password?: string;
-    anonymous?: boolean;
     path: string;
   }): Promise<{ dataBase64: string; size: number }>;
   uploadFtpFile(options: {
@@ -252,36 +167,9 @@ export interface PivotDeviceSyncPlugin {
     port?: number;
     username?: string;
     password?: string;
-    anonymous?: boolean;
     path: string;
     dataBase64: string;
   }): Promise<{ uploaded: boolean }>;
-  createFtpFolder(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    path: string;
-  }): Promise<{ created: boolean }>;
-  deleteFtpPath(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    path: string;
-    isDirectory?: boolean;
-  }): Promise<{ deleted: boolean }>;
-  renameFtpPath(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    fromPath: string;
-    toPath: string;
-  }): Promise<{ renamed: boolean }>;
   browseSmb(options: {
     host: string;
     port?: number;
@@ -289,16 +177,13 @@ export interface PivotDeviceSyncPlugin {
     password?: string;
     anonymous?: boolean;
     path?: string;
-    shareName?: string;
   }): Promise<{
     items: Array<{
       name: string;
       path: string;
       isDirectory: boolean;
       size?: number;
-      isShare?: boolean;
     }>;
-    shareListingWarning?: string;
   }>;
   downloadSmbFile(options: {
     host: string;
@@ -317,32 +202,6 @@ export interface PivotDeviceSyncPlugin {
     path: string;
     dataBase64: string;
   }): Promise<{ uploaded: boolean }>;
-  createSmbFolder(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    path: string;
-  }): Promise<{ created: boolean }>;
-  deleteSmbPath(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    path: string;
-    isDirectory?: boolean;
-  }): Promise<{ deleted: boolean }>;
-  renameSmbPath(options: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    anonymous?: boolean;
-    fromPath: string;
-    toPath: string;
-  }): Promise<{ renamed: boolean }>;
   webdavRequest(options: {
     url: string;
     method: string;

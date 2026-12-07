@@ -1,247 +1,665 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
   Check,
   ChevronRight,
+  Cloud,
   Download,
   FileText,
+  Film,
   Folder,
   FolderInput,
   FolderPlus,
-  HardDrive,
   Image as ImageIcon,
   Music,
-  ShieldAlert,
+  Plus,
+  RefreshCw,
+  Server,
   Smartphone,
-  Video,
+  Wifi,
   X,
 } from 'lucide-react';
-import { Capacitor } from '@capacitor/core';
-import type { FileEntry } from '../types/files';
+import type {
+  CloudAccount,
+  CloudRemoteItem,
+  FileEntry,
+  NetworkConnection,
+} from '../types/files';
 import {
   ROOT_IDS,
   createFolder,
-  mapDeviceDirPathToPivotRoot,
-  type MoveDestination,
+  getFileBlob,
+  listAllFiles,
+  permanentlyDeleteMultipleFiles,
+  saveNewFile,
+  transferEntriesToDeviceDir,
+  transferEntriesToPivotFolder,
 } from '../services/fileStore';
+import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import {
-  type DeviceDirectoryItem,
-  PivotDeviceSync,
-} from '../services/pivotDevicePlugin';
+  type LanRemoteItem,
+  browseFtpShare,
+  browseSmbShare,
+  browseWifiLanShare,
+  uploadWifiLanFile,
+} from '../services/lanWifiService';
+import {
+  createCloudFolder,
+  getCloudProviderMeta,
+  listCloudFolder,
+  uploadCloudFile,
+} from '../services/cloudStorageService';
+
+export type MoveSourcePayload =
+  | {
+      kind: 'local';
+      entries: FileEntry[];
+    }
+  | {
+      kind: 'remote';
+      fileName: string;
+      bytes: Uint8Array;
+      mimeType: string;
+      sourceLabel: string;
+    };
 
 interface MoveFilesModalProps {
-  itemsToMove: FileEntry[];
+  source: MoveSourcePayload;
   allFiles: FileEntry[];
+  networks: NetworkConnection[];
+  cloudAccounts: CloudAccount[];
   onClose: () => void;
-  onConfirmMove: (destination: MoveDestination) => Promise<void>;
-  onRequestAllFilesAccess?: () => Promise<void>;
-  onFolderCreated?: () => Promise<void>;
-  customTitle?: string;
-  customSubtitle?: string;
-  confirmVerb?: string;
+  onSuccess: (message: string) => Promise<void> | void;
+  onUpdateCloudAccount: (updated: CloudAccount) => void;
+  onOpenAddServer: () => void;
+}
+
+type DestinationTab = 'mobile' | 'pivot' | 'servers';
+
+interface DeviceDirEntry {
+  name: string;
+  path: string;
+  dirCount: number;
+  fileCount: number;
+}
+
+const MOBILE_SHORTCUTS: Array<{
+  label: string;
+  path: string;
+  icon: 'doc' | 'down' | 'dcim' | 'pic' | 'vid' | 'aud';
+}> = [
+  { label: 'Documents', path: 'Documents', icon: 'doc' },
+  { label: 'Download', path: 'Download', icon: 'down' },
+  { label: 'DCIM', path: 'DCIM', icon: 'dcim' },
+  { label: 'Pictures', path: 'Pictures', icon: 'pic' },
+  { label: 'Movies', path: 'Movies', icon: 'vid' },
+  { label: 'Music', path: 'Music', icon: 'aud' },
+];
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+function renderShortcutIcon(kind: 'doc' | 'down' | 'dcim' | 'pic' | 'vid' | 'aud') {
+  switch (kind) {
+    case 'doc':
+      return <FileText className="w-3.5 h-3.5 text-slate-500" />;
+    case 'down':
+      return <Download className="w-3.5 h-3.5 text-slate-500" />;
+    case 'dcim':
+    case 'pic':
+      return <ImageIcon className="w-3.5 h-3.5 text-slate-500" />;
+    case 'vid':
+      return <Film className="w-3.5 h-3.5 text-slate-500" />;
+    case 'aud':
+      return <Music className="w-3.5 h-3.5 text-slate-500" />;
+  }
 }
 
 export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
-  itemsToMove,
+  source,
   allFiles,
+  networks,
+  cloudAccounts,
   onClose,
-  onConfirmMove,
-  onRequestAllFilesAccess,
-  onFolderCreated,
-  customTitle,
-  customSubtitle,
-  confirmVerb = 'Déplacer',
+  onSuccess,
+  onUpdateCloudAccount,
+  onOpenAddServer,
 }) => {
   const isNative = Capacitor.isNativePlatform();
-  const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot'>(
+  const [activeDestTab, setActiveDestTab] = useState<DestinationTab>(
     isNative ? 'mobile' : 'pivot'
   );
-
-  // Android real storage browser state
-  const [rootPath, setRootPath] = useState('/storage/emulated/0');
-  const [currentPath, setCurrentPath] = useState('/storage/emulated/0');
-  const [parentPath, setParentPath] = useState('');
-  const [allFilesAccess, setAllFilesAccess] = useState(true);
-  const [deviceDirs, setDeviceDirs] = useState<DeviceDirectoryItem[]>([]);
-  const [loadingDirs, setLoadingDirs] = useState(false);
-  const [dirError, setDirError] = useState<string | null>(null);
-
-  // Pivot folder browser state (used on Web or when switching to Dossiers Pivot)
-  const [pivotParentId, setPivotParentId] = useState<string>(ROOT_IDS.PRIMARY);
-
-  // Create subfolder inline input
-  const [creatingFolder, setCreatingFolder] = useState(false);
-  const [newFolderName, setNewFolderName] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-
-  const movingFolderIds = useMemo(
-    () => new Set(itemsToMove.filter((i) => i.kind === 'folder').map((i) => i.id)),
-    [itemsToMove]
+  const [transferMode, setTransferMode] = useState<'move' | 'copy'>(
+    source.kind === 'remote' ? 'copy' : 'move'
   );
 
-  const loadAndroidDirectories = useCallback(async (pathToLoad: string) => {
-    setLoadingDirs(true);
-    setDirError(null);
-    try {
-      const res = await PivotDeviceSync.listDeviceDirectories({
-        parentPath: pathToLoad || undefined,
-      });
-      setRootPath(res.rootPath || '/storage/emulated/0');
-      setCurrentPath(res.currentPath || '/storage/emulated/0');
-      setParentPath(res.parentPath || '');
-      setAllFilesAccess(Boolean(res.allFilesAccess));
-      setDeviceDirs(res.directories || []);
-    } catch (err) {
-      setDirError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de charger les dossiers du mobile.'
-      );
-    } finally {
-      setLoadingDirs(false);
-    }
-  }, []);
+  // 1. Mobile storage state
+  const [mobilePath, setMobilePath] = useState('');
+  const [mobileDisplayName, setMobileDisplayName] = useState('Stockage interne');
+  const [mobileCanCreate, setMobileCanCreate] = useState(true);
+  const [mobileDirs, setMobileDirs] = useState<DeviceDirEntry[]>([]);
+  const [mobileLoading, setMobileLoading] = useState(false);
+  const [mobileError, setMobileError] = useState<string | null>(null);
+  const [newMobileFolderOpen, setNewMobileFolderOpen] = useState(false);
+  const [newMobileFolderName, setNewMobileFolderName] = useState('');
+
+  // 2. Pivot folders state
+  const [pivotFilesSnapshot, setPivotFilesSnapshot] = useState<FileEntry[]>(allFiles);
+  const [pivotParentId, setPivotParentId] = useState<string>(ROOT_IDS.PRIMARY);
+  const [pivotHistory, setPivotHistory] = useState<Array<{ id: string; title: string }>>([]);
+  const [newPivotFolderOpen, setNewPivotFolderOpen] = useState(false);
+  const [newPivotFolderName, setNewPivotFolderName] = useState('');
+
+  // 3. Servers tab state (LAN / SMB / FTP / WebDAV + Cloud accounts)
+  const [selectedLanServer, setSelectedLanServer] = useState<NetworkConnection | null>(null);
+  const [lanSubPath, setLanSubPath] = useState('');
+  const [lanItems, setLanItems] = useState<LanRemoteItem[]>([]);
+  const [lanLoading, setLanLoading] = useState(false);
+  const [lanError, setLanError] = useState<string | null>(null);
+  const [manualSmbShare, setManualSmbShare] = useState('');
+
+  const [selectedCloudAccount, setSelectedCloudAccount] = useState<CloudAccount | null>(null);
+  const [cloudBreadcrumbs, setCloudBreadcrumbs] = useState<Array<{ id: string; name: string }>>([]);
+  const [cloudItems, setCloudItems] = useState<CloudRemoteItem[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [newCloudFolderOpen, setNewCloudFolderOpen] = useState(false);
+  const [newCloudFolderName, setNewCloudFolderName] = useState('');
+
+  // Execution state
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (browseTab === 'mobile' && isNative) {
-      void loadAndroidDirectories('');
-    }
-  }, [browseTab, isNative, loadAndroidDirectories]);
+    setPivotFilesSnapshot(allFiles);
+  }, [allFiles]);
 
-  const androidQuickShortcuts = useMemo(
-    () => [
-      { label: 'Racine', path: rootPath, icon: HardDrive },
-      { label: 'Documents', path: `${rootPath}/Documents`, icon: FileText },
-      { label: 'Téléchargements', path: `${rootPath}/Download`, icon: Download },
-      { label: 'DCIM', path: `${rootPath}/DCIM`, icon: ImageIcon },
-      { label: 'Pictures', path: `${rootPath}/Pictures`, icon: ImageIcon },
-      { label: 'Movies', path: `${rootPath}/Movies`, icon: Video },
-      { label: 'Music', path: `${rootPath}/Music`, icon: Music },
-    ],
-    [rootPath]
+  const titleText = useMemo(() => {
+    if (source.kind === 'remote') {
+      return `Transférer « ${source.fileName} »`;
+    }
+    if (source.entries.length === 1) {
+      return `${transferMode === 'move' ? 'Déplacer' : 'Copier'} « ${source.entries[0].name} »`;
+    }
+    return `${transferMode === 'move' ? 'Déplacer' : 'Copier'} ${source.entries.length} éléments`;
+  }, [source, transferMode]);
+
+  const loadMobileDirectory = useCallback(
+    async (targetPath: string) => {
+      if (!isNative) return;
+      setMobileLoading(true);
+      setMobileError(null);
+      try {
+        const res = await PivotDeviceSync.listDeviceDirectories({ path: targetPath });
+        setMobilePath(res.currentPath ?? targetPath);
+        setMobileDisplayName(
+          res.displayName || (targetPath ? targetPath.split('/').pop() || targetPath : 'Stockage interne')
+        );
+        setMobileCanCreate(res.canCreate !== false);
+        setMobileDirs(
+          (res.directories || []).filter((d) => d.name && !d.name.startsWith('.'))
+        );
+      } catch (err) {
+        setMobileError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de lister les dossiers du stockage mobile.'
+        );
+      } finally {
+        setMobileLoading(false);
+      }
+    },
+    [isNative]
   );
 
-  const currentAndroidFolderName = useMemo(() => {
-    if (!currentPath || currentPath === rootPath) return 'Stockage interne';
-    const parts = currentPath.split('/').filter(Boolean);
-    return parts[parts.length - 1] || 'Stockage interne';
-  }, [currentPath, rootPath]);
+  useEffect(() => {
+    if (activeDestTab === 'mobile' && isNative) {
+      loadMobileDirectory(mobilePath);
+    }
+  }, [activeDestTab, isNative, mobilePath, loadMobileDirectory]);
 
-  const androidBreadcrumb = useMemo(() => {
-    if (!currentPath || currentPath === rootPath) return 'Stockage interne';
-    const rel = currentPath.startsWith(rootPath)
-      ? currentPath.slice(rootPath.length).replace(/^\/+/, '')
-      : currentPath;
-    return rel ? `Stockage interne / ${rel}` : 'Stockage interne';
-  }, [currentPath, rootPath]);
+  const loadLanServerDirectory = useCallback(
+    async (conn: NetworkConnection, subPath: string) => {
+      setLanLoading(true);
+      setLanError(null);
+      try {
+        let items: LanRemoteItem[] = [];
+        if (conn.protocol === 'SMB') {
+          items = await browseSmbShare(conn, subPath);
+        } else if (conn.protocol === 'FTP') {
+          items = await browseFtpShare(conn, subPath);
+        } else if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
+          items = await browseWifiLanShare(
+            conn.host,
+            conn.port,
+            subPath,
+            conn.anonymous ? undefined : conn.username,
+            conn.anonymous ? undefined : conn.password
+          );
+        } else {
+          throw new Error(
+            `Protocole ${conn.protocol} non pris en charge pour le transfert direct.`
+          );
+        }
+        setLanItems(items.filter((i) => i.isDirectory));
+      } catch (err) {
+        setLanItems([]);
+        setLanError(
+          err instanceof Error ? err.message : 'Impossible d’ouvrir ce serveur réseau.'
+        );
+      } finally {
+        setLanLoading(false);
+      }
+    },
+    []
+  );
 
-  // Pivot virtual folder children
-  const pivotSubfolders = useMemo(() => {
-    return allFiles
+  useEffect(() => {
+    if (activeDestTab === 'servers' && selectedLanServer) {
+      loadLanServerDirectory(selectedLanServer, lanSubPath);
+    }
+  }, [activeDestTab, selectedLanServer, lanSubPath, loadLanServerDirectory]);
+
+  const currentCloudFolderId =
+    cloudBreadcrumbs.length > 0 ? cloudBreadcrumbs[cloudBreadcrumbs.length - 1].id : '';
+
+  const loadCloudAccountFolder = useCallback(
+    async (acc: CloudAccount, folderId: string) => {
+      setCloudLoading(true);
+      setCloudError(null);
+      try {
+        const list = await listCloudFolder(acc, folderId, (updated) => {
+          setSelectedCloudAccount(updated);
+          onUpdateCloudAccount(updated);
+        });
+        setCloudItems(list.filter((i) => i.isDirectory));
+      } catch (err) {
+        setCloudItems([]);
+        setCloudError(
+          err instanceof Error ? err.message : 'Impossible de lire ce dossier Cloud.'
+        );
+      } finally {
+        setCloudLoading(false);
+      }
+    },
+    [onUpdateCloudAccount]
+  );
+
+  useEffect(() => {
+    if (activeDestTab === 'servers' && selectedCloudAccount) {
+      loadCloudAccountFolder(selectedCloudAccount, currentCloudFolderId);
+    }
+  }, [activeDestTab, selectedCloudAccount, currentCloudFolderId, loadCloudAccountFolder]);
+
+  // Pivot folder hierarchy helpers
+  const sourceEntryIds = useMemo(() => {
+    if (source.kind !== 'local') return new Set<string>();
+    return new Set(source.entries.map((e) => e.id));
+  }, [source]);
+
+  const pivotCurrentFolderName = useMemo(() => {
+    if (pivotParentId === ROOT_IDS.PRIMARY) return 'Dossiers Pivot';
+    const found = pivotFilesSnapshot.find((f) => f.id === pivotParentId);
+    return found?.name || 'Dossier Pivot';
+  }, [pivotParentId, pivotFilesSnapshot]);
+
+  const pivotChildFolders = useMemo(() => {
+    return pivotFilesSnapshot
       .filter(
         (f) =>
           !f.trashed &&
           f.kind === 'folder' &&
           f.parentId === pivotParentId &&
-          !movingFolderIds.has(f.id)
+          !sourceEntryIds.has(f.id)
       )
       .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
-  }, [allFiles, pivotParentId, movingFolderIds]);
+  }, [pivotFilesSnapshot, pivotParentId, sourceEntryIds]);
 
-  const currentPivotFolder = useMemo(
-    () => allFiles.find((f) => f.id === pivotParentId) || null,
-    [allFiles, pivotParentId]
-  );
+  const pivotFolderCounts = useMemo(() => {
+    const map = new Map<string, { dirs: number; files: number }>();
+    for (const f of pivotFilesSnapshot) {
+      if (f.trashed || !f.parentId) continue;
+      const cur = map.get(f.parentId) || { dirs: 0, files: 0 };
+      if (f.kind === 'folder') cur.dirs += 1;
+      else cur.files += 1;
+      map.set(f.parentId, cur);
+    }
+    return map;
+  }, [pivotFilesSnapshot]);
 
-  const currentPivotTitle = useMemo(() => {
-    if (pivotParentId === ROOT_IDS.PRIMARY) return 'Stockage principal';
-    return currentPivotFolder?.name || 'Dossier Pivot';
-  }, [pivotParentId, currentPivotFolder]);
-
-  const handleCreateSubfolder = async (e: React.FormEvent) => {
+  const handleCreateMobileFolder = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = newFolderName.trim();
+    const clean = newMobileFolderName.trim();
     if (!clean) return;
-    setSubmitting(true);
-    setDirError(null);
+    setMobileError(null);
     try {
-      if (browseTab === 'mobile' && isNative) {
-        const res = await PivotDeviceSync.createDeviceDirectory({
-          parentPath: currentPath,
-          name: clean,
-        });
-        if (!res.created) {
-          if (res.needsAllFilesAccess) {
-            setDirError(
-              'Autorisez « Accès tous les fichiers » pour créer un dossier ici.'
-            );
-          } else {
-            setDirError('Impossible de créer le dossier à cet emplacement.');
-          }
-          return;
-        }
-        setNewFolderName('');
-        setCreatingFolder(false);
-        await loadAndroidDirectories(res.path || currentPath);
+      const created = await PivotDeviceSync.createDeviceDirectory({
+        parentPath: mobilePath,
+        name: clean,
+      });
+      setNewMobileFolderOpen(false);
+      setNewMobileFolderName('');
+      if (created.path) {
+        setMobilePath(created.path);
       } else {
-        const created = await createFolder(clean, pivotParentId);
-        setNewFolderName('');
-        setCreatingFolder(false);
-        setPivotParentId(created.id);
-        if (onFolderCreated) await onFolderCreated();
+        await loadMobileDirectory(mobilePath);
       }
     } catch (err) {
-      setDirError(
-        err instanceof Error ? err.message : 'Erreur lors de la création du dossier.'
+      setMobileError(
+        err instanceof Error ? err.message : 'Impossible de créer le dossier sur le mobile.'
+      );
+    }
+  };
+
+  const handleCreatePivotFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newPivotFolderName.trim();
+    if (!clean) return;
+    const created = await createFolder(clean, pivotParentId);
+    const refreshed = await listAllFiles();
+    setPivotFilesSnapshot(refreshed);
+    setNewPivotFolderOpen(false);
+    setNewPivotFolderName('');
+    setPivotHistory((prev) => [...prev, { id: pivotParentId, title: pivotCurrentFolderName }]);
+    setPivotParentId(created.id);
+  };
+
+  const handleCreateCloudSubfolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCloudAccount) return;
+    const clean = newCloudFolderName.trim();
+    if (!clean) return;
+    setCloudError(null);
+    try {
+      await createCloudFolder(
+        selectedCloudAccount,
+        currentCloudFolderId,
+        clean,
+        (updated) => {
+          setSelectedCloudAccount(updated);
+          onUpdateCloudAccount(updated);
+        }
+      );
+      setNewCloudFolderOpen(false);
+      setNewCloudFolderName('');
+      await loadCloudAccountFolder(selectedCloudAccount, currentCloudFolderId);
+    } catch (err) {
+      setCloudError(
+        err instanceof Error ? err.message : 'Impossible de créer le dossier Cloud.'
+      );
+    }
+  };
+
+  const collectLocalPayloads = useCallback(async () => {
+    if (source.kind !== 'local') return [];
+    const results: Array<{
+      id: string;
+      name: string;
+      bytes: Uint8Array;
+      mimeType: string;
+    }> = [];
+    const visitedIds = new Set<string>();
+
+    const collectEntry = async (entry: FileEntry) => {
+      if (entry.trashed || visitedIds.has(entry.id)) return;
+      visitedIds.add(entry.id);
+      if (entry.kind === 'folder') {
+        const children = pivotFilesSnapshot.filter(
+          (f) => !f.trashed && f.parentId === entry.id
+        );
+        for (const ch of children) {
+          await collectEntry(ch);
+        }
+        return;
+      }
+      const bytes = await getFileBlob(entry.id);
+      if (!bytes) return;
+      results.push({
+        id: entry.id,
+        name: entry.name,
+        bytes,
+        mimeType: entry.mimeType || 'application/octet-stream',
+      });
+    };
+
+    for (const entry of source.entries) {
+      await collectEntry(entry);
+    }
+    return results;
+  }, [source, pivotFilesSnapshot]);
+
+  const destinationLabel = useMemo(() => {
+    if (activeDestTab === 'mobile') return mobileDisplayName || 'Stockage interne';
+    if (activeDestTab === 'pivot') return pivotCurrentFolderName;
+    if (selectedLanServer) {
+      const subLabel = lanSubPath ? lanSubPath.split('/').pop() : selectedLanServer.name;
+      return subLabel || selectedLanServer.name;
+    }
+    if (selectedCloudAccount) {
+      if (cloudBreadcrumbs.length > 0) {
+        return cloudBreadcrumbs[cloudBreadcrumbs.length - 1].name;
+      }
+      return selectedCloudAccount.name;
+    }
+    return '';
+  }, [
+    activeDestTab,
+    mobileDisplayName,
+    pivotCurrentFolderName,
+    selectedLanServer,
+    lanSubPath,
+    selectedCloudAccount,
+    cloudBreadcrumbs,
+  ]);
+
+  const canConfirmDestination = useMemo(() => {
+    if (submitting) return false;
+    if (activeDestTab === 'mobile') return isNative;
+    if (activeDestTab === 'pivot') return true;
+    if (selectedLanServer) {
+      if (selectedLanServer.protocol === 'SMB' && !lanSubPath.trim()) {
+        return false;
+      }
+      return true;
+    }
+    return Boolean(selectedCloudAccount);
+  }, [
+    submitting,
+    activeDestTab,
+    isNative,
+    selectedLanServer,
+    lanSubPath,
+    selectedCloudAccount,
+  ]);
+
+  const handleConfirmTransfer = async () => {
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const verbPast =
+        source.kind === 'remote'
+          ? 'transféré'
+          : transferMode === 'move'
+          ? 'déplacé'
+          : 'copié';
+
+      if (activeDestTab === 'mobile') {
+        if (!isNative) {
+          throw new Error('Utilisez l’application Android Pivot pour écrire dans le stockage mobile.');
+        }
+        if (source.kind === 'local') {
+          const movedCount = await transferEntriesToDeviceDir(
+            source.entries,
+            mobilePath,
+            mobileDisplayName,
+            transferMode
+          );
+          if (movedCount === 0) {
+            throw new Error('Aucun fichier valide à transférer (sélectionnez au moins un fichier).');
+          }
+          await onSuccess(
+            `${movedCount} fichier${movedCount > 1 ? 's' : ''} ${verbPast}${movedCount > 1 ? 's' : ''} vers « ${mobileDisplayName} ».`
+          );
+        } else {
+          await PivotDeviceSync.moveOrCopyDeviceFile({
+            targetDirPath: mobilePath,
+            fileName: source.fileName,
+            mode: 'copy',
+            dataBase64: uint8ToBase64(source.bytes),
+          });
+          await onSuccess(`« ${source.fileName} » transféré vers « ${mobileDisplayName} ».`);
+        }
+        onClose();
+        return;
+      }
+
+      if (activeDestTab === 'pivot') {
+        if (source.kind === 'local') {
+          const count = await transferEntriesToPivotFolder(
+            source.entries,
+            pivotParentId,
+            transferMode
+          );
+          if (count === 0) {
+            throw new Error('Aucun élément n’a pu être transféré dans ce dossier.');
+          }
+          await onSuccess(
+            `${count} élément${count > 1 ? 's' : ''} ${verbPast}${count > 1 ? 's' : ''} vers « ${pivotCurrentFolderName} ».`
+          );
+        } else {
+          await saveNewFile({
+            name: source.fileName,
+            parentId: pivotParentId,
+            mimeType: source.mimeType,
+            data: source.bytes,
+          });
+          await onSuccess(`« ${source.fileName} » transféré vers « ${pivotCurrentFolderName} ».`);
+        }
+        onClose();
+        return;
+      }
+
+      // Servers tab (LAN or Cloud)
+      if (selectedLanServer) {
+        if (source.kind === 'remote') {
+          await uploadWifiLanFile(
+            selectedLanServer,
+            lanSubPath,
+            source.fileName,
+            source.bytes,
+            source.mimeType
+          );
+          await onSuccess(`« ${source.fileName} » transféré vers ${selectedLanServer.name}.`);
+          onClose();
+          return;
+        }
+
+        const payloads = await collectLocalPayloads();
+        if (payloads.length === 0) {
+          throw new Error('Aucun fichier lisible à envoyer vers ce serveur.');
+        }
+        const sentIds: string[] = [];
+        for (const item of payloads) {
+          await uploadWifiLanFile(
+            selectedLanServer,
+            lanSubPath,
+            item.name,
+            item.bytes,
+            item.mimeType
+          );
+          sentIds.push(item.id);
+        }
+        if (transferMode === 'move' && sentIds.length > 0) {
+          await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
+        }
+        await onSuccess(
+          `${payloads.length} fichier${payloads.length > 1 ? 's' : ''} ${verbPast}${payloads.length > 1 ? 's' : ''} vers ${selectedLanServer.name}.`
+        );
+        onClose();
+        return;
+      }
+
+      if (selectedCloudAccount) {
+        if (source.kind === 'remote') {
+          await uploadCloudFile(
+            selectedCloudAccount,
+            currentCloudFolderId,
+            source.fileName,
+            source.bytes,
+            source.mimeType,
+            onUpdateCloudAccount
+          );
+          await onSuccess(
+            `« ${source.fileName} » transféré vers ${selectedCloudAccount.name}.`
+          );
+          onClose();
+          return;
+        }
+
+        const payloads = await collectLocalPayloads();
+        if (payloads.length === 0) {
+          throw new Error('Aucun fichier lisible à envoyer vers ce Cloud.');
+        }
+        const sentIds: string[] = [];
+        for (const item of payloads) {
+          await uploadCloudFile(
+            selectedCloudAccount,
+            currentCloudFolderId,
+            item.name,
+            item.bytes,
+            item.mimeType,
+            onUpdateCloudAccount
+          );
+          sentIds.push(item.id);
+        }
+        if (transferMode === 'move' && sentIds.length > 0) {
+          await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
+        }
+        await onSuccess(
+          `${payloads.length} fichier${payloads.length > 1 ? 's' : ''} ${verbPast}${payloads.length > 1 ? 's' : ''} vers ${selectedCloudAccount.name}.`
+        );
+        onClose();
+      }
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : 'Le transfert a échoué. Vérifiez la destination.'
       );
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleMoveHere = async () => {
-    setSubmitting(true);
-    try {
-      if (browseTab === 'mobile' && isNative) {
-        const sampleKind = itemsToMove[0]?.kind || 'document';
-        await onConfirmMove({
-          kind: 'android-path',
-          dirPath: currentPath,
-          folderName: currentAndroidFolderName,
-          pivotParentId: mapDeviceDirPathToPivotRoot(currentPath, sampleKind),
-        });
-      } else {
-        await onConfirmMove({
-          kind: 'pivot-folder',
-          folderId: pivotParentId,
-        });
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const summaryLabel =
-    customTitle ||
-    (itemsToMove.length === 1
-      ? `${confirmVerb} « ${itemsToMove[0].name} »`
-      : `${confirmVerb} ${itemsToMove.length} éléments`);
+  const confirmVerb =
+    source.kind === 'remote'
+      ? 'Transférer'
+      : transferMode === 'move'
+      ? 'Déplacer'
+      : 'Copier';
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
-              <FolderInput className="w-4 h-4" />
+        <div className="flex items-center justify-between gap-3 px-5 pt-5 pb-3.5 border-b border-slate-100 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+              <FolderInput className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
-                {summaryLabel}
+              <h2 className="text-base font-semibold text-slate-900 truncate">
+                {titleText}
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                {customSubtitle || 'Choisissez le dossier de destination sur le mobile'}
+                {source.kind === 'remote'
+                  ? `Depuis ${source.sourceLabel} · Choisissez la destination`
+                  : 'Choisissez le dossier de destination sur le mobile, Pivot ou serveur'}
               </p>
             </div>
           </div>
@@ -249,288 +667,738 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Fermer"
-            className="min-w-[38px] min-h-[38px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+            className="min-w-[38px] min-h-[38px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Mode toggle when native */}
-        {isNative && (
-          <div className="px-4 pt-3 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setBrowseTab('mobile')}
-              className={`flex-1 h-9 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                browseTab === 'mobile'
-                  ? 'bg-sky-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              Tout le mobile
-            </button>
-            <button
-              type="button"
-              onClick={() => setBrowseTab('pivot')}
-              className={`flex-1 h-9 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                browseTab === 'pivot'
-                  ? 'bg-sky-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <Folder className="w-3.5 h-3.5" />
-              Dossiers Pivot
-            </button>
+        {/* Mode Déplacer / Copier */}
+        {source.kind === 'local' && (
+          <div className="px-5 pt-3 flex items-center justify-between gap-2 shrink-0">
+            <span className="text-xs font-medium text-slate-500">Action :</span>
+            <div className="inline-flex rounded-xl bg-slate-100 p-0.5">
+              <button
+                type="button"
+                onClick={() => setTransferMode('move')}
+                className={`h-7 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  transferMode === 'move'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Déplacer
+              </button>
+              <button
+                type="button"
+                onClick={() => setTransferMode('copy')}
+                className={`h-7 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  transferMode === 'copy'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Copier
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Body */}
-        <div className="p-4 overflow-y-auto flex-1 space-y-3">
-          {browseTab === 'mobile' && isNative ? (
+        {/* 3 Destination Tabs: Tout le mobile | Dossiers Pivot | Serveurs */}
+        <div className="px-5 pt-3 pb-2 shrink-0">
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveDestTab('mobile')}
+              className={`h-11 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                activeDestTab === 'mobile'
+                  ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Smartphone className="w-4 h-4 shrink-0" />
+              <span className="truncate">Tout le mobile</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveDestTab('pivot')}
+              className={`h-11 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                activeDestTab === 'pivot'
+                  ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Folder className="w-4 h-4 shrink-0" />
+              <span className="truncate">Dossiers Pivot</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveDestTab('servers')}
+              className={`h-11 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                activeDestTab === 'servers'
+                  ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Server className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                Serveurs ({networks.length + cloudAccounts.length})
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable Tab Content */}
+        <div className="px-5 pb-4 pt-1 overflow-y-auto flex-1 space-y-3">
+          {submitError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+              {submitError}
+            </div>
+          )}
+
+          {/* TAB 1: TOUT LE MOBILE */}
+          {activeDestTab === 'mobile' && (
             <>
-              {!allFilesAccess && (
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2.5">
-                  <div className="flex items-start gap-2 min-w-0">
-                    <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <p className="text-xs text-amber-900">
-                      Autorisez « Accès tous les fichiers » pour déplacer librement dans tous les dossiers Android.
-                    </p>
-                  </div>
-                  {onRequestAllFilesAccess && (
-                    <button
-                      type="button"
-                      onClick={onRequestAllFilesAccess}
-                      className="h-8 px-2.5 rounded-lg bg-amber-600 text-white text-xs font-semibold shrink-0 hover:bg-amber-700"
-                    >
-                      Autoriser
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Quick shortcuts across mobile */}
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {androidQuickShortcuts.map((sc) => {
-                  const Icon = sc.icon;
-                  const active = currentPath === sc.path;
-                  return (
-                    <button
-                      key={sc.path}
-                      type="button"
-                      onClick={() => void loadAndroidDirectories(sc.path)}
-                      className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                        active
-                          ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      {sc.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Breadcrumb + Up + New folder */}
-              <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  {currentPath !== rootPath && (
-                    <button
-                      type="button"
-                      onClick={() => void loadAndroidDirectories(parentPath || rootPath)}
-                      aria-label="Dossier parent"
-                      className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
-                    >
-                      <ArrowLeft className="w-4 h-4" />
-                    </button>
-                  )}
-                  <p className="text-xs font-semibold text-slate-800 truncate">
-                    {androidBreadcrumb}
+              {!isNative ? (
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-2">
+                  <p className="font-semibold text-slate-800">
+                    Navigation directe du stockage mobile disponible dans l’APK Android
+                  </p>
+                  <p>
+                    Utilisez « Dossiers Pivot » ou l’onglet « Serveurs » ci-dessus depuis votre navigateur.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setCreatingFolder((v) => !v)}
-                  className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1 shrink-0"
-                >
-                  <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
-                  Nouveau
-                </button>
-              </div>
-
-              {creatingFolder && (
-                <form
-                  onSubmit={handleCreateSubfolder}
-                  className="flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    placeholder="Nom du nouveau dossier"
-                    className="flex-1 h-9 px-3 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                  <button
-                    type="submit"
-                    disabled={submitting || !newFolderName.trim()}
-                    className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 disabled:opacity-60"
-                  >
-                    Créer
-                  </button>
-                </form>
-              )}
-
-              {dirError && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
-                  {dirError}
-                </div>
-              )}
-
-              {loadingDirs ? (
-                <div className="py-10 text-center text-xs text-slate-500">
-                  Lecture des dossiers du mobile...
-                </div>
-              ) : deviceDirs.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. Vous pouvez déplacer directement dans « {currentAndroidFolderName} ».
-                </div>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                  {deviceDirs.map((dir) => (
-                    <button
-                      key={dir.path}
-                      type="button"
-                      onClick={() => void loadAndroidDirectories(dir.path)}
-                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                <>
+                  {/* Quick Mobile Shortcut Chips */}
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                    {MOBILE_SHORTCUTS.map((chip) => {
+                      const active =
+                        mobilePath.toLowerCase() === chip.path.toLowerCase();
+                      return (
+                        <button
+                          key={chip.path}
+                          type="button"
+                          onClick={() => {
+                            setNewMobileFolderOpen(false);
+                            setMobilePath(chip.path);
+                          }}
+                          className={`h-9 px-3 rounded-xl border text-xs font-medium flex items-center gap-1.5 shrink-0 transition-colors ${
+                            active
+                              ? 'border-sky-500 bg-sky-50 text-sky-700'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {renderShortcutIcon(chip.icon)}
+                          <span>{chip.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Current Mobile Path Bar */}
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {mobilePath !== '' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parts = mobilePath.split('/').filter(Boolean);
+                            parts.pop();
+                            setMobilePath(parts.join('/'));
+                          }}
+                          className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 hover:bg-slate-100 shrink-0"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          Retour
+                        </button>
+                      )}
+                      <span className="text-sm font-semibold text-slate-800 truncate">
+                        {mobileDisplayName}
+                      </span>
+                    </div>
+                    {mobileCanCreate && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewMobileFolderName('');
+                          setNewMobileFolderOpen((v) => !v);
+                        }}
+                        className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
+                        Nouveau
+                      </button>
+                    )}
+                  </div>
+
+                  {newMobileFolderOpen && (
+                    <form
+                      onSubmit={handleCreateMobileFolder}
+                      className="flex items-center gap-2 p-2.5 rounded-xl bg-sky-50/70 border border-sky-200"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 truncate">
-                            {dir.name}
-                          </p>
-                          <p className="text-[11px] text-slate-500 tabular-nums">
-                            {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} · {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
-                          </p>
-                        </div>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
-                </div>
+                      <input
+                        type="text"
+                        autoFocus
+                        value={newMobileFolderName}
+                        onChange={(e) => setNewMobileFolderName(e.target.value)}
+                        placeholder="Nom du nouveau dossier"
+                        className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        className="h-9 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
+                      >
+                        Créer
+                      </button>
+                    </form>
+                  )}
+
+                  {mobileError && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                      {mobileError}
+                    </div>
+                  )}
+
+                  {mobileLoading ? (
+                    <div className="py-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-sky-600" />
+                      Lecture des dossiers du téléphone...
+                    </div>
+                  ) : mobileDirs.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-500 border border-slate-100 rounded-xl">
+                      Aucun sous-dossier ici. Vous pouvez directement confirmer l’envoi dans « {mobileDisplayName} ».
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                      {mobileDirs.map((dir) => (
+                        <button
+                          key={dir.path}
+                          type="button"
+                          onClick={() => {
+                            setNewMobileFolderOpen(false);
+                            setMobilePath(dir.path);
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">
+                                {dir.name}
+                              </p>
+                              <p className="text-xs text-slate-500 tabular-nums">
+                                {dir.dirCount} dossier{dir.dirCount > 1 ? 's' : ''} ·{' '}
+                                {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
               )}
             </>
-          ) : (
+          )}
+
+          {/* TAB 2: DOSSIERS PIVOT */}
+          {activeDestTab === 'pivot' && (
             <>
-              {/* Pivot folder hierarchy */}
-              <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2">
+              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
                 <div className="flex items-center gap-2 min-w-0">
-                  {pivotParentId !== ROOT_IDS.PRIMARY && (
+                  {pivotHistory.length > 0 && (
                     <button
                       type="button"
-                      onClick={() =>
-                        setPivotParentId(
-                          currentPivotFolder?.parentId || ROOT_IDS.PRIMARY
-                        )
-                      }
-                      aria-label="Dossier parent"
-                      className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
+                      onClick={() => {
+                        const prev = pivotHistory[pivotHistory.length - 1];
+                        setPivotHistory((h) => h.slice(0, -1));
+                        setPivotParentId(prev.id);
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 hover:bg-slate-100 shrink-0"
                     >
-                      <ArrowLeft className="w-4 h-4" />
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Retour
                     </button>
                   )}
-                  <p className="text-xs font-semibold text-slate-800 truncate">
-                    {currentPivotTitle}
-                  </p>
+                  <span className="text-sm font-semibold text-slate-800 truncate">
+                    {pivotCurrentFolderName}
+                  </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setCreatingFolder((v) => !v)}
-                  className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1 shrink-0"
+                  onClick={() => {
+                    setNewPivotFolderName('');
+                    setNewPivotFolderOpen((v) => !v);
+                  }}
+                  className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center gap-1.5 shrink-0"
                 >
                   <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
                   Nouveau
                 </button>
               </div>
 
-              {creatingFolder && (
+              {newPivotFolderOpen && (
                 <form
-                  onSubmit={handleCreateSubfolder}
-                  className="flex items-center gap-2"
+                  onSubmit={handleCreatePivotFolder}
+                  className="flex items-center gap-2 p-2.5 rounded-xl bg-sky-50/70 border border-sky-200"
                 >
                   <input
                     type="text"
                     autoFocus
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    placeholder="Nom du nouveau dossier"
-                    className="flex-1 h-9 px-3 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    value={newPivotFolderName}
+                    onChange={(e) => setNewPivotFolderName(e.target.value)}
+                    placeholder="Nom du dossier Pivot"
+                    className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
                   />
                   <button
                     type="submit"
-                    disabled={submitting || !newFolderName.trim()}
-                    className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 disabled:opacity-60"
+                    className="h-9 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
                   >
                     Créer
                   </button>
                 </form>
               )}
 
-              {pivotSubfolders.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. Déplacez directement dans « {currentPivotTitle} ».
+              {pivotChildFolders.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 border border-slate-100 rounded-xl">
+                  Aucun sous-dossier ici. Appuyez sur le bouton bleu ci-dessous pour enregistrer dans « {pivotCurrentFolderName} ».
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                  {pivotSubfolders.map((folder) => (
-                    <button
-                      key={folder.id}
-                      type="button"
-                      onClick={() => setPivotParentId(folder.id)}
-                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                        <span className="text-sm font-medium text-slate-900 truncate">
-                          {folder.name}
-                        </span>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
+                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                  {pivotChildFolders.map((folder) => {
+                    const counts = pivotFolderCounts.get(folder.id) || { dirs: 0, files: 0 };
+                    return (
+                      <button
+                        key={folder.id}
+                        type="button"
+                        onClick={() => {
+                          setNewPivotFolderOpen(false);
+                          setPivotHistory((prev) => [
+                            ...prev,
+                            { id: pivotParentId, title: pivotCurrentFolderName },
+                          ]);
+                          setPivotParentId(folder.id);
+                        }}
+                        className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-slate-900 truncate">
+                              {folder.name}
+                            </p>
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              {counts.dirs} dossier{counts.dirs > 1 ? 's' : ''} · {counts.files}{' '}
+                              fichier{counts.files > 1 ? 's' : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </>
           )}
+
+          {/* TAB 3: SERVEURS ENREGISTRÉS (RÉSEAU LAN / SMB / FTP / WEBDAV + CLOUD) */}
+          {activeDestTab === 'servers' && (
+            <>
+              {!selectedLanServer && !selectedCloudAccount ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <span className="text-xs font-semibold text-slate-700">
+                      Choisissez un serveur enregistré ou un compte Cloud
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenAddServer();
+                      }}
+                      className="h-7 px-2.5 rounded-lg bg-white border border-slate-200 text-sky-700 hover:bg-sky-50 text-xs font-semibold flex items-center gap-1 shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Ajouter
+                    </button>
+                  </div>
+
+                  {networks.length === 0 && cloudAccounts.length === 0 ? (
+                    <div className="py-10 px-4 text-center border border-slate-200/80 rounded-2xl space-y-3">
+                      <Server className="w-8 h-8 text-slate-400 mx-auto" />
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-slate-800">
+                          Aucun serveur enregistré
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Ajoutez un serveur réseau (SMB, FTP, WebDAV, Wi-Fi) ou un compte Cloud dans l’onglet Réseau.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenAddServer();
+                        }}
+                        className="h-9 px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
+                      >
+                        Ajouter un serveur maintenant
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {networks.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 px-1">
+                            Serveurs réseau (Wi-Fi / SMB / FTP / WebDAV)
+                          </p>
+                          <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                            {networks.map((conn) => (
+                              <button
+                                key={conn.id}
+                                type="button"
+                                onClick={() => {
+                                  setLanSubPath('');
+                                  setLanError(null);
+                                  setSelectedLanServer(conn);
+                                }}
+                                className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+                                    {conn.protocol === 'Wi-Fi (LAN)' ? (
+                                      <Wifi className="w-4 h-4" />
+                                    ) : (
+                                      <Server className="w-4 h-4" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-medium text-slate-900 truncate">
+                                      {conn.name}
+                                    </p>
+                                    <p className="text-xs font-mono text-slate-500 truncate">
+                                      {conn.protocol} · {conn.host}:{conn.port}
+                                    </p>
+                                  </div>
+                                </div>
+                                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {cloudAccounts.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 px-1">
+                            Comptes Cloud connectés
+                          </p>
+                          <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                            {cloudAccounts.map((acc) => {
+                              const meta = getCloudProviderMeta(acc.provider);
+                              return (
+                                <button
+                                  key={acc.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setCloudBreadcrumbs([]);
+                                    setCloudError(null);
+                                    setSelectedCloudAccount(acc);
+                                  }}
+                                  className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                                >
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <div
+                                      className="w-9 h-9 rounded-xl text-white flex items-center justify-center shrink-0"
+                                      style={{ backgroundColor: meta.color }}
+                                    >
+                                      <Cloud className="w-4 h-4" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-sm font-medium text-slate-900 truncate">
+                                        {acc.name}
+                                      </p>
+                                      <p className="text-xs text-slate-500 truncate">
+                                        {meta.shortLabel}
+                                        {acc.email
+                                          ? ` · ${acc.email}`
+                                          : acc.username
+                                          ? ` · ${acc.username}`
+                                          : ''}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : selectedLanServer ? (
+                <>
+                  {/* LAN Server Path Bar */}
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (lanSubPath) {
+                            const parts = lanSubPath.split('/').filter(Boolean);
+                            parts.pop();
+                            setLanSubPath(parts.join('/'));
+                          } else {
+                            setSelectedLanServer(null);
+                          }
+                        }}
+                        className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 hover:bg-slate-100 shrink-0"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        {lanSubPath ? 'Retour' : 'Serveurs'}
+                      </button>
+                      <span className="text-sm font-semibold text-slate-800 truncate">
+                        {selectedLanServer.name}
+                        {lanSubPath ? ` / ${lanSubPath}` : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => loadLanServerDirectory(selectedLanServer, lanSubPath)}
+                      aria-label="Actualiser"
+                      className="min-w-[32px] h-8 flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-100"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${lanLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  {selectedLanServer.protocol === 'SMB' && !lanSubPath && (
+                    <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 space-y-2">
+                      <p>
+                        Ouvrez d’abord un dossier partagé SMB ci-dessous avant d’y envoyer vos fichiers.
+                      </p>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const clean = manualSmbShare.trim().replace(/^\/+|\/+$/g, '');
+                          if (clean) {
+                            setManualSmbShare('');
+                            setLanSubPath(clean);
+                          }
+                        }}
+                        className="flex items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={manualSmbShare}
+                          onChange={(e) => setManualSmbShare(e.target.value)}
+                          placeholder="Nom du partage (ex : Public, Disque dur)"
+                          className="flex-1 h-8 px-2.5 rounded-lg border border-sky-300 bg-white text-xs"
+                        />
+                        <button
+                          type="submit"
+                          className="h-8 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold"
+                        >
+                          Ouvrir
+                        </button>
+                      </form>
+                    </div>
+                  )}
+
+                  {lanError && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      {lanError}
+                    </div>
+                  )}
+
+                  {lanLoading ? (
+                    <div className="py-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-sky-600" />
+                      Connexion à {selectedLanServer.name}...
+                    </div>
+                  ) : lanItems.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500 border border-slate-100 rounded-xl">
+                      {selectedLanServer.protocol === 'SMB' && !lanSubPath
+                        ? 'Saisissez ou sélectionnez le nom du partage SMB ci-dessus.'
+                        : `Aucun sous-dossier ici. Vous pouvez envoyer directement dans « ${destinationLabel} ».`}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                      {lanItems.map((dir) => (
+                        <button
+                          key={`${dir.url}-${dir.name}`}
+                          type="button"
+                          onClick={() => {
+                            if (selectedLanServer.protocol === 'SMB' && dir.smbPath) {
+                              setLanSubPath(dir.smbPath.replace(/^\/+|\/+$/g, ''));
+                              return;
+                            }
+                            if (selectedLanServer.protocol === 'FTP' && dir.ftpPath) {
+                              setLanSubPath(dir.ftpPath.replace(/^\/+/, ''));
+                              return;
+                            }
+                            const next = lanSubPath
+                              ? `${lanSubPath.replace(/\/$/, '')}/${dir.name}`
+                              : dir.name;
+                            setLanSubPath(next);
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <span className="text-sm font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </span>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : selectedCloudAccount ? (
+                <>
+                  {/* Cloud Account Path Bar */}
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (cloudBreadcrumbs.length > 0) {
+                            setCloudBreadcrumbs((prev) => prev.slice(0, -1));
+                          } else {
+                            setSelectedCloudAccount(null);
+                          }
+                        }}
+                        className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-medium flex items-center gap-1 hover:bg-slate-100 shrink-0"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        {cloudBreadcrumbs.length > 0 ? 'Retour' : 'Serveurs'}
+                      </button>
+                      <span className="text-sm font-semibold text-slate-800 truncate">
+                        {cloudBreadcrumbs.length > 0
+                          ? cloudBreadcrumbs[cloudBreadcrumbs.length - 1].name
+                          : selectedCloudAccount.name}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewCloudFolderName('');
+                        setNewCloudFolderOpen((v) => !v);
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
+                      Nouveau
+                    </button>
+                  </div>
+
+                  {newCloudFolderOpen && (
+                    <form
+                      onSubmit={handleCreateCloudSubfolder}
+                      className="flex items-center gap-2 p-2.5 rounded-xl bg-sky-50/70 border border-sky-200"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={newCloudFolderName}
+                        onChange={(e) => setNewCloudFolderName(e.target.value)}
+                        placeholder="Nom du dossier Cloud"
+                        className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        className="h-9 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700"
+                      >
+                        Créer
+                      </button>
+                    </form>
+                  )}
+
+                  {cloudError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                      {cloudError}
+                    </div>
+                  )}
+
+                  {cloudLoading ? (
+                    <div className="py-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-sky-600" />
+                      Chargement des dossiers Cloud...
+                    </div>
+                  ) : cloudItems.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500 border border-slate-100 rounded-xl">
+                      Aucun sous-dossier ici. Appuyez sur le bouton bleu ci-dessous pour envoyer dans « {destinationLabel} ».
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden bg-white">
+                      {cloudItems.map((dir) => (
+                        <button
+                          key={dir.id}
+                          type="button"
+                          onClick={() => {
+                            setNewCloudFolderOpen(false);
+                            setCloudBreadcrumbs((prev) => [
+                              ...prev,
+                              { id: dir.path, name: dir.name },
+                            ]);
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 transition-colors text-left"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <span className="text-sm font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </span>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </>
+          )}
         </div>
 
-        {/* Footer CTA */}
-        <div className="px-4 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2.5">
+        {/* Footer Buttons */}
+        <div className="px-5 py-4 border-t border-slate-100 bg-white flex items-center gap-3 shrink-0">
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+            className="h-11 px-5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-sm font-medium shrink-0 disabled:opacity-60"
           >
             Annuler
           </button>
           <button
             type="button"
-            disabled={submitting}
-            onClick={() => void handleMoveHere()}
-            className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 shadow-xs"
+            disabled={!canConfirmDestination}
+            onClick={handleConfirmTransfer}
+            className="flex-1 h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50 transition-colors truncate"
           >
-            <Check className="w-4 h-4" />
-            <span className="truncate">
-              {submitting
-                ? 'Transfert en cours...'
-                : `${confirmVerb} vers « ${
-                    browseTab === 'mobile' && isNative
-                      ? currentAndroidFolderName
-                      : currentPivotTitle
-                  } »`}
-            </span>
+            {submitting ? (
+              <>
+                <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                <span>Transfert en cours...</span>
+              </>
+            ) : (
+              <>
+                <Check className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  {destinationLabel
+                    ? `${confirmVerb} vers « ${destinationLabel} »`
+                    : 'Sélectionnez un serveur'}
+                </span>
+              </>
+            )}
           </button>
         </div>
       </div>

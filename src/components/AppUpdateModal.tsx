@@ -36,32 +36,29 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const runCheck = useCallback(
-    async (force = true) => {
-      setChecking(true);
-      setError(null);
-      try {
-        const res = await checkForAppUpdate({ force });
-        setResult(res);
-        onUpdateStateChange?.(res);
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Impossible de vérifier les mises à jour pour le moment.'
-        );
-      } finally {
-        setChecking(false);
-      }
-    },
-    [onUpdateStateChange]
-  );
+  const runCheck = useCallback(async () => {
+    setChecking(true);
+    setError(null);
+    try {
+      const res = await checkForAppUpdate();
+      setResult(res);
+      onUpdateStateChange?.(res);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de vérifier les mises à jour pour le moment.'
+      );
+    } finally {
+      setChecking(false);
+    }
+  }, [onUpdateStateChange]);
 
   const handleLaunchUpdate = useCallback(async () => {
     setUpdating(true);
     setError(null);
     try {
-      const target = result || (await checkForAppUpdate({ force: true }));
+      const target = result || (await checkForAppUpdate());
       await applyOneClickAppUpdate(target, (ev) => setProgress(ev));
     } catch (err) {
       setError(
@@ -75,7 +72,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
   useEffect(() => {
     if (!initialCheckResult) {
-      runCheck(false);
+      runCheck();
     }
   }, [initialCheckResult, runCheck]);
 
@@ -87,19 +84,12 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     }
   }, [autoStart, checking, updating, error, current.isNative, result?.otaAsset, handleLaunchUpdate]);
 
-  const isWindowsClient =
-    typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent || '');
-
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
+      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
           <div className="flex items-center gap-2.5">
-            <img
-              src="/pivot-icon.png"
-              alt="Pivot"
-              className="w-7 h-7 rounded-lg shadow-xs object-cover shrink-0"
-            />
+            <DownloadCloud className="w-5 h-5 text-sky-600" />
             <h2 className="text-base font-semibold text-slate-900">
               Mise à jour de Pivot
             </h2>
@@ -115,10 +105,10 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto">
+        <div className="p-5 space-y-4">
           <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between gap-3">
             <div>
-              <p className="text-xs font-medium text-slate-500">Version installée</p>
+              <p className="text-xs font-medium text-slate-500">Version exécutée</p>
               <p className="text-sm font-semibold text-slate-900 font-mono">
                 {current.releaseTag || `v${current.version}`}
               </p>
@@ -126,7 +116,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             <button
               type="button"
               disabled={checking || updating}
-              onClick={() => void runCheck(true)}
+              onClick={runCheck}
               className="h-9 px-3 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
@@ -141,7 +131,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             </div>
           ) : result ? (
             <div
-              className={`rounded-xl border p-4 space-y-2.5 ${
+              className={`rounded-xl border p-4 space-y-2 ${
                 result.hasUpdate
                   ? 'bg-sky-50 border-sky-200'
                   : 'bg-emerald-50 border-emerald-200'
@@ -153,7 +143,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                 ) : (
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                 )}
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0">
                   <p className="text-sm font-semibold text-slate-900">
                     {result.hasUpdate
                       ? `Mise à jour disponible : ${result.latestVersionLabel}`
@@ -165,65 +155,18 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                       Paquet OTA direct : {formatBytes(result.otaAsset.size)}
                     </p>
                   )}
-
-                  <div className="mt-2.5 flex flex-col gap-1.5">
-                    {isWindowsClient && result.winInstallerAsset && (
-                      <a
-                        href={result.winInstallerAsset.browserDownloadUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Installateur Windows .EXE ({formatBytes(result.winInstallerAsset.size)})
-                      </a>
-                    )}
-                    {isWindowsClient && result.winPortableAsset && (
-                      <a
-                        href={result.winPortableAsset.browserDownloadUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Version Windows portable .EXE ({formatBytes(result.winPortableAsset.size)})
-                      </a>
-                    )}
-                    {result.apkAsset && (
-                      <a
-                        href={result.apkAsset.browserDownloadUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Télécharger l’APK Android ({formatBytes(result.apkAsset.size)})
-                      </a>
-                    )}
-                    {!isWindowsClient && result.winInstallerAsset && (
-                      <a
-                        href={result.winInstallerAsset.browserDownloadUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        Installateur Windows .EXE ({formatBytes(result.winInstallerAsset.size)})
-                      </a>
-                    )}
-                  </div>
                 </div>
               </div>
-
-              {result.releaseNotes && (
-                <div className="pt-2 border-t border-slate-200/70">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
-                    Notes de version
-                  </p>
-                  <div className="max-h-28 overflow-y-auto text-xs text-slate-700 whitespace-pre-line leading-relaxed pr-1">
-                    {result.releaseNotes.slice(0, 900)}
-                  </div>
-                </div>
+              {result.apkAsset && (
+                <a
+                  href={result.apkAsset.browserDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:underline pt-1"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Télécharger l’APK complet ({formatBytes(result.apkAsset.size)})
+                </a>
               )}
             </div>
           ) : null}
@@ -263,7 +206,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             <button
               type="button"
               disabled={checking || updating || (current.isNative && !result?.otaAsset)}
-              onClick={() => void handleLaunchUpdate()}
+              onClick={handleLaunchUpdate}
               className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
             >
               <DownloadCloud className="w-4 h-4" />

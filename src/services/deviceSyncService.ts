@@ -1,7 +1,5 @@
 import { Capacitor } from '@capacitor/core';
 import type {
-  DesktopDriveInfo,
-  DesktopFsItem,
   DeviceStorageStats,
   FileEntry,
   FileKind,
@@ -14,19 +12,11 @@ import {
   detectKindFromFilename,
   listSyncRoots,
   saveSyncRoot,
-  uint8ToBase64,
   upsertSyncedEntries,
 } from './fileStore';
 import {
-  isElectronDesktop,
-  probeDesktopBridgeAvailability,
-} from './lanWifiService';
-import {
-  type DeviceDirectoryItem,
-  type DeviceStorageRoot,
   type DeviceStorageStatusResult,
   PivotDeviceSync,
-  type SafTreeRoot,
   type ScannedDeviceFile,
 } from './pivotDevicePlugin';
 
@@ -87,29 +77,6 @@ export async function getRealStorageStats(files: FileEntry[]): Promise<DeviceSto
     }
   }
 
-  if (isElectronDesktop()) {
-    try {
-      const drives = await listDesktopDrives();
-      if (drives.length > 0) {
-        const fixedDrives = drives.filter(
-          (d) => d.driveType === 'fixed' || d.driveType === 'removable'
-        );
-        const targetDrives = fixedDrives.length > 0 ? fixedDrives : drives;
-        const totalBytes = targetDrives.reduce((acc, d) => acc + d.totalBytes, 0);
-        const freeBytes = targetDrives.reduce((acc, d) => acc + d.freeBytes, 0);
-        if (totalBytes > 0) {
-          return {
-            totalBytes,
-            freeBytes,
-            source: 'desktop',
-          };
-        }
-      }
-    } catch {
-      // Fall back below
-    }
-  }
-
   if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
     try {
       const est = await navigator.storage.estimate();
@@ -146,14 +113,9 @@ export async function getNativeStorageStatus(): Promise<DeviceStorageStatusResul
   }
 }
 
-let cachedApps: InstalledAppEntry[] = [];
-let lastAppsFetchAt = 0;
-const APPS_CACHE_TTL_MS = 90_000;
-
 export async function syncAndroidDevice(options: {
   requestPermission?: boolean;
   openAllFilesSettings?: boolean;
-  forceAppsRefresh?: boolean;
 } = {}): Promise<MobileSyncSummary> {
   if (!Capacitor.isNativePlatform()) {
     const webResult = await syncLinkedWebFolders();
@@ -175,21 +137,15 @@ export async function syncAndroidDevice(options: {
   }
 
   let status = await PivotDeviceSync.getStorageStatus();
-  if (
-    (options.openAllFilesSettings && !status.allFilesAccess) ||
-    (options.requestPermission && !(status.hasAllMedia ?? status.granted)) ||
-    !status.granted
-  ) {
+  if (options.requestPermission && !(status.hasAllMedia ?? status.granted)) {
+    status = await PivotDeviceSync.requestStorageAccess({
+      openAllFilesSettings: Boolean(options.openAllFilesSettings),
+    });
+  } else if (!status.granted) {
     status = await PivotDeviceSync.requestStorageAccess({
       openAllFilesSettings: Boolean(options.openAllFilesSettings),
     });
   }
-
-  const nowTs = Date.now();
-  const shouldFetchApps =
-    Boolean(options.forceAppsRefresh) ||
-    cachedApps.length === 0 ||
-    nowTs - lastAppsFetchAt > APPS_CACHE_TTL_MS;
 
   const [scanRes, appsRes] = await Promise.all([
     PivotDeviceSync.scanDeviceFiles().catch(() => ({
@@ -197,17 +153,10 @@ export async function syncAndroidDevice(options: {
       total: 0,
       allFilesAccess: status.allFilesAccess,
     })),
-    shouldFetchApps
-      ? PivotDeviceSync.listInstalledApps().catch(() => ({
-          apps: cachedApps,
-        }))
-      : Promise.resolve({ apps: cachedApps }),
+    PivotDeviceSync.listInstalledApps().catch(() => ({
+      apps: [] as InstalledAppEntry[],
+    })),
   ]);
-
-  if (shouldFetchApps && appsRes.apps && appsRes.apps.length > 0) {
-    cachedApps = appsRes.apps;
-    lastAppsFetchAt = Date.now();
-  }
 
   const now = Date.now();
   const mappedEntries: FileEntry[] = (scanRes.files || []).map((item) => ({
@@ -438,24 +387,12 @@ export async function subscribeToDeviceChanges(
   onChange: () => void
 ): Promise<() => void> {
   let listenerHandle: { remove: () => Promise<void> } | null = null;
-  let debounceTimer: number | null = null;
-
-  const triggerDebounced = () => {
-    if (debounceTimer !== null) {
-      window.clearTimeout(debounceTimer);
-    }
-    debounceTimer = window.setTimeout(() => {
-      debounceTimer = null;
-      onChange();
-    }, 1200);
-  };
-
   if (Capacitor.isNativePlatform()) {
     try {
       listenerHandle = await PivotDeviceSync.addListener(
         'deviceFilesChanged',
         () => {
-          triggerDebounced();
+          onChange();
         }
       );
     } catch {
@@ -465,7 +402,7 @@ export async function subscribeToDeviceChanges(
 
   const handleResumeLike = () => {
     if (document.visibilityState === 'visible') {
-      triggerDebounced();
+      onChange();
     }
   };
   window.addEventListener('pageshow', handleResumeLike);
@@ -474,222 +411,11 @@ export async function subscribeToDeviceChanges(
     if (document.visibilityState === 'visible') {
       onChange();
     }
-  }, 45_000);
+  }, 4000);
 
   return () => {
-    if (debounceTimer !== null) {
-      window.clearTimeout(debounceTimer);
-    }
     window.clearInterval(intervalId);
     window.removeEventListener('pageshow', handleResumeLike);
     listenerHandle?.remove().catch(() => {});
   };
-}
-
-export async function listDesktopDrives(
-  forceRefresh = false
-): Promise<DesktopDriveInfo[]> {
-  if (!isElectronDesktop()) {
-    const ok = await probeDesktopBridgeAvailability();
-    if (!ok) return [];
-  }
-  const qs = forceRefresh ? '?refresh=1' : '';
-  const res = await fetch(`/__pivot_desktop/drives${qs}`, { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error('Impossible de lister les disques de cet ordinateur.');
-  }
-  const data = (await res.json()) as { drives?: DesktopDriveInfo[] };
-  return Array.isArray(data.drives) ? data.drives : [];
-}
-
-export async function listDesktopDirectory(dirPath: string): Promise<{
-  path: string;
-  parentPath: string | null;
-  items: DesktopFsItem[];
-}> {
-  const qs = new URLSearchParams({ path: dirPath });
-  const res = await fetch(`/__pivot_desktop/fs/list?${qs.toString()}`, {
-    cache: 'no-store',
-  });
-  const json = (await res.json()) as {
-    path?: string;
-    parentPath?: string | null;
-    items?: DesktopFsItem[];
-    error?: string;
-  };
-  if (!res.ok || json.error) {
-    throw new Error(json.error || 'Dossier inaccessible sur ce disque.');
-  }
-  return {
-    path: json.path || dirPath,
-    parentPath: json.parentPath ?? null,
-    items: Array.isArray(json.items) ? json.items : [],
-  };
-}
-
-export function getDesktopFileStreamUrl(filePath: string): string {
-  const qs = new URLSearchParams({ path: filePath });
-  return `/__pivot_desktop/fs/read?${qs.toString()}`;
-}
-
-export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array> {
-  const res = await fetch(getDesktopFileStreamUrl(filePath), {
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    throw new Error('Impossible de lire ce fichier sur le disque.');
-  }
-  return new Uint8Array(await res.arrayBuffer());
-}
-
-export async function writeDesktopFileBytes(
-  filePath: string,
-  bytes: Uint8Array | Blob
-): Promise<void> {
-  const qs = new URLSearchParams({ path: filePath });
-  const body =
-    bytes instanceof Blob ? bytes : new Blob([new Uint8Array(bytes)]);
-  const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body,
-  });
-  const json = (await res.json()) as { saved?: boolean; error?: string };
-  if (!res.ok || json.error) {
-    throw new Error(json.error || 'Impossible d’enregistrer le fichier sur le disque.');
-  }
-}
-
-export async function createDesktopFolder(dirPath: string): Promise<void> {
-  const res = await fetch('/__pivot_desktop/fs/mkdir', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: dirPath }),
-  });
-  const json = (await res.json()) as { created?: boolean; error?: string };
-  if (!res.ok || json.error) {
-    throw new Error(json.error || 'Impossible de créer le dossier sur le disque.');
-  }
-}
-
-export async function renameDesktopPath(
-  fromPath: string,
-  toPath: string
-): Promise<void> {
-  const res = await fetch('/__pivot_desktop/fs/rename', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fromPath, toPath }),
-  });
-  const json = (await res.json()) as { renamed?: boolean; error?: string };
-  if (!res.ok || json.error) {
-    throw new Error(json.error || 'Impossible de renommer cet élément.');
-  }
-}
-
-export async function deleteDesktopPath(
-  targetPath: string,
-  isDirectory: boolean
-): Promise<void> {
-  const res = await fetch('/__pivot_desktop/fs/delete', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: targetPath, isDirectory }),
-  });
-  const json = (await res.json()) as { deleted?: boolean; error?: string };
-  if (!res.ok || json.error) {
-    throw new Error(json.error || 'Impossible de supprimer cet élément.');
-  }
-}
-
-export interface MobileFolderListing {
-  rootPath: string;
-  currentPath: string;
-  parentPath: string;
-  allFilesAccess: boolean;
-  directories: DeviceDirectoryItem[];
-  files: ScannedDeviceFile[];
-}
-
-export async function getMobileStorageRoots(): Promise<{
-  roots: DeviceStorageRoot[];
-  safTrees: SafTreeRoot[];
-  allFilesAccess: boolean;
-  persistedTrees: number;
-}> {
-  if (!Capacitor.isNativePlatform()) {
-    return { roots: [], safTrees: [], allFilesAccess: false, persistedTrees: 0 };
-  }
-  return PivotDeviceSync.getDeviceStorageRoots();
-}
-
-export async function listMobileDirectoryContents(options?: {
-  dirPath?: string;
-  safTreeUri?: string;
-  documentId?: string;
-}): Promise<MobileFolderListing> {
-  if (!Capacitor.isNativePlatform()) {
-    return {
-      rootPath: '',
-      currentPath: '',
-      parentPath: '',
-      allFilesAccess: false,
-      directories: [],
-      files: [],
-    };
-  }
-  return PivotDeviceSync.listDeviceDirectoryContents(options);
-}
-
-export async function renameMobilePath(options: {
-  path?: string;
-  uri?: string;
-  newName: string;
-}) {
-  if (!Capacitor.isNativePlatform()) {
-    return { renamed: false };
-  }
-  return PivotDeviceSync.renameDeviceFile(options);
-}
-
-export async function deleteMobilePath(options: {
-  path?: string;
-  uri?: string;
-}) {
-  if (!Capacitor.isNativePlatform()) {
-    return { deleted: false };
-  }
-  return PivotDeviceSync.deleteDeviceFile(options);
-}
-
-export async function readMobileFileBytes(options: {
-  path?: string;
-  uri?: string;
-}): Promise<Uint8Array> {
-  const res = await PivotDeviceSync.readDeviceFile(options);
-  const bin = atob(res.dataBase64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
-export async function createMobileFolder(parentPath: string, name: string) {
-  return PivotDeviceSync.createDeviceDirectory({ parentPath, name });
-}
-
-export async function writeMobileFileBytes(params: {
-  dirPath: string;
-  name: string;
-  bytes: Uint8Array;
-}): Promise<{ path: string; uri: string; size: number; modifiedAt: number }> {
-  const cleanDir = params.dirPath.replace(/\/+$/, '');
-  const fullPath = cleanDir ? `${cleanDir}/${params.name}` : undefined;
-  return PivotDeviceSync.writeDeviceFile({
-    path: fullPath,
-    folder: cleanDir || 'Documents/Pivot',
-    name: params.name,
-    dataBase64: uint8ToBase64(params.bytes),
-  });
 }

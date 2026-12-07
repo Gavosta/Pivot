@@ -1,99 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Capacitor } from '@capacitor/core';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowRightLeft,
-  Check,
-  CheckSquare,
-  ChevronRight,
-  Cloud,
   Download,
-  FileArchive,
-  FileSpreadsheet,
   FileText,
-  Film,
   Folder,
   FolderInput,
-  FolderPlus,
-  Grid2x2,
-  Image as ImageIcon,
   KeyRound,
-  List,
-  MoreVertical,
-  Music,
-  Package,
-  Pencil,
-  Play,
   RefreshCw,
-  Search,
-  Server,
-  Smartphone,
-  Square,
-  Trash2,
   Upload,
-  UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
-import type {
-  CloudAccount,
-  FileEntry,
-  FileKind,
-  NetworkConnection,
-} from '../types/files';
+import type { NetworkConnection } from '../types/files';
 import {
   type LanRemoteItem,
   browseFtpShare,
   browseSmbShare,
   browseWifiLanShare,
-  createRemoteFolder,
-  deleteRemoteItem,
-  downloadRemoteItemBytes,
-  downloadRemoteToMobileFolder,
-  formatConnectionAddress,
-  getRemoteDirectStreamUrl,
-  moveRemoteItem,
-  renameRemoteItem,
-  transferBetweenServers,
-  transferDeviceEntryToServer,
+  downloadFtpShareBytes,
+  downloadSmbShareBytes,
+  fetchWifiLanFileBytes,
+  normalizeLanUrl,
   uploadWifiLanFile,
 } from '../services/lanWifiService';
-import {
-  getCloudProviderMeta,
-  listCloudFolder,
-} from '../services/cloudStorageService';
-import {
-  type MoveDestination,
-  detectKindFromFilename,
-  formatBytes,
-  permanentlyDeleteMultipleFiles,
-  saveBytesToDestination,
-} from '../services/fileStore';
-import { MoveFilesModal } from './MoveFilesModal';
-
-export interface RemoteEditPayload {
-  connection: NetworkConnection;
-  subPath: string;
-  item: LanRemoteItem;
-  bytes: Uint8Array;
-  mimeType: string;
-}
-
-export interface RemotePreviewPayload {
-  connection: NetworkConnection;
-  subPath: string;
-  item: LanRemoteItem;
-  previewUrl?: string;
-  bytes?: Uint8Array;
-  mimeType: string;
-}
+import { formatBytes } from '../services/fileStore';
 
 interface WifiLanBrowserModalProps {
   connection: NetworkConnection;
-  allMobileFiles: FileEntry[];
-  allConnections?: NetworkConnection[];
-  cloudAccounts?: CloudAccount[];
-  onCloudAccountUpdated?: (updated: CloudAccount) => void;
   onClose: () => void;
   onUpdateConnection?: (updated: NetworkConnection) => Promise<void>;
   onImportRemoteFile: (
@@ -101,850 +34,189 @@ interface WifiLanBrowserModalProps {
     bytes: Uint8Array,
     mimeType: string
   ) => Promise<void>;
-  onEditRemoteFile?: (payload: RemoteEditPayload) => Promise<void>;
-  onPreviewRemoteFile?: (payload: RemotePreviewPayload) => Promise<void>;
-  onMobileFilesChanged?: () => Promise<void>;
-  onRequestAllFilesAccess?: () => Promise<void>;
+  onTransferRemoteFile?: (
+    name: string,
+    bytes: Uint8Array,
+    mimeType: string,
+    sourceLabel: string
+  ) => void;
 }
-
-type RemoteVisualCategory =
-  | 'folder'
-  | 'image'
-  | 'pdf'
-  | 'word'
-  | 'sheet'
-  | 'ppt'
-  | 'video'
-  | 'audio'
-  | 'archive'
-  | 'apk'
-  | 'document';
-
-interface FolderPeekSummary {
-  totalCount: number;
-  sampleKinds: RemoteVisualCategory[];
-  summaryText: string;
-}
-
-function classifyRemoteItem(item: LanRemoteItem): {
-  category: RemoteVisualCategory;
-  extLabel: string;
-  baseKind: FileKind;
-} {
-  if (item.isDirectory) {
-    return {
-      category: 'folder',
-      extLabel: item.isShare ? 'SMB' : 'DOSSIER',
-      baseKind: 'folder',
-    };
-  }
-  const lower = item.name.toLowerCase();
-  const dot = lower.lastIndexOf('.');
-  const rawExt =
-    dot > 0 && dot < lower.length - 1
-      ? lower.slice(dot + 1, dot + 6).toUpperCase()
-      : 'FICHIER';
-  const baseKind = detectKindFromFilename(item.name);
-
-  if (/\.(xlsx?|ods|csv)$/.test(lower)) {
-    return { category: 'sheet', extLabel: rawExt, baseKind: 'document' };
-  }
-  if (/\.(pptx?|odp)$/.test(lower)) {
-    return { category: 'ppt', extLabel: rawExt, baseKind: 'document' };
-  }
-  if (baseKind === 'image') return { category: 'image', extLabel: rawExt, baseKind };
-  if (baseKind === 'pdf') return { category: 'pdf', extLabel: 'PDF', baseKind };
-  if (baseKind === 'word') return { category: 'word', extLabel: rawExt, baseKind };
-  if (baseKind === 'video') return { category: 'video', extLabel: rawExt, baseKind };
-  if (baseKind === 'audio') return { category: 'audio', extLabel: rawExt, baseKind };
-  if (baseKind === 'archive') return { category: 'archive', extLabel: rawExt, baseKind };
-  if (baseKind === 'apk') return { category: 'apk', extLabel: 'APK', baseKind };
-  return { category: 'document', extLabel: rawExt, baseKind };
-}
-
-function isRemoteItemEditableInApp(item: LanRemoteItem): boolean {
-  if (item.isDirectory) return false;
-  const { category } = classifyRemoteItem(item);
-  if (category === 'pdf' || category === 'word') return true;
-  const lower = item.name.toLowerCase();
-  return /\.(txt|md|json|csv|log|xml|html?|ini|conf|yaml|yml)$/.test(lower);
-}
-
-function getRemoteItemKey(item: LanRemoteItem): string {
-  return item.smbPath || item.ftpPath || item.url || item.name;
-}
-
-function formatCategoryWord(cat: RemoteVisualCategory): string {
-  switch (cat) {
-    case 'folder':
-      return 'Dossiers';
-    case 'image':
-      return 'Photos';
-    case 'pdf':
-      return 'PDF';
-    case 'word':
-      return 'Word';
-    case 'sheet':
-      return 'Tableurs';
-    case 'ppt':
-      return 'Présentations';
-    case 'video':
-      return 'Vidéos';
-    case 'audio':
-      return 'Audio';
-    case 'archive':
-      return 'Archives';
-    case 'apk':
-      return 'APK';
-    default:
-      return 'Documents';
-  }
-}
-
-function buildSubPathForDirectory(
-  conn: NetworkConnection,
-  currentSubPath: string,
-  item: LanRemoteItem
-): string {
-  if (conn.protocol === 'SMB' && item.smbPath) {
-    return item.smbPath.replace(/^\/+/, '');
-  }
-  if (conn.protocol === 'FTP' && item.ftpPath) {
-    return item.ftpPath.replace(/^\/+/, '');
-  }
-  try {
-    const parsed = new URL(item.url);
-    const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
-    if (rel) return rel;
-  } catch {
-    // Fallback
-  }
-  return currentSubPath
-    ? `${currentSubPath.replace(/\/$/, '')}/${item.name}`
-    : item.name;
-}
-
-const MiniCellIcon: React.FC<{ cat: RemoteVisualCategory }> = ({ cat }) => {
-  switch (cat) {
-    case 'folder':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-amber-100 text-amber-600 flex items-center justify-center">
-          <Folder className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'image':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-purple-100 text-purple-600 flex items-center justify-center">
-          <ImageIcon className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'pdf':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-rose-100 text-rose-600 flex items-center justify-center">
-          <FileText className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'word':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-blue-100 text-blue-600 flex items-center justify-center">
-          <FileText className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'sheet':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-emerald-100 text-emerald-600 flex items-center justify-center">
-          <FileSpreadsheet className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'video':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-rose-100 text-rose-700 flex items-center justify-center">
-          <Film className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'audio':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-teal-100 text-teal-600 flex items-center justify-center">
-          <Music className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'archive':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-amber-100 text-amber-700 flex items-center justify-center">
-          <FileArchive className="w-2.5 h-2.5" />
-        </div>
-      );
-    case 'apk':
-      return (
-        <div className="w-full h-full rounded-[3px] bg-lime-100 text-lime-700 flex items-center justify-center">
-          <Package className="w-2.5 h-2.5" />
-        </div>
-      );
-    default:
-      return (
-        <div className="w-full h-full rounded-[3px] bg-slate-100 text-slate-600 flex items-center justify-center">
-          <FileText className="w-2.5 h-2.5" />
-        </div>
-      );
-  }
-};
-
-interface RemoteItemIconProps {
-  item: LanRemoteItem;
-  variant: 'list' | 'grid';
-  thumbUrl?: string;
-  folderPeek?: FolderPeekSummary;
-}
-
-const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
-  item,
-  variant,
-  thumbUrl,
-  folderPeek,
-}) => {
-  const { category, extLabel } = classifyRemoteItem(item);
-  const isGrid = variant === 'grid';
-
-  if (category === 'folder') {
-    const samples = folderPeek?.sampleKinds.slice(0, 4) || [];
-    return (
-      <div
-        className={`relative rounded-xl bg-amber-50 border border-amber-200/80 flex flex-col items-center justify-center shrink-0 overflow-hidden ${
-          isGrid ? 'w-full aspect-square p-2' : 'w-10 h-10 p-1'
-        }`}
-      >
-        {samples.length > 0 ? (
-          <div
-            className={`w-full h-full grid grid-cols-2 grid-rows-2 bg-white/85 rounded-lg border border-amber-200/60 ${
-              isGrid ? 'gap-1 p-1.5' : 'gap-0.5 p-0.5'
-            }`}
-          >
-            {samples.map((s, idx) => (
-              <MiniCellIcon key={`${s}-${idx}`} cat={s} />
-            ))}
-          </div>
-        ) : (
-          <Folder className={`${isGrid ? 'w-9 h-9' : 'w-5 h-5'} text-amber-500`} />
-        )}
-        {isGrid && folderPeek && (
-          <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-amber-600 text-white text-[9px] font-bold tabular-nums shadow-xs">
-            {folderPeek.totalCount}
-          </span>
-        )}
-      </div>
-    );
-  }
-
-  if (category === 'image' && thumbUrl) {
-    return (
-      <div
-        className={`relative rounded-xl overflow-hidden bg-slate-100 border border-slate-200/80 shrink-0 ${
-          isGrid ? 'w-full aspect-square' : 'w-10 h-10'
-        }`}
-      >
-        <img
-          src={thumbUrl}
-          alt={item.name}
-          loading="lazy"
-          className="w-full h-full object-cover"
-        />
-        {isGrid && (
-          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-900/70 text-white text-[8px] font-bold">
-            {extLabel}
-          </span>
-        )}
-      </div>
-    );
-  }
-
-  const palette: Record<
-    Exclude<RemoteVisualCategory, 'folder'>,
-    { bg: string; badge: string; iconColor: string }
-  > = {
-    image: { bg: 'bg-purple-50 border-purple-200/80', badge: 'bg-purple-600', iconColor: 'text-purple-600' },
-    pdf: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-600', iconColor: 'text-rose-600' },
-    word: { bg: 'bg-blue-50 border-blue-200/80', badge: 'bg-blue-600', iconColor: 'text-blue-600' },
-    sheet: { bg: 'bg-emerald-50 border-emerald-200/80', badge: 'bg-emerald-600', iconColor: 'text-emerald-600' },
-    ppt: { bg: 'bg-orange-50 border-orange-200/80', badge: 'bg-orange-600', iconColor: 'text-orange-600' },
-    video: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-700', iconColor: 'text-rose-600' },
-    audio: { bg: 'bg-teal-50 border-teal-200/80', badge: 'bg-teal-600', iconColor: 'text-teal-600' },
-    archive: { bg: 'bg-amber-50 border-amber-200/80', badge: 'bg-amber-600', iconColor: 'text-amber-600' },
-    apk: { bg: 'bg-lime-50 border-lime-200/80', badge: 'bg-lime-600', iconColor: 'text-lime-700' },
-    document: { bg: 'bg-slate-50 border-slate-200/80', badge: 'bg-slate-600', iconColor: 'text-slate-600' },
-  };
-
-  const style = palette[category];
-  const iconSize = isGrid ? 'w-7 h-7' : 'w-4 h-4';
-
-  const renderGlyph = () => {
-    switch (category) {
-      case 'image':
-        return <ImageIcon className={`${iconSize} ${style.iconColor}`} />;
-      case 'sheet':
-        return <FileSpreadsheet className={`${iconSize} ${style.iconColor}`} />;
-      case 'video':
-        return (
-          <div className="relative flex items-center justify-center">
-            <Film className={`${iconSize} ${style.iconColor}`} />
-            {isGrid && (
-              <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs">
-                <Play className="w-2.5 h-2.5 fill-current" />
-              </span>
-            )}
-          </div>
-        );
-      case 'audio':
-        return <Music className={`${iconSize} ${style.iconColor}`} />;
-      case 'archive':
-        return <FileArchive className={`${iconSize} ${style.iconColor}`} />;
-      case 'apk':
-        return <Package className={`${iconSize} ${style.iconColor}`} />;
-      default:
-        return <FileText className={`${iconSize} ${style.iconColor}`} />;
-    }
-  };
-
-  return (
-    <div
-      className={`relative rounded-xl border flex flex-col items-center justify-center shrink-0 ${
-        style.bg
-      } ${isGrid ? 'w-full aspect-square gap-1.5 p-2' : 'w-10 h-10'}`}
-    >
-      {renderGlyph()}
-      {isGrid ? (
-        <span
-          className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-white uppercase tracking-wide ${style.badge}`}
-        >
-          {extLabel}
-        </span>
-      ) : (
-        <span
-          className={`absolute -bottom-0.5 -right-0.5 px-1 rounded text-[7px] font-bold text-white uppercase ${style.badge}`}
-        >
-          {extLabel.slice(0, 3)}
-        </span>
-      )}
-    </div>
-  );
-};
 
 export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   connection,
-  allMobileFiles,
-  allConnections = [],
-  cloudAccounts = [],
-  onCloudAccountUpdated,
   onClose,
   onUpdateConnection,
   onImportRemoteFile,
-  onEditRemoteFile,
-  onPreviewRemoteFile,
-  onMobileFilesChanged,
-  onRequestAllFilesAccess,
+  onTransferRemoteFile,
 }) => {
-  const [activeConn, setActiveConn] = useState<NetworkConnection>(connection);
-  const [subPath, setSubPath] = useState(
-    connection.protocol === 'SMB' && connection.shareName
-      ? connection.shareName.replace(/^\/+|\/+$/g, '')
-      : ''
-  );
+  const [liveConn, setLiveConn] = useState<NetworkConnection>(connection);
+  const [subPath, setSubPath] = useState('');
   const [items, setItems] = useState<LanRemoteItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [warningNote, setWarningNote] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
-  const [browserViewMode, setBrowserViewMode] = useState<'grid' | 'list'>('grid');
+  const [authPanelOpen, setAuthPanelOpen] = useState(false);
+  const [authAnon, setAuthAnon] = useState<boolean>(
+    connection.anonymous ??
+      (!connection.username || connection.username === 'invité' || connection.username === 'anonymous')
+  );
+  const [authUser, setAuthUser] = useState(
+    connection.username && connection.username !== 'invité' ? connection.username : ''
+  );
+  const [authPass, setAuthPass] = useState(connection.password || '');
+  const [manualShareInput, setManualShareInput] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Rename connection state
-  const [editingName, setEditingName] = useState(false);
-  const [draftName, setDraftName] = useState(connection.name);
-
-  // Selection & server operations state
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
-  const [actionSheetItem, setActionSheetItem] = useState<LanRemoteItem | null>(null);
-
-  // Create folder bar
-  const [creatingFolder, setCreatingFolder] = useState(false);
-  const [newFolderName, setNewFolderName] = useState('');
-
-  // Rename remote item bar
-  const [renamingItem, setRenamingItem] = useState<LanRemoteItem | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-
-  // Delete confirmation modal
-  const [deleteConfirmItems, setDeleteConfirmItems] = useState<LanRemoteItem[] | null>(null);
-
-  // Transfer Server -> Mobile (using MoveFilesModal)
-  const [mobileTransferState, setMobileTransferState] = useState<{
-    items: LanRemoteItem[];
-    deleteFromServer: boolean;
-  } | null>(null);
-
-  // Move on same server modal
-  const [serverMoveState, setServerMoveState] = useState<{
-    items: LanRemoteItem[];
-    targetSubPath: string;
-    folders: LanRemoteItem[];
-    loadingFolders: boolean;
-  } | null>(null);
-
-  // Transfer Server -> Other Server / Cloud modal
-  const [serverTransferState, setServerTransferState] = useState<{
-    items: LanRemoteItem[];
-    deleteFromServer: boolean;
-  } | null>(null);
-  const [transferTarget, setTransferTarget] = useState<
-    | { kind: 'lan'; conn: NetworkConnection }
-    | { kind: 'cloud'; account: CloudAccount }
-    | null
-  >(null);
-  const [transferTargetPath, setTransferTargetPath] = useState('');
-  const [transferTargetFolders, setTransferTargetFolders] = useState<
-    Array<{ name: string; path: string }>
-  >([]);
-  const [loadingTransferTargetFolders, setLoadingTransferTargetFolders] = useState(false);
-
-  // Mobile -> Server file picker modal
-  const [mobilePickerOpen, setMobilePickerOpen] = useState(false);
-  const [mobilePickerQuery, setMobilePickerQuery] = useState('');
-  const [mobilePickerSelectedIds, setMobilePickerSelectedIds] = useState<Set<string>>(new Set());
-  const [mobilePickerMoveMode, setMobilePickerMoveMode] = useState(false);
-
-  // Content previews inside network folders
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
-  const [folderPeeks, setFolderPeeks] = useState<Record<string, FolderPeekSummary>>({});
-  const objectUrlsRef = useRef<string[]>([]);
-  const thumbUrlsRef = useRef<Record<string, string>>({});
-  const folderPeeksRef = useRef<Record<string, FolderPeekSummary>>({});
-  const browseGenRef = useRef(0);
-
   useEffect(() => {
-    thumbUrlsRef.current = thumbUrls;
-  }, [thumbUrls]);
-
-  useEffect(() => {
-    folderPeeksRef.current = folderPeeks;
-  }, [folderPeeks]);
-
-  useEffect(() => {
-    return () => {
-      for (const u of objectUrlsRef.current) {
-        URL.revokeObjectURL(u);
-      }
-      objectUrlsRef.current = [];
-    };
-  }, []);
-
-  const isPasswordlessConn = (conn: NetworkConnection) =>
-    typeof conn.anonymous === 'boolean'
-      ? conn.anonymous
-      : !conn.password &&
-        (!conn.username ||
-          ['invité', 'invite', 'anonymous', 'guest'].includes(
-            conn.username.trim().toLowerCase()
-          ));
-
-  const initialAnon = isPasswordlessConn(connection);
-
-  const [showAuthBar, setShowAuthBar] = useState(false);
-  const [draftAnon, setDraftAnon] = useState(initialAnon);
-  const [draftUser, setDraftUser] = useState(
-    initialAnon ? '' : connection.username || ''
-  );
-  const [draftPass, setDraftPass] = useState(connection.password || '');
-  const [draftShare, setDraftShare] = useState(connection.shareName || '');
-
-  useEffect(() => {
-    setActiveConn(connection);
-    setDraftName(connection.name);
-    setEditingName(false);
-    const anon = isPasswordlessConn(connection);
-    setDraftAnon(anon);
-    setDraftUser(anon ? '' : connection.username || '');
-    setDraftPass(connection.password || '');
-    setDraftShare(connection.shareName || '');
-    setSubPath(
-      connection.protocol === 'SMB' && connection.shareName
-        ? connection.shareName.replace(/^\/+|\/+$/g, '')
-        : ''
-    );
+    setLiveConn(connection);
   }, [connection]);
 
-  useEffect(() => {
-    setSelectionMode(false);
-    setSelectedKeys(new Set());
-  }, [subPath, activeConn.id]);
-
   const supportsTransfer =
-    activeConn.protocol === 'Wi-Fi (LAN)' ||
-    activeConn.protocol === 'WebDAV' ||
-    activeConn.protocol === 'FTP' ||
-    activeConn.protocol === 'SMB';
-
-  const supportsFolderAndMove =
-    activeConn.protocol === 'SMB' ||
-    activeConn.protocol === 'FTP' ||
-    activeConn.protocol === 'WebDAV';
-
-  const canWriteIntoCurrentPath =
-    supportsTransfer && (activeConn.protocol !== 'SMB' || Boolean(subPath.trim()));
-
-  const fetchDirectoryItems = useCallback(
-    async (
-      targetConn: NetworkConnection,
-      pathToLoad: string
-    ): Promise<{ items: LanRemoteItem[]; warning?: string }> => {
-      if (targetConn.protocol === 'SMB') {
-        const res = await browseSmbShare(targetConn, pathToLoad);
-        return { items: res.items, warning: res.shareListingWarning };
-      }
-      if (targetConn.protocol === 'FTP') {
-        const res = await browseFtpShare(targetConn, pathToLoad);
-        return { items: res };
-      }
-      const res = await browseWifiLanShare(
-        targetConn.host,
-        targetConn.port,
-        pathToLoad,
-        targetConn.username,
-        targetConn.password,
-        targetConn.anonymous
-      );
-      return { items: res };
-    },
-    []
-  );
+    liveConn.protocol === 'Wi-Fi (LAN)' ||
+    liveConn.protocol === 'WebDAV' ||
+    liveConn.protocol === 'FTP' ||
+    liveConn.protocol === 'SMB';
 
   const loadDirectory = useCallback(
-    async (pathToLoad: string, connOverride?: NetworkConnection) => {
-      const targetConn = connOverride || activeConn;
-      browseGenRef.current += 1;
+    async (conn: NetworkConnection, pathToLoad: string) => {
       setLoading(true);
       setError(null);
-      setWarningNote(null);
       try {
-        const res = await fetchDirectoryItems(targetConn, pathToLoad);
-        const sorted = [...res.items].sort((a, b) => {
-          if (a.isDirectory && !b.isDirectory) return -1;
-          if (!a.isDirectory && b.isDirectory) return 1;
-          return a.name.localeCompare(b.name, 'fr');
-        });
-        setItems(sorted);
-        if (res.warning) {
-          setWarningNote(res.warning);
-          setShowAuthBar(true);
+        if (conn.protocol === 'SMB') {
+          const res = await browseSmbShare(conn, pathToLoad);
+          setItems(res);
+        } else if (conn.protocol === 'FTP') {
+          const res = await browseFtpShare(conn, pathToLoad);
+          setItems(res);
+        } else {
+          const res = await browseWifiLanShare(
+            conn.host,
+            conn.port,
+            pathToLoad,
+            conn.anonymous ? undefined : conn.username,
+            conn.anonymous ? undefined : conn.password
+          );
+          setItems(res);
         }
       } catch (err) {
-        const msg =
+        setError(
           err instanceof Error
             ? err.message
-            : 'Impossible de joindre cet appareil sur le réseau local Wi-Fi.';
-        const cleanMsg = msg.replace(/^AUTH_REQUIRED:\s*/i, '');
-        setError(cleanMsg);
-        if (
-          msg.includes('AUTH_REQUIRED') ||
-          msg.includes('401') ||
-          msg.includes('403') ||
-          msg.toLowerCase().includes('authentification') ||
-          msg.toLowerCase().includes('logon') ||
-          msg.toLowerCase().includes('identifiant')
-        ) {
-          setShowAuthBar(true);
-        }
+            : 'Impossible de joindre cet appareil sur le réseau local Wi-Fi.'
+        );
       } finally {
         setLoading(false);
       }
     },
-    [activeConn, fetchDirectoryItems]
+    []
   );
 
   useEffect(() => {
     if (supportsTransfer) {
-      loadDirectory(subPath);
+      loadDirectory(liveConn, subPath);
     } else {
       setLoading(false);
       setError(
-        `Le protocole ${activeConn.protocol} (${formatConnectionAddress(activeConn)}) n'est pas encore pris en charge pour le transfert direct dans cette vue. Utilisez SMB (port 445), FTP (port 21), WebDAV (port 5005) ou Pivot Partage Wi-Fi (port 8765).`
+        `Protocole ${liveConn.protocol} sur ${liveConn.host}:${liveConn.port} non pris en charge directement. Utilisez SMB (445), FTP (21), WebDAV (5005) ou Partage Wi-Fi (8765).`
       );
     }
-  }, [activeConn, subPath, loadDirectory, supportsTransfer]);
+  }, [liveConn, subPath, loadDirectory, supportsTransfer]);
 
-  // Optimized background preview loader:
-  // - Only peeks subfolders automatically for local HTTP Wi-Fi Share (avoids opening 18 extra SMB/FTP connections)
-  // - Limits SMB/FTP image thumbnails so listing stays snappy
-  useEffect(() => {
-    if (loading || error || items.length === 0 || !supportsTransfer) return;
-
-    const myGen = browseGenRef.current;
-    let cancelled = false;
-    const isCancelled = () => cancelled || browseGenRef.current !== myGen;
-    const isFastHttp = activeConn.protocol === 'Wi-Fi (LAN)';
-
-    const maxImageThumbSize = isFastHttp ? 6 * 1024 * 1024 : 1.5 * 1024 * 1024;
-    const maxImageThumbs = isFastHttp ? 20 : 6;
-
-    const imageCandidates = items
-      .filter((item) => {
-        if (item.isDirectory) return false;
-        const { category } = classifyRemoteItem(item);
-        if (category !== 'image') return false;
-        if (item.size !== undefined && item.size > maxImageThumbSize) return false;
-        const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-        return !thumbUrlsRef.current[key];
-      })
-      .slice(0, maxImageThumbs);
-
-    const folderCandidates = isFastHttp
-      ? items
-          .filter((item) => {
-            if (!item.isDirectory) return false;
-            const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-            return !folderPeeksRef.current[key];
-          })
-          .slice(0, 8)
-      : [];
-
-    const runPreviews = async () => {
-      for (const dirItem of folderCandidates) {
-        if (isCancelled()) return;
-        const key = `${activeConn.id}::${getRemoteItemKey(dirItem)}`;
-        const dirPath = buildSubPathForDirectory(activeConn, subPath, dirItem);
-        try {
-          const res = await fetchDirectoryItems(activeConn, dirPath);
-          if (isCancelled()) return;
-          const children = res.items || [];
-          const sampleKinds: RemoteVisualCategory[] = [];
-          const distinctLabels: string[] = [];
-          for (const child of children) {
-            const { category } = classifyRemoteItem(child);
-            if (sampleKinds.length < 4) sampleKinds.push(category);
-            const word = formatCategoryWord(category);
-            if (!distinctLabels.includes(word) && distinctLabels.length < 3) {
-              distinctLabels.push(word);
-            }
-          }
-          const count = children.length;
-          const summaryText =
-            count === 0
-              ? 'Dossier vide'
-              : `${count} élément${count > 1 ? 's' : ''}${
-                  distinctLabels.length > 0 ? ` · ${distinctLabels.join(', ')}` : ''
-                }`;
-          setFolderPeeks((prev) => ({
-            ...prev,
-            [key]: { totalCount: count, sampleKinds, summaryText },
-          }));
-        } catch {
-          // Ignore unreadable folders cleanly
-        }
-      }
-
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < imageCandidates.length && !isCancelled()) {
-          const imgItem = imageCandidates[cursor++];
-          const key = `${activeConn.id}::${getRemoteItemKey(imgItem)}`;
-          try {
-            const { bytes, mimeType } = await downloadRemoteItemBytes(activeConn, imgItem);
-            if (isCancelled() || bytes.byteLength === 0) return;
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            const blob = new Blob([copy.buffer], {
-              type: mimeType || 'image/jpeg',
-            });
-            const url = URL.createObjectURL(blob);
-            objectUrlsRef.current.push(url);
-            setThumbUrls((prev) => ({ ...prev, [key]: url }));
-          } catch {
-            // Keep placeholder icon
-          }
-        }
-      };
-
-      if (imageCandidates.length > 0 && !isCancelled()) {
-        await Promise.all([worker(), worker()]);
-      }
-    };
-
-    const timer = window.setTimeout(() => {
-      if (!isCancelled()) {
-        void runPreviews();
-      }
-    }, 120);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [activeConn, error, fetchDirectoryItems, items, loading, subPath, supportsTransfer]);
-
-  const handleSaveRename = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = draftName.trim();
-    if (!trimmed) return;
-    const updated: NetworkConnection = {
-      ...activeConn,
-      name: trimmed,
-    };
-    setActiveConn(updated);
-    setEditingName(false);
-    if (onUpdateConnection) {
-      await onUpdateConnection(updated).catch(() => {});
+  const downloadRemoteBytes = async (
+    item: LanRemoteItem
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> => {
+    if (liveConn.protocol === 'SMB' && item.smbPath) {
+      return downloadSmbShareBytes(liveConn, item.smbPath);
     }
-    setStatusNote(`Connexion renommée en « ${trimmed} ».`);
+    if (liveConn.protocol === 'FTP' && item.ftpPath) {
+      return downloadFtpShareBytes(liveConn, item.ftpPath);
+    }
+    return fetchWifiLanFileBytes(
+      item.url,
+      liveConn.anonymous ? undefined : liveConn.username,
+      liveConn.anonymous ? undefined : liveConn.password
+    );
   };
 
-  const handleApplyAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const effectiveAnon = draftAnon || (!draftUser.trim() && !draftPass);
-    setDraftAnon(effectiveAnon);
-    const updated: NetworkConnection = {
-      ...activeConn,
-      anonymous: effectiveAnon,
-      username: effectiveAnon ? 'anonymous' : draftUser.trim(),
-      password: effectiveAnon ? undefined : draftPass || undefined,
-      shareName:
-        activeConn.protocol === 'SMB' && draftShare.trim()
-          ? draftShare.trim()
-          : undefined,
-    };
-    setActiveConn(updated);
-    const nextPath =
-      updated.protocol === 'SMB' && updated.shareName
-        ? updated.shareName.replace(/^\/+|\/+$/g, '')
-        : subPath;
-    setSubPath(nextPath);
-    if (onUpdateConnection) {
-      await onUpdateConnection(updated).catch(() => {});
-    }
-    await loadDirectory(nextPath, updated);
-  };
-
-  const handleToggleAnonymousQuick = async () => {
-    const nextAnon = !draftAnon;
-    setDraftAnon(nextAnon);
-    const updated: NetworkConnection = {
-      ...activeConn,
-      anonymous: nextAnon,
-      username: nextAnon ? 'anonymous' : draftUser.trim(),
-      password: nextAnon ? undefined : draftPass || undefined,
-    };
-    setActiveConn(updated);
-    if (onUpdateConnection) {
-      await onUpdateConnection(updated).catch(() => {});
-    }
-    if (nextAnon || draftUser.trim()) {
-      await loadDirectory(subPath, updated);
-    } else {
-      setShowAuthBar(true);
-    }
-  };
-
-  const toggleSelectRemoteItem = (item: LanRemoteItem) => {
-    if (item.isShare) return;
-    const key = getRemoteItemKey(item);
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedKeys.has(getRemoteItemKey(item))),
-    [items, selectedKeys]
-  );
-
-  const handleOpenOrDownloadRemote = async (
-    item: LanRemoteItem,
-    preferEdit = false
-  ) => {
+  const handleOpenOrBrowse = async (item: LanRemoteItem) => {
     if (item.isDirectory) {
-      setSubPath(buildSubPathForDirectory(activeConn, subPath, item));
-      return;
-    }
-
-    const { category } = classifyRemoteItem(item);
-    const directUrl = getRemoteDirectStreamUrl(activeConn, item);
-    if (
-      !preferEdit &&
-      directUrl &&
-      onPreviewRemoteFile &&
-      (category === 'image' || category === 'video' || category === 'audio')
-    ) {
-      const extKind = detectKindFromFilename(item.name);
-      const mimeType =
-        extKind === 'image'
-          ? 'image/jpeg'
-          : extKind === 'video'
-          ? 'video/mp4'
-          : 'audio/mpeg';
-      await onPreviewRemoteFile({
-        connection: activeConn,
-        subPath,
-        item,
-        previewUrl: directUrl,
-        mimeType,
-      });
+      if (liveConn.protocol === 'SMB' && item.smbPath) {
+        setSubPath(item.smbPath.replace(/^\/+|\/+$/g, ''));
+        return;
+      }
+      if (liveConn.protocol === 'FTP' && item.ftpPath) {
+        setSubPath(item.ftpPath.replace(/^\/+/, ''));
+        return;
+      }
+      try {
+        const parsed = new URL(item.url);
+        const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
+        if (rel) {
+          setSubPath(rel);
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      const next = subPath ? `${subPath.replace(/\/$/, '')}/${item.name}` : item.name;
+      setSubPath(next);
       return;
     }
 
     setDownloadingName(item.name);
     setError(null);
     try {
-      const { bytes, mimeType } = await downloadRemoteItemBytes(activeConn, item);
-      if (onEditRemoteFile && (preferEdit || isRemoteItemEditableInApp(item))) {
-        await onEditRemoteFile({
-          connection: activeConn,
-          subPath,
-          item,
-          bytes,
-          mimeType,
-        });
-        return;
-      }
-      if (onPreviewRemoteFile) {
-        await onPreviewRemoteFile({
-          connection: activeConn,
-          subPath,
-          item,
-          bytes,
-          mimeType,
-        });
-        return;
-      }
+      const { bytes, mimeType } = await downloadRemoteBytes(item);
       await onImportRemoteFile(item.name, bytes, mimeType);
       onClose();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Erreur lors de la lecture à distance.'
+        err instanceof Error ? err.message : 'Erreur lors du transfert Wi-Fi.'
       );
     } finally {
       setDownloadingName(null);
     }
   };
 
-  const handleItemClick = async (item: LanRemoteItem) => {
-    if (selectionMode) {
-      if (item.isShare && item.isDirectory) {
-        setSubPath(buildSubPathForDirectory(activeConn, subPath, item));
-        return;
-      }
-      toggleSelectRemoteItem(item);
-      return;
+  const handleTransferItem = async (item: LanRemoteItem) => {
+    if (item.isDirectory || !onTransferRemoteFile) return;
+    setDownloadingName(item.name);
+    setError(null);
+    try {
+      const { bytes, mimeType } = await downloadRemoteBytes(item);
+      onClose();
+      onTransferRemoteFile(item.name, bytes, mimeType, liveConn.name);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible de récupérer le fichier du serveur.'
+      );
+    } finally {
+      setDownloadingName(null);
     }
-    await handleOpenOrDownloadRemote(item, false);
+  };
+
+  const handleApplyAuthSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const updated: NetworkConnection = {
+      ...liveConn,
+      anonymous: authAnon,
+      username: authAnon ? 'invité' : authUser.trim() || 'invité',
+      password: authAnon ? undefined : authPass || undefined,
+      lastSyncedAt: Date.now(),
+    };
+    setLiveConn(updated);
+    setAuthPanelOpen(false);
+    if (onUpdateConnection) {
+      await onUpdateConnection(updated);
+    }
   };
 
   const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files;
     if (!selected || selected.length === 0) return;
-    setBusyMessage('Envoi vers le serveur...');
+    setUploading(true);
     setError(null);
     setStatusNote(null);
     try {
@@ -952,7 +224,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       for (const file of Array.from(selected)) {
         const buf = new Uint8Array(await file.arrayBuffer());
         await uploadWifiLanFile(
-          activeConn,
+          liveConn,
           subPath,
           file.name,
           buf,
@@ -961,413 +233,28 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         sent += 1;
       }
       setStatusNote(
-        `${sent} fichier${sent > 1 ? 's' : ''} ajouté${sent > 1 ? 's' : ''} sur ${activeConn.name}.`
+        `${sent} fichier${sent > 1 ? 's' : ''} envoyé${sent > 1 ? 's' : ''} vers ${liveConn.name}.`
       );
-      await loadDirectory(subPath);
+      await loadDirectory(liveConn, subPath);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Envoi réseau échoué.');
     } finally {
       e.target.value = '';
-      setBusyMessage(null);
+      setUploading(false);
     }
   };
 
-  const handleCreateFolderSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = newFolderName.trim();
-    if (!clean) return;
-    setBusyMessage(`Création du dossier « ${clean} »...`);
-    setError(null);
-    try {
-      await createRemoteFolder(activeConn, subPath, clean);
-      setNewFolderName('');
-      setCreatingFolder(false);
-      setStatusNote(`Dossier « ${clean} » créé sur le serveur.`);
-      await loadDirectory(subPath);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Impossible de créer le dossier.');
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const handleConfirmRenameRemote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!renamingItem) return;
-    const clean = renameDraft.trim();
-    if (!clean || clean === renamingItem.name) {
-      setRenamingItem(null);
-      return;
-    }
-    setBusyMessage(`Renommage en « ${clean} »...`);
-    setError(null);
-    try {
-      await renameRemoteItem(activeConn, renamingItem, clean);
-      setRenamingItem(null);
-      setStatusNote(`Renommé en « ${clean} ».`);
-      await loadDirectory(subPath);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Renommage impossible.');
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const handleExecuteDelete = async () => {
-    if (!deleteConfirmItems || deleteConfirmItems.length === 0) return;
-    const targets = deleteConfirmItems;
-    setDeleteConfirmItems(null);
-    setBusyMessage(
-      `Suppression de ${targets.length} élément${targets.length > 1 ? 's' : ''}...`
-    );
-    setError(null);
-    try {
-      let deletedCount = 0;
-      for (const item of targets) {
-        await deleteRemoteItem(activeConn, item);
-        deletedCount += 1;
-      }
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      setStatusNote(
-        `${deletedCount} élément${deletedCount > 1 ? 's' : ''} effacé${deletedCount > 1 ? 's' : ''} du serveur.`
-      );
-      await loadDirectory(subPath);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Suppression impossible.');
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const handleConfirmTransferToMobile = async (destination: MoveDestination) => {
-    if (!mobileTransferState || mobileTransferState.items.length === 0) return;
-    const { items: targets, deleteFromServer } = mobileTransferState;
-    setMobileTransferState(null);
-    setBusyMessage(
-      `${deleteFromServer ? 'Déplacement' : 'Copie'} vers le mobile...`
-    );
-    setError(null);
-    try {
-      let transferredFiles = 0;
-
-      const transferSingleRemoteFile = async (
-        remoteFile: LanRemoteItem,
-        dest: MoveDestination,
-        relSubDir = ''
-      ) => {
-        setBusyMessage(
-          `${deleteFromServer ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
-        );
-        const finalDest: MoveDestination =
-          dest.kind === 'android-path' && relSubDir
-            ? {
-                ...dest,
-                dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
-                folderName: relSubDir.split('/').pop() || dest.folderName,
-              }
-            : dest;
-
-        if (Capacitor.isNativePlatform() && finalDest.kind === 'android-path') {
-          await downloadRemoteToMobileFolder({
-            connection: activeConn,
-            item: remoteFile,
-            targetDirPath: finalDest.dirPath,
-          });
-        } else {
-          const { bytes, mimeType } = await downloadRemoteItemBytes(
-            activeConn,
-            remoteFile
-          );
-          await saveBytesToDestination({
-            name: remoteFile.name,
-            bytes,
-            mimeType,
-            destination: finalDest,
-          });
-        }
-        transferredFiles += 1;
-      };
-
-      const transferFolderRecursive = async (
-        folderItem: LanRemoteItem,
-        folderPath: string,
-        dest: MoveDestination,
-        relParent = ''
-      ) => {
-        const nextRel = relParent ? `${relParent}/${folderItem.name}` : folderItem.name;
-        const res = await fetchDirectoryItems(activeConn, folderPath);
-        for (const child of res.items || []) {
-          if (child.isDirectory) {
-            const subChildPath = buildSubPathForDirectory(
-              activeConn,
-              folderPath,
-              child
-            );
-            await transferFolderRecursive(child, subChildPath, dest, nextRel);
-          } else {
-            await transferSingleRemoteFile(child, dest, nextRel);
-          }
-        }
-      };
-
-      for (const target of targets) {
-        if (target.isDirectory) {
-          const dirPath = buildSubPathForDirectory(activeConn, subPath, target);
-          await transferFolderRecursive(target, dirPath, destination);
-        } else {
-          await transferSingleRemoteFile(target, destination);
-        }
-        if (deleteFromServer && !target.isShare) {
-          await deleteRemoteItem(activeConn, target);
-        }
-      }
-
-      if (onMobileFilesChanged) {
-        await onMobileFilesChanged();
-      }
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      if (deleteFromServer) {
-        await loadDirectory(subPath);
-      }
-      const destName =
-        destination.kind === 'android-path'
-          ? destination.folderName
-          : 'dossier Pivot';
-      setStatusNote(
-        `${transferredFiles} fichier${transferredFiles > 1 ? 's' : ''} ${
-          deleteFromServer ? 'déplacé' : 'enregistré'
-        }${transferredFiles > 1 ? 's' : ''} vers « ${destName} ».`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de transférer vers ce dossier du mobile.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const openServerMoveBrowser = async (targets: LanRemoteItem[]) => {
-    const startPath = subPath;
-    setServerMoveState({
-      items: targets,
-      targetSubPath: startPath,
-      folders: items.filter((i) => i.isDirectory),
-      loadingFolders: false,
-    });
-  };
-
-  const loadServerMoveFolders = async (nextPath: string) => {
-    setServerMoveState((prev) =>
-      prev ? { ...prev, targetSubPath: nextPath, loadingFolders: true } : null
-    );
-    try {
-      const res = await fetchDirectoryItems(activeConn, nextPath);
-      const dirs = (res.items || [])
-        .filter((i) => i.isDirectory)
-        .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
-      setServerMoveState((prev) =>
-        prev ? { ...prev, folders: dirs, loadingFolders: false } : null
-      );
-    } catch (err) {
-      setServerMoveState(null);
-      setError(
-        err instanceof Error ? err.message : 'Impossible de parcourir ce dossier.'
-      );
-    }
-  };
-
-  const handleConfirmServerMove = async () => {
-    if (!serverMoveState) return;
-    const { items: targets, targetSubPath } = serverMoveState;
-    setServerMoveState(null);
-    setBusyMessage('Déplacement sur le serveur...');
-    setError(null);
-    try {
-      for (const item of targets) {
-        await moveRemoteItem(activeConn, item, targetSubPath);
-      }
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      setStatusNote(
-        `${targets.length} élément${targets.length > 1 ? 's' : ''} déplacé${targets.length > 1 ? 's' : ''} sur le serveur.`
-      );
-      await loadDirectory(subPath);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Déplacement sur le serveur refusé.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const loadTransferDestinationFolders = async (
-    dest: { kind: 'lan'; conn: NetworkConnection } | { kind: 'cloud'; account: CloudAccount },
-    targetPath: string
-  ) => {
-    setTransferTarget(dest);
-    setTransferTargetPath(targetPath);
-    setLoadingTransferTargetFolders(true);
-    try {
-      if (dest.kind === 'lan') {
-        const res = await fetchDirectoryItems(dest.conn, targetPath);
-        setTransferTargetFolders(
-          (res.items || [])
-            .filter((i) => i.isDirectory)
-            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
-            .map((i) => ({
-              name: i.name,
-              path: buildSubPathForDirectory(dest.conn, targetPath, i),
-            }))
-        );
-      } else {
-        const list = await listCloudFolder(
-          dest.account,
-          targetPath,
-          onCloudAccountUpdated
-        );
-        setTransferTargetFolders(
-          list
-            .filter((i) => i.isDirectory)
-            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
-            .map((i) => ({ name: i.name, path: i.path }))
-        );
-      }
-    } catch {
-      setTransferTargetFolders([]);
-    } finally {
-      setLoadingTransferTargetFolders(false);
-    }
-  };
-
-  const handleConfirmServerToServerTransfer = async () => {
-    if (!serverTransferState || !transferTarget) return;
-    const { items: targets, deleteFromServer } = serverTransferState;
-    const dest = transferTarget;
-    const destPath = transferTargetPath;
-    setServerTransferState(null);
-    setTransferTarget(null);
-    setError(null);
-    setStatusNote(null);
-    setBusyMessage('Transfert serveur à serveur en cours...');
-    try {
-      const result = await transferBetweenServers({
-        source: {
-          kind: 'lan',
-          connection: activeConn,
-          items: targets,
-        },
-        destination:
-          dest.kind === 'lan'
-            ? { kind: 'lan', connection: dest.conn, subPath: destPath }
-            : {
-                kind: 'cloud',
-                account: dest.account,
-                folderPathOrId: destPath,
-                onAccountRefreshed: onCloudAccountUpdated,
-              },
-        deleteSource: deleteFromServer,
-        onProgress: ({ transferredFiles, currentName }) => {
-          setBusyMessage(`Transfert (${transferredFiles} fichier(s)) · ${currentName}`);
-        },
-      });
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      if (deleteFromServer) {
-        await loadDirectory(subPath);
-      }
-      const destName = dest.kind === 'lan' ? dest.conn.name : dest.account.name;
-      setStatusNote(
-        `${result.transferredFiles} fichier${result.transferredFiles > 1 ? 's' : ''} ${
-          deleteFromServer ? 'déplacé' : 'transféré'
-        }${result.transferredFiles > 1 ? 's' : ''} vers ${destName}.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Transfert serveur à serveur échoué.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const mobileSendCandidates = useMemo(() => {
-    const q = mobilePickerQuery.trim().toLowerCase();
-    return allMobileFiles
-      .filter((f) => !f.trashed && f.kind !== 'folder')
-      .filter((f) => (!q ? true : f.name.toLowerCase().includes(q)))
-      .sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [allMobileFiles, mobilePickerQuery]);
-
-  const handleSendSelectedMobileFiles = async () => {
-    const chosen = allMobileFiles.filter((f) => mobilePickerSelectedIds.has(f.id));
-    if (chosen.length === 0) return;
-    setMobilePickerOpen(false);
-    setBusyMessage(
-      `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
-    );
-    setError(null);
-    try {
-      let sent = 0;
-      const sentIds: string[] = [];
-      for (const entry of chosen) {
-        setBusyMessage(
-          `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} (${sent}/${chosen.length}) · ${entry.name}`
-        );
-        await transferDeviceEntryToServer({
-          entry,
-          connection: activeConn,
-          subPath,
-        });
-        sent += 1;
-        sentIds.push(entry.id);
-      }
-      if (mobilePickerMoveMode && sentIds.length > 0) {
-        await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
-        if (onMobileFilesChanged) {
-          await onMobileFilesChanged();
-        }
-      }
-      setMobilePickerSelectedIds(new Set());
-      setMobilePickerQuery('');
-      await loadDirectory(subPath);
-      setStatusNote(
-        `${sent} fichier${sent > 1 ? 's' : ''} ${
-          mobilePickerMoveMode ? 'déplacé' : 'ajouté'
-        }${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Envoi depuis le mobile échoué.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
-  };
-
-  const pseudoFileEntriesForMoveModal = useMemo<FileEntry[]>(() => {
-    if (!mobileTransferState) return [];
-    const now = Date.now();
-    return mobileTransferState.items.map((item, idx) => ({
-      id: `remote-${idx}-${item.name}`,
-      name: item.name,
-      parentId: null,
-      kind: item.isDirectory ? 'folder' : detectKindFromFilename(item.name),
-      size: item.size || 0,
-      mimeType: 'application/octet-stream',
-      createdAt: now,
-      modifiedAt: now,
-      trashed: false,
-    }));
-  }, [mobileTransferState]);
+  const displayAddress =
+    liveConn.protocol === 'SMB'
+      ? `smb://${liveConn.host}/${subPath}`
+      : liveConn.protocol === 'FTP'
+      ? `ftp://${liveConn.host}:${liveConn.port}/${subPath}`
+      : liveConn.protocol === 'SFTP'
+      ? `sftp://${liveConn.host}:${liveConn.port}/${subPath}`
+      : `${normalizeLanUrl(liveConn.host, liveConn.port)}${subPath ? `/${subPath}` : ''}`;
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <input
         ref={uploadInputRef}
         type="file"
@@ -1375,93 +262,46 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         onChange={handleUploadFiles}
         className="hidden"
       />
-      <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] relative">
-        {/* Top Header */}
-        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-100 gap-2">
-          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+          <div className="flex items-center gap-2.5 min-w-0">
             <Wifi className="w-5 h-5 text-sky-600 shrink-0" />
-            <div className="min-w-0 flex-1">
-              {editingName ? (
-                <form onSubmit={handleSaveRename} className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    autoFocus
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    placeholder="Nom de l'appareil"
-                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-sky-300 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                  <button
-                    type="submit"
-                    aria-label="Enregistrer le nom"
-                    className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center hover:bg-sky-700 shrink-0"
-                  >
-                    <Check className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraftName(activeConn.name);
-                      setEditingName(false);
-                    }}
-                    aria-label="Annuler le renommage"
-                    className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center hover:bg-slate-200 shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </form>
-              ) : (
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <h2 className="text-base font-semibold text-slate-900 truncate">
-                    {activeConn.name}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraftName(activeConn.name);
-                      setEditingName(true);
-                    }}
-                    aria-label="Modifier le nom"
-                    title="Modifier le nom"
-                    className="w-7 h-7 rounded-lg text-slate-400 hover:text-sky-700 hover:bg-sky-50 flex items-center justify-center shrink-0"
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-              <p className="text-xs font-mono text-slate-500 truncate">
-                {formatConnectionAddress(activeConn, subPath)}
-              </p>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-slate-900 truncate">
+                {liveConn.name}
+              </h2>
+              <p className="text-xs font-mono text-slate-500 truncate">{displayAddress}</p>
             </div>
           </div>
-
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAuthPanelOpen((v) => !v)}
+              aria-label="Mode d'accès"
+              title="Identifiants ou connexion anonyme"
+              className={`min-w-[36px] h-9 px-2.5 rounded-xl border text-xs font-medium flex items-center gap-1 ${
+                authPanelOpen
+                  ? 'border-sky-500 bg-sky-50 text-sky-700'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Accès</span>
+            </button>
             {supportsTransfer && (
               <button
                 type="button"
-                onClick={() => setShowAuthBar((v) => !v)}
-                title="Connexion anonyme ou identifiants"
-                className={`h-9 px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                  showAuthBar
-                    ? 'bg-sky-50 border-sky-300 text-sky-800'
-                    : draftAnon
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-slate-50 border-slate-200 text-slate-700'
-                }`}
+                disabled={uploading}
+                onClick={() => uploadInputRef.current?.click()}
+                className="h-9 px-3 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
               >
-                {draftAnon ? (
-                  <UserCheck className="w-3.5 h-3.5" />
-                ) : (
-                  <KeyRound className="w-3.5 h-3.5" />
-                )}
-                <span className="hidden sm:inline">
-                  {draftAnon ? 'Anonyme' : 'Compte'}
-                </span>
+                <Upload className="w-3.5 h-3.5" />
+                {uploading ? 'Envoi...' : 'Envoyer'}
               </button>
             )}
             <button
               type="button"
-              onClick={() => loadDirectory(subPath)}
+              onClick={() => loadDirectory(liveConn, subPath)}
               aria-label="Actualiser"
               className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
             >
@@ -1471,260 +311,77 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="min-w-[38px] min-h-[38px] -mr-1.5 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+              className="min-w-[38px] min-h-[38px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Inline Anonymous / Credentials / SMB Share Bar */}
-        {showAuthBar && supportsTransfer && (
-          <form
-            onSubmit={handleApplyAuth}
-            className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+        <div className="p-4 overflow-y-auto flex-1 space-y-3">
+          {authPanelOpen && (
+            <form
+              onSubmit={handleApplyAuthSettings}
+              className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3"
+            >
+              <label className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                <span>Connexion anonyme (Invité)</span>
                 <input
                   type="checkbox"
-                  checked={draftAnon}
-                  onChange={(e) => setDraftAnon(e.target.checked)}
-                  className="w-4 h-4 accent-sky-600 rounded"
+                  checked={authAnon}
+                  onChange={(e) => setAuthAnon(e.target.checked)}
+                  className="w-4 h-4 accent-sky-600"
                 />
-                Connexion anonyme (sans identifiant)
               </label>
-              <button
-                type="button"
-                onClick={handleToggleAnonymousQuick}
-                className="text-[11px] font-semibold text-sky-700 hover:underline"
-              >
-                {draftAnon ? 'Passer avec compte' : 'Essayer en anonyme'}
-              </button>
-            </div>
-
-            {!draftAnon && (
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="text"
-                  value={draftUser}
-                  onChange={(e) => setDraftUser(e.target.value)}
-                  placeholder="Identifiant (ex : user)"
-                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-                <input
-                  type="password"
-                  value={draftPass}
-                  onChange={(e) => setDraftPass(e.target.value)}
-                  placeholder="Mot de passe"
-                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </div>
-            )}
-
-            <div className="flex items-center gap-2">
-              {activeConn.protocol === 'SMB' && (
-                <input
-                  type="text"
-                  value={draftShare}
-                  onChange={(e) => setDraftShare(e.target.value)}
-                  placeholder="Partage SMB (optionnel, ex : Public)"
-                  className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
+              {!authAnon && (
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={authUser}
+                    onChange={(e) => setAuthUser(e.target.value)}
+                    placeholder="Identifiant"
+                    className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                  />
+                  <input
+                    type="password"
+                    value={authPass}
+                    onChange={(e) => setAuthPass(e.target.value)}
+                    placeholder="Mot de passe"
+                    className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                  />
+                </div>
               )}
-              <button
-                type="submit"
-                className="h-9 px-3.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold ml-auto"
-              >
-                Appliquer
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Server Action Toolbar: Add / New Folder / Select / View */}
-        {supportsTransfer && (
-          <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center gap-2">
-            {canWriteIntoCurrentPath && (
-              <>
+              <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  disabled={Boolean(busyMessage)}
-                  onClick={() => setMobilePickerOpen(true)}
-                  className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                  onClick={() => setAuthPanelOpen(false)}
+                  className="h-8 px-3 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700"
                 >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  Ajouter du mobile
+                  Fermer
                 </button>
                 <button
-                  type="button"
-                  disabled={Boolean(busyMessage)}
-                  onClick={() => uploadInputRef.current?.click()}
-                  className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+                  type="submit"
+                  className="h-8 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  Fichier...
+                  Appliquer &amp; reconnecter
                 </button>
-              </>
-            )}
+              </div>
+            </form>
+          )}
 
-            {supportsFolderAndMove && canWriteIntoCurrentPath && (
-              <button
-                type="button"
-                disabled={Boolean(busyMessage)}
-                onClick={() => {
-                  setCreatingFolder((v) => !v);
-                  setNewFolderName('');
-                }}
-                className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <FolderPlus className="w-3.5 h-3.5 text-amber-600" />
-                Dossier
-              </button>
-            )}
-
-            {items.some((i) => !i.isShare) && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (selectionMode) {
-                    setSelectionMode(false);
-                    setSelectedKeys(new Set());
-                  } else {
-                    setSelectionMode(true);
-                  }
-                }}
-                className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 ml-auto ${
-                  selectionMode
-                    ? 'bg-slate-900 border-slate-900 text-white'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                <CheckSquare className="w-3.5 h-3.5" />
-                {selectionMode ? 'Terminer' : 'Sélectionner'}
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Inline New Folder Bar */}
-        {creatingFolder && (
-          <form
-            onSubmit={handleCreateFolderSubmit}
-            className="px-4 py-2.5 bg-amber-50/60 border-b border-amber-200 flex items-center gap-2"
-          >
-            <input
-              type="text"
-              autoFocus
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder="Nom du nouveau dossier sur le serveur"
-              className="flex-1 h-9 px-3 rounded-lg border border-amber-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
-            />
-            <button
-              type="submit"
-              disabled={!newFolderName.trim() || Boolean(busyMessage)}
-              className="h-9 px-3 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold disabled:opacity-50"
-            >
-              Créer
-            </button>
+          {subPath && (
             <button
               type="button"
-              onClick={() => setCreatingFolder(false)}
-              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-600"
+              onClick={() => {
+                const parts = subPath.split('/').filter(Boolean);
+                parts.pop();
+                setSubPath(parts.join('/'));
+              }}
+              className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
             >
-              Annuler
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Dossier parent
             </button>
-          </form>
-        )}
-
-        {/* Inline Rename Remote Item Bar */}
-        {renamingItem && (
-          <form
-            onSubmit={handleConfirmRenameRemote}
-            className="px-4 py-2.5 bg-sky-50 border-b border-sky-200 flex items-center gap-2"
-          >
-            <Pencil className="w-4 h-4 text-sky-600 shrink-0" />
-            <input
-              type="text"
-              autoFocus
-              value={renameDraft}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              placeholder="Nouveau nom"
-              className="flex-1 h-9 px-3 rounded-lg border border-sky-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-            />
-            <button
-              type="submit"
-              disabled={!renameDraft.trim() || Boolean(busyMessage)}
-              className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
-            >
-              Renommer
-            </button>
-            <button
-              type="button"
-              onClick={() => setRenamingItem(null)}
-              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-600"
-            >
-              Annuler
-            </button>
-          </form>
-        )}
-
-        <div className="p-4 overflow-y-auto flex-1 space-y-3">
-          {/* Navigation & View switcher row */}
-          <div className="flex items-center justify-between gap-2">
-            {subPath ? (
-              <button
-                type="button"
-                onClick={() => {
-                  const parts = subPath.split('/').filter(Boolean);
-                  parts.pop();
-                  setSubPath(parts.join('/'));
-                }}
-                className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Dossier parent
-              </button>
-            ) : (
-              <span className="text-xs font-medium text-slate-500">
-                {items.length} élément{items.length > 1 ? 's' : ''}
-              </span>
-            )}
-
-            <div className="inline-flex items-center bg-slate-100 rounded-xl p-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setBrowserViewMode('grid')}
-                className={`h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all ${
-                  browserViewMode === 'grid'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Grid2x2 className="w-3.5 h-3.5" />
-                Icônes
-              </button>
-              <button
-                type="button"
-                onClick={() => setBrowserViewMode('list')}
-                className={`h-7 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all ${
-                  browserViewMode === 'list'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <List className="w-3.5 h-3.5" />
-                Liste
-              </button>
-            </div>
-          </div>
-
-          {busyMessage && (
-            <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 font-medium flex items-center gap-2">
-              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-              {busyMessage}
-            </div>
           )}
 
           {statusNote && (
@@ -1733,971 +390,142 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             </div>
           )}
 
-          {warningNote && !error && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-              {warningNote}
-            </div>
-          )}
-
           {loading ? (
             <div className="py-12 text-center text-sm text-slate-500">
-              Connexion à {activeConn.protocol} en cours...
+              Connexion au serveur en cours...
             </div>
           ) : error ? (
-            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900 space-y-2.5">
-              <p className="font-semibold">
-                {activeConn.protocol === 'SMB'
-                  ? 'Connexion SMB'
-                  : 'Partage local détecté'}
-              </p>
-              <p>{error}</p>
-              {activeConn.protocol === 'SMB' && showAuthBar && (
-                <div className="p-3 rounded-lg bg-white/80 border border-amber-200/80 text-xs text-slate-700 space-y-1.5">
-                  <p className="font-semibold text-slate-900">
-                    Aucun mot de passe créé sur cet appareil ?
-                  </p>
-                  <p>
-                    Par défaut, Windows 10/11 bloque l&apos;accès réseau sans mot de passe même si aucun code n&apos;a été configuré :
-                  </p>
-                  <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-600">
-                    <li>
-                      <span className="font-medium text-slate-800">Option sans mot de passe (Windows) :</span>{' '}
-                      Paramètres → Réseau et Internet → Paramètres réseau avancés → Paramètres de partage avancés → Tous les réseaux → Désactivez{' '}
-                      <span className="font-medium text-slate-800">« Partage protégé par mot de passe »</span>, puis autorisez « Tout le monde » dans Propriétés du dossier → Partage.
-                    </li>
-                    <li>
-                      <span className="font-medium text-slate-800">Option avec session :</span>{' '}
-                      Saisissez le nom d&apos;utilisateur et le mot de passe du compte Windows/Mac (pas le code PIN Windows).
-                    </li>
-                  </ul>
-                </div>
-              )}
-              {supportsTransfer && (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {(!draftAnon || activeConn.protocol === 'SMB') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (draftAnon) {
-                          void loadDirectory(subPath);
-                        } else {
-                          void handleToggleAnonymousQuick();
-                        }
-                      }}
-                      className="h-8 px-3 rounded-lg bg-white border border-amber-300 text-amber-950 text-xs font-semibold hover:bg-amber-100"
-                    >
-                      {draftAnon
-                        ? 'Réessayer sans mot de passe'
-                        : 'Essayer en mode anonyme'}
-                    </button>
-                  )}
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900 space-y-3">
+              <div>
+                <p className="font-semibold">Accès au partage</p>
+                <p className="mt-0.5">{error}</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAuthPanelOpen(true)}
+                  className="h-8 px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold"
+                >
+                  Modifier identifiants / Anonyme
+                </button>
+              </div>
+              {liveConn.protocol === 'SMB' && !subPath && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = manualShareInput.trim().replace(/^\/+|\/+$/g, '');
+                    if (clean) setSubPath(clean);
+                  }}
+                  className="flex items-center gap-2 pt-1"
+                >
+                  <input
+                    type="text"
+                    value={manualShareInput}
+                    onChange={(e) => setManualShareInput(e.target.value)}
+                    placeholder="Nom du partage (ex : Public, Disque dur)"
+                    className="flex-1 h-9 px-3 rounded-lg border border-amber-300 bg-white text-xs"
+                  />
                   <button
-                    type="button"
-                    onClick={() => setShowAuthBar(true)}
-                    className="h-8 px-3 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950"
+                    type="submit"
+                    className="h-9 px-3 rounded-lg bg-amber-700 text-white text-xs font-semibold"
                   >
-                    {activeConn.protocol === 'SMB'
-                      ? 'Partage / Identifiants'
-                      : 'Identifiants'}
+                    Ouvrir
                   </button>
-                </div>
+                </form>
               )}
             </div>
           ) : items.length === 0 ? (
-            <div className="py-12 text-center text-sm text-slate-500">
-              {activeConn.protocol === 'SMB' && !subPath
-                ? 'Aucun partage détecté automatiquement.'
-                : 'Dossier vide. Utilisez « Ajouter du mobile » ou « Dossier » pour ajouter du contenu.'}
-            </div>
-          ) : browserViewMode === 'grid' ? (
-            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 pb-4">
-              {items.map((item) => {
-                const itemKey = getRemoteItemKey(item);
-                const cacheKey = `${activeConn.id}::${itemKey}`;
-                const peek = folderPeeks[cacheKey];
-                const thumbUrl = thumbUrls[cacheKey];
-                const isDownloading = downloadingName === item.name;
-                const isSelected = selectedKeys.has(itemKey);
-                return (
-                  <div
-                    key={`${item.url}-${item.name}`}
-                    className={`group relative rounded-xl border bg-white transition-all flex flex-col overflow-hidden ${
-                      isSelected
-                        ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                        : 'border-slate-200/80 hover:border-sky-300 hover:shadow-sm'
-                    }`}
+            <div className="py-12 text-center text-sm text-slate-500 space-y-3">
+              <p>
+                {liveConn.protocol === 'SMB' && !subPath
+                  ? 'Aucun dossier partagé listé automatiquement.'
+                  : 'Aucun fichier trouvé ici. Utilisez « Envoyer » pour transférer un fichier.'}
+              </p>
+              {liveConn.protocol === 'SMB' && !subPath && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = manualShareInput.trim().replace(/^\/+|\/+$/g, '');
+                    if (clean) setSubPath(clean);
+                  }}
+                  className="max-w-xs mx-auto flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={manualShareInput}
+                    onChange={(e) => setManualShareInput(e.target.value)}
+                    placeholder="Nom du partage SMB (ex : Public)"
+                    className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold"
                   >
-                    {selectionMode && !item.isShare && (
-                      <button
-                        type="button"
-                        onClick={() => toggleSelectRemoteItem(item)}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                        ) : (
-                          <Square className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                      </button>
-                    )}
-
-                    {!selectionMode && !item.isShare && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setActionSheetItem(item);
-                        }}
-                        aria-label={`Actions pour ${item.name}`}
-                        className="absolute top-1.5 right-1.5 z-10 w-7 h-7 rounded-lg bg-white/90 hover:bg-white shadow-xs border border-slate-200/80 flex items-center justify-center text-slate-600"
-                      >
-                        <MoreVertical className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={isDownloading}
-                      onClick={() => void handleItemClick(item)}
-                      className="p-2 text-left flex flex-col gap-1.5 flex-1 min-w-0"
-                    >
-                      <RemoteItemIcon
-                        item={item}
-                        variant="grid"
-                        thumbUrl={thumbUrl}
-                        folderPeek={peek}
-                      />
-                      <div className="min-w-0 px-0.5">
-                        <p className="text-xs font-medium text-slate-900 truncate">
-                          {item.name}
-                        </p>
-                        <p className="text-[10px] text-slate-500 truncate mt-0.5 tabular-nums">
-                          {isDownloading
-                            ? 'Transfert...'
-                            : item.isDirectory
-                            ? peek?.summaryText ||
-                              (item.isShare ? 'Partage réseau SMB' : 'Dossier')
-                            : item.size !== undefined
-                            ? formatBytes(item.size)
-                            : 'Fichier réseau'}
-                        </p>
-                      </div>
-                    </button>
-                  </div>
-                );
-              })}
+                    Ouvrir
+                  </button>
+                </form>
+              )}
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden mb-4">
-              {items.map((item) => {
-                const itemKey = getRemoteItemKey(item);
-                const cacheKey = `${activeConn.id}::${itemKey}`;
-                const peek = folderPeeks[cacheKey];
-                const thumbUrl = thumbUrls[cacheKey];
-                const isSelected = selectedKeys.has(itemKey);
-                return (
-                  <div
-                    key={`${item.url}-${item.name}`}
-                    className={`flex items-center justify-between gap-2 px-3 py-2.5 transition-colors ${
-                      isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50'
-                    }`}
+            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+              {items.map((item) => (
+                <div
+                  key={`${item.url}-${item.name}`}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-slate-50 transition-colors"
+                >
+                  <button
+                    type="button"
+                    disabled={downloadingName === item.name}
+                    onClick={() => handleOpenOrBrowse(item)}
+                    className="flex-1 flex items-center gap-3 min-w-0 text-left"
                   >
-                    {selectionMode && !item.isShare && (
-                      <button
-                        type="button"
-                        onClick={() => toggleSelectRemoteItem(item)}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className="w-8 h-8 flex items-center justify-center rounded-lg text-sky-600 shrink-0"
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="w-4 h-4" />
-                        ) : (
-                          <Square className="w-4 h-4 text-slate-300" />
-                        )}
-                      </button>
+                    {item.isDirectory ? (
+                      <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                    ) : (
+                      <FileText className="w-5 h-5 text-sky-600 shrink-0" />
                     )}
-
-                    <button
-                      type="button"
-                      disabled={downloadingName === item.name}
-                      onClick={() => void handleItemClick(item)}
-                      className="flex items-center gap-3 min-w-0 flex-1 text-left"
-                    >
-                      <RemoteItemIcon
-                        item={item}
-                        variant="list"
-                        thumbUrl={thumbUrl}
-                        folderPeek={peek}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {item.name}
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 truncate">
+                        {item.name}
+                      </p>
+                      {item.size !== undefined && !item.isDirectory && (
+                        <p className="text-xs text-slate-500 tabular-nums">
+                          {formatBytes(item.size)}
                         </p>
-                        <p className="text-xs text-slate-500 truncate tabular-nums">
-                          {downloadingName === item.name
-                            ? 'Transfert...'
-                            : item.isDirectory
-                            ? peek?.summaryText ||
-                              (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')
-                            : item.size !== undefined
-                            ? formatBytes(item.size)
-                            : 'Fichier réseau'}
-                        </p>
-                      </div>
-                    </button>
-
-                    {!selectionMode && !item.isShare && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        {!item.isDirectory && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setMobileTransferState({
-                                items: [item],
-                                deleteFromServer: false,
-                              })
-                            }
-                            title="Enregistrer sur le mobile"
-                            aria-label="Enregistrer sur le mobile"
-                            className="w-8 h-8 rounded-lg text-sky-600 hover:bg-sky-50 flex items-center justify-center"
-                          >
-                            <Download className="w-4 h-4" />
-                          </button>
-                        )}
+                      )}
+                    </div>
+                  </button>
+                  {!item.isDirectory && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onTransferRemoteFile && (
                         <button
                           type="button"
-                          onClick={() => setActionSheetItem(item)}
-                          title="Actions"
-                          aria-label={`Actions pour ${item.name}`}
-                          className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                          disabled={downloadingName === item.name}
+                          onClick={() => handleTransferItem(item)}
+                          title="Transférer vers le mobile, Pivot ou un autre serveur"
+                          className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 text-xs font-semibold flex items-center gap-1"
                         >
-                          <MoreVertical className="w-4 h-4" />
+                          <FolderInput className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Transférer</span>
                         </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                      )}
+                      <button
+                        type="button"
+                        disabled={downloadingName === item.name}
+                        onClick={() => handleOpenOrBrowse(item)}
+                        className="h-8 px-2.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {downloadingName === item.name ? '...' : 'Ouvrir'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           )}
         </div>
-
-        {/* Multi-selection Bottom Action Bar */}
-        {selectionMode && selectedItems.length > 0 && (
-          <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 border-t border-slate-800">
-            <span className="text-xs font-semibold tabular-nums">
-              {selectedItems.length} sélectionné{selectedItems.length > 1 ? 's' : ''}
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  setMobileTransferState({
-                    items: selectedItems,
-                    deleteFromServer: false,
-                  })
-                }
-                className="h-8 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium flex items-center gap-1"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Copier → Mobile
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setMobileTransferState({
-                    items: selectedItems,
-                    deleteFromServer: true,
-                  })
-                }
-                className="h-8 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold flex items-center gap-1"
-              >
-                <FolderInput className="w-3.5 h-3.5" />
-                Déplacer → Mobile
-              </button>
-              {supportsFolderAndMove && (
-                <button
-                  type="button"
-                  onClick={() => void openServerMoveBrowser(selectedItems)}
-                  className="h-8 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-semibold flex items-center gap-1"
-                >
-                  <Folder className="w-3.5 h-3.5" />
-                  Déplacer (Serveur)
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setServerTransferState({
-                    items: selectedItems,
-                    deleteFromServer: false,
-                  });
-                  setTransferTarget(null);
-                  setTransferTargetPath('');
-                }}
-                className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1"
-              >
-                <ArrowRightLeft className="w-3.5 h-3.5" />
-                Vers autre serveur
-              </button>
-              <button
-                type="button"
-                onClick={() => setDeleteConfirmItems(selectedItems)}
-                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold flex items-center gap-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Effacer
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Per-Item Bottom Action Sheet */}
-        {actionSheetItem && (
-          <div
-            className="absolute inset-0 z-30 bg-slate-950/45 backdrop-blur-[1px] flex items-end justify-center"
-            onClick={() => setActionSheetItem(null)}
-          >
-            <div
-              className="w-full bg-white rounded-t-3xl shadow-2xl p-4 space-y-2 border-t border-slate-100"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                <p className="text-sm font-semibold text-slate-900 truncate pr-2">
-                  {actionSheetItem.name}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setActionSheetItem(null)}
-                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-1.5">
-                {!actionSheetItem.isDirectory && isRemoteItemEditableInApp(actionSheetItem) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = actionSheetItem;
-                      setActionSheetItem(null);
-                      void handleOpenOrDownloadRemote(target, true);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-sky-50 text-sky-800 hover:bg-sky-100 text-sm font-semibold flex items-center gap-2.5"
-                  >
-                    <Pencil className="w-4 h-4" />
-                    Modifier le document (enregistrer sur le serveur)
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
-                    setMobileTransferState({ items: [target], deleteFromServer: true });
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
-                >
-                  <FolderInput className="w-4 h-4 text-sky-600" />
-                  Déplacer vers un dossier du mobile
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
-                    setMobileTransferState({ items: [target], deleteFromServer: false });
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
-                >
-                  <Download className="w-4 h-4 text-emerald-600" />
-                  Copier vers un dossier du mobile
-                </button>
-
-                {supportsFolderAndMove && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = actionSheetItem;
-                      setActionSheetItem(null);
-                      void openServerMoveBrowser([target]);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
-                  >
-                    <Folder className="w-4 h-4 text-amber-600" />
-                    Déplacer vers un autre dossier du serveur
-                  </button>
-                )}
-
-                {supportsFolderAndMove && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = actionSheetItem;
-                      setActionSheetItem(null);
-                      setRenamingItem(target);
-                      setRenameDraft(target.name);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
-                  >
-                    <Pencil className="w-4 h-4 text-slate-600" />
-                    Renommer
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
-                    setServerTransferState({ items: [target], deleteFromServer: false });
-                    setTransferTarget(null);
-                    setTransferTargetPath('');
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
-                >
-                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                  Transférer vers un autre serveur / Cloud
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
-                    setDeleteConfirmItems([target]);
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 text-sm font-semibold flex items-center gap-2.5"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  Effacer du serveur
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* In-App Delete Confirmation Overlay */}
-        {deleteConfirmItems && deleteConfirmItems.length > 0 && (
-          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl p-5 space-y-4">
-              <div className="space-y-1.5">
-                <h3 className="text-base font-semibold text-slate-900">
-                  Effacer sur {activeConn.name} ?
-                </h3>
-                <p className="text-xs text-slate-600">
-                  {deleteConfirmItems.length === 1
-                    ? `« ${deleteConfirmItems[0].name} » sera supprimé définitivement du serveur.`
-                    : `${deleteConfirmItems.length} éléments seront supprimés définitivement du serveur.`}
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setDeleteConfirmItems(null)}
-                  className="flex-1 h-10 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleExecuteDelete()}
-                  className="flex-1 h-10 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
-                >
-                  Effacer
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Move to Another Folder on Server Overlay */}
-        {serverMoveState && (
-          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
-              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900 truncate">
-                    Déplacer sur {activeConn.name}
-                  </h3>
-                  <p className="text-xs font-mono text-slate-500 truncate">
-                    /{serverMoveState.targetSubPath || '(racine)'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setServerMoveState(null)}
-                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="p-3 overflow-y-auto flex-1 space-y-2">
-                {serverMoveState.targetSubPath && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const parts = serverMoveState.targetSubPath.split('/').filter(Boolean);
-                      parts.pop();
-                      void loadServerMoveFolders(parts.join('/'));
-                    }}
-                    className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    Dossier parent
-                  </button>
-                )}
-
-                {serverMoveState.loadingFolders ? (
-                  <p className="py-8 text-center text-xs text-slate-500">
-                    Chargement des dossiers...
-                  </p>
-                ) : serverMoveState.folders.length === 0 ? (
-                  <p className="py-8 text-center text-xs text-slate-500">
-                    Aucun sous-dossier ici. Déplacez dans ce dossier.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                    {serverMoveState.folders
-                      .filter(
-                        (dir) =>
-                          !serverMoveState.items.some(
-                            (moving) =>
-                              getRemoteItemKey(moving) === getRemoteItemKey(dir)
-                          )
-                      )
-                      .map((dir) => (
-                        <button
-                          key={getRemoteItemKey(dir)}
-                          type="button"
-                          onClick={() =>
-                            void loadServerMoveFolders(
-                              buildSubPathForDirectory(
-                                activeConn,
-                                serverMoveState.targetSubPath,
-                                dir
-                              )
-                            )
-                          }
-                          className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-slate-50 text-left"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                            <span className="text-sm font-medium text-slate-900 truncate">
-                              {dir.name}
-                            </span>
-                          </div>
-                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setServerMoveState(null)}
-                  className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleConfirmServerMove()}
-                  className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
-                >
-                  Déplacer ici
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Pick Existing Mobile Files to Add/Move to Server */}
-        {mobilePickerOpen && (
-          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Envoyer depuis le mobile vers {activeConn.name}
-                  </h3>
-                  <p className="text-xs text-slate-500 truncate">
-                    Sélectionnez un ou plusieurs fichiers du téléphone
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setMobilePickerOpen(false)}
-                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="px-4 py-2.5 border-b border-slate-100 space-y-2 bg-slate-50/70">
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={mobilePickerQuery}
-                    onChange={(e) => setMobilePickerQuery(e.target.value)}
-                    placeholder="Rechercher un fichier du mobile..."
-                    className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={mobilePickerMoveMode}
-                      onChange={(e) => setMobilePickerMoveMode(e.target.checked)}
-                      className="w-4 h-4 accent-sky-600 rounded"
-                    />
-                    Déplacer (supprimer du mobile après l&apos;envoi)
-                  </label>
-                  {mobileSendCandidates.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const allIds = mobileSendCandidates.map((c) => c.id);
-                        if (mobilePickerSelectedIds.size >= allIds.length) {
-                          setMobilePickerSelectedIds(new Set());
-                        } else {
-                          setMobilePickerSelectedIds(new Set(allIds));
-                        }
-                      }}
-                      className="text-xs font-semibold text-sky-700 hover:text-sky-800"
-                    >
-                      {mobilePickerSelectedIds.size >= mobileSendCandidates.length
-                        ? 'Tout désélectionner'
-                        : `Tout sélectionner (${mobileSendCandidates.length})`}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="p-3 overflow-y-auto flex-1">
-                {mobileSendCandidates.length === 0 ? (
-                  <p className="py-10 text-center text-xs text-slate-500">
-                    Aucun fichier trouvé sur le mobile.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                    {mobileSendCandidates.map((entry) => {
-                      const checked = mobilePickerSelectedIds.has(entry.id);
-                      return (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          onClick={() => {
-                            setMobilePickerSelectedIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(entry.id)) next.delete(entry.id);
-                              else next.add(entry.id);
-                              return next;
-                            });
-                          }}
-                          className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors ${
-                            checked ? 'bg-sky-50' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {checked ? (
-                              <CheckSquare className="w-4 h-4 text-sky-600 shrink-0" />
-                            ) : (
-                              <Square className="w-4 h-4 text-slate-300 shrink-0" />
-                            )}
-                            <div className="min-w-0">
-                              <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
-                                {entry.name}
-                              </p>
-                              <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                                {formatBytes(entry.size)}
-                                {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
-                              </p>
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobilePickerOpen(false);
-                    uploadInputRef.current?.click();
-                  }}
-                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  Explorateur système...
-                </button>
-                <button
-                  type="button"
-                  disabled={mobilePickerSelectedIds.size === 0}
-                  onClick={() => void handleSendSelectedMobileFiles()}
-                  className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
-                >
-                  {mobilePickerMoveMode ? 'Déplacer' : 'Envoyer'} (
-                  {mobilePickerSelectedIds.size})
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Server-to-Server / Server-to-Cloud Transfer Destination Overlay */}
-        {serverTransferState && (
-          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900 truncate">
-                    {transferTarget
-                      ? `Destination : ${
-                          transferTarget.kind === 'lan'
-                            ? transferTarget.conn.name
-                            : transferTarget.account.name
-                        }`
-                      : `Transférer ${serverTransferState.items.length} élément${
-                          serverTransferState.items.length > 1 ? 's' : ''
-                        }`}
-                  </h3>
-                  <p className="text-xs text-slate-500 truncate">
-                    {transferTarget
-                      ? `Dossier : /${transferTargetPath || '(racine)'}`
-                      : 'Transfert direct serveur à serveur sans limite'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setServerTransferState(null);
-                    setTransferTarget(null);
-                  }}
-                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="p-3.5 overflow-y-auto flex-1 space-y-2.5">
-                {!transferTarget ? (
-                  <>
-                    {allConnections.filter((c) => c.id !== activeConn.id).length === 0 &&
-                    cloudAccounts.length === 0 ? (
-                      <p className="py-8 text-center text-xs text-slate-500">
-                        Ajoutez un autre appareil réseau (SMB / FTP / Wi-Fi / WebDAV) ou un compte Cloud dans l’onglet Réseau pour transférer entre serveurs.
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        {allConnections
-                          .filter((c) => c.id !== activeConn.id)
-                          .map((conn) => (
-                            <button
-                              key={conn.id}
-                              type="button"
-                              onClick={() =>
-                                void loadTransferDestinationFolders(
-                                  { kind: 'lan', conn },
-                                  conn.protocol === 'SMB' && conn.shareName
-                                    ? conn.shareName.replace(/^\/+|\/+$/g, '')
-                                    : ''
-                                )
-                              }
-                              className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left"
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
-                                  {conn.protocol === 'Wi-Fi (LAN)' ? (
-                                    <Wifi className="w-4 h-4" />
-                                  ) : (
-                                    <Server className="w-4 h-4" />
-                                  )}
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                                    {conn.name}
-                                  </p>
-                                  <p className="text-[11px] font-mono text-slate-500 truncate">
-                                    {conn.protocol} · {conn.host}:{conn.port}
-                                  </p>
-                                </div>
-                              </div>
-                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                            </button>
-                          ))}
-
-                        {cloudAccounts.map((acc) => {
-                          const accMeta = getCloudProviderMeta(acc.provider);
-                          return (
-                            <button
-                              key={acc.id}
-                              type="button"
-                              onClick={() =>
-                                void loadTransferDestinationFolders(
-                                  { kind: 'cloud', account: acc },
-                                  ''
-                                )
-                              }
-                              className="w-full p-3 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 flex items-center justify-between gap-2.5 text-left"
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <div
-                                  className="w-8 h-8 rounded-lg text-white flex items-center justify-center shrink-0"
-                                  style={{ backgroundColor: accMeta.color }}
-                                >
-                                  <Cloud className="w-4 h-4" />
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                                    {acc.name}
-                                  </p>
-                                  <p className="text-[11px] text-slate-500 truncate">
-                                    {accMeta.label}
-                                  </p>
-                                </div>
-                              </div>
-                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setTransferTarget(null)}
-                        className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium"
-                      >
-                        ← Changer de serveur
-                      </button>
-                      {transferTargetPath && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const parts = transferTargetPath.split('/').filter(Boolean);
-                            parts.pop();
-                            void loadTransferDestinationFolders(
-                              transferTarget,
-                              parts.join('/')
-                            );
-                          }}
-                          className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium"
-                        >
-                          Dossier parent
-                        </button>
-                      )}
-                    </div>
-
-                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer p-2 rounded-lg bg-slate-50">
-                      <input
-                        type="checkbox"
-                        checked={serverTransferState.deleteFromServer}
-                        onChange={(e) =>
-                          setServerTransferState((prev) =>
-                            prev ? { ...prev, deleteFromServer: e.target.checked } : null
-                          )
-                        }
-                        className="w-4 h-4 accent-sky-600 rounded"
-                      />
-                      Déplacer (supprimer de {activeConn.name} après transfert)
-                    </label>
-
-                    {loadingTransferTargetFolders ? (
-                      <p className="py-8 text-center text-xs text-slate-500">
-                        Lecture des dossiers...
-                      </p>
-                    ) : transferTargetFolders.length === 0 ? (
-                      <p className="py-8 text-center text-xs text-slate-500">
-                        Aucun sous-dossier ici. Transférez directement dans ce dossier.
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                        {transferTargetFolders.map((dir) => (
-                          <button
-                            key={dir.path}
-                            type="button"
-                            onClick={() =>
-                              void loadTransferDestinationFolders(transferTarget, dir.path)
-                            }
-                            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-slate-50 text-left"
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                              <span className="text-xs sm:text-sm font-medium text-slate-900 truncate">
-                                {dir.name}
-                              </span>
-                            </div>
-                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {transferTarget && (
-                <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setServerTransferState(null);
-                      setTransferTarget(null);
-                    }}
-                    className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
-                  >
-                    Annuler
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleConfirmServerToServerTransfer()}
-                    className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
-                  >
-                    {serverTransferState.deleteFromServer
-                      ? 'Déplacer ici'
-                      : 'Transférer ici'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
       </div>
-
-      {/* Choose Destination Folder on Mobile (Server -> Mobile Copy or Move) */}
-      {mobileTransferState && (
-        <MoveFilesModal
-          itemsToMove={pseudoFileEntriesForMoveModal}
-          allFiles={allMobileFiles}
-          onClose={() => setMobileTransferState(null)}
-          onConfirmMove={handleConfirmTransferToMobile}
-          onRequestAllFilesAccess={onRequestAllFilesAccess}
-          onFolderCreated={onMobileFilesChanged}
-          confirmVerb={
-            mobileTransferState.deleteFromServer ? 'Déplacer' : 'Enregistrer'
-          }
-          customSubtitle={
-            mobileTransferState.deleteFromServer
-              ? 'Déplace vers le mobile puis supprime la copie du serveur'
-              : 'Enregistre directement dans le dossier choisi du mobile'
-          }
-        />
-      )}
     </div>
   );
 };

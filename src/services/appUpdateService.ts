@@ -1,15 +1,13 @@
 import { Capacitor, CapacitorHttp, WebView } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { uint8ToBase64 } from './fileStore';
+import { PivotDeviceSync } from './pivotDevicePlugin';
 import { extractZipArchive } from './zipExtractor';
 
 const GITHUB_REPO = 'Gavosta/Pivot';
 const OTA_TAG_KEY = 'pivot_ota_installed_tag';
 const OTA_BUILD_KEY = 'pivot_ota_installed_build_id';
 const OTA_BUNDLE_DIR = 'ota-bundles';
-const CHECK_CACHE_TTL_MS = 3 * 60 * 1000;
-
-let cachedUpdateCheck: { at: number; result: UpdateCheckResult } | null = null;
 
 interface WebViewCompat {
   setServerBasePath(options: { path: string }): Promise<void>;
@@ -47,8 +45,6 @@ export interface UpdateCheckResult {
   releaseHtmlUrl?: string;
   otaAsset?: RemoteReleaseAsset;
   apkAsset?: RemoteReleaseAsset;
-  winInstallerAsset?: RemoteReleaseAsset;
-  winPortableAsset?: RemoteReleaseAsset;
   webRemoteBuildId?: string;
   statusMessage: string;
 }
@@ -63,13 +59,11 @@ export function getCurrentAppInfo(): CurrentAppVersionInfo {
   const version =
     typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
   const buildId =
-    localStorage.getItem(OTA_BUILD_KEY) ||
-    (typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'local');
+    typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'local';
   const buildTime =
     typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '';
   const releaseTag =
-    localStorage.getItem(OTA_TAG_KEY) ||
-    (typeof __APP_RELEASE_TAG__ !== 'undefined' ? __APP_RELEASE_TAG__ : '');
+    typeof __APP_RELEASE_TAG__ !== 'undefined' ? __APP_RELEASE_TAG__ : '';
 
   return {
     version,
@@ -120,12 +114,10 @@ function base64ToUint8(base64: string): Uint8Array {
   return out;
 }
 
-async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 8000): Promise<T> {
+async function fetchJsonCrossPlatform<T>(url: string): Promise<T> {
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
-      connectTimeout: timeoutMs,
-      readTimeout: timeoutMs,
       headers: {
         Accept: 'application/vnd.github+json',
         'Cache-Control': 'no-cache',
@@ -137,22 +129,11 @@ async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 8000): Promise
     return (typeof res.data === 'string' ? JSON.parse(res.data) : res.data) as T;
   }
 
-  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctrl ? window.setTimeout(() => ctrl.abort(), timeoutMs) : null;
-  try {
-    const res = await fetch(url, {
-      cache: 'no-store',
-      signal: ctrl?.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    return (await res.json()) as T;
-  } finally {
-    if (timer !== null) {
-      window.clearTimeout(timer);
-    }
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
   }
+  return (await res.json()) as T;
 }
 
 interface WebVersionManifest {
@@ -162,17 +143,7 @@ interface WebVersionManifest {
   releaseTag?: string;
 }
 
-export async function checkForAppUpdate(options?: {
-  force?: boolean;
-}): Promise<UpdateCheckResult> {
-  if (
-    !options?.force &&
-    cachedUpdateCheck &&
-    Date.now() - cachedUpdateCheck.at < CHECK_CACHE_TTL_MS
-  ) {
-    return cachedUpdateCheck.result;
-  }
-
+export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   const current = getCurrentAppInfo();
   const checkedAt = Date.now();
 
@@ -206,8 +177,7 @@ export async function checkForAppUpdate(options?: {
 
   try {
     githubRelease = await fetchJsonCrossPlatform(
-      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
-      8000
+      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
     );
   } catch {
     // GitHub API may be unreachable offline
@@ -225,16 +195,6 @@ export async function checkForAppUpdate(options?: {
   const apkAsset = assets.find(
     (a) => a.name.endsWith('.apk') && !a.name.includes('unsigned')
   );
-  const winInstallerAsset = assets.find(
-    (a) =>
-      a.name.toLowerCase().endsWith('.exe') &&
-      (a.name.toLowerCase().includes('setup') || !a.name.toLowerCase().includes('portable'))
-  );
-  const winPortableAsset = assets.find(
-    (a) =>
-      a.name.toLowerCase().endsWith('.exe') &&
-      a.name.toLowerCase().includes('portable')
-  );
 
   // 1. Native Android OTA check
   if (current.isNative) {
@@ -244,7 +204,7 @@ export async function checkForAppUpdate(options?: {
     );
 
     if (newer && otaAsset) {
-      const out: UpdateCheckResult = {
+      return {
         checkedAt,
         current,
         hasUpdate: true,
@@ -256,16 +216,12 @@ export async function checkForAppUpdate(options?: {
         releaseHtmlUrl: githubRelease?.html_url,
         otaAsset,
         apkAsset,
-        winInstallerAsset,
-        winPortableAsset,
         statusMessage: `Nouvelle mise à jour prête (${latestTag}) — installation directe sans retélécharger l’APK.`,
       };
-      cachedUpdateCheck = { at: Date.now(), result: out };
-      return out;
     }
 
     if (newer && apkAsset) {
-      const out: UpdateCheckResult = {
+      return {
         checkedAt,
         current,
         hasUpdate: true,
@@ -276,15 +232,11 @@ export async function checkForAppUpdate(options?: {
         publishedAt: githubRelease?.published_at,
         releaseHtmlUrl: githubRelease?.html_url,
         apkAsset,
-        winInstallerAsset,
-        winPortableAsset,
         statusMessage: `Nouvelle version ${latestTag} disponible sur GitHub Releases.`,
       };
-      cachedUpdateCheck = { at: Date.now(), result: out };
-      return out;
     }
 
-    const out: UpdateCheckResult = {
+    return {
       checkedAt,
       current,
       hasUpdate: false,
@@ -296,12 +248,8 @@ export async function checkForAppUpdate(options?: {
       releaseHtmlUrl: githubRelease?.html_url,
       otaAsset,
       apkAsset,
-      winInstallerAsset,
-      winPortableAsset,
       statusMessage: 'Votre application Android est déjà à jour.',
     };
-    cachedUpdateCheck = { at: Date.now(), result: out };
-    return out;
   }
 
   // 2. Web / PWA live version check
@@ -318,7 +266,7 @@ export async function checkForAppUpdate(options?: {
   );
 
   if (webHasNewBuild || ghHasNewerTag) {
-    const out: UpdateCheckResult = {
+    return {
       checkedAt,
       current,
       hasUpdate: true,
@@ -332,16 +280,12 @@ export async function checkForAppUpdate(options?: {
       releaseHtmlUrl: githubRelease?.html_url,
       otaAsset,
       apkAsset,
-      winInstallerAsset,
-      winPortableAsset,
       webRemoteBuildId: webManifest?.buildId,
       statusMessage: 'Une nouvelle version de l’application est prête à être appliquée en 1 clic.',
     };
-    cachedUpdateCheck = { at: Date.now(), result: out };
-    return out;
   }
 
-  const out: UpdateCheckResult = {
+  return {
     checkedAt,
     current,
     hasUpdate: false,
@@ -355,13 +299,9 @@ export async function checkForAppUpdate(options?: {
     releaseHtmlUrl: githubRelease?.html_url,
     otaAsset,
     apkAsset,
-    winInstallerAsset,
-    winPortableAsset,
     webRemoteBuildId: webManifest?.buildId,
     statusMessage: 'L’application est à jour.',
   };
-  cachedUpdateCheck = { at: Date.now(), result: out };
-  return out;
 }
 
 async function clearBrowserCachesAndWorkers(): Promise<void> {
@@ -391,59 +331,67 @@ async function clearBrowserCachesAndWorkers(): Promise<void> {
   }
 }
 
-async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
-  let targetUrl = initialUrl;
-  for (let hop = 0; hop < 4; hop += 1) {
-    const res = await CapacitorHttp.get({
-      url: targetUrl,
-      headers: {
-        Accept: 'application/octet-stream, */*',
-      },
-      responseType: 'arraybuffer',
-    });
-
-    if (
-      (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) &&
-      res.headers
-    ) {
-      const nextLoc = res.headers.location || res.headers.Location;
-      if (nextLoc) {
-        targetUrl = nextLoc;
-        continue;
-      }
-    }
-
-    if (res.status < 200 || res.status >= 300 || !res.data) {
-      throw new Error(`Échec du téléchargement OTA (HTTP ${res.status}).`);
-    }
-
-    return typeof res.data === 'string'
-      ? base64ToUint8(res.data)
-      : new Uint8Array(res.data as ArrayBuffer);
-  }
-  throw new Error('Trop de redirections lors du téléchargement OTA.');
-}
-
 export async function applyOneClickAppUpdate(
   checkResult: UpdateCheckResult,
   onProgress?: (ev: UpdateProgressEvent) => void
 ): Promise<void> {
-  // Native Android OTA flow using Capacitor WebView.setServerBasePath + Filesystem (no APK download)
+  // Native Android OTA flow using native ZipInputStream + WebView cache clear + CAP_SERVER_PATH
   if (Capacitor.isNativePlatform()) {
-    const otaUrl =
-      checkResult.otaAsset?.browserDownloadUrl ||
-      `https://github.com/${GITHUB_REPO}/releases/latest/download/pivot-web-bundle.zip`;
+    if (!checkResult.otaAsset) {
+      throw new Error(
+        'Aucun paquet OTA trouvé dans cette Release. Installez le nouvel APK directement.'
+      );
+    }
 
     const targetTag =
       checkResult.latestTag?.replace(/[^a-zA-Z0-9._-]/g, '_') || `ota-${Date.now()}`;
 
     onProgress?.({
       stage: 'downloading',
-      percent: 15,
-      message: 'Téléchargement de la mise à jour en cours...',
+      percent: 20,
+      message: 'Téléchargement et installation de la mise à jour...',
     });
 
-    const zipBytes = await downloadOtaZipBytes(otaUrl);
+    try {
+      const nativeRes = await PivotDeviceSync.installOtaBundle({
+        url: checkResult.otaAsset.browserDownloadUrl,
+        tag: targetTag,
+      });
+      if (nativeRes?.installed) {
+        if (checkResult.latestTag) {
+          localStorage.setItem(OTA_TAG_KEY, checkResult.latestTag);
+        }
+        if (nativeRes.buildId) {
+          localStorage.setItem(OTA_BUILD_KEY, nativeRes.buildId);
+        }
+        onProgress?.({
+          stage: 'done',
+          percent: 100,
+          message: 'Mise à jour appliquée ! Redémarrage de Pivot...',
+        });
+        return;
+      }
+    } catch (nativeErr) {
+      const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+      if (!msg.toLowerCase().includes('not implemented') && !msg.toLowerCase().includes('unimplemented')) {
+        throw nativeErr instanceof Error ? nativeErr : new Error(msg || 'Échec OTA natif.');
+      }
+      // Older APK without installOtaBundle: fall back to JS ZIP extractor below
+    }
+
+    const downloadRes = await CapacitorHttp.get({
+      url: checkResult.otaAsset.browserDownloadUrl,
+      responseType: 'arraybuffer',
+    });
+
+    if (downloadRes.status < 200 || downloadRes.status >= 300 || !downloadRes.data) {
+      throw new Error(`Échec du téléchargement OTA (HTTP ${downloadRes.status}).`);
+    }
+
+    const zipBytes =
+      typeof downloadRes.data === 'string'
+        ? base64ToUint8(downloadRes.data)
+        : new Uint8Array(downloadRes.data as ArrayBuffer);
 
     onProgress?.({
       stage: 'extracting',
@@ -457,27 +405,23 @@ export async function applyOneClickAppUpdate(
     }
 
     const bundleRoot = `${OTA_BUNDLE_DIR}/${targetTag}`;
-    const WRITE_CHUNK = 8;
-    for (let i = 0; i < entries.length; i += WRITE_CHUNK) {
-      const slice = entries.slice(i, i + WRITE_CHUNK);
-      await Promise.all(
-        slice.map((entry) =>
-          Filesystem.writeFile({
-            path: `${bundleRoot}/${entry.path}`,
-            data: uint8ToBase64(entry.bytes),
-            directory: Directory.Data,
-            recursive: true,
-          })
-        )
-      );
-
-      const doneCount = Math.min(entries.length, i + slice.length);
-      const pct = 50 + Math.round((doneCount / entries.length) * 40);
-      onProgress?.({
-        stage: 'applying',
-        percent: pct,
-        message: `Installation des fichiers (${doneCount}/${entries.length})...`,
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      await Filesystem.writeFile({
+        path: `${bundleRoot}/${entry.path}`,
+        data: uint8ToBase64(entry.bytes),
+        directory: Directory.Data,
+        recursive: true,
       });
+
+      if (i % 5 === 0 || i === entries.length - 1) {
+        const pct = 50 + Math.round(((i + 1) / entries.length) * 40);
+        onProgress?.({
+          stage: 'applying',
+          percent: pct,
+          message: `Installation des fichiers (${i + 1}/${entries.length})...`,
+        });
+      }
     }
 
     const uriRes = await Filesystem.getUri({
@@ -494,13 +438,9 @@ export async function applyOneClickAppUpdate(
       try {
         const parsed = JSON.parse(new TextDecoder().decode(versionEntry.bytes)) as {
           buildId?: string;
-          releaseTag?: string;
         };
         if (parsed.buildId) {
           localStorage.setItem(OTA_BUILD_KEY, parsed.buildId);
-        }
-        if (parsed.releaseTag && !checkResult.latestTag) {
-          localStorage.setItem(OTA_TAG_KEY, parsed.releaseTag);
         }
       } catch {
         // Ignore version.json parse issues
@@ -515,37 +455,14 @@ export async function applyOneClickAppUpdate(
 
     await CapacitorWebView.setServerBasePath({ path: localFsPath });
     await CapacitorWebView.persistServerBasePath();
-
-    // Clean up stale previous OTA bundle directories to reclaim mobile storage
-    try {
-      const existingDirs = await Filesystem.readdir({
-        path: OTA_BUNDLE_DIR,
-        directory: Directory.Data,
-      });
-      await Promise.all(
-        existingDirs.files
-          .filter((f) => f.type === 'directory' && f.name !== targetTag)
-          .map((f) =>
-            Filesystem.rmdir({
-              path: `${OTA_BUNDLE_DIR}/${f.name}`,
-              directory: Directory.Data,
-              recursive: true,
-            }).catch(() => {})
-          )
-      );
-    } catch {
-      // Ignore cleanup errors
-    }
+    await new Promise((r) => setTimeout(r, 250));
+    window.location.reload();
 
     onProgress?.({
       stage: 'done',
       percent: 100,
       message: 'Mise à jour installée ! Redémarrage...',
     });
-
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 350);
     return;
   }
 

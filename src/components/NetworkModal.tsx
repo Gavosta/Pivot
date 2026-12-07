@@ -5,7 +5,6 @@ import {
   ExternalLink,
   RefreshCw,
   Server,
-  UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
@@ -20,12 +19,6 @@ import {
 
 interface NetworkModalProps {
   initialProtocol?: NetworkConnection['protocol'];
-  initialHost?: string;
-  initialName?: string;
-  initialDiscoveredHosts?: DiscoveredLanHost[];
-  initialLocalIp?: string | null;
-  initialScanComplete?: boolean;
-  savedConnections?: NetworkConnection[];
   onClose: () => void;
   onAddConnection: (conn: NetworkConnection) => Promise<void>;
 }
@@ -48,151 +41,71 @@ const HOME_PRESETS: Array<{
   port: string;
   defaultName: string;
   defaultHost?: string;
-  anonymous?: boolean;
 }> = [
-  {
-    label: 'Localhost (anonyme)',
-    protocol: 'Wi-Fi (LAN)',
-    port: '8765',
-    defaultName: 'Localhost',
-    defaultHost: '127.0.0.1',
-    anonymous: true,
-  },
-  {
-    label: 'Appareil Pivot',
-    protocol: 'Wi-Fi (LAN)',
-    port: '8765',
-    defaultName: 'Téléphone Pivot',
-    anonymous: true,
-  },
-  {
-    label: 'PC / Mac (SMB)',
-    protocol: 'SMB',
-    port: '445',
-    defaultName: 'PC / Mac',
-    anonymous: true,
-  },
-  {
-    label: 'NAS Synology / QNAP',
-    protocol: 'WebDAV',
-    port: '5005',
-    defaultName: 'NAS Maison',
-    defaultHost: 'synology.local',
-    anonymous: false,
-  },
-  {
-    label: 'Box / Freebox',
-    protocol: 'FTP',
-    port: '21',
-    defaultName: 'Box Internet',
-    defaultHost: 'mafreebox.freebox.fr',
-    anonymous: true,
-  },
+  { label: 'Appareil Pivot', protocol: 'Wi-Fi (LAN)', port: '8765', defaultName: 'Téléphone Pivot' },
+  { label: 'NAS Synology / QNAP', protocol: 'WebDAV', port: '5005', defaultName: 'NAS Maison', defaultHost: 'synology.local' },
+  { label: 'Box / Freebox', protocol: 'FTP', port: '21', defaultName: 'Box Internet', defaultHost: 'mafreebox.freebox.fr' },
+  { label: 'PC / Mac', protocol: 'SMB', port: '445', defaultName: 'PC / Mac' },
 ];
 
 export const NetworkModal: React.FC<NetworkModalProps> = ({
   initialProtocol = 'Wi-Fi (LAN)',
-  initialHost = '',
-  initialName = '',
-  initialDiscoveredHosts = [],
-  initialLocalIp = null,
-  initialScanComplete = false,
-  savedConnections = [],
   onClose,
   onAddConnection,
 }) => {
   const defaultPort =
     PROTOCOLS.find((p) => p.id === initialProtocol)?.defaultPort || '8765';
 
-  const [name, setName] = useState(initialName);
+  const [name, setName] = useState('');
   const [protocol, setProtocol] =
     useState<NetworkConnection['protocol']>(initialProtocol);
-  const [host, setHost] = useState(initialHost);
+  const [host, setHost] = useState('');
   const [port, setPort] = useState(defaultPort);
-  const [anonymous, setAnonymous] = useState(true);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [shareName, setShareName] = useState('');
+  const [anonymous, setAnonymous] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [scanning, setScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(
-    initialLocalIp
-      ? {
-          scanned: initialScanComplete ? 254 : 0,
-          total: 254,
-          localIp: initialLocalIp,
-          subnet: initialLocalIp.split('.').slice(0, 3).join('.'),
-          mixedContentRestricted: false,
-        }
-      : null
-  );
-  const [discovered, setDiscovered] = useState<DiscoveredLanHost[]>(initialDiscoveredHosts);
+  const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(null);
+  const [discovered, setDiscovered] = useState<DiscoveredLanHost[]>([]);
   const scanAbortRef = useRef<AbortController | null>(null);
 
   const wifiStatus = getWifiStatus();
 
-  const runScan = useCallback(
-    async (clearExisting = true) => {
-      scanAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      scanAbortRef.current = ctrl;
-      setScanning(true);
-      if (clearExisting) {
-        setDiscovered([]);
-      }
+  const runScan = useCallback(async () => {
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    setScanning(true);
+    setDiscovered([]);
 
-      try {
-        await scanLocalWifiNetwork({
-          savedConnections,
-          signal: ctrl.signal,
-          onProgress: (prog) => {
-            if (!ctrl.signal.aborted) setScanProgress(prog);
-          },
-          onFound: (foundHost) => {
-            if (!ctrl.signal.aborted) {
-              setDiscovered((prev) => {
-                let base = prev;
-                if (foundHost.shareAvailable !== false) {
-                  base = prev.filter((x) => x.id !== `${foundHost.host}:0`);
-                } else if (
-                  prev.some(
-                    (x) =>
-                      x.host === foundHost.host && x.shareAvailable !== false
-                  )
-                ) {
-                  return prev;
-                }
-                const idx = base.findIndex((x) => x.id === foundHost.id);
-                if (idx >= 0) {
-                  const next = [...base];
-                  next[idx] = foundHost;
-                  return next;
-                }
-                return [...base, foundHost];
-              });
-            }
-          },
-        });
-      } finally {
-        if (!ctrl.signal.aborted) {
-          setScanning(false);
-        }
+    try {
+      await scanLocalWifiNetwork({
+        signal: ctrl.signal,
+        onProgress: (prog) => {
+          if (!ctrl.signal.aborted) setScanProgress(prog);
+        },
+        onFound: (foundHost) => {
+          if (!ctrl.signal.aborted) {
+            setDiscovered((prev) =>
+              prev.some((x) => x.id === foundHost.id) ? prev : [...prev, foundHost]
+            );
+          }
+        },
+      });
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setScanning(false);
       }
-    },
-    [savedConnections]
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    if (!initialScanComplete || initialDiscoveredHosts.length === 0) {
-      runScan(initialDiscoveredHosts.length === 0);
-    }
     return () => {
       scanAbortRef.current?.abort();
     };
-    // Run once on modal open
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
@@ -202,16 +115,9 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   };
 
   const handleSelectDiscovered = (item: DiscoveredLanHost) => {
+    setProtocol(item.protocol);
     setName(item.name);
     setHost(item.host);
-    if (item.shareAvailable === false) {
-      if (protocol === 'Wi-Fi (LAN)') {
-        setProtocol('SMB');
-        setPort('445');
-      }
-      return;
-    }
-    setProtocol(item.protocol);
     setPort(String(item.port));
   };
 
@@ -224,9 +130,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         protocol: item.protocol,
         host: item.host,
         port: item.port,
-        username: anonymous ? 'anonymous' : username.trim() || 'anonymous',
-        password: anonymous ? undefined : password || undefined,
-        anonymous,
+        username: 'invité',
+        anonymous: true,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -239,21 +144,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const handleApplyPreset = (preset: (typeof HOME_PRESETS)[number]) => {
     setProtocol(preset.protocol);
     setPort(preset.port);
-    setName(preset.defaultName);
-    if (preset.defaultHost) {
-      setHost(preset.defaultHost);
-    }
-    if (typeof preset.anonymous === 'boolean') {
-      setAnonymous(preset.anonymous);
-    }
-  };
-
-  const handleHostChange = (val: string) => {
-    setHost(val);
-    const lower = val.trim().toLowerCase();
-    if (lower === 'localhost' || lower === '127.0.0.1') {
-      setAnonymous(true);
-    }
+    if (!name.trim()) setName(preset.defaultName);
+    if (!host.trim() && preset.defaultHost) setHost(preset.defaultHost);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -261,25 +153,20 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     if (!host.trim()) return;
     setSaving(true);
     try {
-      const cleanHost = host.trim();
-      const isAnon = anonymous || (!username.trim() && !password);
+      const useAnon = anonymous || !username.trim();
       await onAddConnection({
         id: `net-${crypto.randomUUID()}`,
         name:
           name.trim() ||
-          (cleanHost === 'localhost' || cleanHost === '127.0.0.1'
-            ? `Localhost · ${cleanHost}`
-            : protocol === 'Wi-Fi (LAN)'
-            ? `Wi-Fi · ${cleanHost}`
-            : `${protocol} · ${cleanHost}`),
+          (protocol === 'Wi-Fi (LAN)'
+            ? `Wi-Fi · ${host.trim()}`
+            : `${protocol} · ${host.trim()}`),
         protocol,
-        host: cleanHost,
+        host: host.trim(),
         port: Number.parseInt(port, 10) || Number.parseInt(defaultPort, 10) || 8765,
-        username: isAnon ? 'anonymous' : username.trim(),
-        password: isAnon ? undefined : password || undefined,
-        anonymous: isAnon,
-        shareName:
-          protocol === 'SMB' && shareName.trim() ? shareName.trim() : undefined,
+        username: useAnon ? 'invité' : username.trim(),
+        password: useAnon ? undefined : password || undefined,
+        anonymous: useAnon,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -290,13 +177,13 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   };
 
   const trimmedHost = host.trim();
-  const isLocalhostHost =
-    trimmedHost.toLowerCase() === 'localhost' || trimmedHost === '127.0.0.1';
   const parsedPort = Number.parseInt(port, 10) || 80;
-  const webPortalUrl =
-    trimmedHost && protocol !== 'SMB' && protocol !== 'FTP' && protocol !== 'SFTP'
-      ? normalizeLanUrl(trimmedHost, parsedPort)
-      : null;
+  const webPortalUrl = trimmedHost
+    ? normalizeLanUrl(
+        trimmedHost,
+        protocol === 'SMB' || protocol === 'FTP' || protocol === 'SFTP' ? 80 : parsedPort
+      )
+    : null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -337,15 +224,17 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   {scanning
                     ? `Recherche sur le Wi-Fi (${scanProgress?.scanned ?? 0}/${scanProgress?.total ?? 254})...`
                     : discovered.length > 0
-                    ? `${discovered.length} appareil(s) prêt(s) sur votre Wi-Fi`
+                    ? `${discovered.length} serveur(s) / appareil(s) prêt(s)`
                     : scanProgress?.mixedContentRestricted
                     ? 'Aperçu navigateur HTTPS : utilisez l’APK Android pour le scan Wi-Fi complet.'
-                    : 'Aucun appareil trouvé — vérifiez que les deux appareils sont sur le même Wi-Fi ou utilisez les modèles ci-dessous.'}
+                    : scanProgress
+                    ? 'Aucun serveur trouvé — vérifiez votre Wi-Fi ou entrez l’adresse ci-dessous.'
+                    : 'Appuyez sur « Scanner » pour rechercher vos appareils et serveurs de fichiers.'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => runScan(true)}
+                onClick={runScan}
                 disabled={scanning}
                 className="h-9 px-3 rounded-lg bg-white border border-sky-200 text-sky-700 font-semibold flex items-center gap-1.5 hover:bg-sky-100 disabled:opacity-60 shrink-0"
               >
@@ -356,29 +245,14 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
             {discovered.length > 0 && (
               <div className="space-y-2 pt-1 max-h-48 overflow-y-auto">
-                {[...discovered]
-                  .sort((a, b) => {
-                    const aReady = a.shareAvailable !== false ? 0 : 1;
-                    const bReady = b.shareAvailable !== false ? 0 : 1;
-                    if (aReady !== bReady) return aReady - bReady;
-                    const aMatch = a.protocol === protocol ? 0 : 1;
-                    const bMatch = b.protocol === protocol ? 0 : 1;
-                    if (aMatch !== bMatch) return aMatch - bMatch;
-                    return a.latencyMs - b.latencyMs;
-                  })
-                  .map((item) => {
-                  const isPassive = item.shareAvailable === false;
-                  const selected =
-                    host === item.host &&
-                    (isPassive || port === String(item.port));
+                {discovered.map((item) => {
+                  const selected = host === item.host && port === String(item.port);
                   return (
                     <div
                       key={item.id}
                       className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition-colors ${
                         selected
                           ? 'bg-white border-sky-500 ring-1 ring-sky-500'
-                          : isPassive
-                          ? 'bg-white/85 border-slate-200'
                           : 'bg-white border-sky-200'
                       }`}
                     >
@@ -387,40 +261,19 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                         onClick={() => handleSelectDiscovered(item)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <p className="font-semibold text-slate-900 truncate">
-                            {item.name}
-                          </p>
-                          {isPassive && (
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
-                              Détecté Wi-Fi
-                            </span>
-                          )}
-                        </div>
+                        <p className="font-semibold text-slate-900 truncate">{item.name}</p>
                         <p className="font-mono text-[11px] text-slate-500 truncate">
-                          {isPassive
-                            ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · Partage fermé / Pare-feu`
-                            : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
+                          {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
                         </p>
                       </button>
-                      {isPassive ? (
-                        <button
-                          type="button"
-                          onClick={() => handleSelectDiscovered(item)}
-                          className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-semibold shrink-0"
-                        >
-                          Utiliser IP
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => handleQuickConnectDiscovered(item)}
-                          className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
-                        >
-                          Connecter
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleQuickConnectDiscovered(item)}
+                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
+                      >
+                        Connecter
+                      </button>
                     </div>
                   );
                 })}
@@ -428,17 +281,14 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             )}
           </div>
 
-          {/* Quick Home Server Presets */}
+          {/* Quick Home Server Presets (no need to memorize ports) */}
           <div className="space-y-1.5">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Serveurs maison &amp; localhost rapides
+              Serveurs maison rapides
             </p>
             <div className="grid grid-cols-2 gap-2">
               {HOME_PRESETS.map((preset) => {
-                const active =
-                  protocol === preset.protocol &&
-                  port === preset.port &&
-                  (!preset.defaultHost || host === preset.defaultHost);
+                const active = protocol === preset.protocol && port === preset.port;
                 return (
                   <button
                     key={preset.label}
@@ -476,31 +326,16 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
           <div className="space-y-3">
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-slate-600">
-                  Adresse IP ou nom du serveur
-                </label>
-                {!isLocalhostHost && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHost('localhost');
-                      setAnonymous(true);
-                      if (!name.trim()) setName('Localhost');
-                    }}
-                    className="text-[11px] font-semibold text-sky-600 hover:text-sky-700"
-                  >
-                    Utiliser localhost
-                  </button>
-                )}
-              </div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Adresse IP ou nom du serveur
+              </label>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   required
                   value={host}
-                  onChange={(e) => handleHostChange(e.target.value)}
-                  placeholder="Ex : 192.168.1.25, localhost ou synology.local"
+                  onChange={(e) => setHost(e.target.value)}
+                  placeholder="Ex : 192.168.1.25 ou synology.local"
                   className="flex-1 h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
                 {webPortalUrl && (
@@ -518,57 +353,20 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
             </div>
 
-            {protocol === 'SMB' && (
+            <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Dossier partagé SMB (optionnel)
-                </label>
-                <input
-                  type="text"
-                  value={shareName}
-                  onChange={(e) => setShareName(e.target.value)}
-                  placeholder="Laisser vide pour lister tous les partages (ex : Public)"
-                  className="w-full h-10 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </div>
-            )}
-
-            {/* Anonymous connection toggle (especially for localhost, LAN, SMB & FTP) */}
-            <label className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer select-none">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    anonymous
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : 'bg-slate-200 text-slate-600'
-                  }`}
-                >
-                  <UserCheck className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900">
-                    Connexion anonyme {isLocalhostHost ? '(localhost)' : ''}
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    {anonymous
-                      ? 'Accès invité sans identifiant ni mot de passe'
-                      : 'Utiliser un identifiant et mot de passe'}
-                  </p>
-                </div>
+                <p className="text-xs font-semibold text-slate-800">Connexion anonyme (Invité)</p>
+                <p className="text-[11px] text-slate-500">
+                  Se connecte sans identifiant ni mot de passe si le partage l’autorise.
+                </p>
               </div>
               <input
                 type="checkbox"
                 checked={anonymous}
                 onChange={(e) => setAnonymous(e.target.checked)}
-                className="w-4 h-4 accent-sky-600 rounded shrink-0"
+                className="w-4 h-4 accent-sky-600 rounded"
               />
             </label>
-
-            {protocol === 'SMB' && anonymous && (
-              <p className="text-[11px] text-slate-500 px-1 -mt-1.5">
-                Windows 10/11 : si un identifiant est réclamé malgré tout, désactivez « Partage protégé par mot de passe » dans les paramètres de partage avancés du PC.
-              </p>
-            )}
 
             {!anonymous && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -604,7 +402,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               onClick={() => setShowAdvanced((v) => !v)}
               className="w-full flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-600 hover:bg-slate-100"
             >
-              <span>Nom affiché &amp; options avancées</span>
+              <span>Options réseau avancées (Nom / Port {port})</span>
               {showAdvanced ? (
                 <ChevronUp className="w-4 h-4" />
               ) : (
@@ -628,7 +426,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Port (auto : {defaultPort})
+                    Port
                   </label>
                   <input
                     type="number"

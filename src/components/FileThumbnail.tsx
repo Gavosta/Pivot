@@ -101,10 +101,10 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             ref={containerRef}
             className={`relative overflow-hidden bg-slate-900 ring-1 ring-inset ring-slate-900/10 shrink-0 ${
               isMiniTile
-                ? 'w-full h-14 sm:h-16 rounded-lg'
+                ? 'w-full h-20 sm:h-24 rounded-xl'
                 : isTile
-                ? 'w-full h-20 sm:h-24 rounded-lg'
-                : 'w-9 h-9 rounded-lg'
+                ? 'w-full h-32 sm:h-36 rounded-xl'
+                : 'w-11 h-11 rounded-xl'
             }`}
           >
             <img
@@ -117,16 +117,16 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
               <div
                 className={`rounded-full bg-white/95 text-slate-900 flex items-center justify-center shadow-sm ${
-                  isMiniTile ? 'w-5 h-5' : isTile ? 'w-7 h-7' : 'w-4 h-4'
+                  isMiniTile ? 'w-6 h-6' : isTile ? 'w-9 h-9' : 'w-5 h-5'
                 }`}
               >
                 <Play
                   className={`${
                     isMiniTile
-                      ? 'w-2.5 h-2.5 ml-0.5'
+                      ? 'w-3 h-3 ml-0.5'
                       : isTile
-                      ? 'w-3.5 h-3.5 ml-0.5'
-                      : 'w-2 h-2 ml-0.5'
+                      ? 'w-4 h-4 ml-0.5'
+                      : 'w-2.5 h-2.5 ml-0.5'
                   } fill-slate-900`}
                 />
               </div>
@@ -140,10 +140,10 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
           ref={containerRef}
           className={`relative overflow-hidden bg-slate-100 ring-1 ring-inset ring-slate-900/8 shrink-0 ${
             isMiniTile
-              ? 'w-full h-14 sm:h-16 rounded-lg'
+              ? 'w-full h-20 sm:h-24 rounded-xl'
               : isTile
-              ? 'w-full h-20 sm:h-24 rounded-lg'
-              : 'w-9 h-9 rounded-lg'
+              ? 'w-full h-32 sm:h-36 rounded-xl'
+              : 'w-11 h-11 rounded-xl'
           }`}
         >
           <img
@@ -157,12 +157,12 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
           />
           {entry.kind === 'pdf' && (
             <span
-              className={`absolute bottom-1 right-1 font-bold uppercase tracking-wider bg-rose-600/95 text-white rounded shadow-xs ${
+              className={`absolute bottom-1.5 right-1.5 font-bold uppercase tracking-wider bg-rose-600/95 text-white rounded shadow-xs ${
                 isMiniTile
-                  ? 'text-[7px] px-1 py-0.2'
-                  : isTile
                   ? 'text-[8px] px-1 py-0.5'
-                  : 'text-[6.5px] px-0.5'
+                  : isTile
+                  ? 'text-[9px] px-1.5 py-0.5'
+                  : 'text-[7px] px-1 py-0.2'
               }`}
             >
               PDF
@@ -180,30 +180,30 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
           <div
             ref={containerRef}
             className={`relative w-full bg-white ring-1 ring-inset ring-slate-200/90 overflow-hidden flex flex-col justify-between text-left ${
-              isMiniTile ? 'h-14 sm:h-16 rounded-lg p-1.5' : 'h-20 sm:h-24 rounded-lg p-2'
+              isMiniTile ? 'h-20 sm:h-24 rounded-xl p-2' : 'h-32 sm:h-36 rounded-xl p-3'
             }`}
           >
             <div
-              className={`absolute top-0 left-0 right-0 h-1 ${
+              className={`absolute top-0 left-0 right-0 ${isMiniTile ? 'h-1' : 'h-1.5'} ${
                 isWord ? 'bg-blue-600' : 'bg-sky-500'
               }`}
             />
-            <div className={`${isMiniTile ? 'pt-0.5 space-y-0.5' : 'pt-0.5 space-y-1'} overflow-hidden`}>
+            <div className={`${isMiniTile ? 'pt-0.5 space-y-0.5' : 'pt-1 space-y-1.5'} overflow-hidden`}>
               {thumb.title && (
                 <p
                   className={`${
-                    isMiniTile ? 'text-[8px]' : 'text-[10px]'
+                    isMiniTile ? 'text-[9px]' : 'text-[11px]'
                   } font-semibold text-slate-900 truncate`}
                 >
                   {thumb.title}
                 </p>
               )}
-              <div className="space-y-0.5">
-                {(thumb.lines || []).slice(0, isMiniTile ? 1 : 3).map((line, idx) => (
+              <div className={isMiniTile ? 'space-y-0.5' : 'space-y-1'}>
+                {(thumb.lines || []).slice(0, isMiniTile ? 2 : 4).map((line, idx) => (
                   <p
                     key={idx}
                     className={`${
-                      isMiniTile ? 'text-[7px]' : 'text-[9px]'
+                      isMiniTile ? 'text-[8px]' : 'text-[10px]'
                     } leading-snug text-slate-600 line-clamp-1`}
                   >
                     {line}
@@ -214,7 +214,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             <div className="flex items-center justify-end pt-0.5">
               <span
                 className={`${
-                  isMiniTile ? 'text-[7px] px-1' : 'text-[8px] px-1 py-0.5'
+                  isMiniTile ? 'text-[8px] px-1 py-0.5' : 'text-[9px] px-1.5 py-0.5'
                 } font-bold uppercase rounded text-white ${
                   isWord ? 'bg-blue-600' : 'bg-slate-600'
                 }`}
@@ -230,23 +230,23 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
       return (
         <div
           ref={containerRef}
-          className="relative w-9 h-9 rounded-lg bg-white ring-1 ring-inset ring-slate-200/90 overflow-hidden p-1 flex flex-col justify-between shrink-0"
+          className="relative w-11 h-11 rounded-xl bg-white ring-1 ring-inset ring-slate-200/90 overflow-hidden p-1.5 flex flex-col justify-between shrink-0"
         >
           <div
-            className={`absolute top-0 left-0 right-0 h-0.5 ${
+            className={`absolute top-0 left-0 right-0 h-1 ${
               isWord ? 'bg-blue-600' : 'bg-sky-500'
             }`}
           />
           <div className="pt-0.5 space-y-0.5 overflow-hidden">
-            <p className="text-[5.5px] font-bold text-slate-800 truncate leading-tight">
+            <p className="text-[6px] font-bold text-slate-800 truncate leading-tight">
               {thumb.title}
             </p>
-            <p className="text-[5px] text-slate-500 line-clamp-1 leading-tight">
+            <p className="text-[5.5px] text-slate-500 line-clamp-2 leading-tight">
               {(thumb.lines || []).join(' ')}
             </p>
           </div>
           <span
-            className={`self-end text-[6px] font-bold uppercase px-1 rounded text-white ${
+            className={`self-end text-[7px] font-bold uppercase px-1 rounded text-white ${
               isWord ? 'bg-blue-600' : 'bg-slate-500'
             }`}
           >
@@ -258,11 +258,11 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
 
     // Fallback / Non-previewable icons (folders, audio, apk, archives, or while loading)
     const boxClass = isMiniTile
-      ? 'w-full h-14 sm:h-16 rounded-lg flex items-center justify-center'
+      ? 'w-full h-20 sm:h-24 rounded-xl flex items-center justify-center'
       : isTile
-      ? 'w-full h-20 sm:h-24 rounded-lg flex items-center justify-center'
-      : 'w-9 h-9 rounded-lg flex items-center justify-center shrink-0';
-    const iconClass = isMiniTile ? 'w-5 h-5' : isTile ? 'w-7 h-7' : 'w-4 h-4';
+      ? 'w-full h-32 sm:h-36 rounded-xl flex items-center justify-center'
+      : 'w-11 h-11 rounded-xl flex items-center justify-center shrink-0';
+    const iconClass = isMiniTile ? 'w-7 h-7' : isTile ? 'w-10 h-10' : 'w-5 h-5';
 
     switch (entry.kind) {
       case 'folder':
@@ -307,21 +307,21 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             <div
               ref={containerRef}
               className={`relative w-full ${
-                isMiniTile ? 'h-14 sm:h-16 rounded-lg gap-0.5' : 'h-20 sm:h-24 rounded-lg gap-1.5'
+                isMiniTile ? 'h-20 sm:h-24 rounded-xl gap-1' : 'h-32 sm:h-36 rounded-xl gap-2'
               } bg-gradient-to-br from-teal-700 via-teal-800 to-slate-900 text-white flex flex-col items-center justify-center overflow-hidden ring-1 ring-inset ring-white/10`}
             >
-              <div className={`flex items-end gap-0.5 ${isMiniTile ? 'h-4' : 'h-6'}`}>
+              <div className={`flex items-end gap-1 ${isMiniTile ? 'h-6' : 'h-10'}`}>
                 {[42, 78, 56, 94, 48, 84, 38].map((pct, i) => (
                   <span
                     key={i}
-                    className="w-1 rounded-full bg-teal-300/90"
+                    className={`${isMiniTile ? 'w-1' : 'w-1.5'} rounded-full bg-teal-300/90`}
                     style={{ height: `${pct}%` }}
                   />
                 ))}
               </div>
               <span
                 className={`${
-                  isMiniTile ? 'text-[7px]' : 'text-[9px]'
+                  isMiniTile ? 'text-[8px]' : 'text-[10px]'
                 } font-semibold uppercase tracking-wider text-teal-100`}
               >
                 Audio

@@ -48,7 +48,6 @@ interface PdfEditorModalProps {
   onExportPdf: (name: string, bytes: Uint8Array) => Promise<void>;
   onSaveSignatureProfile: (sig: SavedSignature) => Promise<void>;
   onDeleteSignatureProfile: (id: string) => Promise<void>;
-  onDelete?: () => Promise<void> | void;
 }
 
 interface PageMeta {
@@ -67,10 +66,7 @@ export const PdfEditorModal: React.FC<PdfEditorModalProps> = ({
   onExportPdf,
   onSaveSignatureProfile,
   onDeleteSignatureProfile,
-  onDelete,
 }) => {
-  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
-  const [deletingFile, setDeletingFile] = useState(false);
   const [pdfDocProxy, setPdfDocProxy] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pagesMeta, setPagesMeta] = useState<PageMeta[]>([]);
   const [acroFields, setAcroFields] = useState<AcroFieldDescriptor[]>([]);
@@ -571,20 +567,6 @@ export const PdfEditorModal: React.FC<PdfEditorModalProps> = ({
               <FileCheck2 className="w-4 h-4" />
               <span>Finaliser PDF</span>
             </button>
-
-            {onDelete && (
-              <button
-                type="button"
-                disabled={saving || deletingFile}
-                onClick={() => setConfirmDeleteOpen(true)}
-                aria-label="Supprimer le PDF"
-                title="Supprimer"
-                className="min-w-[40px] h-10 px-2.5 rounded-xl bg-rose-950/70 border border-rose-700/70 text-rose-200 hover:bg-rose-700 hover:text-white flex items-center gap-1.5 text-xs font-semibold transition-colors"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span className="hidden sm:inline">Supprimer</span>
-              </button>
-            )}
 
             <button
               type="button"
@@ -1201,46 +1183,6 @@ export const PdfEditorModal: React.FC<PdfEditorModalProps> = ({
           onSaveSignatureProfile={onSaveSignatureProfile}
           onDeleteSignatureProfile={onDeleteSignatureProfile}
         />
-      )}
-
-      {confirmDeleteOpen && onDelete && (
-        <div className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white text-slate-900 rounded-2xl shadow-2xl p-5 space-y-4">
-            <h3 className="text-base font-semibold text-slate-900">
-              Supprimer ce fichier ?
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Voulez-vous vraiment supprimer « {entry.name} » ?
-            </p>
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={deletingFile}
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="flex-1 h-10 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50"
-              >
-                Annuler
-              </button>
-              <button
-                type="button"
-                disabled={deletingFile}
-                onClick={async () => {
-                  setDeletingFile(true);
-                  try {
-                    await onDelete();
-                    setConfirmDeleteOpen(false);
-                    onClose();
-                  } finally {
-                    setDeletingFile(false);
-                  }
-                }}
-                className="flex-1 h-10 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-60"
-              >
-                {deletingFile ? 'Suppression...' : 'Supprimer'}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

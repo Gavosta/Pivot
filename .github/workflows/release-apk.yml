@@ -1,4 +1,4 @@
-name: Build & Release Android APK + Windows EXE
+name: Build & Release Android APK
 
 on:
   push:
@@ -11,30 +11,13 @@ permissions:
   contents: write
 
 jobs:
-  build-android-apk:
-    name: Build Android APK & OTA Bundle
+  build-and-release-apk:
+    name: Build Android APK & Publish GitHub Release
     runs-on: ubuntu-latest
-    outputs:
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      release_version: ${{ steps.meta.outputs.release_version }}
-      commit_msg: ${{ steps.meta.outputs.commit_msg }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-
-      - name: Compute release metadata
-        id: meta
-        run: |
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          APP_VER="1.0.${{ github.run_number }}"
-          VERSION_TAG="v${APP_VER}-${SHORT_SHA}"
-          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1 | tr -d '\r')
-          echo "release_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
-          echo "release_version=${APP_VER}" >> "$GITHUB_OUTPUT"
-          echo "commit_msg=${COMMIT_MSG}" >> "$GITHUB_OUTPUT"
-          echo "RELEASE_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
-          echo "APP_VERSION=${APP_VER}" >> "$GITHUB_ENV"
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v5
@@ -75,13 +58,16 @@ jobs:
 
       - name: Build web bundle
         run: |
-          VITE_APP_VERSION="${{ env.APP_VERSION }}" \
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          VERSION_TAG="v1.0.${{ github.run_number }}-${SHORT_SHA}"
+          echo "RELEASE_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
+          VITE_APP_VERSION="1.0.${{ github.run_number }}" \
           VITE_APP_BUILD_ID="${{ github.sha }}" \
-          VITE_APP_RELEASE_TAG="${{ env.RELEASE_TAG }}" \
+          VITE_APP_RELEASE_TAG="${VERSION_TAG}" \
           npm run build
 
       - name: Restore release keystore cache (fallback if secret not set)
-        uses: actions/cache@v5
+        uses: actions/cache@v4
         with:
           path: ~/.pivot-keystore
           key: pivot-release-keystore-v1
@@ -134,64 +120,9 @@ jobs:
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x android/gradlew
 
-      - name: Cache Gradle packages and wrapper
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: pivot-gradle-${{ hashFiles('package.json', 'scripts/configure-android.mjs') }}
-          restore-keys: |
-            pivot-gradle-
-
-      - name: Configure Gradle Maven Central mirror (avoid CI 429 rate-limits)
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement.repositories.all { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                      }
-                  }
-              }
-          }
-          gradle.beforeProject { proj ->
-              proj.buildscript.repositories.all { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                      }
-                  }
-              }
-              proj.repositories.all { repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-                      }
-                  }
-              }
-          }
-          EOF
-
       - name: Build signed Android Release APK
         working-directory: android
-        run: |
-          for attempt in 1 2 3; do
-            echo "Gradle assembleRelease attempt ${attempt}/3..."
-            if ./gradlew assembleRelease --no-daemon --max-workers=2 --stacktrace; then
-              exit 0
-            fi
-            if [ "${attempt}" -lt 3 ]; then
-              echo "Gradle failed on attempt ${attempt}, retrying in 15s..."
-              sleep 15
-            fi
-          done
-          exit 1
+        run: ./gradlew assembleRelease
 
       - name: Verify signed Release APK & package OTA web bundle
         run: |
@@ -240,118 +171,36 @@ jobs:
 
           ls -lh release-apks/
 
-      - name: Upload Android APK & OTA artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: pivot-android-artifacts
-          path: |
-            release-apks/Pivot-*.apk
-            release-apks/pivot-web-bundle.zip
-
-  build-windows-exe:
-    name: Build Windows .EXE (Installer & Portable)
-    needs: build-android-apk
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install npm dependencies
-        shell: bash
+      - name: Summarize changed files for release notes
+        id: changes
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund || npm install --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
+          COMMIT_MSG=$(git log -1 --pretty=%B | head -n 1)
+          echo "COMMIT_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
 
-      - name: Build web bundle for Windows
-        shell: bash
-        run: |
-          VITE_APP_VERSION="${{ needs.build-android-apk.outputs.release_version }}" \
-          VITE_APP_BUILD_ID="${{ github.sha }}" \
-          VITE_APP_RELEASE_TAG="${{ needs.build-android-apk.outputs.release_tag }}" \
-          npm run build
-
-      - name: Install Electron & packaging tools (CI only)
-        shell: bash
-        run: |
-          npm install --no-save --no-audit --no-fund electron electron-builder png-to-ico
-
-      - name: Generate Windows .ico icon & build .EXE installers
-        shell: bash
-        run: |
-          mkdir -p build release-windows
-          node -e "const fs = require('fs'); const pngToIco = require('png-to-ico'); const fn = typeof pngToIco === 'function' ? pngToIco : pngToIco.default; fn('public/pivot-icon.png').then(buf => fs.writeFileSync('build/icon.ico', buf));"
-          RELEASE_TAG="${{ needs.build-android-apk.outputs.release_tag }}"
-          APP_VER="${{ needs.build-android-apk.outputs.release_version }}"
-          npx electron-builder --win nsis portable --x64 --publish never --config electron-builder.json \
-            -c.extraMetadata.version="${APP_VER}" \
-            -c.nsis.artifactName="Pivot-Setup-${RELEASE_TAG}.exe" \
-            -c.portable.artifactName="Pivot-${RELEASE_TAG}-Portable.exe"
-          ls -lh release-windows/
-
-      - name: Upload Windows .EXE artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: pivot-windows-artifacts
-          path: release-windows/*.exe
-
-  create-release:
-    name: Publish GitHub Release (APK + Windows EXE)
-    needs: [build-android-apk, build-windows-exe]
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download Android artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: pivot-android-artifacts
-          path: release-assets
-
-      - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: pivot-windows-artifacts
-          path: release-assets
-
-      - name: List combined release assets
-        run: ls -lh release-assets/
-
-      - name: Create GitHub Release with APK, OTA bundle & Windows .EXE
+      - name: Create GitHub Release with APK & OTA bundle
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-android-apk.outputs.release_tag }}
-          name: "Pivot ${{ needs.build-android-apk.outputs.release_tag }}"
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Pivot ${{ env.RELEASE_TAG }}"
           body: |
-            Builds Release Android & Windows générés suite au push sur `${{ github.ref_name }}`.
+            Build Android Release signé généré suite au push sur `${{ github.ref_name }}`.
 
-            - **Dernier commit** : `${{ needs.build-android-apk.outputs.commit_msg }}` (`${{ github.sha }}`)
-            - **Android (APK signé)** : `Pivot-${{ needs.build-android-apk.outputs.release_tag }}.apk`
-            - **Mise à jour OTA Android** : `pivot-web-bundle.zip` (mise à jour en 1 clic directement dans l'app)
-            - **Windows (.EXE Installateur)** : `Pivot-Setup-${{ needs.build-android-apk.outputs.release_tag }}.exe`
-            - **Windows (.EXE Portable)** : `Pivot-${{ needs.build-android-apk.outputs.release_tag }}-Portable.exe`
+            - **Dernier commit** : `${{ env.COMMIT_MSG }}` (`${{ github.sha }}`)
+            - **Fichier principal à installer sur Android** : `Pivot-${{ env.RELEASE_TAG }}.apk`
+            - **Mise à jour OTA intégrée** : `pivot-web-bundle.zip` (permet la mise à jour en 1 clic directement depuis l'application)
 
             ### Fonctionnalités incluses
-            - Explorateur de fichiers local & réseau (SMB, FTP, WebDAV, Wi-Fi LAN avec partage actif par défaut)
-            - Transferts complets serveur <-> mobile (Déplacer, Ajouter, Modifier, Renommer, Effacer)
-            - Lecteur & éditeur de documents Word (.doc / .docx) et Google Docs
-            - Lecteur PDF haute précision, formulaires et signature électronique intégrée
+            - Explorateur de fichiers Android (Stockage local, Bibliothèque, Réseau, Corbeille, Nettoyeur)
+            - Lecteur & éditeur de documents Word (.doc / .docx) et Google Docs (lecture, édition, sauvegarde)
+            - Lecteur PDF haute précision & remplissage de formulaires (AcroForm + texte libre + tampons)
+            - Signature manuscrite / tapée / tampon et export PDF signé
           draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: true
           files: |
-            release-assets/Pivot-${{ needs.build-android-apk.outputs.release_tag }}.apk
-            release-assets/pivot-web-bundle.zip
-            release-assets/Pivot-Setup-${{ needs.build-android-apk.outputs.release_tag }}.exe
-            release-assets/Pivot-${{ needs.build-android-apk.outputs.release_tag }}-Portable.exe
+            release-apks/Pivot-${{ env.RELEASE_TAG }}.apk
+            release-apks/pivot-web-bundle.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+

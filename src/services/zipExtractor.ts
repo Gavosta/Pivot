@@ -17,10 +17,14 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
 }
 
 function sanitizeZipPath(rawName: string): string | null {
-  const normalized = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+  let normalized = rawName.replace(/\\/g, '/').trim();
+  while (normalized.startsWith('./') || normalized.startsWith('/')) {
+    if (normalized.startsWith('./')) normalized = normalized.slice(2);
+    else normalized = normalized.slice(1);
+  }
   if (!normalized || normalized.endsWith('/')) return null;
-  const segments = normalized.split('/').filter(Boolean);
-  if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
+  const segments = normalized.split('/').filter((s) => Boolean(s) && s !== '.');
+  if (segments.length === 0 || segments.some((s) => s === '..')) {
     return null;
   }
   return segments.join('/');
