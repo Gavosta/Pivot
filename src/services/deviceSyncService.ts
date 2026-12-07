@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import type {
   DesktopDriveInfo,
   DesktopFsItem,
+  DesktopUserFolder,
   DeviceStorageStats,
   FileEntry,
   FileKind,
@@ -150,12 +151,100 @@ let cachedApps: InstalledAppEntry[] = [];
 let lastAppsFetchAt = 0;
 const APPS_CACHE_TTL_MS = 90_000;
 
+function mapDesktopFileToParentId(kind: FileKind, rootKey: string): string {
+  if (kind === 'apk') return ROOT_IDS.APPS;
+  if (rootKey === 'downloads') return ROOT_IDS.DOWNLOADS;
+  if (kind === 'image') return ROOT_IDS.DCIM;
+  if (kind === 'video') return ROOT_IDS.VIDEOS;
+  if (kind === 'audio') return ROOT_IDS.MUSIC;
+  return ROOT_IDS.DOCUMENTS;
+}
+
+export async function listDesktopUserFolders(): Promise<DesktopUserFolder[]> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return [];
+  }
+  try {
+    const res = await fetch('/__pivot_desktop/user-folders', { cache: 'no-store' });
+    if (!res.ok) return [];
+    const json = (await res.json()) as { userFolders?: DesktopUserFolder[] };
+    return Array.isArray(json.userFolders) ? json.userFolders : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncDesktopLibrary(): Promise<{
+  filesSynced: number;
+  userFolders: DesktopUserFolder[];
+}> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return { filesSynced: 0, userFolders: [] };
+  }
+  const res = await fetch('/__pivot_desktop/scan-library', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error('Impossible de synchroniser les dossiers de cet ordinateur.');
+  }
+  const json = (await res.json()) as {
+    userFolders?: DesktopUserFolder[];
+    files?: Array<{
+      id: string;
+      name: string;
+      path: string;
+      parentFolder: string;
+      rootKey: string;
+      kind: FileKind;
+      size: number;
+      mimeType: string;
+      modifiedAt: number;
+    }>;
+  };
+  const now = Date.now();
+  const mappedEntries: FileEntry[] = (json.files || []).map((item) => ({
+    id: item.id,
+    name: item.name,
+    parentId: mapDesktopFileToParentId(item.kind, item.rootKey),
+    kind: item.kind,
+    size: item.size || 0,
+    mimeType: item.mimeType || 'application/octet-stream',
+    createdAt: item.modifiedAt || now,
+    modifiedAt: item.modifiedAt || now,
+    trashed: false,
+    source: 'desktop-device',
+    devicePath: item.path,
+    parentFolderName: item.parentFolder || 'PC',
+  }));
+  await upsertSyncedEntries(mappedEntries, undefined, 'desktop-device');
+  return {
+    filesSynced: mappedEntries.length,
+    userFolders: Array.isArray(json.userFolders) ? json.userFolders : [],
+  };
+}
+
 export async function syncAndroidDevice(options: {
   requestPermission?: boolean;
   openAllFilesSettings?: boolean;
   forceAppsRefresh?: boolean;
 } = {}): Promise<MobileSyncSummary> {
   if (!Capacitor.isNativePlatform()) {
+    if (isElectronDesktop()) {
+      const desktopRes = await syncDesktopLibrary();
+      const stats = await getRealStorageStats([]);
+      return {
+        supported: true,
+        granted: true,
+        hasAllMedia: true,
+        allFilesAccess: true,
+        persistedTrees: desktopRes.userFolders.length,
+        filesSynced: desktopRes.filesSynced,
+        appsCount: 0,
+        apps: [],
+        storageStats: stats,
+        message: `${desktopRes.filesSynced} fichier(s) synchronisé(s) avec cet ordinateur Windows.`,
+      };
+    }
     const webResult = await syncLinkedWebFolders();
     return {
       supported: false,

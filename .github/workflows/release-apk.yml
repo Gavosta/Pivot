@@ -199,7 +199,7 @@ jobs:
           VERSION_TAG="${{ env.RELEASE_TAG }}"
 
           # Package compiled web bundle for 1-click in-app OTA updates without re-downloading APK
-          (cd dist && zip -qr ../release-apks/pivot-web-bundle.zip .)
+          (cd dist && shopt -s dotglob && zip -qr ../release-apks/pivot-web-bundle.zip *)
 
           PRE_SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
           UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"

@@ -24,7 +24,7 @@ export interface FileEntry {
   isCache?: boolean;
   apkPackage?: string;
   apkVersion?: string;
-  source?: 'local' | 'android-device' | 'folder-sync';
+  source?: 'local' | 'android-device' | 'desktop-device' | 'folder-sync';
   devicePath?: string;
   deviceUri?: string;
   syncRootId?: string;
@@ -76,6 +76,12 @@ export interface DesktopFsItem {
   size: number;
   modifiedAt: number;
   mimeType: string;
+}
+
+export interface DesktopUserFolder {
+  key: string;
+  label: string;
+  path: string;
 }
 
 export interface SavedSignature {

@@ -26,6 +26,7 @@ import type {
   CloudAccount,
   DesktopDriveInfo,
   DesktopFsItem,
+  DesktopUserFolder,
   FileEntry,
   NetworkConnection,
 } from '../types/files';
@@ -40,6 +41,7 @@ import {
   createDesktopFolder,
   listDesktopDirectory,
   listDesktopDrives,
+  listDesktopUserFolders,
 } from '../services/deviceSyncService';
 import {
   type DeviceDirectoryItem,
@@ -163,6 +165,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   // Windows Desktop drives & folder browser state
   const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
+  const [desktopUserFolders, setDesktopUserFolders] = useState<DesktopUserFolder[]>([]);
   const [desktopPath, setDesktopPath] = useState<string>('');
   const [desktopParentPath, setDesktopParentPath] = useState<string | null>(null);
   const [desktopDirs, setDesktopDirs] = useState<DesktopFsItem[]>([]);
@@ -238,12 +241,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     setDesktopError(null);
     setCreatingFolder(false);
     try {
-      const drives = await listDesktopDrives();
+      const [drives, userFolders] = await Promise.all([
+        listDesktopDrives(),
+        listDesktopUserFolders(),
+      ]);
       setDesktopDrives(drives);
+      setDesktopUserFolders(userFolders);
       const nextPath =
         targetDirPath !== undefined
           ? targetDirPath
-          : desktopPath || drives[0]?.rootPath || '';
+          : desktopPath || userFolders[0]?.path || drives[0]?.rootPath || '';
       if (!nextPath) {
         setDesktopDirs([]);
         setDesktopPath('');
@@ -497,8 +504,15 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     }
   };
 
+  const needsSmbShareSelection = Boolean(
+    browseTab === 'servers' &&
+      selectedServer?.kind === 'lan' &&
+      selectedServer.conn.protocol === 'SMB' &&
+      !serverSubPath.trim()
+  );
+
   const handleMoveHere = async () => {
-    if (browseTab === 'servers' && !selectedServer) return;
+    if (browseTab === 'servers' && (!selectedServer || needsSmbShareSelection)) return;
     if (browseTab === 'desktop' && !desktopPath) return;
     setSubmitting(true);
     try {
@@ -909,8 +923,27 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             </>
           ) : browseTab === 'desktop' && isDesktop ? (
             <>
-              {desktopDrives.length > 0 && (
+              {(desktopUserFolders.length > 0 || desktopDrives.length > 0) && (
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {desktopUserFolders.map((uf) => {
+                    const active =
+                      desktopPath.toLowerCase() === uf.path.toLowerCase();
+                    return (
+                      <button
+                        key={uf.key}
+                        type="button"
+                        onClick={() => void loadDesktopDrivesAndDir(uf.path)}
+                        className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          active
+                            ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Folder className="w-3.5 h-3.5 text-amber-500" />
+                        {uf.label}
+                      </button>
+                    );
+                  })}
                   {desktopDrives.map((drive) => {
                     const active =
                       desktopPath.toLowerCase().startsWith(drive.rootPath.toLowerCase());
@@ -1169,6 +1202,12 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     </form>
                   )}
 
+                  {needsSmbShareSelection && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-medium">
+                      Ouvrez un dossier partagé ci-dessous (ex : Public, Users) avant de lancer le transfert.
+                    </div>
+                  )}
+
                   {serverError && (
                     <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
                       {serverError}
@@ -1308,7 +1347,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             type="button"
             disabled={
               submitting ||
-              (browseTab === 'servers' && !selectedServer) ||
+              (browseTab === 'servers' && (!selectedServer || needsSmbShareSelection)) ||
               (browseTab === 'desktop' && !desktopPath)
             }
             onClick={() => void handleMoveHere()}
@@ -1320,6 +1359,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 ? 'Transfert en cours...'
                 : browseTab === 'servers' && !selectedServer
                 ? 'Choisissez un serveur'
+                : needsSmbShareSelection
+                ? 'Ouvrez un partage SMB'
                 : browseTab === 'desktop' && !desktopPath
                 ? 'Choisissez un disque'
                 : `${ctaVerb} vers « ${destinationDisplayName} »`}

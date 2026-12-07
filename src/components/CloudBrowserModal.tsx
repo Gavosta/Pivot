@@ -18,6 +18,7 @@ import { Capacitor } from '@capacitor/core';
 import type {
   CloudAccount,
   CloudRemoteItem,
+  DesktopFsItem,
   FileEntry,
   NetworkConnection,
 } from '../types/files';
@@ -32,15 +33,19 @@ import {
 import {
   isElectronDesktop,
   transferBetweenServers,
+  transferDesktopItemsToCloud,
 } from '../services/lanWifiService';
 import {
   type MoveDestination,
   detectKindFromFilename,
   formatBytes,
+  getFileBlob,
   joinDesktopFsPath,
+  permanentlyDeleteMultipleFiles,
   saveBytesToDestination,
 } from '../services/fileStore';
 import { createDesktopFolder } from '../services/deviceSyncService';
+import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
 
 export interface CloudPreviewPayload {
@@ -101,6 +106,7 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
 
   // Unified Cloud -> Mobile / Pivot / Server / Cloud transfer modal state
   const [transferSourceItems, setTransferSourceItems] = useState<CloudRemoteItem[] | null>(null);
+  const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -432,6 +438,146 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
     }
   };
 
+  const handleUploadDesktopItemsToCloud = async (
+    chosen: DesktopFsItem[],
+    moveMode: boolean
+  ) => {
+    if (chosen.length === 0) return;
+    setUploading(true);
+    setBusyMessage(
+      `${moveMode ? 'Déplacement' : 'Envoi'} depuis ce PC vers ${meta.shortLabel}...`
+    );
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await transferDesktopItemsToCloud({
+        items: chosen,
+        account: liveAccount,
+        folderPathOrId: currentFolderId,
+        moveMode,
+        onAccountRefreshed: handleAccountRefreshed,
+        onProgress: ({ transferredFiles, currentName }) => {
+          setBusyMessage(
+            `${moveMode ? 'Déplacement' : 'Envoi'} (${transferredFiles}) · ${currentName}`
+          );
+        },
+      });
+      if (moveMode && onMobileFilesChanged) {
+        await onMobileFilesChanged();
+      }
+      setStatusNote(
+        `${res.transferredFiles} fichier${res.transferredFiles > 1 ? 's' : ''} ${
+          moveMode ? 'déplacé' : 'envoyé'
+        }${res.transferredFiles > 1 ? 's' : ''} vers ${meta.shortLabel}.`
+      );
+      await loadFolder(currentFolderId);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Transfert PC vers le Cloud échoué.'
+      );
+      throw err;
+    } finally {
+      setUploading(false);
+      setBusyMessage(null);
+    }
+  };
+
+  const handleUploadPivotEntriesToCloud = async (
+    chosen: FileEntry[],
+    moveMode: boolean
+  ) => {
+    if (chosen.length === 0) return;
+    setUploading(true);
+    setBusyMessage(
+      `${moveMode ? 'Déplacement' : 'Envoi'} vers ${meta.shortLabel}...`
+    );
+    setError(null);
+    setStatusNote(null);
+    try {
+      let sent = 0;
+      const sentIds: string[] = [];
+
+      const ensureCloudSub = async (parentIdOrPath: string, name: string) => {
+        await createCloudFolder(
+          liveAccount,
+          parentIdOrPath,
+          name,
+          handleAccountRefreshed
+        ).catch(() => {});
+        if (
+          liveAccount.provider === 'google-drive' ||
+          liveAccount.provider === 'onedrive'
+        ) {
+          const list = await listCloudFolder(
+            liveAccount,
+            parentIdOrPath,
+            handleAccountRefreshed
+          ).catch(() => []);
+          const found = list.find(
+            (c) => c.isDirectory && c.name.toLowerCase() === name.toLowerCase()
+          );
+          if (found) return found.path;
+        }
+        const cleanParent = parentIdOrPath.replace(/^\/+|\/+$/g, '');
+        return cleanParent ? `${cleanParent}/${name}` : name;
+      };
+
+      const sendEntryRecursive = async (
+        entry: FileEntry,
+        targetIdOrPath: string
+      ) => {
+        if (entry.kind === 'folder') {
+          const nextTarget = await ensureCloudSub(targetIdOrPath, entry.name);
+          const children = allMobileFiles.filter(
+            (f) => !f.trashed && f.parentId === entry.id
+          );
+          for (const child of children) {
+            await sendEntryRecursive(child, nextTarget);
+          }
+          sentIds.push(entry.id);
+          return;
+        }
+        setBusyMessage(`${moveMode ? 'Déplacement' : 'Envoi'} (${sent}) · ${entry.name}`);
+        const bytes = await getFileBlob(entry.id);
+        if (!bytes) {
+          throw new Error(`Contenu introuvable pour ${entry.name}`);
+        }
+        await uploadCloudFile(
+          liveAccount,
+          targetIdOrPath,
+          entry.name,
+          bytes,
+          entry.mimeType || 'application/octet-stream',
+          handleAccountRefreshed
+        );
+        sent += 1;
+        sentIds.push(entry.id);
+      };
+
+      for (const entry of chosen) {
+        await sendEntryRecursive(entry, currentFolderId);
+      }
+      if (moveMode && sentIds.length > 0) {
+        await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
+        if (onMobileFilesChanged) {
+          await onMobileFilesChanged();
+        }
+      }
+      setStatusNote(
+        `${sent} fichier${sent > 1 ? 's' : ''} ${
+          moveMode ? 'déplacé' : 'envoyé'
+        }${sent > 1 ? 's' : ''} vers ${meta.shortLabel}.`
+      );
+      await loadFolder(currentFolderId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Envoi vers le Cloud échoué.');
+      throw err;
+    } finally {
+      setUploading(false);
+      setBusyMessage(null);
+    }
+  };
+
   const handleCreateFolderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = newFolderName.trim();
@@ -519,11 +665,20 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
             <button
               type="button"
               disabled={uploading}
-              onClick={() => uploadInputRef.current?.click()}
+              onClick={() => setSourcePickerOpen(true)}
               className="h-9 px-3 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
             >
               <Upload className="w-3.5 h-3.5" />
-              {uploading ? 'Envoi...' : 'Envoyer'}
+              {uploading ? 'Envoi...' : isElectronDesktop() ? 'Dossiers PC' : 'Dossiers'}
+            </button>
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => uploadInputRef.current?.click()}
+              className="h-9 px-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Fichiers</span>
             </button>
             <button
               type="button"
@@ -782,6 +937,17 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           )}
         </div>
       </div>
+
+      {sourcePickerOpen && (
+        <DeviceSourcePickerModal
+          targetLabel={liveAccount.name}
+          allMobileFiles={allMobileFiles}
+          onClose={() => setSourcePickerOpen(false)}
+          onConfirmDesktopItems={handleUploadDesktopItemsToCloud}
+          onConfirmMobileEntries={handleUploadPivotEntriesToCloud}
+          onOpenSystemFilePicker={() => uploadInputRef.current?.click()}
+        />
+      )}
 
       {/* Unified Cloud -> Mobile / Pivot / Server / Cloud Transfer Picker */}
       {transferSourceItems && transferSourceItems.length > 0 && (

@@ -18,6 +18,86 @@ let wifiShareServer = null;
 let wifiShareActivePort = LAN_SHARE_PORT;
 let mainWindow = null;
 
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function parseSemverTriplet(val) {
+  const m = String(val || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [
+    Number.parseInt(m[1], 10),
+    Number.parseInt(m[2], 10),
+    Number.parseInt(m[3], 10),
+  ];
+}
+
+function isOtaMetaNewer(otaMeta, bundledMeta) {
+  if (!otaMeta) return false;
+  if (!bundledMeta) return true;
+  const a = parseSemverTriplet(otaMeta.releaseTag || otaMeta.version);
+  const b = parseSemverTriplet(bundledMeta.releaseTag || bundledMeta.version);
+  if (a && b) {
+    for (let i = 0; i < 3; i += 1) {
+      if (a[i] > b[i]) return true;
+      if (a[i] < b[i]) return false;
+    }
+  }
+  if (
+    otaMeta.releaseTag &&
+    bundledMeta.releaseTag &&
+    otaMeta.releaseTag === bundledMeta.releaseTag &&
+    otaMeta.buildId === bundledMeta.buildId
+  ) {
+    return false;
+  }
+  const otaTime = Date.parse(otaMeta.buildTime || '') || 0;
+  const bundledTime = Date.parse(bundledMeta.buildTime || '') || 0;
+  if (otaTime && bundledTime) {
+    return otaTime > bundledTime;
+  }
+  return Boolean(otaMeta.releaseTag && otaMeta.releaseTag !== bundledMeta.releaseTag);
+}
+
+function getOtaDistDir() {
+  return path.join(app.getPath('userData'), 'ota-dist');
+}
+
+function resolveActiveDistDir() {
+  const otaDir = getOtaDistDir();
+  if (fs.existsSync(path.join(otaDir, 'index.html'))) {
+    const otaMeta = readJsonSafe(path.join(otaDir, 'version.json'));
+    const bundledMeta = readJsonSafe(path.join(DIST_DIR, 'version.json'));
+    if (isOtaMetaNewer(otaMeta, bundledMeta)) {
+      return otaDir;
+    }
+  }
+  return DIST_DIR;
+}
+
+function getRuntimeAppInfo() {
+  const bundledMeta = readJsonSafe(path.join(DIST_DIR, 'version.json'));
+  const activeDir = resolveActiveDistDir();
+  const activeMeta = readJsonSafe(path.join(activeDir, 'version.json')) || bundledMeta;
+  return {
+    isElectron: true,
+    isPackaged: app.isPackaged,
+    isPortable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
+    portablePath: process.env.PORTABLE_EXECUTABLE_FILE || '',
+    execPath: process.execPath,
+    appVersion: (activeMeta && activeMeta.version) || app.getVersion(),
+    releaseTag: (activeMeta && activeMeta.releaseTag) || '',
+    buildId: (activeMeta && activeMeta.buildId) || '',
+    usingOtaDist: activeDir !== DIST_DIR,
+    userDataDir: app.getPath('userData'),
+  };
+}
+
 function startStaticServer() {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
@@ -30,16 +110,39 @@ function startStaticServer() {
             wifiShareRunning: Boolean(wifiShareServer),
             wifiShareActivePort,
             trashItem: (absPath) => shell.trashItem(absPath),
+            openPath: (absPath) => shell.openPath(absPath),
+            openExternal: (targetUrl) => shell.openExternal(targetUrl),
+            quitApp: () => {
+              setTimeout(() => {
+                app.quit();
+              }, 350);
+            },
+            reloadWindow: async () => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                try {
+                  await mainWindow.webContents.session.clearCache();
+                } catch {
+                  // Ignore cache clear failure
+                }
+                mainWindow.webContents.reloadIgnoringCache();
+              }
+            },
+            otaDistDir: getOtaDistDir(),
+            appInfo: getRuntimeAppInfo(),
           });
           if (handled) return;
         }
 
+        const activeDistDir = resolveActiveDistDir();
         if (pathname === '/') pathname = '/index.html';
 
         const safeRelative = path.normalize(pathname).replace(/^([/\\])+/, '');
-        let targetPath = path.join(DIST_DIR, safeRelative);
+        let targetPath = path.join(activeDistDir, safeRelative);
 
-        if (!targetPath.startsWith(DIST_DIR)) {
+        if (
+          targetPath !== activeDistDir &&
+          !targetPath.startsWith(activeDistDir + path.sep)
+        ) {
           res.writeHead(403);
           res.end('Forbidden');
           return;
@@ -47,7 +150,7 @@ function startStaticServer() {
 
         if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
           if (!path.extname(pathname)) {
-            targetPath = path.join(DIST_DIR, 'index.html');
+            targetPath = path.join(activeDistDir, 'index.html');
           } else {
             res.writeHead(404);
             res.end('Not Found');
@@ -160,15 +263,33 @@ if (!gotSingleInstanceLock) {
   });
 }
 
-app.on('window-all-closed', () => {
+function closeBridgeServers() {
   if (wifiShareServer) {
-    wifiShareServer.close();
+    try {
+      wifiShareServer.closeAllConnections?.();
+      wifiShareServer.close();
+    } catch {
+      // Ignore
+    }
     wifiShareServer = null;
   }
   if (staticServer) {
-    staticServer.close();
+    try {
+      staticServer.closeAllConnections?.();
+      staticServer.close();
+    } catch {
+      // Ignore
+    }
     staticServer = null;
   }
+}
+
+app.on('before-quit', () => {
+  closeBridgeServers();
+});
+
+app.on('window-all-closed', () => {
+  closeBridgeServers();
   if (process.platform !== 'darwin') {
     app.quit();
   }

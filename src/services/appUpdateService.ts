@@ -6,7 +6,7 @@ import { extractZipArchive } from './zipExtractor';
 
 const GITHUB_REPO = 'Gavosta/Pivot';
 const OTA_BUNDLE_DIR = 'ota-bundles';
-const CHECK_CACHE_TTL_MS = 3 * 60 * 1000;
+const CHECK_CACHE_TTL_MS = 45 * 1000;
 
 let cachedUpdateCheck: { at: number; result: UpdateCheckResult } | null = null;
 
@@ -18,12 +18,53 @@ interface WebViewCompat {
 
 const CapacitorWebView = WebView as unknown as WebViewCompat;
 
+interface DesktopBridgeAppInfo {
+  isElectron?: boolean;
+  isPackaged?: boolean;
+  isPortable?: boolean;
+  portablePath?: string;
+  execPath?: string;
+  appVersion?: string;
+  releaseTag?: string;
+  buildId?: string;
+  usingOtaDist?: boolean;
+}
+
+interface DesktopBridgeCapabilities {
+  available?: boolean;
+  updaterSupported?: boolean;
+  appInfo?: DesktopBridgeAppInfo | null;
+}
+
+interface DesktopUpdateStatusResponse {
+  status: 'idle' | 'running' | 'done' | 'error';
+  stage:
+    | 'idle'
+    | 'downloading'
+    | 'verifying'
+    | 'extracting'
+    | 'installing'
+    | 'restarting'
+    | 'done'
+    | 'error';
+  mode?: string;
+  percent: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  message: string;
+  error?: string | null;
+  requiresRestart?: boolean;
+}
+
 export interface CurrentAppVersionInfo {
   version: string;
   buildId: string;
   buildTime: string;
   releaseTag: string;
   isNative: boolean;
+  isElectron?: boolean;
+  isPortable?: boolean;
+  isPackaged?: boolean;
 }
 
 export interface RemoteReleaseAsset {
@@ -38,7 +79,7 @@ export interface UpdateCheckResult {
   checkedAt: number;
   current: CurrentAppVersionInfo;
   hasUpdate: boolean;
-  updateKind: 'ota-android' | 'web-reload' | 'none';
+  updateKind: 'win-desktop' | 'ota-android' | 'web-reload' | 'none';
   latestVersionLabel: string;
   latestTag?: string;
   releaseNotes?: string;
@@ -58,6 +99,13 @@ export interface UpdateProgressEvent {
   message: string;
 }
 
+function isElectronContext(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as { pivotDesktop?: { isElectron?: boolean } };
+  if (w.pivotDesktop?.isElectron) return true;
+  return typeof navigator !== 'undefined' && /electron/i.test(navigator.userAgent || '');
+}
+
 export function getCurrentAppInfo(): CurrentAppVersionInfo {
   const version =
     typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
@@ -74,6 +122,7 @@ export function getCurrentAppInfo(): CurrentAppVersionInfo {
     buildTime,
     releaseTag,
     isNative: Capacitor.isNativePlatform(),
+    isElectron: isElectronContext(),
   };
 }
 
@@ -117,7 +166,7 @@ function base64ToUint8(base64: string): Uint8Array {
   return out;
 }
 
-async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 8000): Promise<T> {
+async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 9000): Promise<T> {
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
@@ -152,11 +201,47 @@ async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 8000): Promise
   }
 }
 
+async function fetchDesktopCapabilities(): Promise<DesktopBridgeCapabilities | null> {
+  if (Capacitor.isNativePlatform() || typeof window === 'undefined') return null;
+  if (!isElectronContext()) return null;
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 2500) : null;
+    try {
+      const res = await fetch('/__pivot_desktop/capabilities', {
+        cache: 'no-store',
+        signal: ctrl?.signal,
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as DesktopBridgeCapabilities;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 interface WebVersionManifest {
   version?: string;
   buildId?: string;
   buildTime?: string;
   releaseTag?: string;
+}
+
+interface GitHubLatestReleasePayload {
+  tag_name?: string;
+  name?: string;
+  body?: string;
+  published_at?: string;
+  html_url?: string;
+  assets?: Array<{
+    id: number;
+    name: string;
+    size: number;
+    browser_download_url: string;
+    url: string;
+  }>;
 }
 
 export async function checkForAppUpdate(options?: {
@@ -170,44 +255,68 @@ export async function checkForAppUpdate(options?: {
     return cachedUpdateCheck.result;
   }
 
-  const current = getCurrentAppInfo();
+  let current = getCurrentAppInfo();
   const checkedAt = Date.now();
 
-  let webManifest: WebVersionManifest | null = null;
+  const desktopCaps = await fetchDesktopCapabilities();
+  const desktopAppInfo = desktopCaps?.appInfo || null;
+  const isDesktopElectron = Boolean(desktopCaps?.updaterSupported && desktopAppInfo?.isElectron);
 
+  if (desktopAppInfo) {
+    current = {
+      ...current,
+      version: desktopAppInfo.appVersion || current.version,
+      releaseTag: desktopAppInfo.releaseTag || current.releaseTag,
+      buildId: desktopAppInfo.buildId || current.buildId,
+      isElectron: true,
+      isPortable: Boolean(desktopAppInfo.isPortable),
+      isPackaged: Boolean(desktopAppInfo.isPackaged),
+    };
+  }
+
+  let webManifest: WebVersionManifest | null = null;
   if (!current.isNative) {
     try {
       const res = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
       if (res.ok) {
         webManifest = (await res.json()) as WebVersionManifest;
+        if (!current.releaseTag && webManifest.releaseTag) {
+          current = { ...current, releaseTag: webManifest.releaseTag };
+        }
       }
     } catch {
       // Ignore offline/local manifest error
     }
   }
 
-  let githubRelease: {
-    tag_name?: string;
-    name?: string;
-    body?: string;
-    published_at?: string;
-    html_url?: string;
-    assets?: Array<{
-      id: number;
-      name: string;
-      size: number;
-      browser_download_url: string;
-      url: string;
-    }>;
-  } | null = null;
+  let githubRelease: GitHubLatestReleasePayload | null = null;
 
-  try {
-    githubRelease = await fetchJsonCrossPlatform(
-      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
-      8000
-    );
-  } catch {
-    // GitHub API may be unreachable offline
+  if (isDesktopElectron) {
+    try {
+      const bridgeRes = await fetchJsonCrossPlatform<{
+        ok?: boolean;
+        release?: GitHubLatestReleasePayload;
+      }>(
+        `/__pivot_desktop/update/github-latest?repo=${encodeURIComponent(GITHUB_REPO)}`,
+        12000
+      );
+      if (bridgeRes?.ok && bridgeRes.release) {
+        githubRelease = bridgeRes.release;
+      }
+    } catch {
+      // Fall back to direct fetch below
+    }
+  }
+
+  if (!githubRelease) {
+    try {
+      githubRelease = await fetchJsonCrossPlatform<GitHubLatestReleasePayload>(
+        `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
+        9000
+      );
+    } catch {
+      // GitHub API may be unreachable offline
+    }
   }
 
   const assets: RemoteReleaseAsset[] = (githubRelease?.assets || []).map((a) => ({
@@ -301,17 +410,65 @@ export async function checkForAppUpdate(options?: {
     return out;
   }
 
-  // 2. Web / PWA live version check
+  // 2. Windows Electron Desktop check
+  const latestTag = githubRelease?.tag_name || webManifest?.releaseTag || '';
+  const ghHasNewerTag = Boolean(
+    latestTag && isRemoteTagNewer(latestTag, current.releaseTag, current.version)
+  );
+
+  if (isDesktopElectron) {
+    const hasDesktopPkg = Boolean(
+      (current.isPortable ? winPortableAsset || winInstallerAsset : winInstallerAsset || winPortableAsset) ||
+        otaAsset
+    );
+    if (ghHasNewerTag && hasDesktopPkg) {
+      const out: UpdateCheckResult = {
+        checkedAt,
+        current,
+        hasUpdate: true,
+        updateKind: 'win-desktop',
+        latestVersionLabel: githubRelease?.name || latestTag,
+        latestTag: latestTag || undefined,
+        releaseNotes: githubRelease?.body,
+        publishedAt: githubRelease?.published_at,
+        releaseHtmlUrl: githubRelease?.html_url,
+        otaAsset,
+        apkAsset,
+        winInstallerAsset,
+        winPortableAsset,
+        statusMessage: current.isPortable
+          ? `Nouvelle version Windows Portable (${latestTag}) prête — remplacement et redémarrage automatiques.`
+          : `Nouvelle version Windows (${latestTag}) prête — téléchargement et installation automatiques.`,
+      };
+      cachedUpdateCheck = { at: Date.now(), result: out };
+      return out;
+    }
+
+    const out: UpdateCheckResult = {
+      checkedAt,
+      current,
+      hasUpdate: false,
+      updateKind: 'none',
+      latestVersionLabel: githubRelease?.name || current.releaseTag || `v${current.version}`,
+      latestTag: latestTag || current.releaseTag || undefined,
+      releaseNotes: githubRelease?.body,
+      publishedAt: githubRelease?.published_at,
+      releaseHtmlUrl: githubRelease?.html_url,
+      otaAsset,
+      apkAsset,
+      winInstallerAsset,
+      winPortableAsset,
+      statusMessage: 'Votre application Windows est déjà à jour.',
+    };
+    cachedUpdateCheck = { at: Date.now(), result: out };
+    return out;
+  }
+
+  // 3. Web / Browser / PWA live version check
   const webHasNewBuild = Boolean(
     webManifest?.buildId &&
       webManifest.buildId !== current.buildId &&
       !current.buildId.startsWith('local-')
-  );
-  const latestTag = githubRelease?.tag_name || webManifest?.releaseTag || '';
-  const ghHasNewerTag = Boolean(
-    latestTag &&
-      current.releaseTag &&
-      isRemoteTagNewer(latestTag, current.releaseTag, current.version)
   );
 
   if (webHasNewBuild || ghHasNewerTag) {
@@ -390,7 +547,7 @@ async function clearBrowserCachesAndWorkers(): Promise<void> {
 
 async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
   let targetUrl = initialUrl;
-  for (let hop = 0; hop < 4; hop += 1) {
+  for (let hop = 0; hop < 8; hop += 1) {
     const res = await CapacitorHttp.get({
       url: targetUrl,
       headers: {
@@ -405,7 +562,7 @@ async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
     ) {
       const nextLoc = res.headers.location || res.headers.Location;
       if (nextLoc) {
-        targetUrl = nextLoc;
+        targetUrl = new URL(nextLoc, targetUrl).toString();
         continue;
       }
     }
@@ -421,11 +578,98 @@ async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
   throw new Error('Trop de redirections lors du téléchargement OTA.');
 }
 
+function mapDesktopStage(
+  stage: DesktopUpdateStatusResponse['stage']
+): UpdateProgressEvent['stage'] {
+  switch (stage) {
+    case 'downloading':
+      return 'downloading';
+    case 'verifying':
+    case 'extracting':
+      return 'extracting';
+    case 'installing':
+      return 'applying';
+    case 'restarting':
+      return 'reloading';
+    case 'done':
+      return 'done';
+    default:
+      return 'checking';
+  }
+}
+
+async function applyWindowsDesktopUpdate(
+  checkResult: UpdateCheckResult,
+  onProgress?: (ev: UpdateProgressEvent) => void
+): Promise<void> {
+  onProgress?.({
+    stage: 'downloading',
+    percent: 4,
+    message: 'Démarrage de la mise à jour Windows...',
+  });
+
+  const startRes = await fetch('/__pivot_desktop/update/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      kind: 'auto',
+      installerUrl: checkResult.winInstallerAsset?.browserDownloadUrl,
+      portableUrl: checkResult.winPortableAsset?.browserDownloadUrl,
+      otaUrl: checkResult.otaAsset?.browserDownloadUrl,
+      targetTag: checkResult.latestTag,
+    }),
+  });
+
+  if (!startRes.ok) {
+    const errPayload = (await startRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errPayload.error || `Impossible de démarrer la mise à jour (HTTP ${startRes.status}).`);
+  }
+
+  for (let tick = 0; tick < 1200; tick += 1) {
+    await new Promise((r) => setTimeout(r, 320));
+    const statusRes = await fetch('/__pivot_desktop/update/status', { cache: 'no-store' });
+    if (!statusRes.ok) {
+      throw new Error('Connexion perdue avec le service de mise à jour Windows.');
+    }
+    const st = (await statusRes.json()) as DesktopUpdateStatusResponse;
+    onProgress?.({
+      stage: mapDesktopStage(st.stage),
+      percent: Math.max(2, Math.min(100, Number(st.percent || 0))),
+      message: st.message || 'Mise à jour en cours...',
+    });
+
+    if (st.status === 'error') {
+      throw new Error(st.error || st.message || 'Échec de la mise à jour Windows.');
+    }
+    if (st.status === 'done') {
+      cachedUpdateCheck = null;
+      await clearBrowserCachesAndWorkers();
+      onProgress?.({
+        stage: 'done',
+        percent: 100,
+        message: st.message || 'Mise à jour appliquée !',
+      });
+      return;
+    }
+  }
+
+  throw new Error('Délai dépassé lors du téléchargement de la mise à jour Windows.');
+}
+
 export async function applyOneClickAppUpdate(
   checkResult: UpdateCheckResult,
   onProgress?: (ev: UpdateProgressEvent) => void
 ): Promise<void> {
-  // Native Android OTA flow using native ZIP download/extraction + WebView cache clear + setServerBasePath
+  // 1. Windows Electron Desktop update (.EXE portable swap, NSIS installer, or OTA zip fallback)
+  if (!Capacitor.isNativePlatform() && (checkResult.current.isElectron || isElectronContext())) {
+    const caps = await fetchDesktopCapabilities();
+    if (caps?.updaterSupported) {
+      await applyWindowsDesktopUpdate(checkResult, onProgress);
+      return;
+    }
+  }
+
+  // 2. Native Android OTA flow using native ZIP download/extraction + WebView cache clear + setServerBasePath
   if (Capacitor.isNativePlatform()) {
     const otaUrl =
       checkResult.otaAsset?.browserDownloadUrl ||
@@ -436,9 +680,22 @@ export async function applyOneClickAppUpdate(
 
     onProgress?.({
       stage: 'downloading',
-      percent: 25,
-      message: 'Téléchargement et installation de la mise à jour...',
+      percent: 8,
+      message: 'Préparation du téléchargement OTA...',
     });
+
+    let progressSub: { remove: () => Promise<void> } | null = null;
+    try {
+      progressSub = await PivotDeviceSync.addListener('otaProgress', (ev) => {
+        onProgress?.({
+          stage: ev.stage,
+          percent: ev.percent,
+          message: ev.message,
+        });
+      });
+    } catch {
+      progressSub = null;
+    }
 
     try {
       await clearBrowserCachesAndWorkers();
@@ -454,26 +711,38 @@ export async function applyOneClickAppUpdate(
           percent: 100,
           message: 'Mise à jour installée ! Redémarrage...',
         });
-        // Native side calls clearCache(true) + setServerBasePath; safety reload only if WebView didn't navigate
+        // Native side clears WebView cache and calls setServerBasePath(finalBasePath) cleanly after 180ms.
+        // Only run safety reload if WebView somehow did not unload within 4.5s.
+        let unloaded = false;
+        const onPageHide = () => {
+          unloaded = true;
+        };
+        window.addEventListener('pagehide', onPageHide, { once: true });
         window.setTimeout(() => {
-          const url = new URL(window.location.href);
-          url.searchParams.set('ota', String(Date.now()));
-          window.location.replace(url.toString());
-        }, 2200);
+          window.removeEventListener('pagehide', onPageHide);
+          if (!unloaded) {
+            const url = new URL(window.location.href);
+            url.searchParams.set('ota', String(Date.now()));
+            window.location.replace(url.toString());
+          }
+        }, 4500);
         return;
       }
     } catch (nativeErr) {
       const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
-      const isMissingNativeMethod =
-        /not implemented|UNIMPLEMENTED/i.test(msg);
+      const isMissingNativeMethod = /not implemented|UNIMPLEMENTED/i.test(msg);
       if (!isMissingNativeMethod) {
         throw nativeErr instanceof Error
           ? nativeErr
           : new Error('Échec de l’installation OTA.');
       }
+    } finally {
+      if (progressSub) {
+        await progressSub.remove().catch(() => {});
+      }
     }
 
-    // Legacy APK fallback (before APK includes installOtaBundle)
+    // Legacy APK fallback (for older APKs before installOtaBundle native method)
     onProgress?.({
       stage: 'downloading',
       percent: 15,
@@ -521,7 +790,7 @@ export async function applyOneClickAppUpdate(
       );
 
       const doneCount = Math.min(entries.length, i + slice.length);
-      const pct = 50 + Math.round((doneCount / entries.length) * 40);
+      const pct = 50 + Math.round((doneCount / entries.length) * 38);
       onProgress?.({
         stage: 'applying',
         percent: pct,
@@ -529,23 +798,7 @@ export async function applyOneClickAppUpdate(
       });
     }
 
-    const uriRes = await Filesystem.getUri({
-      directory: Directory.Data,
-      path: bundleRoot,
-    });
-    const localFsPath = uriRes.uri.replace(/^file:\/\//, '');
-
-    onProgress?.({
-      stage: 'reloading',
-      percent: 96,
-      message: 'Activation de la nouvelle version...',
-    });
-
-    await clearBrowserCachesAndWorkers();
-    await CapacitorWebView.setServerBasePath({ path: localFsPath });
-    await CapacitorWebView.persistServerBasePath();
-
-    // Clean up stale previous OTA bundle directories to reclaim mobile storage
+    // Clean up older OTA directories BEFORE switching WebView base path
     try {
       const existingDirs = await Filesystem.readdir({
         path: OTA_BUNDLE_DIR,
@@ -566,6 +819,22 @@ export async function applyOneClickAppUpdate(
       // Ignore cleanup errors
     }
 
+    const uriRes = await Filesystem.getUri({
+      directory: Directory.Data,
+      path: bundleRoot,
+    });
+    const localFsPath = uriRes.uri.replace(/^file:\/\//, '');
+
+    onProgress?.({
+      stage: 'reloading',
+      percent: 96,
+      message: 'Activation de la nouvelle version...',
+    });
+
+    await clearBrowserCachesAndWorkers();
+    await CapacitorWebView.setServerBasePath({ path: localFsPath });
+    await CapacitorWebView.persistServerBasePath();
+
     cachedUpdateCheck = null;
     onProgress?.({
       stage: 'done',
@@ -573,15 +842,23 @@ export async function applyOneClickAppUpdate(
       message: 'Mise à jour installée ! Redémarrage...',
     });
 
+    let unloaded = false;
+    const onPageHide = () => {
+      unloaded = true;
+    };
+    window.addEventListener('pagehide', onPageHide, { once: true });
     window.setTimeout(() => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('ota', String(Date.now()));
-      window.location.replace(url.toString());
-    }, 650);
+      window.removeEventListener('pagehide', onPageHide);
+      if (!unloaded) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('ota', String(Date.now()));
+        window.location.replace(url.toString());
+      }
+    }, 1800);
     return;
   }
 
-  // Web / Browser / PWA 1-click update
+  // 3. Web / Browser / PWA 1-click update
   onProgress?.({
     stage: 'downloading',
     percent: 35,

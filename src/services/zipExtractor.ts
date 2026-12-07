@@ -20,6 +20,9 @@ function sanitizeZipPath(rawName: string): string | null {
   const normalized = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!normalized || normalized.endsWith('/')) return null;
   const segments = normalized.split('/').filter(Boolean);
+  while (segments.length > 0 && segments[0] === '.') {
+    segments.shift();
+  }
   if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
     return null;
   }

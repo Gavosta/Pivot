@@ -416,6 +416,14 @@ export interface PivotDeviceSyncPlugin {
     eventName: 'lanHostFound',
     listenerFunc: (event: NativeDiscoveredDevice) => void
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'otaProgress',
+    listenerFunc: (event: {
+      stage: 'downloading' | 'extracting' | 'applying' | 'done';
+      percent: number;
+      message: string;
+    }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 export const PivotDeviceSync =

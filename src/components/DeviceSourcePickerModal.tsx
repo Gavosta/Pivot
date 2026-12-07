@@ -1,0 +1,525 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  CheckSquare,
+  Folder,
+  HardDrive,
+  Monitor,
+  Search,
+  Smartphone,
+  Square,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  DesktopDriveInfo,
+  DesktopFsItem,
+  DesktopUserFolder,
+  FileEntry,
+} from '../types/files';
+import {
+  listDesktopDirectory,
+  listDesktopDrives,
+  listDesktopUserFolders,
+} from '../services/deviceSyncService';
+import { formatBytes } from '../services/fileStore';
+import { isElectronDesktop } from '../services/lanWifiService';
+
+interface DeviceSourcePickerModalProps {
+  targetLabel: string;
+  allMobileFiles: FileEntry[];
+  onClose: () => void;
+  onConfirmDesktopItems: (items: DesktopFsItem[], moveMode: boolean) => Promise<void>;
+  onConfirmMobileEntries: (entries: FileEntry[], moveMode: boolean) => Promise<void>;
+  onOpenSystemFilePicker?: () => void;
+}
+
+export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = ({
+  targetLabel,
+  allMobileFiles,
+  onClose,
+  onConfirmDesktopItems,
+  onConfirmMobileEntries,
+  onOpenSystemFilePicker,
+}) => {
+  const isDesktop = isElectronDesktop();
+  const [sourceTab, setSourceTab] = useState<'desktop' | 'pivot'>(
+    isDesktop ? 'desktop' : 'pivot'
+  );
+  const [moveMode, setMoveMode] = useState(false);
+  const [query, setQuery] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Desktop PC browser state
+  const [userFolders, setUserFolders] = useState<DesktopUserFolder[]>([]);
+  const [drives, setDrives] = useState<DesktopDriveInfo[]>([]);
+  const [currentPath, setCurrentPath] = useState('');
+  const [parentPath, setParentPath] = useState<string | null>(null);
+  const [desktopItems, setDesktopItems] = useState<DesktopFsItem[]>([]);
+  const [loadingDesktop, setLoadingDesktop] = useState(false);
+  const [selectedDesktopByPath, setSelectedDesktopByPath] = useState<
+    Map<string, DesktopFsItem>
+  >(new Map());
+
+  // Pivot library selection state
+  const [selectedPivotIds, setSelectedPivotIds] = useState<Set<string>>(new Set());
+
+  const loadDesktopPath = useCallback(async (dirPath: string) => {
+    if (!dirPath) return;
+    setLoadingDesktop(true);
+    setError(null);
+    try {
+      const listing = await listDesktopDirectory(dirPath);
+      setCurrentPath(listing.path);
+      setParentPath(listing.parentPath);
+      setDesktopItems(listing.items);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible d’ouvrir ce dossier PC.'
+      );
+    } finally {
+      setLoadingDesktop(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let active = true;
+    (async () => {
+      setLoadingDesktop(true);
+      try {
+        const [uf, drv] = await Promise.all([
+          listDesktopUserFolders(),
+          listDesktopDrives(),
+        ]);
+        if (!active) return;
+        setUserFolders(uf);
+        setDrives(drv);
+        const startPath = uf[0]?.path || drv[0]?.rootPath || '';
+        if (startPath) {
+          await loadDesktopPath(startPath);
+        }
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error ? err.message : 'Impossible de lister le PC.'
+          );
+        }
+      } finally {
+        if (active) setLoadingDesktop(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isDesktop, loadDesktopPath]);
+
+  const filteredDesktopItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = q
+      ? desktopItems.filter((item) => item.name.toLowerCase().includes(q))
+      : desktopItems;
+    return [...list].sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      return a.name.localeCompare(b.name, 'fr');
+    });
+  }, [desktopItems, query]);
+
+  const pivotCandidates = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return allMobileFiles
+      .filter((f) => !f.trashed && !f.isSystem)
+      .filter((f) => !q || f.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        if (a.kind === 'folder' && b.kind !== 'folder') return -1;
+        if (a.kind !== 'folder' && b.kind === 'folder') return 1;
+        return b.modifiedAt - a.modifiedAt;
+      })
+      .slice(0, 200);
+  }, [allMobileFiles, query]);
+
+  const selectedCount =
+    sourceTab === 'desktop' ? selectedDesktopByPath.size : selectedPivotIds.size;
+
+  const toggleDesktopItem = (item: DesktopFsItem) => {
+    setSelectedDesktopByPath((prev) => {
+      const next = new Map(prev);
+      if (next.has(item.path)) next.delete(item.path);
+      else next.set(item.path, item);
+      return next;
+    });
+  };
+
+  const handleToggleAllVisible = () => {
+    if (sourceTab === 'desktop') {
+      const allVisibleSelected =
+        filteredDesktopItems.length > 0 &&
+        filteredDesktopItems.every((i) => selectedDesktopByPath.has(i.path));
+      setSelectedDesktopByPath((prev) => {
+        const next = new Map(prev);
+        if (allVisibleSelected) {
+          for (const i of filteredDesktopItems) next.delete(i.path);
+        } else {
+          for (const i of filteredDesktopItems) next.set(i.path, i);
+        }
+        return next;
+      });
+      return;
+    }
+
+    const allIds = pivotCandidates.map((c) => c.id);
+    if (selectedPivotIds.size >= allIds.length) {
+      setSelectedPivotIds(new Set());
+    } else {
+      setSelectedPivotIds(new Set(allIds));
+    }
+  };
+
+  const handleConfirm = async () => {
+    if (selectedCount === 0) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (sourceTab === 'desktop') {
+        await onConfirmDesktopItems(
+          Array.from(selectedDesktopByPath.values()),
+          moveMode
+        );
+      } else {
+        const chosen = allMobileFiles.filter((f) => selectedPivotIds.has(f.id));
+        await onConfirmMobileEntries(chosen, moveMode);
+      }
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Échec du transfert.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="w-full sm:max-w-xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+        {/* Header */}
+        <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100 gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
+              {isDesktop
+                ? `Envoyer depuis ce PC vers ${targetLabel}`
+                : `Envoyer vers ${targetLabel}`}
+            </h3>
+            <p className="text-xs text-slate-500 truncate">
+              Cochez un ou plusieurs dossiers et fichiers (envoi complet des sous-dossiers)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fermer"
+            className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Source Tabs on Windows Desktop */}
+        {isDesktop && (
+          <div className="px-4 pt-2.5 pb-1 flex items-center gap-1.5 border-b border-slate-100 bg-slate-50/40">
+            <button
+              type="button"
+              onClick={() => setSourceTab('desktop')}
+              className={`flex-1 h-8 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                sourceTab === 'desktop'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              Disques &amp; dossiers PC
+              {selectedDesktopByPath.size > 0 && ` (${selectedDesktopByPath.size})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSourceTab('pivot')}
+              className={`flex-1 h-8 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                sourceTab === 'pivot'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              Bibliothèque Pivot
+              {selectedPivotIds.size > 0 && ` (${selectedPivotIds.size})`}
+            </button>
+          </div>
+        )}
+
+        {/* Controls / Shortcuts / Search */}
+        <div className="px-4 py-2.5 border-b border-slate-100 space-y-2 bg-slate-50/70">
+          {sourceTab === 'desktop' && isDesktop && (
+            <>
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {userFolders.map((uf) => {
+                  const active = currentPath.toLowerCase() === uf.path.toLowerCase();
+                  return (
+                    <button
+                      key={uf.key}
+                      type="button"
+                      onClick={() => void loadDesktopPath(uf.path)}
+                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Folder className="w-3 h-3 text-amber-500" />
+                      {uf.label}
+                    </button>
+                  );
+                })}
+                {drives.map((drv) => {
+                  const active = currentPath
+                    .toLowerCase()
+                    .startsWith(drv.rootPath.toLowerCase());
+                  return (
+                    <button
+                      key={drv.rootPath}
+                      type="button"
+                      onClick={() => void loadDesktopPath(drv.rootPath)}
+                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <HardDrive className="w-3 h-3 text-sky-600" />
+                      {drv.letter} {drv.label ? `(${drv.label})` : ''}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5">
+                {parentPath && (
+                  <button
+                    type="button"
+                    onClick={() => void loadDesktopPath(parentPath)}
+                    aria-label="Dossier parent"
+                    className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 shrink-0"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <p className="text-[11px] font-mono text-slate-700 truncate flex-1">
+                  {currentPath || 'Chargement...'}
+                </p>
+                {onOpenSystemFilePicker && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSystemFilePicker();
+                    }}
+                    className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] font-medium text-slate-700 flex items-center gap-1 shrink-0"
+                  >
+                    <Upload className="w-3 h-3" />
+                    Explorateur
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={
+                sourceTab === 'desktop'
+                  ? 'Filtrer ce dossier PC...'
+                  : 'Rechercher un dossier ou fichier...'
+              }
+              className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={moveMode}
+                onChange={(e) => setMoveMode(e.target.checked)}
+                className="w-4 h-4 accent-sky-600 rounded"
+              />
+              {isDesktop
+                ? 'Déplacer (supprimer du PC après l’envoi)'
+                : 'Déplacer (supprimer de l’appareil après l’envoi)'}
+            </label>
+            <button
+              type="button"
+              onClick={handleToggleAllVisible}
+              className="text-xs font-semibold text-sky-700 hover:text-sky-800"
+            >
+              Tout sélectionner / désélectionner
+            </button>
+          </div>
+        </div>
+
+        {/* List */}
+        <div className="p-3 overflow-y-auto flex-1 space-y-2">
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              {error}
+            </div>
+          )}
+
+          {sourceTab === 'desktop' && isDesktop ? (
+            loadingDesktop ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                Lecture du dossier PC...
+              </p>
+            ) : filteredDesktopItems.length === 0 ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                Aucun dossier ou fichier ici.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                {filteredDesktopItems.map((item) => {
+                  const checked = selectedDesktopByPath.has(item.path);
+                  return (
+                    <div
+                      key={item.path}
+                      className={`flex items-center justify-between gap-2 px-3 py-2 transition-colors ${
+                        checked ? 'bg-sky-50' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleDesktopItem(item)}
+                        aria-label={checked ? 'Désélectionner' : 'Sélectionner'}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                      >
+                        {checked ? (
+                          <CheckSquare className="w-4 h-4 text-sky-600" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-400" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (item.isDirectory) {
+                            void loadDesktopPath(item.path);
+                          } else {
+                            toggleDesktopItem(item);
+                          }
+                        }}
+                        className="flex-1 flex items-center gap-2 min-w-0 text-left"
+                      >
+                        {item.isDirectory && (
+                          <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                            {item.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                            {item.isDirectory
+                              ? 'Dossier — cliquer pour ouvrir ou cocher à gauche'
+                              : formatBytes(item.size)}
+                          </p>
+                        </div>
+                      </button>
+                      {item.isDirectory && (
+                        <button
+                          type="button"
+                          onClick={() => void loadDesktopPath(item.path)}
+                          className="h-7 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-100 shrink-0"
+                        >
+                          Ouvrir
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : pivotCandidates.length === 0 ? (
+            <p className="py-10 text-center text-xs text-slate-500">
+              Aucun fichier trouvé dans la bibliothèque.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+              {pivotCandidates.map((entry) => {
+                const checked = selectedPivotIds.has(entry.id);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPivotIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(entry.id)) next.delete(entry.id);
+                        else next.add(entry.id);
+                        return next;
+                      });
+                    }}
+                    className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors ${
+                      checked ? 'bg-sky-50' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4 text-sky-600 shrink-0" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-300 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex items-center gap-2">
+                        {entry.kind === 'folder' && (
+                          <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                            {entry.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                            {entry.kind === 'folder' ? 'Dossier' : formatBytes(entry.size)}
+                            {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+          >
+            Annuler
+          </button>
+          <button
+            type="button"
+            disabled={selectedCount === 0 || submitting}
+            onClick={() => void handleConfirm()}
+            className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
+          >
+            {submitting
+              ? 'Transfert en cours...'
+              : `${moveMode ? 'Déplacer' : 'Envoyer'} (${selectedCount})`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

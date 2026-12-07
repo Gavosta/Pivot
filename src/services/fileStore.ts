@@ -458,6 +458,24 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
     }
   }
 
+  if (entry.source === 'desktop-device' && entry.devicePath && !Capacitor.isNativePlatform()) {
+    try {
+      const qs = new URLSearchParams({ path: entry.devicePath });
+      const res = await fetch(`/__pivot_desktop/fs/read?${qs.toString()}`, {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength <= 6 * 1024 * 1024) {
+          await idbPut('blobs', bytes, entry.id).catch(() => {});
+        }
+        return bytes;
+      }
+    } catch {
+      return null;
+    }
+  }
+
   if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
     if (syncRoot?.handle) {
@@ -481,6 +499,10 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
 }
 
 export function getNativeMediaUrl(entry: FileEntry): string | null {
+  if (entry.source === 'desktop-device' && entry.devicePath && !Capacitor.isNativePlatform()) {
+    const qs = new URLSearchParams({ path: entry.devicePath });
+    return `/__pivot_desktop/fs/read?${qs.toString()}`;
+  }
   if (!Capacitor.isNativePlatform()) return null;
   if (entry.deviceUri && entry.deviceUri.startsWith('content://')) {
     return Capacitor.convertFileSrc(entry.deviceUri);
@@ -622,6 +644,31 @@ export async function updateFileBlob(
     } catch {
       // Ignore if native permission declined
     }
+  } else if (target.source === 'desktop-device' && target.devicePath) {
+    try {
+      let targetDiskPath = target.devicePath;
+      if (newName && newName !== target.name) {
+        const parentDir = target.devicePath.replace(/[\\/][^\\/]+$/, '');
+        const nextDiskPath = joinDesktopFsPath(parentDir, newName);
+        const renRes = await fetch('/__pivot_desktop/fs/rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromPath: target.devicePath, toPath: nextDiskPath }),
+        });
+        if (renRes.ok) {
+          targetDiskPath = nextDiskPath;
+          updated = { ...updated, devicePath: nextDiskPath };
+        }
+      }
+      const qs = new URLSearchParams({ path: targetDiskPath });
+      await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: new Blob([new Uint8Array(data)]),
+      });
+    } catch {
+      // Ignore if desktop write fails
+    }
   } else if (target.source === 'folder-sync' && target.syncRootId && target.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', target.syncRootId);
     if (syncRoot?.handle) {
@@ -654,10 +701,30 @@ export async function createFolder(name: string, parentId: string): Promise<File
 
 export async function renameFileEntry(id: string, newName: string): Promise<void> {
   const item = await idbGetOne<FileEntry>('files', id);
-  if (!item || !newName.trim()) return;
+  const clean = newName.trim();
+  if (!item || !clean) return;
+  let nextDevicePath = item.devicePath;
+  if (
+    item.source === 'desktop-device' &&
+    item.devicePath &&
+    !Capacitor.isNativePlatform()
+  ) {
+    const parentDir = item.devicePath.replace(/[\\/][^\\/]+$/, '');
+    const nextPath = joinDesktopFsPath(parentDir, clean);
+    const res = await fetch('/__pivot_desktop/fs/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fromPath: item.devicePath, toPath: nextPath }),
+    });
+    if (!res.ok) {
+      throw new Error('Impossible de renommer ce fichier sur le PC.');
+    }
+    nextDevicePath = nextPath;
+  }
   await idbPut('files', {
     ...item,
-    name: newName.trim(),
+    name: clean,
+    devicePath: nextDevicePath,
     modifiedAt: Date.now(),
   });
 }
@@ -861,6 +928,25 @@ export async function moveEntriesToDestination(
             failedCount += subRes.failedCount;
             if (subRes.needsAllFilesAccess) needsAllFilesAccess = true;
           }
+          await idbDelete('files', entry.id);
+          movedCount += 1;
+          continue;
+        }
+
+        if (entry.source === 'desktop-device' && entry.devicePath && !Capacitor.isNativePlatform()) {
+          const mvRes = await fetch('/__pivot_desktop/fs/move', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fromPaths: [entry.devicePath],
+              toDirPath: destination.dirPath,
+            }),
+          });
+          if (!mvRes.ok) {
+            failedCount += 1;
+            continue;
+          }
+          await idbDelete('blobs', entry.id).catch(() => {});
           await idbDelete('files', entry.id);
           movedCount += 1;
           continue;
@@ -1258,6 +1344,28 @@ export async function copyEntriesToDestination(
       }
     }
 
+    if (
+      dest.kind === 'desktop-path' &&
+      entry.source === 'desktop-device' &&
+      entry.devicePath &&
+      !Capacitor.isNativePlatform()
+    ) {
+      const cpRes = await fetch('/__pivot_desktop/fs/copy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromPaths: [entry.devicePath],
+          toDirPath: dest.dirPath,
+        }),
+      });
+      if (!cpRes.ok) {
+        failedCount += 1;
+        return;
+      }
+      copiedCount += 1;
+      return;
+    }
+
     const bytes = await readEntryBytesSafe(entry);
     if (!bytes) {
       failedCount += 1;
@@ -1417,6 +1525,18 @@ async function deleteEntryFromPhysicalDevice(entry: FileEntry): Promise<{
       return { deleted: false };
     }
   }
+  if (entry.source === 'desktop-device' && entry.devicePath && !Capacitor.isNativePlatform()) {
+    try {
+      const res = await fetch('/__pivot_desktop/fs/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: entry.devicePath, isDirectory: false }),
+      });
+      return { deleted: res.ok };
+    } catch {
+      return { deleted: false };
+    }
+  }
   if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
     if (syncRoot?.handle) {
@@ -1490,7 +1610,7 @@ export async function permanentlyDeleteMultipleFiles(
 export async function upsertSyncedEntries(
   entries: FileEntry[],
   blobsById?: Map<string, Uint8Array>,
-  sourceToReconcile?: 'android-device' | { syncRootId: string }
+  sourceToReconcile?: 'android-device' | 'desktop-device' | { syncRootId: string }
 ): Promise<void> {
   const existing = await idbGetAll<FileEntry>('files');
   const existingById = new Map(existing.map((f) => [f.id, f]));
@@ -1552,6 +1672,8 @@ export async function upsertSyncedEntries(
       const matchesSource =
         sourceToReconcile === 'android-device'
           ? prev.source === 'android-device'
+          : sourceToReconcile === 'desktop-device'
+          ? prev.source === 'desktop-device'
           : prev.source === 'folder-sync' && prev.syncRootId === sourceToReconcile.syncRootId;
 
       if (matchesSource && !validIds.has(prev.id)) {

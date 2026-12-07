@@ -25,7 +25,6 @@ import {
   Pencil,
   Play,
   RefreshCw,
-  Search,
   Server,
   Smartphone,
   Square,
@@ -37,6 +36,7 @@ import {
 } from 'lucide-react';
 import type {
   CloudAccount,
+  DesktopFsItem,
   FileEntry,
   FileKind,
   NetworkConnection,
@@ -52,9 +52,11 @@ import {
   downloadRemoteToMobileFolder,
   formatConnectionAddress,
   getRemoteDirectStreamUrl,
+  isElectronDesktop,
   moveRemoteItem,
   renameRemoteItem,
   transferBetweenServers,
+  transferDesktopItemsToServer,
   transferDeviceEntryToServer,
   uploadWifiLanFile,
 } from '../services/lanWifiService';
@@ -71,6 +73,7 @@ import {
   saveBytesToDestination,
 } from '../services/fileStore';
 import { createDesktopFolder } from '../services/deviceSyncService';
+import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
 
 export interface RemoteEditPayload {
@@ -510,11 +513,8 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   >([]);
   const [loadingTransferTargetFolders, setLoadingTransferTargetFolders] = useState(false);
 
-  // Mobile -> Server file picker modal
+  // Mobile / PC -> Server file & folder picker modal
   const [mobilePickerOpen, setMobilePickerOpen] = useState(false);
-  const [mobilePickerQuery, setMobilePickerQuery] = useState('');
-  const [mobilePickerSelectedIds, setMobilePickerSelectedIds] = useState<Set<string>>(new Set());
-  const [mobilePickerMoveMode, setMobilePickerMoveMode] = useState(false);
 
   // Content previews inside network folders
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
@@ -1383,24 +1383,51 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
-  const mobileSendCandidates = useMemo(() => {
-    const q = mobilePickerQuery.trim().toLowerCase();
-    return allMobileFiles
-      .filter((f) => !f.trashed && !f.isSystem)
-      .filter((f) => (!q ? true : f.name.toLowerCase().includes(q)))
-      .sort((a, b) => {
-        if (a.kind === 'folder' && b.kind !== 'folder') return -1;
-        if (a.kind !== 'folder' && b.kind === 'folder') return 1;
-        return b.modifiedAt - a.modifiedAt;
+  const handleSendChosenDesktopItems = async (
+    itemsToSend: DesktopFsItem[],
+    moveMode: boolean
+  ) => {
+    if (itemsToSend.length === 0) return;
+    setMobilePickerOpen(false);
+    setBusyMessage(
+      `${moveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
+    );
+    setError(null);
+    try {
+      const res = await transferDesktopItemsToServer({
+        items: itemsToSend,
+        connection: activeConn,
+        subPath,
+        moveMode,
+        onProgress: ({ transferredFiles, currentName }) => {
+          setBusyMessage(
+            `${moveMode ? 'Déplacement' : 'Envoi'} (${transferredFiles}) · ${currentName}`
+          );
+        },
       });
-  }, [allMobileFiles, mobilePickerQuery]);
+      await loadDirectory(subPath);
+      setStatusNote(
+        `${res.transferredFiles} fichier${res.transferredFiles > 1 ? 's' : ''} ${
+          moveMode ? 'déplacé' : 'ajouté'
+        }${res.transferredFiles > 1 ? 's' : ''} vers ${activeConn.name}.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Envoi depuis le PC échoué.'
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
 
-  const handleSendSelectedMobileFiles = async () => {
-    const chosen = allMobileFiles.filter((f) => mobilePickerSelectedIds.has(f.id));
+  const handleSendChosenMobileEntries = async (
+    chosen: FileEntry[],
+    moveMode: boolean
+  ) => {
     if (chosen.length === 0) return;
     setMobilePickerOpen(false);
     setBusyMessage(
-      `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
+      `${moveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
     );
     setError(null);
     try {
@@ -1435,7 +1462,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         }
 
         setBusyMessage(
-          `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} (${sent}) · ${entry.name}`
+          `${moveMode ? 'Déplacement' : 'Envoi'} (${sent}) · ${entry.name}`
         );
         await transferDeviceEntryToServer({
           entry,
@@ -1450,18 +1477,16 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         await sendMobileEntryRecursive(entry, subPath);
       }
 
-      if (mobilePickerMoveMode && sentIds.length > 0) {
+      if (moveMode && sentIds.length > 0) {
         await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
         if (onMobileFilesChanged) {
           await onMobileFilesChanged();
         }
       }
-      setMobilePickerSelectedIds(new Set());
-      setMobilePickerQuery('');
       await loadDirectory(subPath);
       setStatusNote(
         `${sent} élément${sent > 1 ? 's' : ''} ${
-          mobilePickerMoveMode ? 'déplacé' : 'ajouté'
+          moveMode ? 'déplacé' : 'ajouté'
         }${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
       );
     } catch (err) {
@@ -1676,8 +1701,12 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   onClick={() => setMobilePickerOpen(true)}
                   className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  Ajouter du mobile
+                  {isElectronDesktop() ? (
+                    <Folder className="w-3.5 h-3.5" />
+                  ) : (
+                    <Smartphone className="w-3.5 h-3.5" />
+                  )}
+                  {isElectronDesktop() ? 'Ajouter depuis PC' : 'Ajouter du mobile'}
                 </button>
                 <button
                   type="button"
@@ -2442,146 +2471,16 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           </div>
         )}
 
-        {/* Pick Existing Mobile Files to Add/Move to Server */}
+        {/* Pick Existing PC Folders/Files or Pivot Library Files to Add/Move to Server */}
         {mobilePickerOpen && (
-          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Envoyer depuis le mobile vers {activeConn.name}
-                  </h3>
-                  <p className="text-xs text-slate-500 truncate">
-                    Sélectionnez un ou plusieurs fichiers du téléphone
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setMobilePickerOpen(false)}
-                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="px-4 py-2.5 border-b border-slate-100 space-y-2 bg-slate-50/70">
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={mobilePickerQuery}
-                    onChange={(e) => setMobilePickerQuery(e.target.value)}
-                    placeholder="Rechercher un fichier du mobile..."
-                    className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={mobilePickerMoveMode}
-                      onChange={(e) => setMobilePickerMoveMode(e.target.checked)}
-                      className="w-4 h-4 accent-sky-600 rounded"
-                    />
-                    Déplacer (supprimer du mobile après l&apos;envoi)
-                  </label>
-                  {mobileSendCandidates.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const allIds = mobileSendCandidates.map((c) => c.id);
-                        if (mobilePickerSelectedIds.size >= allIds.length) {
-                          setMobilePickerSelectedIds(new Set());
-                        } else {
-                          setMobilePickerSelectedIds(new Set(allIds));
-                        }
-                      }}
-                      className="text-xs font-semibold text-sky-700 hover:text-sky-800"
-                    >
-                      {mobilePickerSelectedIds.size >= mobileSendCandidates.length
-                        ? 'Tout désélectionner'
-                        : `Tout sélectionner (${mobileSendCandidates.length})`}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="p-3 overflow-y-auto flex-1">
-                {mobileSendCandidates.length === 0 ? (
-                  <p className="py-10 text-center text-xs text-slate-500">
-                    Aucun fichier trouvé sur le mobile.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                    {mobileSendCandidates.map((entry) => {
-                      const checked = mobilePickerSelectedIds.has(entry.id);
-                      return (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          onClick={() => {
-                            setMobilePickerSelectedIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(entry.id)) next.delete(entry.id);
-                              else next.add(entry.id);
-                              return next;
-                            });
-                          }}
-                          className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors ${
-                            checked ? 'bg-sky-50' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {checked ? (
-                              <CheckSquare className="w-4 h-4 text-sky-600 shrink-0" />
-                            ) : (
-                              <Square className="w-4 h-4 text-slate-300 shrink-0" />
-                            )}
-                            <div className="min-w-0 flex items-center gap-2">
-                              {entry.kind === 'folder' && (
-                                <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                              )}
-                              <div className="min-w-0">
-                                <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
-                                  {entry.name}
-                                </p>
-                                <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                                  {entry.kind === 'folder' ? 'Dossier' : formatBytes(entry.size)}
-                                  {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobilePickerOpen(false);
-                    uploadInputRef.current?.click();
-                  }}
-                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  Explorateur système...
-                </button>
-                <button
-                  type="button"
-                  disabled={mobilePickerSelectedIds.size === 0}
-                  onClick={() => void handleSendSelectedMobileFiles()}
-                  className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
-                >
-                  {mobilePickerMoveMode ? 'Déplacer' : 'Envoyer'} (
-                  {mobilePickerSelectedIds.size})
-                </button>
-              </div>
-            </div>
-          </div>
+          <DeviceSourcePickerModal
+            targetLabel={activeConn.name}
+            allMobileFiles={allMobileFiles}
+            onClose={() => setMobilePickerOpen(false)}
+            onConfirmDesktopItems={handleSendChosenDesktopItems}
+            onConfirmMobileEntries={handleSendChosenMobileEntries}
+            onOpenSystemFilePicker={() => uploadInputRef.current?.click()}
+          />
         )}
 
         {/* Server-to-Server / Server-to-Cloud Transfer Destination Overlay */}

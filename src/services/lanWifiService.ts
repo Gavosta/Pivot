@@ -2,6 +2,7 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type {
   CloudAccount,
   CloudRemoteItem,
+  DesktopFsItem,
   FileEntry,
   NetworkConnection,
 } from '../types/files';
@@ -170,6 +171,21 @@ async function desktopSmbCall<T = Record<string, unknown>>(
   const json = (await res.json()) as T & { error?: string };
   if (!res.ok || json.error) {
     throw new Error(json.error || `Erreur SMB Windows (HTTP ${res.status}).`);
+  }
+  return json;
+}
+
+async function desktopFtpCall<T = Record<string, unknown>>(
+  payload: Record<string, unknown>
+): Promise<T> {
+  const res = await fetch('/__pivot_desktop/ftp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json()) as T & { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || `Erreur FTP Windows (HTTP ${res.status}).`);
   }
   return json;
 }
@@ -1316,11 +1332,35 @@ export async function browseFtpShare(
   connection: NetworkConnection,
   subPath = ''
 ): Promise<LanRemoteItem[]> {
-  if (!Capacitor.isNativePlatform()) {
-    throw new Error('Le protocole FTP direct nécessite l’application Android Pivot.');
-  }
   const isAnon = isAnonymousConnection(connection);
   const ftpPath = subPath ? `/${subPath.replace(/^\/+/, '')}` : '/';
+  if (isElectronDesktop()) {
+    try {
+      const res = await desktopFtpCall<{
+        items: Array<{ name: string; path: string; isDirectory: boolean; size?: number }>;
+      }>({
+        action: 'browse',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: ftpPath,
+      });
+      return (res.items || []).map((item) => ({
+        name: item.name,
+        url: `ftp://${connection.host}:${connection.port || 21}${item.path}`,
+        isDirectory: item.isDirectory,
+        size: item.size,
+        ftpPath: item.path,
+      }));
+    } catch (err) {
+      throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+    }
+  }
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le protocole FTP direct nécessite l’application Android ou Windows Pivot.');
+  }
   try {
     const res = await PivotDeviceSync.browseFtp({
       host: connection.host,
@@ -1346,10 +1386,29 @@ export async function downloadFtpShareBytes(
   connection: NetworkConnection,
   remotePath: string
 ): Promise<{ bytes: Uint8Array; mimeType: string }> {
-  if (!Capacitor.isNativePlatform()) {
-    throw new Error('Le téléchargement FTP nécessite l’application Android Pivot.');
-  }
   const isAnon = isAnonymousConnection(connection);
+  if (isElectronDesktop()) {
+    try {
+      const res = await desktopFtpCall<{ dataBase64: string }>({
+        action: 'download',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: remotePath,
+      });
+      return {
+        bytes: base64ToUint8(res.dataBase64),
+        mimeType: 'application/octet-stream',
+      };
+    } catch (err) {
+      throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+    }
+  }
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le téléchargement FTP nécessite l’application Android ou Windows Pivot.');
+  }
   try {
     const res = await PivotDeviceSync.downloadFtpFile({
       host: connection.host,
@@ -1611,11 +1670,24 @@ export async function uploadWifiLanFile(
   }
 
   if (connection.protocol === 'FTP') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('L’envoi FTP nécessite l’application Android Pivot.');
-    }
     const isAnon = isAnonymousConnection(connection);
     const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
+    if (isElectronDesktop()) {
+      await desktopFtpCall({
+        action: 'upload',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: `${prefix}/${fileName}`,
+        dataBase64: uint8ToBase64(bytes),
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('L’envoi FTP nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.uploadFtpFile({
       host: connection.host,
       port: connection.port || 21,
@@ -1749,11 +1821,23 @@ export async function createRemoteFolder(
   }
 
   if (connection.protocol === 'FTP') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('La création de dossier FTP nécessite l’application Android Pivot.');
-    }
     const isAnon = isAnonymousConnection(connection);
     const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
+    if (isElectronDesktop()) {
+      await desktopFtpCall({
+        action: 'mkdir',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: `${prefix}/${cleanName}`,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La création de dossier FTP nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.createFtpFolder({
       host: connection.host,
       port: connection.port || 21,
@@ -1851,11 +1935,24 @@ export async function deleteRemoteItem(
   }
 
   if (connection.protocol === 'FTP') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('La suppression FTP nécessite l’application Android Pivot.');
-    }
     if (!item.ftpPath) throw new Error('Chemin FTP introuvable.');
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopFtpCall({
+        action: 'delete',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: item.ftpPath,
+        isDirectory: item.isDirectory,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La suppression FTP nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.deleteFtpPath({
       host: connection.host,
       port: connection.port || 21,
@@ -1965,14 +2062,27 @@ export async function renameRemoteItem(
   }
 
   if (connection.protocol === 'FTP') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('Le renommage FTP nécessite l’application Android Pivot.');
-    }
     const fromPath = item.ftpPath || '';
     const lastSlash = fromPath.lastIndexOf('/');
     const parent = lastSlash > 0 ? fromPath.slice(0, lastSlash) : '';
     const toPath = `${parent}/${cleanName}`;
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopFtpCall({
+        action: 'rename',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        fromPath,
+        toPath,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le renommage FTP nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.renameFtpPath({
       host: connection.host,
       port: connection.port || 21,
@@ -2098,12 +2208,25 @@ export async function moveRemoteItem(
   }
 
   if (connection.protocol === 'FTP') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('Le déplacement FTP nécessite l’application Android Pivot.');
-    }
     const fromPath = item.ftpPath || '';
     const toPath = `${cleanTarget ? `/${cleanTarget}` : ''}/${item.name}`;
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopFtpCall({
+        action: 'rename',
+        host: connection.host,
+        port: connection.port || 21,
+        username: isAnon ? 'anonymous' : connection.username,
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        fromPath,
+        toPath,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le déplacement FTP nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.renameFtpPath({
       host: connection.host,
       port: connection.port || 21,
@@ -2279,6 +2402,35 @@ export async function transferDeviceEntryToServer(params: {
       sourceUri: entry.deviceUri,
       dest,
     });
+    return;
+  }
+
+  if (
+    isElectronDesktop() &&
+    !Capacitor.isNativePlatform() &&
+    entry.devicePath &&
+    entry.kind !== 'folder'
+  ) {
+    if (connection.protocol === 'SMB' && !subPath.replace(/^\/+|\/+$/g, '')) {
+      throw new Error('Ouvrez d’abord un dossier ou partage SMB avant d’envoyer un fichier.');
+    }
+    const dest = buildServerTransferEndpoint(connection, {
+      subPath,
+      fileName: entry.name,
+      mode: 'write',
+    });
+    const resp = await fetch('/__pivot_desktop/remote-transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: { protocol: 'desktop-fs', path: entry.devicePath },
+        dest,
+      }),
+    });
+    const json = (await resp.json()) as { transferred?: boolean; error?: string };
+    if (!resp.ok || json.error) {
+      throw new Error(json.error || `Échec du transfert de ${entry.name}`);
+    }
     return;
   }
 
@@ -2595,4 +2747,155 @@ export async function transferBetweenServers(params: {
   }
 
   return { transferredFiles, totalBytes };
+}
+
+async function fetchDesktopChildren(dirPath: string): Promise<DesktopFsItem[]> {
+  const qs = new URLSearchParams({ path: dirPath });
+  const res = await fetch(`/__pivot_desktop/fs/list?${qs.toString()}`, {
+    cache: 'no-store',
+  });
+  const json = (await res.json()) as { items?: DesktopFsItem[]; error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Dossier PC inaccessible.');
+  }
+  return Array.isArray(json.items) ? json.items : [];
+}
+
+async function deleteDesktopFsPath(targetPath: string, isDirectory: boolean): Promise<void> {
+  const res = await fetch('/__pivot_desktop/fs/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: targetPath, isDirectory }),
+  });
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(json.error || 'Impossible de supprimer l’élément source sur le PC.');
+  }
+}
+
+export async function transferDesktopItemsToServer(params: {
+  items: DesktopFsItem[];
+  connection: NetworkConnection;
+  subPath: string;
+  moveMode?: boolean;
+  onProgress?: (info: { transferredFiles: number; currentName: string }) => void;
+}): Promise<{ transferredFiles: number }> {
+  const { items, connection, subPath, moveMode = false, onProgress } = params;
+  if (connection.protocol === 'SMB' && !subPath.replace(/^\/+|\/+$/g, '')) {
+    throw new Error('Ouvrez d’abord un partage SMB avant de transférer depuis le PC.');
+  }
+
+  let transferredFiles = 0;
+
+  const sendNode = async (item: DesktopFsItem, targetSub: string) => {
+    if (item.isDirectory) {
+      const nextSub = await ensureLanFolderPath(connection, targetSub, item.name);
+      const children = await fetchDesktopChildren(item.path);
+      for (const child of children) {
+        await sendNode(child, nextSub);
+      }
+      if (moveMode) {
+        await deleteDesktopFsPath(item.path, true);
+      }
+      return;
+    }
+
+    onProgress?.({ transferredFiles, currentName: item.name });
+    const dest = buildServerTransferEndpoint(connection, {
+      subPath: targetSub,
+      fileName: item.name,
+      mode: 'write',
+    });
+    const resp = await fetch('/__pivot_desktop/remote-transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: { protocol: 'desktop-fs', path: item.path },
+        dest,
+      }),
+    });
+    const json = (await resp.json()) as { transferred?: boolean; error?: string };
+    if (!resp.ok || json.error) {
+      throw new Error(json.error || `Échec du transfert de ${item.name}`);
+    }
+    if (moveMode) {
+      await deleteDesktopFsPath(item.path, false);
+    }
+    transferredFiles += 1;
+    onProgress?.({ transferredFiles, currentName: item.name });
+  };
+
+  for (const item of items) {
+    await sendNode(item, subPath);
+  }
+
+  return { transferredFiles };
+}
+
+export async function transferDesktopItemsToCloud(params: {
+  items: DesktopFsItem[];
+  account: CloudAccount;
+  folderPathOrId: string;
+  moveMode?: boolean;
+  onAccountRefreshed?: (updated: CloudAccount) => void;
+  onProgress?: (info: { transferredFiles: number; currentName: string }) => void;
+}): Promise<{ transferredFiles: number }> {
+  const {
+    items,
+    account,
+    folderPathOrId,
+    moveMode = false,
+    onAccountRefreshed,
+    onProgress,
+  } = params;
+
+  let transferredFiles = 0;
+
+  const sendNode = async (item: DesktopFsItem, targetFolderIdOrPath: string) => {
+    if (item.isDirectory) {
+      const nextFolder = await ensureCloudFolderPathOrId(
+        account,
+        targetFolderIdOrPath,
+        item.name,
+        onAccountRefreshed
+      );
+      const children = await fetchDesktopChildren(item.path);
+      for (const child of children) {
+        await sendNode(child, nextFolder);
+      }
+      if (moveMode) {
+        await deleteDesktopFsPath(item.path, true);
+      }
+      return;
+    }
+
+    onProgress?.({ transferredFiles, currentName: item.name });
+    const qs = new URLSearchParams({ path: item.path });
+    const readRes = await fetch(`/__pivot_desktop/fs/read?${qs.toString()}`, {
+      cache: 'no-store',
+    });
+    if (!readRes.ok) {
+      throw new Error(`Impossible de lire ${item.name} sur le PC.`);
+    }
+    const bytes = new Uint8Array(await readRes.arrayBuffer());
+    await uploadCloudFile(
+      account,
+      targetFolderIdOrPath,
+      item.name,
+      bytes,
+      item.mimeType || 'application/octet-stream',
+      onAccountRefreshed
+    );
+    if (moveMode) {
+      await deleteDesktopFsPath(item.path, false);
+    }
+    transferredFiles += 1;
+    onProgress?.({ transferredFiles, currentName: item.name });
+  };
+
+  for (const item of items) {
+    await sendNode(item, folderPathOrId);
+  }
+
+  return { transferredFiles };
 }

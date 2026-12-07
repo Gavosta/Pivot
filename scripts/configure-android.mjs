@@ -277,6 +277,7 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -5929,6 +5930,43 @@ public class PivotDeviceSyncPlugin extends Plugin {
         fileOrDir.delete();
     }
 
+    private void copyDirectoryTree(File src, File dst) throws Exception {
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) {
+                throw new Exception("Impossible de créer le dossier : " + dst.getAbsolutePath());
+            }
+            File[] children = src.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    copyDirectoryTree(child, new File(dst, child.getName()));
+                }
+            }
+        } else {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (InputStream in = new BufferedInputStream(new FileInputStream(src));
+                 FileOutputStream out = new FileOutputStream(dst)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+        }
+    }
+
+    private void emitOtaProgress(String stage, int percent, String message) {
+        try {
+            JSObject ev = new JSObject();
+            ev.put("stage", stage);
+            ev.put("percent", percent);
+            ev.put("message", message);
+            notifyListeners("otaProgress", ev);
+        } catch (Exception ignored) {
+        }
+    }
+
     private HttpURLConnection openOtaDownloadConnection(String urlStr) throws Exception {
         String current = urlStr;
         for (int hop = 0; hop < 8; hop++) {
@@ -5957,6 +5995,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 conn.disconnect();
                 throw new Exception("Échec téléchargement OTA (HTTP " + code + ").");
             }
+            String ctype = conn.getContentType();
+            if (ctype != null && ctype.toLowerCase(Locale.ROOT).contains("text/html")) {
+                conn.disconnect();
+                throw new Exception("Réponse HTML reçue au lieu du paquet OTA.");
+            }
             return conn;
         }
         throw new Exception("Trop de redirections OTA.");
@@ -5984,19 +6027,44 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 deleteDirectoryTree(stagingDir);
                 stagingDir.mkdirs();
 
+                emitOtaProgress("downloading", 10, "Connexion au serveur de mise à jour...");
                 conn = openOtaDownloadConnection(url);
+                long totalBytes = conn.getContentLengthLong();
+                long downloadedBytes = 0L;
+                long lastEmitAt = 0L;
                 try (InputStream in = new BufferedInputStream(conn.getInputStream());
                      FileOutputStream out = new FileOutputStream(tmpZip)) {
                     byte[] buf = new byte[32768];
                     int read;
                     while ((read = in.read(buf)) != -1) {
                         out.write(buf, 0, read);
+                        downloadedBytes += read;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmitAt >= 200) {
+                            lastEmitAt = now;
+                            int pct = totalBytes > 0
+                                ? (int) Math.min(65, 10 + (downloadedBytes * 55L) / totalBytes)
+                                : 35;
+                            emitOtaProgress("downloading", pct, "Téléchargement de la mise à jour...");
+                        }
                     }
                     out.flush();
                 }
                 conn.disconnect();
                 conn = null;
 
+                if (tmpZip.length() < 512) {
+                    throw new Exception("Paquet OTA vide ou incomplet.");
+                }
+                try (FileInputStream hdrIn = new FileInputStream(tmpZip)) {
+                    int b0 = hdrIn.read();
+                    int b1 = hdrIn.read();
+                    if (b0 != 0x50 || b1 != 0x4B) {
+                        throw new Exception("Le fichier téléchargé n’est pas une archive ZIP valide.");
+                    }
+                }
+
+                emitOtaProgress("extracting", 70, "Extraction des fichiers de mise à jour...");
                 String stagingCanonical = stagingDir.getCanonicalPath();
                 int extractedFiles = 0;
                 try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(tmpZip)))) {
@@ -6004,7 +6072,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     byte[] zbuf = new byte[32768];
                     while ((entry = zis.getNextEntry()) != null) {
                         String entryName = entry.getName().replace('\\\\', '/').replaceAll("^/+", "");
-                        if (entryName.isEmpty()) continue;
+                        while (entryName.startsWith("./")) {
+                            entryName = entryName.substring(2);
+                        }
+                        if (entryName.isEmpty() || entryName.equals(".")) continue;
+                        if (Arrays.asList(entryName.split("/")).contains("..")) {
+                            throw new Exception("Chemin ZIP invalide : " + entryName);
+                        }
                         File outFile = new File(stagingDir, entryName);
                         String outCanonical = outFile.getCanonicalPath();
                         if (!outCanonical.startsWith(stagingCanonical + File.separator) && !outCanonical.equals(stagingCanonical)) {
@@ -6028,6 +6102,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
 
+                if (extractedFiles == 0) {
+                    throw new Exception("Archive OTA vide.");
+                }
+
                 // Unwrap single nested folder (e.g., dist/) if index.html is nested 1 level down
                 File rootIndex = new File(stagingDir, "index.html");
                 File contentSourceDir = stagingDir;
@@ -6040,12 +6118,17 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         }
                     }
                 }
-                if (!new File(contentSourceDir, "index.html").exists()) {
+                File verifiedIndex = new File(contentSourceDir, "index.html");
+                if (!verifiedIndex.exists() || verifiedIndex.length() < 64) {
                     throw new Exception("Paquet OTA invalide : index.html introuvable.");
                 }
 
+                emitOtaProgress("applying", 88, "Activation de la nouvelle version...");
                 deleteDirectoryTree(finalDir);
                 if (!contentSourceDir.renameTo(finalDir)) {
+                    copyDirectoryTree(contentSourceDir, finalDir);
+                }
+                if (!new File(finalDir, "index.html").exists()) {
                     throw new Exception("Impossible de finaliser le dossier OTA.");
                 }
                 deleteDirectoryTree(stagingDir);
@@ -6064,11 +6147,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 SharedPreferences prefs = getContext().getSharedPreferences("CapWebViewSettings", Activity.MODE_PRIVATE);
                 prefs.edit().putString("serverBasePath", finalBasePath).commit();
 
-                JSObject res = new JSObject();
+                emitOtaProgress("done", 100, "Mise à jour installée ! Redémarrage...");
+
+                final JSObject res = new JSObject();
                 res.put("installed", true);
                 res.put("basePath", finalBasePath);
                 res.put("fileCount", extractedFiles);
-                call.resolve(res);
 
                 final Activity act = getActivity();
                 if (act != null) {
@@ -6080,13 +6164,23 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 wv.clearFormData();
                                 wv.clearHistory();
                             }
+                            call.resolve(res);
+                            if (wv != null) {
+                                wv.postDelayed(() -> {
+                                    try {
+                                        getBridge().setServerBasePath(finalBasePath);
+                                    } catch (Exception ignored) {
+                                    }
+                                }, 180);
+                            } else {
+                                getBridge().setServerBasePath(finalBasePath);
+                            }
                         } catch (Exception ignored) {
-                        }
-                        try {
-                            getBridge().setServerBasePath(finalBasePath);
-                        } catch (Exception ignored) {
+                            call.resolve(res);
                         }
                     });
+                } else {
+                    call.resolve(res);
                 }
             } catch (Exception ex) {
                 deleteDirectoryTree(stagingDir);

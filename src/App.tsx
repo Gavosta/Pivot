@@ -44,6 +44,7 @@ import type {
   CloudProviderId,
   DesktopDriveInfo,
   DesktopFsItem,
+  DesktopUserFolder,
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
@@ -100,6 +101,7 @@ import {
   linkAndroidSafFolder,
   listDesktopDirectory,
   listDesktopDrives,
+  listDesktopUserFolders,
   listMobileDirectoryContents,
   type MobileFolderListing,
   moveDesktopPaths,
@@ -298,6 +300,9 @@ export default function App() {
   >(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [moveModalItems, setMoveModalItems] = useState<FileEntry[] | null>(null);
+  const [moveModalDefaultTab, setMoveModalDefaultTab] = useState<
+    'mobile' | 'pivot' | 'servers' | 'desktop' | undefined
+  >(undefined);
 
   // Automatic Local Wi-Fi (LAN) scan state
   const [lanScanning, setLanScanning] = useState(false);
@@ -370,6 +375,7 @@ export default function App() {
 
   // Desktop (Windows/Electron) hard drives & real filesystem browser state
   const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
+  const [desktopUserFolders, setDesktopUserFolders] = useState<DesktopUserFolder[]>([]);
   const [linkedWebFolders, setLinkedWebFolders] = useState<SyncRootRecord[]>([]);
   const [loadingDesktopDrives, setLoadingDesktopDrives] = useState(false);
   const [desktopDriveState, setDesktopDriveState] = useState<{
@@ -461,11 +467,14 @@ export default function App() {
       setNetworks(allNets);
     }
 
-    const [stats, drivesList, webRoots, mRoots] = await Promise.all([
+    const [stats, drivesList, userFoldersList, webRoots, mRoots] = await Promise.all([
       getRealStorageStats(allFiles),
       isElectronDesktop()
         ? listDesktopDrives().catch(() => [] as DesktopDriveInfo[])
         : Promise.resolve([] as DesktopDriveInfo[]),
+      isElectronDesktop()
+        ? listDesktopUserFolders().catch(() => [] as DesktopUserFolder[])
+        : Promise.resolve([] as DesktopUserFolder[]),
       !isElectronDesktop() && !isNativeAndroidDevice()
         ? getLinkedWebFolders().catch(() => [] as SyncRootRecord[])
         : Promise.resolve([] as SyncRootRecord[]),
@@ -485,6 +494,7 @@ export default function App() {
     ]);
     if (isElectronDesktop()) {
       setDesktopDrives(drivesList);
+      setDesktopUserFolders(userFoldersList);
     } else if (!isNativeAndroidDevice()) {
       setLinkedWebFolders(webRoots);
     } else {
@@ -540,6 +550,15 @@ export default function App() {
             allFilesAccess: summary.allFilesAccess,
             persistedTrees: summary.persistedTrees,
           });
+          if (summary.storageStats) {
+            setStorageStats(summary.storageStats);
+          }
+          await refreshData();
+          if (!opts.silent) {
+            notify(summary.message);
+          }
+        } else if (isElectronDesktop()) {
+          const summary = await syncAndroidDevice();
           if (summary.storageStats) {
             setStorageStats(summary.storageStats);
           }
@@ -646,17 +665,32 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    checkForAppUpdate()
-      .then((res) => {
-        if (!cancelled) {
-          setUpdateCheckResult(res);
-        }
-      })
-      .catch(() => {
-        // Ignore silent update check errors when offline
-      });
+    let lastCheckedAt = Date.now();
+    const runSilentCheck = (force = false) => {
+      checkForAppUpdate({ force })
+        .then((res) => {
+          if (!cancelled) {
+            setUpdateCheckResult(res);
+          }
+        })
+        .catch(() => {
+          // Ignore silent update check errors when offline
+        });
+    };
+    runSilentCheck(false);
+    const onResumeCheck = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 10 * 60 * 1000) return;
+      lastCheckedAt = now;
+      runSilentCheck(true);
+    };
+    window.addEventListener('focus', onResumeCheck);
+    document.addEventListener('visibilitychange', onResumeCheck);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', onResumeCheck);
+      document.removeEventListener('visibilitychange', onResumeCheck);
     };
   }, []);
 
@@ -1312,11 +1346,18 @@ export default function App() {
     );
   }, []);
 
-  const handleOpenMoveModal = useCallback((items: FileEntry[]) => {
-    const movable = items.filter((item) => !item.isSystem && !item.trashed);
-    if (movable.length === 0) return;
-    setMoveModalItems(movable);
-  }, []);
+  const handleOpenMoveModal = useCallback(
+    (
+      items: FileEntry[],
+      preferredTab?: 'mobile' | 'pivot' | 'servers' | 'desktop'
+    ) => {
+      const movable = items.filter((item) => !item.isSystem && !item.trashed);
+      if (movable.length === 0) return;
+      setMoveModalDefaultTab(preferredTab);
+      setMoveModalItems(movable);
+    },
+    []
+  );
 
   const handleConfirmMove = useCallback(
     async (destination: MoveDestination) => {
@@ -1340,6 +1381,7 @@ export default function App() {
       let movedCount = 0;
       let failedCount = 0;
       let needsAllFilesAccess = false;
+      let lastErrorMessage: string | null = null;
 
       const importDesktopFsRecursiveToPivotOrAndroid = async (
         srcPath: string,
@@ -1484,17 +1526,15 @@ export default function App() {
           targetSubPathOrFolderId: string
         ) => {
           if (item.id.startsWith('desktop-fs::')) {
-            const desktopPath = item.id.slice('desktop-fs::'.length);
-            const bytes = await readDesktopFileBytes(desktopPath);
+            const desktopPath = item.devicePath || item.id.slice('desktop-fs::'.length);
             if (destination.kind === 'lan-server') {
-              await uploadWifiLanFile(
-                destination.connection,
-                targetSubPathOrFolderId,
-                item.name,
-                bytes,
-                item.mimeType || 'application/octet-stream'
-              );
+              await transferDeviceEntryToServer({
+                entry: { ...item, devicePath: desktopPath },
+                connection: destination.connection,
+                subPath: targetSubPathOrFolderId,
+              });
             } else {
+              const bytes = await readDesktopFileBytes(desktopPath);
               await uploadCloudFile(
                 destination.account,
                 targetSubPathOrFolderId,
@@ -1668,6 +1708,7 @@ export default function App() {
                 createdAt: child.modifiedAt,
                 modifiedAt: child.modifiedAt,
                 trashed: false,
+                devicePath: child.path,
               };
               await uploadEntryRecursive(childEntry, childTarget);
             }
@@ -1755,7 +1796,10 @@ export default function App() {
                 ? destination.subPath
                 : destination.folderPathOrId;
             await uploadEntryRecursive(item, initialTarget);
-          } catch {
+          } catch (err) {
+            if (!lastErrorMessage && err instanceof Error && err.message) {
+              lastErrorMessage = err.message;
+            }
             failedCount += 1;
           }
         }
@@ -1801,7 +1845,10 @@ export default function App() {
                 : await moveDesktopPaths(fromPaths, destination.dirPath);
             movedCount += res.processedCount;
             failedCount += res.skippedCount;
-          } catch {
+          } catch (err) {
+            if (!lastErrorMessage && err instanceof Error && err.message) {
+              lastErrorMessage = err.message;
+            }
             failedCount += desktopFsItems.length;
           }
         } else {
@@ -1816,7 +1863,10 @@ export default function App() {
                 destination
               );
               movedCount += 1;
-            } catch {
+            } catch (err) {
+              if (!lastErrorMessage && err instanceof Error && err.message) {
+                lastErrorMessage = err.message;
+              }
               failedCount += 1;
             }
           }
@@ -1846,13 +1896,17 @@ export default function App() {
               await importMobileEntryRecursiveToPivotOrDesktop(item, destination);
               movedCount += 1;
             }
-          } catch {
+          } catch (err) {
+            if (!lastErrorMessage && err instanceof Error && err.message) {
+              lastErrorMessage = err.message;
+            }
             failedCount += 1;
           }
         }
       }
 
       setMoveModalItems(null);
+      setMoveModalDefaultTab(undefined);
       clearSelection();
       await refreshData();
 
@@ -1904,7 +1958,7 @@ export default function App() {
         );
         void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
       } else if (failedCount > 0 && movedCount === 0) {
-        notify('Impossible de transférer vers cet emplacement.');
+        notify(lastErrorMessage || 'Impossible de transférer vers cet emplacement.');
       } else if (failedCount > 0) {
         notify(`${movedCount} transféré(s), ${failedCount} non transféré(s).`);
       } else {
@@ -1984,8 +2038,12 @@ export default function App() {
     }
     setLoadingDesktopDrives(true);
     try {
-      const drives = await listDesktopDrives(true);
+      const [drives, folders] = await Promise.all([
+        listDesktopDrives(true),
+        listDesktopUserFolders().catch(() => [] as DesktopUserFolder[]),
+      ]);
       setDesktopDrives(drives);
+      setDesktopUserFolders(folders);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erreur lecture des disques.');
     } finally {
@@ -2883,6 +2941,7 @@ export default function App() {
       createdAt: item.modifiedAt,
       modifiedAt: item.modifiedAt,
       trashed: false,
+      devicePath: item.path,
     };
   }, []);
 
@@ -3381,7 +3440,11 @@ export default function App() {
             <div className="flex items-center gap-2 min-w-0">
               <DownloadCloud className="w-4 h-4 text-emerald-700 shrink-0" />
               <p className="text-xs sm:text-sm font-medium text-emerald-950 truncate">
-                Mise à jour disponible ({updateCheckResult.latestVersionLabel}) — installation directe sans APK.
+                {updateCheckResult.updateKind === 'win-desktop'
+                  ? `Mise à jour Windows disponible (${updateCheckResult.latestVersionLabel}) — installation automatique (.EXE).`
+                  : updateCheckResult.updateKind === 'ota-android'
+                  ? `Mise à jour disponible (${updateCheckResult.latestVersionLabel}) — installation directe sans APK.`
+                  : `Mise à jour disponible (${updateCheckResult.latestVersionLabel}) — application directe en 1 clic.`}
               </p>
             </div>
             <button
@@ -3879,7 +3942,7 @@ export default function App() {
                           );
                         }
                       }}
-                      className={`flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
+                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
                         isDropTarget
                           ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
                           : isSelected
@@ -3887,27 +3950,32 @@ export default function App() {
                           : 'hover:bg-slate-50/80'
                       }`}
                     >
-                      {desktopSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={(e) =>
-                            toggleDesktopSelect(
-                              item.path,
-                              idx,
-                              orderedDesktopPaths,
-                              e.shiftKey
-                            )
-                          }
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4" />
-                          ) : (
-                            <Square className="w-4 h-4 text-slate-300" />
-                          )}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleDesktopSelect(
+                            item.path,
+                            idx,
+                            orderedDesktopPaths,
+                            e.shiftKey
+                          );
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                          isSelected
+                            ? 'text-sky-600 opacity-100'
+                            : desktopSelectionMode || selectedDesktopPaths.size > 0
+                            ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                            : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -4058,7 +4126,7 @@ export default function App() {
                           );
                         }
                       }}
-                      className={`relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
                         isDropTarget
                           ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
                           : isSelected
@@ -4066,27 +4134,32 @@ export default function App() {
                           : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
-                      {desktopSelectionMode && (
-                        <button
-                          type="button"
-                          onClick={(e) =>
-                            toggleDesktopSelect(
-                              item.path,
-                              idx,
-                              orderedDesktopPaths,
-                              e.shiftKey
-                            )
-                          }
-                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                          ) : (
-                            <Square className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleDesktopSelect(
+                            item.path,
+                            idx,
+                            orderedDesktopPaths,
+                            e.shiftKey
+                          );
+                        }}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                          isSelected
+                            ? 'border-sky-500 opacity-100'
+                            : desktopSelectionMode || selectedDesktopPaths.size > 0
+                            ? 'border-slate-200 opacity-100'
+                            : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -5233,6 +5306,34 @@ export default function App() {
                     </div>
                   ) : isElectronDesktop() ? (
                     <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                      {desktopUserFolders.map((uf) => {
+                        const targetDrive =
+                          desktopDrives.find((d) =>
+                            uf.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
+                          ) ||
+                          desktopDrives[0] || {
+                            letter: uf.path.slice(0, 2) || 'C:',
+                            rootPath: uf.path.slice(0, 3) || 'C:\\',
+                            label: 'Disque local',
+                            driveType: 'fixed',
+                            mediaKind: 'SSD/HDD',
+                            fileSystem: 'NTFS',
+                            totalBytes: 0,
+                            freeBytes: 0,
+                            usedBytes: 0,
+                          };
+                        return (
+                          <button
+                            key={uf.key}
+                            type="button"
+                            onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
+                            className="h-9 px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 hover:bg-amber-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            <Folder className="w-3.5 h-3.5 text-amber-600" />
+                            {uf.label}
+                          </button>
+                        );
+                      })}
                       {desktopDrives.map((drive) => (
                         <button
                           key={drive.rootPath}
@@ -5281,7 +5382,9 @@ export default function App() {
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
                     {isNativeAndroidDevice()
                       ? 'Vos photos, vidéos et documents apparaissent automatiquement dès que l’accès au stockage est autorisé.'
-                      : 'Importez vos fichiers ou ouvrez l’APK Android Pivot pour accéder automatiquement à tout le stockage du téléphone.'}
+                      : isElectronDesktop()
+                      ? 'Les fichiers de votre PC (Bureau, Documents, Téléchargements, Images, Vidéos, Musique) se synchronisent automatiquement ou via le bouton Actualiser.'
+                      : 'Importez vos fichiers ou ouvrez l’application Pivot pour accéder automatiquement à tout le stockage de l’appareil.'}
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                     {activeTab !== 'local' && (
@@ -5391,7 +5494,7 @@ export default function App() {
                           );
                         }
                       }}
-                      className={`flex items-center justify-between gap-2.5 px-3 py-2 transition-colors min-h-[52px] ${
+                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 transition-colors min-h-[52px] ${
                         isDropTarget
                           ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
                           : isSelected
@@ -5399,19 +5502,26 @@ export default function App() {
                           : 'hover:bg-slate-50/80'
                       }`}
                     >
-                      {selectionMode && !item.isSystem && (
+                      {!item.isSystem && (
                         <button
                           type="button"
-                          onClick={(e) =>
-                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds)
-                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds);
+                          }}
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                          className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                            isSelected
+                              ? 'text-sky-600 opacity-100'
+                              : selectionMode || selectedIds.size > 0
+                              ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                              : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                          }`}
                         >
                           {isSelected ? (
                             <CheckSquare className="w-4 h-4" />
                           ) : (
-                            <Square className="w-4 h-4 text-slate-300" />
+                            <Square className="w-4 h-4" />
                           )}
                         </button>
                       )}
@@ -5435,11 +5545,14 @@ export default function App() {
                               : formatBytes(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
-                            {(item.source === 'android-device' || item.source === 'folder-sync') && (
+                            {(item.source === 'android-device' ||
+                              item.source === 'desktop-device' ||
+                              item.source === 'folder-sync') && (
                               <>
                                 <span className="mx-1.5">·</span>
                                 <span className="text-sky-600 font-medium">
-                                  {item.parentFolderName || 'Mobile'}
+                                  {item.parentFolderName ||
+                                    (item.source === 'desktop-device' ? 'PC' : 'Mobile')}
                                 </span>
                               </>
                             )}
@@ -5615,14 +5728,21 @@ export default function App() {
                           : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
                     >
-                      {selectionMode && !item.isSystem && (
+                      {!item.isSystem && (
                         <button
                           type="button"
-                          onClick={(e) =>
-                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds)
-                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleItemClick(item, { ...e, ctrlKey: true }, idx, orderedIds);
+                          }}
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                          className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                            isSelected
+                              ? 'border-sky-500 opacity-100'
+                              : selectionMode || selectedIds.size > 0
+                              ? 'border-slate-200 opacity-100'
+                              : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                          }`}
                         >
                           {isSelected ? (
                             <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
@@ -6251,7 +6371,9 @@ export default function App() {
                     Aucun fichier affiché pour le moment
                   </p>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
-                    Les ajouts et modifications sur votre mobile (photos, vidéos, musiques, PDF et Word) apparaissent ici automatiquement.
+                    {isElectronDesktop()
+                      ? 'Les photos, vidéos, musiques, PDF et Word de votre PC (Bureau, Documents, Téléchargements, Images, Vidéos, Musique) apparaissent ici automatiquement.'
+                      : 'Les ajouts et modifications sur votre mobile (photos, vidéos, musiques, PDF et Word) apparaissent ici automatiquement.'}
                   </p>
                 </div>
               ) : (
@@ -6308,10 +6430,14 @@ export default function App() {
                   </div>
                   <div className="min-w-0">
                     <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 truncate">
-                      Dossiers du mobile (accès complet)
+                      {isElectronDesktop() && !isNativeAndroidDevice()
+                        ? 'Dossiers de l’ordinateur (accès complet)'
+                        : 'Dossiers du mobile (accès complet)'}
                     </h2>
                     <p className="text-xs text-slate-600 truncate">
-                      Tous les dossiers et sous-dossiers de l’appareil sans exception
+                      {isElectronDesktop() && !isNativeAndroidDevice()
+                        ? 'Tous vos dossiers Windows (Bureau, Documents, Téléchargements, Images, Vidéos, Musique) et disques durs'
+                        : 'Tous les dossiers et sous-dossiers de l’appareil sans exception'}
                     </p>
                   </div>
                 </div>
@@ -6327,6 +6453,19 @@ export default function App() {
                     className="h-8 px-3 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
                   >
                     Autoriser tout
+                  </button>
+                )}
+                {!isNativeAndroidDevice() && isElectronDesktop() && (
+                  <button
+                    type="button"
+                    disabled={isSyncingDevice}
+                    onClick={() => void runDeviceSync({ silent: false })}
+                    className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-60 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingDevice ? 'animate-spin' : ''}`}
+                    />
+                    Synchroniser l’ordinateur
                   </button>
                 )}
               </div>
@@ -6418,6 +6557,83 @@ export default function App() {
                     </div>
                   </button>
                 </div>
+              ) : isElectronDesktop() ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                  {desktopUserFolders.map((uf) => {
+                    const targetDrive =
+                      desktopDrives.find((d) =>
+                        uf.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
+                      ) ||
+                      desktopDrives[0] || {
+                        letter: uf.path.slice(0, 2) || 'C:',
+                        rootPath: uf.path.slice(0, 3) || 'C:\\',
+                        label: 'Disque local',
+                        driveType: 'fixed',
+                        mediaKind: 'SSD/HDD',
+                        fileSystem: 'NTFS',
+                        totalBytes: 0,
+                        freeBytes: 0,
+                        usedBytes: 0,
+                      };
+                    return (
+                      <button
+                        key={uf.key}
+                        type="button"
+                        onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
+                        className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
+                      >
+                        <Folder className="w-5 h-5 text-amber-600 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                            {uf.label}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-500 truncate">
+                            {uf.path}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                  {desktopDrives.map((drive) => (
+                    <button
+                      key={drive.rootPath}
+                      type="button"
+                      onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
+                    >
+                      <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                          {drive.label} ({drive.letter})
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-500 truncate">
+                          {drive.rootPath} · {formatBytes(drive.freeBytes)} libre
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBrowseView({
+                        kind: 'folder',
+                        folderId: ROOT_IDS.PRIMARY,
+                        title: 'Stockage principal',
+                      })
+                    }
+                    className="rounded-xl bg-white border border-slate-200 hover:border-sky-300 p-3 text-left flex items-center gap-2.5 transition-all"
+                  >
+                    <FolderOpen className="w-5 h-5 text-slate-600 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                        Stockage principal Pivot
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        Dossiers synchronisés &amp; locaux
+                      </p>
+                    </div>
+                  </button>
+                </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
@@ -6437,29 +6653,10 @@ export default function App() {
                         Stockage principal &amp; sous-dossiers
                       </p>
                       <p className="text-[11px] text-slate-500 truncate">
-                        Ouvrez sur mobile Android pour accéder à 100 % des dossiers système
+                        Ouvrez sur mobile Android ou PC Windows pour synchroniser 100 % des dossiers
                       </p>
                     </div>
                   </button>
-                  {isElectronDesktop() && desktopDrives[0] && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void openDesktopDrivePath(desktopDrives[0], desktopDrives[0].rootPath)
-                      }
-                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 p-3 text-left flex items-center gap-2.5"
-                    >
-                      <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                          Disques PC ({desktopDrives.length})
-                        </p>
-                        <p className="text-[11px] text-slate-500 truncate">
-                          Accès complet aux dossiers Windows
-                        </p>
-                      </div>
-                    </button>
-                  )}
                 </div>
               )}
             </div>
@@ -7754,9 +7951,13 @@ export default function App() {
           allFiles={files}
           networks={networks}
           cloudAccounts={cloudAccounts}
+          defaultTab={moveModalDefaultTab}
           allowDeleteSourceToggle={true}
           onCloudAccountUpdated={handleCloudAccountRefresh}
-          onClose={() => setMoveModalItems(null)}
+          onClose={() => {
+            setMoveModalItems(null);
+            setMoveModalDefaultTab(undefined);
+          }}
           onConfirmMove={handleConfirmMove}
           onRequestAllFilesAccess={async () => {
             await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
@@ -7766,7 +7967,7 @@ export default function App() {
       )}
 
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
           <div className="min-w-0">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
               {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''}
@@ -7810,6 +8011,17 @@ export default function App() {
               type="button"
               onClick={() => {
                 const chosen = files.filter((f) => selectedIds.has(f.id));
+                handleOpenMoveModal(chosen, 'servers');
+              }}
+              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Server className="w-3.5 h-3.5" />
+              Vers serveur / Cloud
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = files.filter((f) => selectedIds.has(f.id));
                 handleOpenMoveModal(chosen);
               }}
               className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
@@ -7830,7 +8042,7 @@ export default function App() {
       )}
 
       {isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-3xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
           <div className="min-w-0">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
               {selectedDesktopPaths.size} sélectionné{selectedDesktopPaths.size > 1 ? 's' : ''}
@@ -7869,6 +8081,19 @@ export default function App() {
             >
               <Scissors className="w-3.5 h-3.5" />
               Couper
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems
+                  .filter((i) => selectedDesktopPaths.has(i.path))
+                  .map(desktopItemToEntry);
+                handleOpenMoveModal(chosen, 'servers');
+              }}
+              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Server className="w-3.5 h-3.5" />
+              Vers serveur / Cloud
             </button>
             <button
               type="button"

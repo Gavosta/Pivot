@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   DownloadCloud,
@@ -73,22 +73,47 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     }
   }, [result]);
 
-  useEffect(() => {
-    if (!initialCheckResult) {
-      runCheck(false);
-    }
-  }, [initialCheckResult, runCheck]);
+  const didInitialRefreshRef = useRef(false);
 
   useEffect(() => {
-    if (autoStart && !checking && !updating && !error) {
-      if (!current.isNative || result?.otaAsset) {
-        handleLaunchUpdate();
+    if (didInitialRefreshRef.current) return;
+    didInitialRefreshRef.current = true;
+    if (
+      !initialCheckResult ||
+      (!autoStart && Date.now() - initialCheckResult.checkedAt > 30000)
+    ) {
+      void runCheck(true);
+    }
+  }, [initialCheckResult, autoStart, runCheck]);
+
+  useEffect(() => {
+    if (autoStart && !checking && !updating && !error && result?.hasUpdate) {
+      if (!current.isNative || result.otaAsset) {
+        void handleLaunchUpdate();
       }
     }
-  }, [autoStart, checking, updating, error, current.isNative, result?.otaAsset, handleLaunchUpdate]);
+  }, [autoStart, checking, updating, error, current.isNative, result, handleLaunchUpdate]);
 
+  const activeCurrent = result?.current || current;
   const isWindowsClient =
-    typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent || '');
+    Boolean(activeCurrent.isElectron) ||
+    (typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent || ''));
+
+  const canApplyPrimaryUpdate = activeCurrent.isNative
+    ? Boolean(result?.otaAsset)
+    : activeCurrent.isElectron
+    ? Boolean(result?.winInstallerAsset || result?.winPortableAsset || result?.otaAsset)
+    : true;
+
+  const primaryButtonLabel = updating
+    ? 'Mise à jour...'
+    : result?.hasUpdate
+    ? 'Mettre à jour'
+    : activeCurrent.isNative
+    ? 'Réappliquer OTA'
+    : activeCurrent.isElectron
+    ? 'Réinstaller'
+    : 'Recharger';
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -118,9 +143,11 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
         <div className="p-5 space-y-4 overflow-y-auto">
           <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between gap-3">
             <div>
-              <p className="text-xs font-medium text-slate-500">Version installée</p>
+              <p className="text-xs font-medium text-slate-500">
+                Version installée{activeCurrent.isPortable ? ' (Portable)' : ''}
+              </p>
               <p className="text-sm font-semibold text-slate-900 font-mono">
-                {current.releaseTag || `v${current.version}`}
+                {activeCurrent.releaseTag || `v${activeCurrent.version}`}
               </p>
             </div>
             <button
@@ -160,7 +187,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                       : `Version la plus récente (${result.latestVersionLabel})`}
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5">{result.statusMessage}</p>
-                  {result.otaAsset && (
+                  {result.otaAsset && activeCurrent.isNative && (
                     <p className="text-[11px] font-mono text-slate-500 mt-1">
                       Paquet OTA direct : {formatBytes(result.otaAsset.size)}
                     </p>
@@ -230,9 +257,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
           {updating && progress && (
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-sky-800">{progress.message}</span>
-                <span className="font-mono font-semibold text-sky-700 tabular-nums">
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="font-medium text-sky-800 truncate">{progress.message}</span>
+                <span className="font-mono font-semibold text-sky-700 tabular-nums shrink-0">
                   {progress.percent}%
                 </span>
               </div>
@@ -262,18 +289,12 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={checking || updating || (current.isNative && !result?.otaAsset)}
+              disabled={checking || updating || !canApplyPrimaryUpdate}
               onClick={() => void handleLaunchUpdate()}
               className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
             >
               <DownloadCloud className="w-4 h-4" />
-              {updating
-                ? 'Mise à jour...'
-                : result?.hasUpdate
-                ? 'Mettre à jour'
-                : current.isNative
-                ? 'Réappliquer OTA'
-                : 'Mettre à jour'}
+              {primaryButtonLabel}
             </button>
           </div>
         </div>

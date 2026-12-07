@@ -6,22 +6,31 @@ const dns = require('node:dns');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const zlib = require('node:zlib');
+const { execFile, spawn } = require('node:child_process');
 
 const LAN_SHARE_PORT = 8765;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.srt': 'text/plain; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -29,9 +38,31 @@ const MIME_TYPES = {
   '.wasm': 'application/wasm',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
+  '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
   '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.zip': 'application/zip',
+  '.rar': 'application/vnd.rar',
+  '.7z': 'application/x-7z-compressed',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.apk': 'application/vnd.android.package-archive',
 };
 
 const winSharedFileIndex = new Map();
@@ -602,6 +633,111 @@ function refreshWindowsSharedIndex() {
   for (const [k, v] of nextMap.entries()) {
     winSharedFileIndex.set(k, v);
   }
+}
+
+const DESKTOP_LIBRARY_SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.svn',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'appdata',
+  '$recycle.bin',
+  'system volume information',
+  'dist',
+  'build',
+]);
+
+function getDesktopUserFolders() {
+  const home = os.homedir();
+  const defs = [
+    { key: 'desktop', dir: 'Desktop', label: 'Bureau' },
+    { key: 'documents', dir: 'Documents', label: 'Documents' },
+    { key: 'downloads', dir: 'Downloads', label: 'Téléchargements' },
+    { key: 'pictures', dir: 'Pictures', label: 'Images' },
+    { key: 'videos', dir: 'Videos', label: 'Vidéos' },
+    { key: 'music', dir: 'Music', label: 'Musique' },
+  ];
+  const out = [];
+  for (const d of defs) {
+    const fullPath = path.join(home, d.dir);
+    try {
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory()) {
+        out.push({ key: d.key, label: d.label, path: fullPath });
+      }
+    } catch {
+      // Ignore inaccessible folder
+    }
+  }
+  return out;
+}
+
+async function scanDesktopLibrary(maxFiles = 3500) {
+  const userFolders = getDesktopUserFolders();
+  const files = [];
+  const seenPaths = new Set();
+
+  const walk = async (dirPath, rootKey, depth) => {
+    if (depth > 5 || files.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const ent of entries) {
+      if (files.length >= maxFiles) break;
+      const name = ent.name;
+      const lower = name.toLowerCase();
+      if (
+        name.startsWith('.') ||
+        lower === 'desktop.ini' ||
+        lower === 'thumbs.db'
+      ) {
+        continue;
+      }
+      const fullPath = path.join(dirPath, name);
+      if (ent.isDirectory()) {
+        if (DESKTOP_LIBRARY_SKIP_DIRS.has(lower)) continue;
+        await walk(fullPath, rootKey, depth + 1);
+      } else if (ent.isFile()) {
+        const dedupKey = fullPath.toLowerCase();
+        if (seenPaths.has(dedupKey)) continue;
+        seenPaths.add(dedupKey);
+        try {
+          const stat = await fs.promises.stat(fullPath);
+          const ext = path.extname(name).toLowerCase();
+          files.push({
+            id: `win-${Buffer.from(fullPath, 'utf8').toString('base64url')}`,
+            name,
+            path: fullPath,
+            parentFolder: path.basename(dirPath),
+            rootKey,
+            kind: classifyExtKind(name),
+            size: stat.size,
+            mimeType: MIME_TYPES[ext] || 'application/octet-stream',
+            modifiedAt: Math.round(stat.mtimeMs || Date.now()),
+          });
+        } catch {
+          // Skip unreadable file
+        }
+      }
+    }
+  };
+
+  for (const uf of userFolders) {
+    if (files.length >= maxFiles) break;
+    await walk(uf.path, uf.key, 0);
+  }
+
+  files.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  return {
+    userFolders,
+    files,
+    total: files.length,
+  };
 }
 
 function readRequestBody(req, maxBytes = 64 * 1024 * 1024) {
@@ -2278,6 +2414,203 @@ async function createNodeFtpStreamConnection({ host, port = 21, username = 'anon
   return { socket, cmd, readResp, openPassive };
 }
 
+function parseFtpListLine(line, parentPath) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+
+  // Unix-style LIST: drwxr-xr-x 2 user group 4096 Jan 01 12:00 name
+  const unixMatch = trimmed.match(
+    /^([dl-])([rwxsStT-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+[\d:]+\s+(.+)$/
+  );
+  if (unixMatch) {
+    const typeChar = unixMatch[1];
+    const size = Number.parseInt(unixMatch[3], 10) || 0;
+    let name = unixMatch[4].trim();
+    if (typeChar === 'l' && name.includes(' -> ')) {
+      name = name.split(' -> ')[0].trim();
+    }
+    if (!name || name === '.' || name === '..') return null;
+    const base = parentPath === '/' ? '' : parentPath.replace(/\/+$/, '');
+    return {
+      name,
+      path: `${base}/${name}`,
+      isDirectory: typeChar === 'd',
+      size,
+    };
+  }
+
+  // Windows IIS FTP LIST: 04-12-26  02:30PM       <DIR>          folder
+  const iisMatch = trimmed.match(
+    /^\d{2}-\d{2}-\d{2,4}\s+\d{2}:\d{2}(?:AM|PM)?\s+(<DIR>|\d+)\s+(.+)$/i
+  );
+  if (iisMatch) {
+    const isDir = iisMatch[1].toUpperCase() === '<DIR>';
+    const size = isDir ? 0 : Number.parseInt(iisMatch[1], 10) || 0;
+    const name = iisMatch[2].trim();
+    if (!name || name === '.' || name === '..') return null;
+    const base = parentPath === '/' ? '' : parentPath.replace(/\/+$/, '');
+    return {
+      name,
+      path: `${base}/${name}`,
+      isDirectory: isDir,
+      size,
+    };
+  }
+
+  return null;
+}
+
+function readSocketAll(sock) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    sock.on('data', (c) => chunks.push(c));
+    sock.on('end', () => resolve(Buffer.concat(chunks)));
+    sock.on('error', reject);
+  });
+}
+
+async function handleDesktopFtpRequest(payload) {
+  const {
+    action,
+    host,
+    port = 21,
+    username = 'anonymous',
+    password = '',
+    anonymous = false,
+    path: ftpPath = '/',
+    fromPath = '',
+    toPath = '',
+    dataBase64 = '',
+    isDirectory = false,
+  } = payload || {};
+
+  if (!host) throw new Error('Adresse FTP requise.');
+  const ftp = await createNodeFtpStreamConnection({
+    host,
+    port,
+    username,
+    password,
+    anonymous,
+  });
+
+  try {
+    const cleanPath = ftpPath ? `/${String(ftpPath).replace(/^\/+/, '')}` : '/';
+
+    if (action === 'browse') {
+      const dataSock = await ftp.openPassive();
+      const listResp = await ftp.cmd(`LIST ${cleanPath}`);
+      if (listResp.startsWith('5')) {
+        try { dataSock.destroy(); } catch {}
+        throw new Error(`Lecture FTP refusée : ${listResp}`);
+      }
+      const rawBuf = await readSocketAll(dataSock);
+      await ftp.readResp().catch(() => '');
+      const lines = rawBuf.toString('utf8').split(/\r?\n/);
+      const items = [];
+      for (const l of lines) {
+        const parsed = parseFtpListLine(l, cleanPath);
+        if (parsed) items.push(parsed);
+      }
+      items.sort((a, b) => {
+        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+        return a.name.localeCompare(b.name, 'fr');
+      });
+      return { items };
+    }
+
+    if (action === 'download') {
+      const dataSock = await ftp.openPassive();
+      const retrResp = await ftp.cmd(`RETR ${cleanPath}`);
+      if (retrResp.startsWith('5')) {
+        try { dataSock.destroy(); } catch {}
+        throw new Error(`Téléchargement FTP refusé : ${retrResp}`);
+      }
+      const buf = await readSocketAll(dataSock);
+      await ftp.readResp().catch(() => '');
+      return { dataBase64: buf.toString('base64') };
+    }
+
+    if (action === 'upload') {
+      const bytes = Buffer.from(dataBase64 || '', 'base64');
+      const dataSock = await ftp.openPassive();
+      const storResp = await ftp.cmd(`STOR ${cleanPath}`);
+      if (storResp.startsWith('5')) {
+        try { dataSock.destroy(); } catch {}
+        throw new Error(`Envoi FTP refusé : ${storResp}`);
+      }
+      await new Promise((resolve, reject) => {
+        dataSock.on('error', reject);
+        dataSock.end(bytes, resolve);
+      });
+      await ftp.readResp().catch(() => '');
+      return { uploaded: true };
+    }
+
+    if (action === 'mkdir') {
+      const mkdResp = await ftp.cmd(`MKD ${cleanPath}`);
+      if (mkdResp.startsWith('5')) {
+        throw new Error(`Création dossier FTP refusée : ${mkdResp}`);
+      }
+      return { created: true };
+    }
+
+    if (action === 'rename') {
+      const src = `/${String(fromPath).replace(/^\/+/, '')}`;
+      const dst = `/${String(toPath).replace(/^\/+/, '')}`;
+      const r1 = await ftp.cmd(`RNFR ${src}`);
+      if (r1.startsWith('5')) throw new Error(`Renommage FTP refusé : ${r1}`);
+      const r2 = await ftp.cmd(`RNTO ${dst}`);
+      if (r2.startsWith('5')) throw new Error(`Renommage FTP refusé : ${r2}`);
+      return { renamed: true };
+    }
+
+    if (action === 'delete') {
+      if (isDirectory) {
+        const removeDirRecursive = async (dir) => {
+          const dataSock = await ftp.openPassive();
+          const listResp = await ftp.cmd(`LIST ${dir}`);
+          if (!listResp.startsWith('5')) {
+            const rawBuf = await readSocketAll(dataSock);
+            await ftp.readResp().catch(() => '');
+            for (const l of rawBuf.toString('utf8').split(/\r?\n/)) {
+              const entry = parseFtpListLine(l, dir);
+              if (!entry) continue;
+              if (entry.isDirectory) {
+                await removeDirRecursive(entry.path);
+              } else {
+                await ftp.cmd(`DELE ${entry.path}`);
+              }
+            }
+          } else {
+            try { dataSock.destroy(); } catch {}
+          }
+          const rmdResp = await ftp.cmd(`RMD ${dir}`);
+          if (rmdResp.startsWith('5')) {
+            throw new Error(`Suppression dossier FTP refusée : ${rmdResp}`);
+          }
+        };
+        await removeDirRecursive(cleanPath);
+      } else {
+        const delResp = await ftp.cmd(`DELE ${cleanPath}`);
+        if (delResp.startsWith('5')) {
+          throw new Error(`Suppression FTP refusée : ${delResp}`);
+        }
+      }
+      return { deleted: true };
+    }
+
+    throw new Error(`Action FTP non supportée : ${action}`);
+  } finally {
+    if (ftp && ftp.socket) {
+      try {
+        ftp.socket.destroy();
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
 async function handleDesktopRemoteTransfer(payload) {
   const { source, dest } = payload || {};
   if (!source || !dest) {
@@ -2670,11 +3003,548 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
   };
 }
 
+const TRUSTED_GITHUB_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'codeload.github.com',
+]);
+
+let desktopUpdateState = {
+  status: 'idle',
+  stage: 'idle',
+  mode: '',
+  percent: 0,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  message: '',
+  error: null,
+  requiresRestart: false,
+  updatedAt: 0,
+};
+
+function isTrustedGitHubUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return TRUSTED_GITHUB_HOSTS.has(host) || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
+function fetchTrustedJson(startUrl, maxHops = 5) {
+  return new Promise((resolve, reject) => {
+    const step = (currentUrl, hop) => {
+      if (!isTrustedGitHubUrl(currentUrl)) {
+        reject(new Error('URL distante non autorisée.'));
+        return;
+      }
+      const req = https.get(
+        currentUrl,
+        {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Pivot-Desktop-Updater/1.0',
+            'Cache-Control': 'no-cache',
+          },
+          timeout: 12000,
+        },
+        (res) => {
+          const code = res.statusCode || 0;
+          if (
+            (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) &&
+            res.headers.location &&
+            hop < maxHops
+          ) {
+            res.resume();
+            const nextUrl = new URL(res.headers.location, currentUrl).toString();
+            step(nextUrl, hop + 1);
+            return;
+          }
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            if (code < 200 || code >= 300) {
+              reject(new Error(`GitHub HTTP ${code}`));
+              return;
+            }
+            try {
+              resolve(JSON.parse(raw));
+            } catch (err) {
+              reject(err);
+            }
+          });
+          res.on('error', reject);
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('Délai dépassé lors de la vérification GitHub.'));
+      });
+      req.on('error', reject);
+    };
+    step(startUrl, 0);
+  });
+}
+
+function downloadTrustedFile(startUrl, destPath, onProgress, maxHops = 8) {
+  return new Promise((resolve, reject) => {
+    const step = (currentUrl, hop) => {
+      if (!isTrustedGitHubUrl(currentUrl)) {
+        reject(new Error('Source de téléchargement non approuvée.'));
+        return;
+      }
+      const req = https.get(
+        currentUrl,
+        {
+          headers: {
+            Accept: 'application/octet-stream, */*',
+            'User-Agent': 'Pivot-Desktop-Updater/1.0',
+          },
+          timeout: 60000,
+        },
+        (res) => {
+          const code = res.statusCode || 0;
+          if (
+            (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) &&
+            res.headers.location &&
+            hop < maxHops
+          ) {
+            res.resume();
+            const nextUrl = new URL(res.headers.location, currentUrl).toString();
+            step(nextUrl, hop + 1);
+            return;
+          }
+          if (code < 200 || code >= 300) {
+            res.resume();
+            reject(new Error(`Échec téléchargement (HTTP ${code}).`));
+            return;
+          }
+          const ctype = String(res.headers['content-type'] || '').toLowerCase();
+          if (ctype.includes('text/html')) {
+            res.resume();
+            reject(new Error('Réponse HTML inattendue au lieu du fichier de mise à jour.'));
+            return;
+          }
+
+          const totalBytes = Number.parseInt(res.headers['content-length'] || '0', 10) || 0;
+          let downloadedBytes = 0;
+          let settled = false;
+          const outStream = fs.createWriteStream(destPath);
+
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            try {
+              outStream.destroy();
+            } catch {
+              // Ignore
+            }
+            fs.promises.unlink(destPath).catch(() => {});
+            reject(err);
+          };
+
+          res.on('data', (chunk) => {
+            downloadedBytes += chunk.length;
+            if (onProgress) {
+              onProgress(downloadedBytes, totalBytes);
+            }
+          });
+          res.on('error', fail);
+          outStream.on('error', fail);
+          outStream.on('finish', () => {
+            if (settled) return;
+            settled = true;
+            resolve({ bytes: downloadedBytes, totalBytes, contentType: ctype });
+          });
+          res.pipe(outStream);
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('Délai dépassé pendant le téléchargement.'));
+      });
+      req.on('error', reject);
+    };
+    step(startUrl, 0);
+  });
+}
+
+function sanitizeZipRelativePath(rawName) {
+  const normalized = String(rawName || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.endsWith('/')) return null;
+  const segments = normalized.split('/').filter(Boolean);
+  while (segments.length > 0 && segments[0] === '.') {
+    segments.shift();
+  }
+  if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
+    return null;
+  }
+  return segments.join('/');
+}
+
+async function extractZipBufferToDir(zipBuffer, destDir) {
+  if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
+    throw new Error('Archive OTA invalide.');
+  }
+  const minOffset = Math.max(0, zipBuffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuffer.length - 22; i >= minOffset; i -= 1) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Archive ZIP corrompue (EOCD introuvable).');
+  }
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+
+  const stagingDir = `${destDir}.staging-${Date.now()}`;
+  await fs.promises.rm(stagingDir, { recursive: true, force: true });
+  await fs.promises.mkdir(stagingDir, { recursive: true });
+
+  let cursor = cdOffset;
+  let extractedCount = 0;
+  try {
+    for (let i = 0; i < totalEntries; i += 1) {
+      if (cursor + 46 > zipBuffer.length || zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
+        throw new Error('En-tête ZIP invalide.');
+      }
+      const method = zipBuffer.readUInt16LE(cursor + 10);
+      const compressedSize = zipBuffer.readUInt32LE(cursor + 20);
+      const fileNameLen = zipBuffer.readUInt16LE(cursor + 28);
+      const extraLen = zipBuffer.readUInt16LE(cursor + 30);
+      const commentLen = zipBuffer.readUInt16LE(cursor + 32);
+      const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42);
+      const rawName = zipBuffer.subarray(cursor + 46, cursor + 46 + fileNameLen).toString('utf8');
+      cursor += 46 + fileNameLen + extraLen + commentLen;
+
+      const safeRel = sanitizeZipRelativePath(rawName);
+      if (!safeRel) continue;
+
+      if (
+        localHeaderOffset + 30 > zipBuffer.length ||
+        zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50
+      ) {
+        throw new Error(`Entrée ZIP invalide : ${safeRel}`);
+      }
+      const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+      const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > zipBuffer.length) {
+        throw new Error(`Données ZIP tronquées : ${safeRel}`);
+      }
+
+      const payload = zipBuffer.subarray(dataStart, dataEnd);
+      let fileBuf;
+      if (method === 0) {
+        fileBuf = payload;
+      } else if (method === 8) {
+        fileBuf = zlib.inflateRawSync(payload);
+      } else {
+        throw new Error(`Compression ZIP non supportée (${method}).`);
+      }
+
+      const outPath = path.join(stagingDir, safeRel);
+      if (!outPath.startsWith(stagingDir + path.sep)) {
+        throw new Error(`Chemin ZIP non sécurisé : ${safeRel}`);
+      }
+      await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.promises.writeFile(outPath, fileBuf);
+      extractedCount += 1;
+    }
+
+    let sourceRoot = stagingDir;
+    if (!fs.existsSync(path.join(stagingDir, 'index.html'))) {
+      const top = await fs.promises.readdir(stagingDir, { withFileTypes: true });
+      if (
+        top.length === 1 &&
+        top[0].isDirectory() &&
+        fs.existsSync(path.join(stagingDir, top[0].name, 'index.html'))
+      ) {
+        sourceRoot = path.join(stagingDir, top[0].name);
+      }
+    }
+
+    const indexPath = path.join(sourceRoot, 'index.html');
+    if (!fs.existsSync(indexPath) || fs.statSync(indexPath).size < 64) {
+      throw new Error('Le paquet OTA ne contient pas un index.html valide.');
+    }
+
+    await fs.promises.rm(destDir, { recursive: true, force: true });
+    try {
+      await fs.promises.rename(sourceRoot, destDir);
+    } catch {
+      await fs.promises.cp(sourceRoot, destDir, { recursive: true, force: true });
+    }
+    return extractedCount;
+  } finally {
+    await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function runWindowsDesktopUpdateWorker(payload, hostContext) {
+  const {
+    openPath,
+    quitApp,
+    reloadWindow,
+    otaDistDir,
+    appInfo,
+  } = hostContext;
+
+  const updateState = (patch) => {
+    desktopUpdateState = {
+      ...desktopUpdateState,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+  };
+
+  try {
+    const requestedKind = String(payload?.kind || 'auto');
+    const installerUrl = String(payload?.installerUrl || '').trim();
+    const portableUrl = String(payload?.portableUrl || '').trim();
+    const otaUrl = String(payload?.otaUrl || '').trim();
+
+    let mode = '';
+    if (requestedKind === 'ota' && otaUrl && otaDistDir) {
+      mode = 'ota-zip';
+    } else if (requestedKind === 'portable' && portableUrl && appInfo?.portablePath) {
+      mode = 'portable-exe';
+    } else if (requestedKind === 'installer' && installerUrl) {
+      mode = 'nsis-exe';
+    } else if (appInfo?.isPackaged) {
+      if (appInfo.isPortable && appInfo.portablePath && portableUrl) {
+        mode = 'portable-exe';
+      } else if (installerUrl) {
+        mode = 'nsis-exe';
+      } else if (portableUrl && appInfo.portablePath) {
+        mode = 'portable-exe';
+      } else if (otaUrl && otaDistDir) {
+        mode = 'ota-zip';
+      }
+    } else if (otaUrl && otaDistDir) {
+      mode = 'ota-zip';
+    } else if (installerUrl) {
+      mode = 'nsis-exe';
+    }
+
+    if (!mode) {
+      throw new Error('Aucun paquet de mise à jour compatible disponible.');
+    }
+
+    updateState({
+      status: 'running',
+      stage: 'downloading',
+      mode,
+      percent: 4,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      error: null,
+      requiresRestart: false,
+      message:
+        mode === 'ota-zip'
+          ? 'Téléchargement du paquet de mise à jour...'
+          : 'Téléchargement de la nouvelle version Windows (.EXE)...',
+    });
+
+    if (mode === 'portable-exe') {
+      const tmpExe = path.join(os.tmpdir(), `Pivot-Portable-Update-${process.pid}.exe`);
+      const dl = await downloadTrustedFile(portableUrl, tmpExe, (done, total) => {
+        const pct = total > 0 ? Math.min(86, 5 + Math.round((done / total) * 81)) : 35;
+        updateState({
+          downloadedBytes: done,
+          totalBytes: total,
+          percent: pct,
+          message:
+            total > 0
+              ? `Téléchargement Portable .EXE (${Math.round(done / 1048576)} / ${Math.max(1, Math.round(total / 1048576))} Mo)...`
+              : `Téléchargement Portable .EXE (${Math.round(done / 1048576)} Mo)...`,
+        });
+      });
+
+      updateState({ stage: 'verifying', percent: 90, message: 'Vérification du fichier exécutable...' });
+      const fd = await fs.promises.open(tmpExe, 'r');
+      const hdr = Buffer.alloc(2);
+      await fd.read(hdr, 0, 2, 0);
+      await fd.close();
+      if (dl.bytes < 5 * 1024 * 1024 || hdr[0] !== 0x4d || hdr[1] !== 0x5a) {
+        throw new Error('Le fichier Windows Portable téléchargé est incomplet ou invalide.');
+      }
+
+      const targetExe = appInfo.portablePath;
+      const swapCmd = path.join(os.tmpdir(), `pivot-swap-${process.pid}.cmd`);
+      const safeSrc = tmpExe.replace(/"/g, '');
+      const safeDst = targetExe.replace(/"/g, '');
+      const batLines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+        `set "SRC=${safeSrc}"`,
+        `set "DST=${safeDst}"`,
+        'timeout /t 2 /nobreak >nul',
+        'for /L %%i in (1,1,25) do (',
+        '  copy /y "%SRC%" "%DST%" >nul 2>&1',
+        '  if not errorlevel 1 goto launched',
+        '  timeout /t 1 /nobreak >nul',
+        ')',
+        'goto cleanup',
+        ':launched',
+        'start "" "%DST%"',
+        ':cleanup',
+        'del /f /q "%SRC%" >nul 2>&1',
+        'del "%~f0" >nul 2>&1',
+        '',
+      ];
+      await fs.promises.writeFile(swapCmd, batLines.join('\r\n'), 'utf8');
+
+      updateState({
+        status: 'done',
+        stage: 'restarting',
+        percent: 100,
+        requiresRestart: true,
+        message: 'Mise à jour prête ! Redémarrage automatique de Pivot...',
+      });
+
+      setTimeout(() => {
+        try {
+          const cmdExe = getWindowsExecutable('System32\\cmd.exe', 'cmd.exe');
+          const child = spawn(cmdExe, ['/c', swapCmd], {
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+        } catch {
+          // Ignore spawn fallback error
+        }
+        if (typeof quitApp === 'function') quitApp();
+      }, 550);
+      return;
+    }
+
+    if (mode === 'nsis-exe') {
+      const rawName = path.basename(new URL(installerUrl).pathname || 'Pivot-Setup-Update.exe');
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'Pivot-Setup-Update.exe';
+      const tmpSetup = path.join(os.tmpdir(), safeName);
+
+      const dl = await downloadTrustedFile(installerUrl, tmpSetup, (done, total) => {
+        const pct = total > 0 ? Math.min(86, 5 + Math.round((done / total) * 81)) : 35;
+        updateState({
+          downloadedBytes: done,
+          totalBytes: total,
+          percent: pct,
+          message:
+            total > 0
+              ? `Téléchargement de l’installateur (${Math.round(done / 1048576)} / ${Math.max(1, Math.round(total / 1048576))} Mo)...`
+              : `Téléchargement de l’installateur (${Math.round(done / 1048576)} Mo)...`,
+        });
+      });
+
+      updateState({ stage: 'verifying', percent: 90, message: 'Vérification de l’installateur Windows...' });
+      const fd = await fs.promises.open(tmpSetup, 'r');
+      const hdr = Buffer.alloc(2);
+      await fd.read(hdr, 0, 2, 0);
+      await fd.close();
+      if (dl.bytes < 5 * 1024 * 1024 || hdr[0] !== 0x4d || hdr[1] !== 0x5a) {
+        throw new Error('L’installateur Windows téléchargé est incomplet ou invalide.');
+      }
+
+      updateState({
+        stage: 'installing',
+        percent: 96,
+        message: 'Ouverture de l’installateur Windows...',
+      });
+
+      let launched = false;
+      if (typeof openPath === 'function') {
+        const openErr = await openPath(tmpSetup);
+        if (!openErr) {
+          launched = true;
+        }
+      }
+      if (!launched) {
+        const child = spawn(tmpSetup, [], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+      }
+
+      updateState({
+        status: 'done',
+        stage: 'restarting',
+        percent: 100,
+        requiresRestart: true,
+        message: 'Installateur lancé — fermeture de Pivot pour appliquer la mise à jour...',
+      });
+
+      setTimeout(() => {
+        if (typeof quitApp === 'function') quitApp();
+      }, 650);
+      return;
+    }
+
+    // OTA ZIP fallback (for dev mode or if .exe unavailable)
+    const tmpZip = path.join(os.tmpdir(), `pivot-ota-${Date.now()}.zip`);
+    try {
+      await downloadTrustedFile(otaUrl, tmpZip, (done, total) => {
+        const pct = total > 0 ? Math.min(72, 5 + Math.round((done / total) * 67)) : 35;
+        updateState({
+          downloadedBytes: done,
+          totalBytes: total,
+          percent: pct,
+          message: 'Téléchargement du paquet OTA...',
+        });
+      });
+      updateState({
+        stage: 'extracting',
+        percent: 84,
+        message: 'Extraction et installation de la mise à jour...',
+      });
+      const zipBuf = await fs.promises.readFile(tmpZip);
+      await extractZipBufferToDir(zipBuf, otaDistDir);
+      updateState({
+        status: 'done',
+        stage: 'restarting',
+        percent: 100,
+        requiresRestart: false,
+        message: 'Mise à jour installée ! Rechargement...',
+      });
+      setTimeout(() => {
+        if (typeof reloadWindow === 'function') void reloadWindow();
+      }, 450);
+    } finally {
+      await fs.promises.unlink(tmpZip).catch(() => {});
+    }
+  } catch (err) {
+    updateState({
+      status: 'error',
+      stage: 'error',
+      error: err instanceof Error ? err.message : 'Erreur lors de la mise à jour Windows.',
+      message: err instanceof Error ? err.message : 'Erreur lors de la mise à jour Windows.',
+    });
+  }
+}
+
 async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}) {
   const {
     wifiShareRunning = false,
     wifiShareActivePort = LAN_SHARE_PORT,
     trashItem = null,
+    openPath = null,
+    openExternal = null,
+    quitApp = null,
+    reloadWindow = null,
+    otaDistDir = null,
+    appInfo = null,
     preParsedBody = undefined,
   } = options;
 
@@ -2691,7 +3561,76 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       hostname: os.hostname(),
       shareRunning: Boolean(wifiShareRunning),
       sharePort: wifiShareActivePort,
+      appInfo: appInfo || null,
+      updaterSupported: Boolean(appInfo?.isElectron),
     });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/update/github-latest') {
+    const repoRaw = String(reqUrl.searchParams.get('repo') || 'Gavosta/Pivot').trim();
+    const safeRepo = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repoRaw)
+      ? repoRaw
+      : 'Gavosta/Pivot';
+    try {
+      const release = await fetchTrustedJson(
+        `https://api.github.com/repos/${safeRepo}/releases/latest`
+      );
+      sendJson(res, 200, { ok: true, release });
+    } catch (err) {
+      sendJson(res, 502, {
+        ok: false,
+        error: err instanceof Error ? err.message : 'GitHub inaccessible.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/update/status') {
+    sendJson(res, 200, desktopUpdateState);
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/update/open-external' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    const targetUrl = String(payload?.url || '').trim();
+    if (!isTrustedGitHubUrl(targetUrl)) {
+      sendJson(res, 400, { error: 'URL externe non autorisée.' });
+      return true;
+    }
+    if (typeof openExternal === 'function') {
+      await openExternal(targetUrl);
+    }
+    sendJson(res, 200, { opened: true });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/update/start' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    if (desktopUpdateState.status === 'running') {
+      sendJson(res, 200, { started: false, alreadyRunning: true, state: desktopUpdateState });
+      return true;
+    }
+    desktopUpdateState = {
+      status: 'running',
+      stage: 'downloading',
+      mode: '',
+      percent: 2,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      message: 'Préparation de la mise à jour Windows...',
+      error: null,
+      requiresRestart: false,
+      updatedAt: Date.now(),
+    };
+    void runWindowsDesktopUpdateWorker(payload, {
+      openPath,
+      quitApp,
+      reloadWindow,
+      otaDistDir,
+      appInfo,
+    });
+    sendJson(res, 200, { started: true, state: desktopUpdateState });
     return true;
   }
 
@@ -2745,6 +3684,26 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const force = reqUrl.searchParams.get('refresh') === '1';
     const drives = await getDesktopStorageDrives(force);
     sendJson(res, 200, { drives });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/user-folders') {
+    sendJson(res, 200, { userFolders: getDesktopUserFolders() });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/scan-library') {
+    try {
+      const limitParam = Number.parseInt(reqUrl.searchParams.get('limit') || '3500', 10);
+      const result = await scanDesktopLibrary(
+        Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 3500
+      );
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : 'Erreur synchronisation Windows',
+      });
+    }
     return true;
   }
 
@@ -2911,6 +3870,19 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     } catch (err) {
       sendJson(res, 400, {
         error: err instanceof Error ? err.message : 'Erreur SMB Windows',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/ftp' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const ftpRes = await handleDesktopFtpRequest(payload);
+      sendJson(res, 200, ftpRes);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur FTP Windows',
       });
     }
     return true;
