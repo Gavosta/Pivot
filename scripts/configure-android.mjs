@@ -1813,6 +1813,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return "Appareil Wi-Fi · " + host;
     }
 
+    private boolean isVpnActive() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                Network[] allNets = cm.getAllNetworks();
+                if (allNets != null) {
+                    for (Network net : allNets) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private Network findWifiOrEthernetNetwork() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -1842,6 +1861,29 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
                 return fallback;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private NetworkInterface findWifiNetworkInterface(String localIp) {
+        if (localIp != null && !localIp.isEmpty()) {
+            try {
+                NetworkInterface iface = NetworkInterface.getByInetAddress(InetAddress.getByName(localIp));
+                if (iface != null && iface.isUp() && !iface.isLoopback()) return iface;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback() || iface.isVirtual() || !iface.supportsMulticast()) continue;
+                String name = iface.getName() != null ? iface.getName().toLowerCase(Locale.ROOT) : "";
+                if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
+                    return iface;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -2167,8 +2209,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private void runDiscoverLanDevices(PluginCall call) {
         new Thread(() -> {
-            final Network wifiNet = findWifiOrEthernetNetwork();
+            final boolean vpnActive = isVpnActive();
+            final Network wifiNet = vpnActive ? findWifiOrEthernetNetwork() : null;
             String localIp = getDeviceLocalIpv4();
+            final NetworkInterface wifiIface = findWifiNetworkInterface(localIp);
             String gatewayIp = null;
             try {
                 WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -2303,10 +2347,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
             // 1A: SSDP / UPnP M-SEARCH
             udpPool.submit(() -> {
-                DatagramSocket ds = null;
+                MulticastSocket ds = null;
                 try {
-                    ds = new DatagramSocket();
+                    ds = new MulticastSocket();
+                    if (wifiIface != null) {
+                        try { ds.setNetworkInterface(wifiIface); } catch (Exception ignored) {}
+                    }
                     bindDatagramSocketToWifi(ds, wifiNet);
+                    ds.setTimeToLive(4);
                     ds.setSoTimeout(450);
                     String msearch = "M-SEARCH * HTTP/1.1\\r\\nHOST: 239.255.255.250:1900\\r\\nMAN: \\"ssdp:discover\\"\\r\\nMX: 2\\r\\nST: ssdp:all\\r\\n\\r\\n";
                     byte[] payload = msearch.getBytes(StandardCharsets.UTF_8);
@@ -2315,7 +2363,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         ds.send(new DatagramPacket(payload, payload.length, group, 1900));
                     } catch (Exception boundSendEx) {
                         try { ds.close(); } catch (Exception ignored) {}
-                        ds = new DatagramSocket();
+                        ds = new MulticastSocket();
+                        ds.setTimeToLive(4);
                         ds.setSoTimeout(450);
                         ds.send(new DatagramPacket(payload, payload.length, group, 1900));
                     }
@@ -2393,13 +2442,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 } catch (Exception ignored) {}
                             }
                         }
-                        // Unicast-ping the /24 subnet with tiny pacing so Wi-Fi TX queue does not drop frames
+                        // Unicast-ping the /24 subnet with pacing so Wi-Fi TX queue does not drop frames
                         for (int octet = 1; octet <= 254; octet++) {
                             String ip = subnetRef + "." + octet;
                             if (ip.equals(ownIpRef)) continue;
                             try {
                                 ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
-                                if ((octet & 31) == 0) {
+                                if ((octet & 15) == 0) {
                                     Thread.sleep(2);
                                 }
                             } catch (Exception sendEx) {
@@ -2454,6 +2503,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 MulticastSocket ms = null;
                 try {
                     ms = new MulticastSocket();
+                    if (wifiIface != null) {
+                        try { ms.setNetworkInterface(wifiIface); } catch (Exception ignored) {}
+                    }
                     bindDatagramSocketToWifi(ms, wifiNet);
                     ms.setTimeToLive(255);
                     ms.setSoTimeout(450);
@@ -2559,37 +2611,58 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             });
 
-            // 1D: WS-Discovery Probe (239.255.255.250:3702) — discovers Windows 10/11 PCs even when NetBIOS is off
+            // 1D: WS-Discovery Probe (239.255.255.250:3702) — discovers Windows 10/11 PCs via FDResPub
             udpPool.submit(() -> {
-                DatagramSocket ds = null;
+                MulticastSocket ds = null;
                 try {
-                    ds = new DatagramSocket();
+                    ds = new MulticastSocket();
+                    if (wifiIface != null) {
+                        try { ds.setNetworkInterface(wifiIface); } catch (Exception ignored) {}
+                    }
                     bindDatagramSocketToWifi(ds, wifiNet);
+                    ds.setTimeToLive(4);
                     ds.setSoTimeout(450);
-                    String msgId = "urn:uuid:" + java.util.UUID.randomUUID().toString();
-                    String wsd = "<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>"
+                    String msgId1 = "urn:uuid:" + java.util.UUID.randomUUID().toString();
+                    String wsdEmpty = "<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>"
                         + "<soap:Envelope xmlns:soap=\\"http://www.w3.org/2003/05/soap-envelope\\" "
                         + "xmlns:wsa=\\"http://schemas.xmlsoap.org/ws/2004/08/addressing\\" "
                         + "xmlns:wsd=\\"http://schemas.xmlsoap.org/ws/2005/04/discovery\\">"
                         + "<soap:Header>"
                         + "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>"
                         + "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action>"
-                        + "<wsa:MessageID>" + msgId + "</wsa:MessageID>"
+                        + "<wsa:MessageID>" + msgId1 + "</wsa:MessageID>"
                         + "</soap:Header>"
                         + "<soap:Body><wsd:Probe/></soap:Body>"
                         + "</soap:Envelope>";
-                    byte[] payload = wsd.getBytes(StandardCharsets.UTF_8);
+                    String msgId2 = "urn:uuid:" + java.util.UUID.randomUUID().toString();
+                    String wsdDev = "<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>"
+                        + "<soap:Envelope xmlns:soap=\\"http://www.w3.org/2003/05/soap-envelope\\" "
+                        + "xmlns:wsa=\\"http://schemas.xmlsoap.org/ws/2004/08/addressing\\" "
+                        + "xmlns:wsd=\\"http://schemas.xmlsoap.org/ws/2005/04/discovery\\" "
+                        + "xmlns:wsdp=\\"http://schemas.xmlsoap.org/ws/2006/02/devprof\\">"
+                        + "<soap:Header>"
+                        + "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>"
+                        + "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action>"
+                        + "<wsa:MessageID>" + msgId2 + "</wsa:MessageID>"
+                        + "</soap:Header>"
+                        + "<soap:Body><wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe></soap:Body>"
+                        + "</soap:Envelope>";
+                    byte[] payload1 = wsdEmpty.getBytes(StandardCharsets.UTF_8);
+                    byte[] payload2 = wsdDev.getBytes(StandardCharsets.UTF_8);
                     InetAddress group = InetAddress.getByName("239.255.255.250");
                     try {
-                        ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+                        ds.send(new DatagramPacket(payload1, payload1.length, group, 3702));
+                        ds.send(new DatagramPacket(payload2, payload2.length, group, 3702));
                     } catch (Exception boundWsdEx) {
                         try { ds.close(); } catch (Exception ignored) {}
-                        ds = new DatagramSocket();
+                        ds = new MulticastSocket();
+                        ds.setTimeToLive(4);
                         ds.setSoTimeout(450);
-                        ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+                        ds.send(new DatagramPacket(payload1, payload1.length, group, 3702));
+                        ds.send(new DatagramPacket(payload2, payload2.length, group, 3702));
                     }
 
-                    long deadline = System.currentTimeMillis() + 2200;
+                    long deadline = System.currentTimeMillis() + 2400;
                     byte[] buf = new byte[4096];
                     Pattern wsdIpPat = Pattern.compile("https?://([0-9]+\\\\.[0-9]+\\\\.[0-9]+\\\\.[0-9]+)");
                     while (System.currentTimeMillis() < deadline) {
@@ -2620,50 +2693,39 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             });
 
-            // 2. Immediately start Phase A1 TCP scan (SMB 445 first across all IPs, then Pivot Share 8765)
+            // 2. Phase A1: Clean dedicated TCP scan for Windows / NAS SMB (port 445)
             if (!targetIps.isEmpty()) {
-                final int[] priorityPorts = new int[] { 445, 8765 };
-                final int totalTasks1 = targetIps.size() * priorityPorts.length;
-                ExecutorService poolA1 = Executors.newFixedThreadPool(36);
-                CountDownLatch latchA1 = new CountDownLatch(totalTasks1);
+                ExecutorService poolA1 = Executors.newFixedThreadPool(24);
+                CountDownLatch latchA1 = new CountDownLatch(targetIps.size());
                 AtomicInteger completedIps1 = new AtomicInteger(0);
-                final Map<String, AtomicInteger> perIpRem1 = new ConcurrentHashMap<>();
-                for (String ip : targetIps) {
-                    perIpRem1.put(ip, new AtomicInteger(priorityPorts.length));
-                }
 
-                for (final int port : priorityPorts) {
-                    for (final String host : targetIps) {
-                        poolA1.submit(() -> {
-                            try {
-                                long t0 = System.currentTimeMillis();
-                                try (Socket s = connectLanSocket(host, port, 750, wifiNet, false)) {
-                                    int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
-                                    recorder.add(host, port, null, null, latency, null);
-                                } catch (java.net.ConnectException refusedEx) {
-                                    liveIps.add(host);
-                                } catch (Exception ignored) {
-                                }
-                            } finally {
-                                AtomicInteger rem = perIpRem1.get(host);
-                                if (rem != null && rem.decrementAndGet() == 0) {
-                                    int done = completedIps1.incrementAndGet();
-                                    if (done == 1 || done % 6 == 0 || done == totalHosts) {
-                                        emitLanScanProgress(Math.max(1, done / 2), totalHosts, ownIpRef, subnetRef);
-                                    }
-                                }
-                                latchA1.countDown();
+                for (final String host : targetIps) {
+                    poolA1.submit(() -> {
+                        try {
+                            long t0 = System.currentTimeMillis();
+                            try (Socket s = connectLanSocket(host, 445, 850, wifiNet, false)) {
+                                int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                recorder.add(host, 445, null, "SMB", latency, null);
+                            } catch (java.net.ConnectException refusedEx) {
+                                liveIps.add(host);
+                            } catch (Exception ignored) {
                             }
-                        });
-                    }
+                        } finally {
+                            int done = completedIps1.incrementAndGet();
+                            if (done == 1 || done % 6 == 0 || done == totalHosts) {
+                                emitLanScanProgress(Math.max(1, done / 2), totalHosts, ownIpRef, subnetRef);
+                            }
+                            latchA1.countDown();
+                        }
+                    });
                 }
                 try {
-                    latchA1.await(12, TimeUnit.SECONDS);
+                    latchA1.await(11, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
                 poolA1.shutdownNow();
 
-                // Safety net: if wifiNet binding silently dropped SYNs and found 0 SMB hosts, retry 445 via default routing
+                // Safety net: if VPN wifiNet binding silently dropped SYNs and found 0 SMB hosts, retry 445 via default routing
                 boolean anySmbFound = false;
                 for (String k : foundMap.keySet()) {
                     if (k.endsWith(":445")) {
@@ -2672,7 +2734,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
                 if (!anySmbFound && wifiNet != null) {
-                    ExecutorService poolSmbRetry = Executors.newFixedThreadPool(36);
+                    ExecutorService poolSmbRetry = Executors.newFixedThreadPool(24);
                     CountDownLatch latchSmbRetry = new CountDownLatch(targetIps.size());
                     for (final String host : targetIps) {
                         poolSmbRetry.submit(() -> {
@@ -2691,14 +2753,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         });
                     }
                     try {
-                        latchSmbRetry.await(6, TimeUnit.SECONDS);
+                        latchSmbRetry.await(9, TimeUnit.SECONDS);
                     } catch (InterruptedException ignored) {
                     }
                     poolSmbRetry.shutdownNow();
                 }
 
-                // Phase A2: Secondary common file-sharing ports (FTP 2121/21, HTTP 8080, WebDAV 5005)
-                final int[] secondaryPrimaryPorts = new int[] { 2121, 21, 8080, 5005 };
+                // Phase A2: Pivot Share (8765) + FTP (2121/21) + HTTP (8080) + WebDAV (5005)
+                final int[] secondaryPrimaryPorts = new int[] { 8765, 2121, 21, 8080, 5005 };
                 final int totalTasks2 = targetIps.size() * secondaryPrimaryPorts.length;
                 ExecutorService poolA2 = Executors.newFixedThreadPool(36);
                 CountDownLatch latchA2 = new CountDownLatch(totalTasks2);
@@ -2713,7 +2775,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         poolA2.submit(() -> {
                             try {
                                 long t0 = System.currentTimeMillis();
-                                try (Socket s = connectLanSocket(host, port, 400, wifiNet, false)) {
+                                try (Socket s = connectLanSocket(host, port, 380, wifiNet, false)) {
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     recorder.add(host, port, null, null, latency, null);
                                 } catch (java.net.ConnectException refusedEx) {
