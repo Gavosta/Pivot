@@ -288,6 +288,7 @@ import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
 import com.hierynomus.mssmb2.SMB2CreateDisposition;
 import com.hierynomus.mssmb2.SMB2CreateOptions;
+import com.hierynomus.mssmb2.SMB2Dialect;
 import com.hierynomus.mssmb2.SMB2ShareAccess;
 import com.hierynomus.smbj.SMBClient;
 import com.hierynomus.smbj.SmbConfig;
@@ -3244,33 +3245,64 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return new InetSocketAddress(ip, port);
     }
 
-    private Socket connectAndLoginFtp(String host, int port, String user, String pass, boolean anonymous, Network wifiNet, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
+    private Socket openAndLoginFtpSingle(String host, int port, String u, String p, Network wifiNet, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
         Socket ctrl = connectLanSocket(host, port, 5000, wifiNet, true);
-        ctrl.setSoTimeout(10000);
-        BufferedReader reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
-        OutputStream ctrlOut = ctrl.getOutputStream();
-        readFtpResponse(reader);
-        boolean isAnon = anonymous || user == null || user.isEmpty() || user.equals("invité") || user.equals("anonymous");
-        String u = isAnon ? "anonymous" : user;
-        String p = (isAnon || pass == null || pass.isEmpty()) ? "pivot@local" : pass;
-        ctrlOut.write(("USER " + u + "\\r\\n").getBytes(StandardCharsets.UTF_8));
-        ctrlOut.flush();
-        String uResp = readFtpResponse(reader);
-        if (uResp.startsWith("331")) {
-            ctrlOut.write(("PASS " + p + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+        try {
+            ctrl.setSoTimeout(10000);
+            BufferedReader reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
+            OutputStream ctrlOut = ctrl.getOutputStream();
+            readFtpResponse(reader);
+            ctrlOut.write(("USER " + u + "\\r\\n").getBytes(StandardCharsets.UTF_8));
             ctrlOut.flush();
-            String pResp = readFtpResponse(reader);
-            if (!pResp.startsWith("230") && !pResp.startsWith("200")) {
-                ctrl.close();
-                throw new Exception("AUTH_REQUIRED: Authentification FTP refusée : " + pResp);
+            String uResp = readFtpResponse(reader);
+            if (uResp.startsWith("331")) {
+                ctrlOut.write(("PASS " + p + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                ctrlOut.flush();
+                String pResp = readFtpResponse(reader);
+                if (!pResp.startsWith("230") && !pResp.startsWith("200")) {
+                    throw new Exception("AUTH_REQUIRED: Authentification FTP refusée : " + pResp);
+                }
+            } else if (uResp.startsWith("5")) {
+                throw new Exception("AUTH_REQUIRED: Identifiant FTP refusé : " + uResp);
+            }
+            ctrlOut.write("TYPE I\\r\\n".getBytes(StandardCharsets.UTF_8));
+            ctrlOut.flush();
+            readFtpResponse(reader);
+            outReader[0] = reader;
+            outCtrl[0] = ctrlOut;
+            return ctrl;
+        } catch (Exception ex) {
+            try { ctrl.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
+    }
+
+    private Socket connectAndLoginFtp(String host, int port, String user, String pass, boolean anonymous, Network wifiNet, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
+        String cleanUser = user == null ? "" : user.trim();
+        String cleanPass = pass == null ? "" : pass;
+        boolean isAnon = anonymous || cleanUser.isEmpty() || cleanUser.equalsIgnoreCase("invité") || cleanUser.equalsIgnoreCase("anonymous") || cleanUser.equalsIgnoreCase("guest");
+        if (!isAnon) {
+            return openAndLoginFtpSingle(host, port, cleanUser, cleanPass, wifiNet, outReader, outCtrl);
+        }
+        String[][] attempts = new String[][] {
+            { "anonymous", "" },
+            { "anonymous", "pivot@local" },
+            { "guest", "" },
+            { "ftp", "" }
+        };
+        Exception lastEx = null;
+        for (String[] pair : attempts) {
+            try {
+                return openAndLoginFtpSingle(host, port, pair[0], pair[1], wifiNet, outReader, outCtrl);
+            } catch (Exception ex) {
+                lastEx = ex;
+                String msg = ex.getMessage() != null ? ex.getMessage() : "";
+                if (!msg.startsWith("AUTH_REQUIRED:")) {
+                    throw ex;
+                }
             }
         }
-        ctrlOut.write("TYPE I\\r\\n".getBytes(StandardCharsets.UTF_8));
-        ctrlOut.flush();
-        readFtpResponse(reader);
-        outReader[0] = reader;
-        outCtrl[0] = ctrlOut;
-        return ctrl;
+        throw lastEx != null ? lastEx : new Exception("AUTH_REQUIRED: Ce serveur FTP exige un identifiant et un mot de passe.");
     }
 
     @PluginMethod
@@ -3686,45 +3718,170 @@ public class PivotDeviceSyncPlugin extends Plugin {
     // Native SMB2/SMB3 Client (via SMBJ + Rapid7 DCE-RPC)
     // =========================================================================
 
-    private Session connectAndAuthSmb(
-        Connection conn,
+    private Connection openSmbConnectionWithConfig(
+        SMBClient[] outClient,
+        String host,
+        int port,
+        int soTimeoutSec,
+        Network wifiNet,
+        boolean smb2Only
+    ) throws Exception {
+        int targetPort = port > 0 ? port : 445;
+        if (wifiNet != null && isPrivateLanIpv4(host)) {
+            SMBClient wifiClient = null;
+            try {
+                SmbConfig.Builder wifiBuilder = SmbConfig.builder()
+                    .withTimeout(10, TimeUnit.SECONDS)
+                    .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
+                    .withSigningRequired(false)
+                    .withEncryptData(false)
+                    .withDfsEnabled(false)
+                    .withMultiProtocolNegotiate(!smb2Only)
+                    .withSocketFactory(wifiNet.getSocketFactory());
+                if (smb2Only) {
+                    wifiBuilder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+                }
+                wifiClient = new SMBClient(wifiBuilder.build());
+                Connection conn = wifiClient.connect(host, targetPort);
+                outClient[0] = wifiClient;
+                return conn;
+            } catch (Exception firstEx) {
+                if (wifiClient != null) {
+                    try { wifiClient.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        SmbConfig.Builder defaultBuilder = SmbConfig.builder()
+            .withTimeout(10, TimeUnit.SECONDS)
+            .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
+            .withSigningRequired(false)
+            .withEncryptData(false)
+            .withDfsEnabled(false)
+            .withMultiProtocolNegotiate(!smb2Only);
+        if (smb2Only) {
+            defaultBuilder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        }
+        SMBClient defaultClient = new SMBClient(defaultBuilder.build());
+        try {
+            Connection conn = defaultClient.connect(host, targetPort);
+            outClient[0] = defaultClient;
+            return conn;
+        } catch (Exception ex) {
+            try { defaultClient.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
+    }
+
+    private boolean isTransportOrReachabilityException(Exception ex) {
+        if (ex == null) return false;
+        if (ex instanceof SocketTimeoutException || ex instanceof java.net.ConnectException) return true;
+        String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase(Locale.ROOT) : "";
+        return msg.contains("failed to connect")
+            || msg.contains("timed out")
+            || msg.contains("ehostunreach")
+            || msg.contains("enetunreach")
+            || msg.contains("econnrefused")
+            || msg.contains("connection refused");
+    }
+
+    private Session openAndAuthenticateSmb(
+        SMBClient[] outClient,
+        Connection[] outConn,
+        String host,
+        int port,
+        int soTimeoutSec,
+        Network wifiNet,
         String user,
         String pass,
         boolean anonymous
     ) throws Exception {
         String cleanUser = user == null ? "" : user.trim();
         String cleanPass = pass == null ? "" : pass;
-        boolean useAnon = anonymous || cleanUser.isEmpty() || cleanUser.equals("invité") || cleanUser.equals("anonymous");
-        if (useAnon) {
+        String lowerUser = cleanUser.toLowerCase(Locale.ROOT);
+        boolean useAnon = anonymous
+            || cleanUser.isEmpty()
+            || lowerUser.equals("invité")
+            || lowerUser.equals("invite")
+            || lowerUser.equals("anonymous")
+            || lowerUser.equals("guest")
+            || lowerUser.equals("tout le monde")
+            || lowerUser.equals("everyone");
+
+        if (!useAnon) {
+            String domain = "";
+            String account = cleanUser;
+            int bs = cleanUser.indexOf('\\\\');
+            if (bs > 0) {
+                domain = cleanUser.substring(0, bs);
+                account = cleanUser.substring(bs + 1);
+            } else {
+                int at = cleanUser.indexOf('@');
+                if (at > 0) {
+                    account = cleanUser.substring(0, at);
+                    domain = cleanUser.substring(at + 1);
+                }
+            }
+            SMBClient[] tmpClient = new SMBClient[1];
+            Connection conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, false);
             try {
-                return conn.authenticate(AuthenticationContext.anonymous());
-            } catch (Exception anonEx) {
-                try {
-                    return conn.authenticate(AuthenticationContext.guest());
-                } catch (Exception guestEx) {
-                    throw new Exception("AUTH_REQUIRED: Ce partage SMB refuse la connexion anonyme. Saisissez un identifiant et un mot de passe ci-dessus.");
+                Session s = conn.authenticate(new AuthenticationContext(account, cleanPass.toCharArray(), domain));
+                outClient[0] = tmpClient[0];
+                outConn[0] = conn;
+                return s;
+            } catch (Exception ex) {
+                try { conn.close(); } catch (Exception ignored) {}
+                try { if (tmpClient[0] != null) tmpClient[0].close(); } catch (Exception ignored) {}
+                // If user supplied a username with empty password and that failed, try passwordless guest/anonymous before giving up
+                if (!cleanPass.isEmpty()) {
+                    throw new Exception("AUTH_REQUIRED: Identifiant ou mot de passe SMB refusé (" + ex.getMessage() + ").");
                 }
             }
         }
 
-        String domain = "";
-        String account = cleanUser;
-        int bs = cleanUser.indexOf('\\\\');
-        if (bs > 0) {
-            domain = cleanUser.substring(0, bs);
-            account = cleanUser.substring(bs + 1);
-        } else {
-            int at = cleanUser.indexOf('@');
-            if (at > 0) {
-                account = cleanUser.substring(0, at);
-                domain = cleanUser.substring(at + 1);
+        // Passwordless / Guest / Anonymous: try each context on a BRAND-NEW Connection so a failed NTLM state never taints the next attempt.
+        AuthenticationContext[] contexts = new AuthenticationContext[] {
+            AuthenticationContext.guest(),
+            AuthenticationContext.anonymous(),
+            new AuthenticationContext("Guest", new char[0], "WORKGROUP"),
+            new AuthenticationContext("Invité", new char[0], ""),
+            new AuthenticationContext("anonymous", new char[0], ""),
+            new AuthenticationContext("nobody", new char[0], ""),
+            new AuthenticationContext("Everyone", new char[0], "")
+        };
+
+        Exception lastAuthEx = null;
+        boolean[] dialectModes = new boolean[] { false, true };
+        for (boolean smb2Only : dialectModes) {
+            for (AuthenticationContext ctx : contexts) {
+                SMBClient[] tmpClient = new SMBClient[1];
+                Connection conn = null;
+                try {
+                    conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, smb2Only);
+                    Session session = conn.authenticate(ctx);
+                    outClient[0] = tmpClient[0];
+                    outConn[0] = conn;
+                    return session;
+                } catch (Exception ex) {
+                    if (conn != null) {
+                        try { conn.close(); } catch (Exception ignored) {}
+                    }
+                    if (tmpClient[0] != null) {
+                        try { tmpClient[0].close(); } catch (Exception ignored) {}
+                    }
+                    if (isTransportOrReachabilityException(ex)) {
+                        throw ex;
+                    }
+                    lastAuthEx = ex;
+                }
             }
         }
-        try {
-            return conn.authenticate(new AuthenticationContext(account, cleanPass.toCharArray(), domain));
-        } catch (Exception ex) {
-            throw new Exception("AUTH_REQUIRED: Identifiant ou mot de passe SMB refusé (" + ex.getMessage() + ").");
-        }
+
+        String detail = lastAuthEx != null && lastAuthEx.getMessage() != null ? lastAuthEx.getMessage() : "";
+        throw new Exception(
+            "AUTH_REQUIRED: " + host + " a refusé la connexion sans mot de passe"
+                + (detail.isEmpty() ? "" : " (" + detail + ")")
+                + ". Sur Windows 10/11, vérifiez dans les propriétés du dossier partagé → Partage → Autorisations que « Tout le monde » a l'accès en lecture, ou saisissez un compte Windows."
+        );
     }
 
     private String formatLanConnectionError(Exception ex, String host, int port, String contextLabel) {
@@ -3745,41 +3902,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return contextLabel + " impossible vers " + host + ".";
     }
 
-    private Connection openSmbConnection(SMBClient[] outClient, String host, int port, int soTimeoutSec, Network wifiNet) throws Exception {
-        int targetPort = port > 0 ? port : 445;
-        if (wifiNet != null && isPrivateLanIpv4(host)) {
-            SMBClient wifiClient = null;
-            try {
-                SmbConfig wifiCfg = SmbConfig.builder()
-                    .withTimeout(10, TimeUnit.SECONDS)
-                    .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
-                    .withSocketFactory(wifiNet.getSocketFactory())
-                    .build();
-                wifiClient = new SMBClient(wifiCfg);
-                Connection conn = wifiClient.connect(host, targetPort);
-                outClient[0] = wifiClient;
-                return conn;
-            } catch (Exception firstEx) {
-                if (wifiClient != null) {
-                    try { wifiClient.close(); } catch (Exception ignored) {}
-                }
-            }
-        }
-        SmbConfig defaultCfg = SmbConfig.builder()
-            .withTimeout(10, TimeUnit.SECONDS)
-            .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
-            .build();
-        SMBClient defaultClient = new SMBClient(defaultCfg);
-        try {
-            Connection conn = defaultClient.connect(host, targetPort);
-            outClient[0] = defaultClient;
-            return conn;
-        } catch (Exception ex) {
-            try { defaultClient.close(); } catch (Exception ignored) {}
-            throw ex;
-        }
-    }
-
     @PluginMethod
     public void browseSmb(PluginCall call) {
         String host = call.getString("host", "").trim();
@@ -3798,8 +3920,19 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
-            try (Connection conn = openSmbConnection(clientHolder, host, port, 15, wifiNet)) {
-                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    15,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
                 String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
                 if (cleanPath.isEmpty() && explicitShare != null && !explicitShare.trim().isEmpty()) {
                     cleanPath = explicitShare.trim().replaceAll("^/+|/+$", "");
@@ -3829,8 +3962,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             }
                         }
                     } catch (Exception rpcEx) {
-                        // Fallback: probe standard share names if IPC$ enumeration is restricted
-                        String[] commonShares = new String[] { "Public", "Shared", "Share", "Documents", "Downloads", "Users", "Media", "Videos", "Music" };
+                        // Fallback: probe standard share names (FR + EN) if IPC$ enumeration is restricted in Guest mode
+                        String[] commonShares = new String[] {
+                            "Public", "Users", "Utilisateurs", "Shared", "Share", "Partage",
+                            "Documents", "Downloads", "Téléchargements", "Telechargements",
+                            "Pictures", "Images", "Desktop", "Bureau", "Media",
+                            "Videos", "Vidéos", "Movies", "Music", "Musique", "Data", "Files", "Fichiers"
+                        };
                         for (String cand : commonShares) {
                             try (Share testShare = session.connectShare(cand)) {
                                 if (testShare instanceof DiskShare) {
@@ -3853,7 +3991,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     JSObject res = new JSObject();
                     res.put("items", items);
                     if (items.length() == 0) {
-                        res.put("shareListingWarning", "Ce serveur SMB masque la liste automatique des partages. Saisissez le nom du partage (ex : Public, Users) ou vos identifiants ci-dessus.");
+                        res.put("shareListingWarning", "Connexion réussie, mais cet appareil masque la liste automatique des dossiers partagés. Saisissez le nom exact du partage (ex : Public, Users) ci-dessus.");
                     }
                     call.resolve(res);
                     return;
@@ -3891,6 +4029,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Connexion SMB"));
             } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
                 }
@@ -3919,8 +4060,19 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
-            try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
-                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    20,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
                 try (Share rawShare = session.connectShare(shareName)) {
                     if (!(rawShare instanceof DiskShare)) {
                         call.reject("Partage SMB invalide.");
@@ -3958,6 +4110,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Erreur téléchargement SMB"));
             } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
                 }
@@ -3987,9 +4142,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
-            try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
+            Connection[] connHolder = new Connection[1];
+            try {
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
-                Session session = connectAndAuthSmb(conn, user, pass, anonymous);
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    20,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
                 try (Share rawShare = session.connectShare(shareName)) {
                     if (!(rawShare instanceof DiskShare)) {
                         call.reject("Partage SMB invalide.");
@@ -4015,6 +4181,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Erreur envoi SMB"));
             } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
                 }

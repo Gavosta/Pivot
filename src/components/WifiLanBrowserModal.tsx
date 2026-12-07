@@ -410,13 +410,16 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     };
   }, []);
 
-  const initialAnon =
-    typeof connection.anonymous === 'boolean'
-      ? connection.anonymous
-      : !connection.password &&
-        (!connection.username ||
-          connection.username === 'invité' ||
-          connection.username === 'anonymous');
+  const isPasswordlessConn = (conn: NetworkConnection) =>
+    typeof conn.anonymous === 'boolean'
+      ? conn.anonymous
+      : !conn.password &&
+        (!conn.username ||
+          ['invité', 'invite', 'anonymous', 'guest'].includes(
+            conn.username.trim().toLowerCase()
+          ));
+
+  const initialAnon = isPasswordlessConn(connection);
 
   const [showAuthBar, setShowAuthBar] = useState(false);
   const [draftAnon, setDraftAnon] = useState(initialAnon);
@@ -430,13 +433,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     setActiveConn(connection);
     setDraftName(connection.name);
     setEditingName(false);
-    const anon =
-      typeof connection.anonymous === 'boolean'
-        ? connection.anonymous
-        : !connection.password &&
-          (!connection.username ||
-            connection.username === 'invité' ||
-            connection.username === 'anonymous');
+    const anon = isPasswordlessConn(connection);
     setDraftAnon(anon);
     setDraftUser(anon ? '' : connection.username || '');
     setDraftPass(connection.password || '');
@@ -660,11 +657,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
 
   const handleApplyAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    const effectiveAnon = draftAnon || (!draftUser.trim() && !draftPass);
+    setDraftAnon(effectiveAnon);
     const updated: NetworkConnection = {
       ...activeConn,
-      anonymous: draftAnon,
-      username: draftAnon ? 'anonymous' : draftUser.trim(),
-      password: draftAnon ? undefined : draftPass || undefined,
+      anonymous: effectiveAnon,
+      username: effectiveAnon ? 'anonymous' : draftUser.trim(),
+      password: effectiveAnon ? undefined : draftPass || undefined,
       shareName:
         activeConn.protocol === 'SMB' && draftShare.trim()
           ? draftShare.trim()
@@ -1044,7 +1043,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                     onClick={() => setShowAuthBar(true)}
                     className="h-8 px-3 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950"
                   >
-                    Identifiants / Partage
+                    {activeConn.protocol === 'SMB'
+                      ? 'Partage / Identifiants'
+                      : 'Identifiants'}
                   </button>
                 </div>
               )}

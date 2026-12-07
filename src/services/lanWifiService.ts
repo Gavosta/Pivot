@@ -973,6 +973,13 @@ export async function browseWifiLanShare(
   return parseDirectoryListing(bodyText, contentType, targetUrl);
 }
 
+function isAnonymousConnection(connection: NetworkConnection): boolean {
+  if (connection.anonymous === true) return true;
+  if (connection.password) return false;
+  const user = (connection.username || '').trim().toLowerCase();
+  return !user || user === 'invité' || user === 'invite' || user === 'anonymous' || user === 'guest';
+}
+
 export async function browseFtpShare(
   connection: NetworkConnection,
   subPath = ''
@@ -980,10 +987,7 @@ export async function browseFtpShare(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('Le protocole FTP direct nécessite l’application Android Pivot.');
   }
-  const isAnon =
-    Boolean(connection.anonymous) ||
-    !connection.username ||
-    connection.username === 'invité';
+  const isAnon = isAnonymousConnection(connection);
   const ftpPath = subPath ? `/${subPath.replace(/^\/+/, '')}` : '/';
   try {
     const res = await PivotDeviceSync.browseFtp({
@@ -1013,10 +1017,7 @@ export async function downloadFtpShareBytes(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('Le téléchargement FTP nécessite l’application Android Pivot.');
   }
-  const isAnon =
-    Boolean(connection.anonymous) ||
-    !connection.username ||
-    connection.username === 'invité';
+  const isAnon = isAnonymousConnection(connection);
   try {
     const res = await PivotDeviceSync.downloadFtpFile({
       host: connection.host,
@@ -1046,7 +1047,7 @@ export async function browseSmbShare(
       `Le parcours SMB (${formatConnectionAddress(connection)}) fonctionne nativement dans l’application Android Pivot (APK). Dans un navigateur web, ouvrez ce partage depuis l’APK Android ou activez WebDAV / HTTP sur cet appareil.`
     );
   }
-  const isAnon = Boolean(connection.anonymous);
+  const isAnon = isAnonymousConnection(connection);
   const effectiveSub =
     subPath ||
     (connection.shareName ? connection.shareName.replace(/^\/+|\/+$/g, '') : '');
@@ -1084,7 +1085,7 @@ export async function downloadSmbShareBytes(
   if (!Capacitor.isNativePlatform()) {
     throw new Error('Le téléchargement SMB nécessite l’application Android Pivot.');
   }
-  const isAnon = Boolean(connection.anonymous);
+  const isAnon = isAnonymousConnection(connection);
   try {
     const res = await PivotDeviceSync.downloadSmbFile({
       host: connection.host,
@@ -1167,7 +1168,7 @@ export async function uploadWifiLanFile(
     if (!cleanSub) {
       throw new Error('Ouvrez d’abord un dossier ou partage SMB avant d’envoyer un fichier.');
     }
-    const isAnon = Boolean(connection.anonymous);
+    const isAnon = isAnonymousConnection(connection);
     let bin = '';
     for (let i = 0; i < bytes.length; i += 1) {
       bin += String.fromCharCode(bytes[i]);
@@ -1188,10 +1189,7 @@ export async function uploadWifiLanFile(
     if (!Capacitor.isNativePlatform()) {
       throw new Error('L’envoi FTP nécessite l’application Android Pivot.');
     }
-    const isAnon =
-      Boolean(connection.anonymous) ||
-      !connection.username ||
-      connection.username === 'invité';
+    const isAnon = isAnonymousConnection(connection);
     const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
     let bin = '';
     for (let i = 0; i < bytes.length; i += 1) {
