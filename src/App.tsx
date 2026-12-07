@@ -546,6 +546,13 @@ export default function App() {
     setLanScanning(true);
     setDiscoveredLanHosts([]);
 
+    if (!isNativeAndroidDevice() && !isElectronDesktop()) {
+      const ok = await probeDesktopBridgeAvailability();
+      if (ok && !ctrl.signal.aborted) {
+        void startWifiShareServer(8765).catch(() => {});
+      }
+    }
+
     const currentNetworks =
       networksRef.current.length > 0
         ? networksRef.current

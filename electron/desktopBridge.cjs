@@ -347,10 +347,10 @@ async function getArpDiscoveryData(ownIps) {
       const psScript = [
         "$ErrorActionPreference='SilentlyContinue';",
         '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;',
-        "$rows=@(Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.State -ne 'Unreachable' -and $_.State -ne 'Incomplete' -and $_.State -ne 'Permanent' } | ForEach-Object { [PSCustomObject]@{ ip=[string]$_.IPAddress; mac=[string]$_.LinkLayerAddress } });",
+        "$rows=@(Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $st=[string]$_.State; $st -ne 'Unreachable' -and $st -ne 'Incomplete' -and $st -ne 'Permanent' -and $st -ne '0' -and $st -ne '1' -and $st -ne '6' } | ForEach-Object { [PSCustomObject]@{ ip=[string]$_.IPAddress; mac=[string]$_.LinkLayerAddress } });",
         'ConvertTo-Json -InputObject @($rows) -Compress',
       ].join('\n');
-      const { stdout } = await runPowerShellScript(psScript, 2800);
+      const { stdout } = await runPowerShellScript(psScript, 5000);
       const parsed = parseJsonFromStdout(stdout);
       const rows = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
       for (const row of rows) {
@@ -631,12 +631,12 @@ function sendJson(res, status, data) {
   res.end(payload);
 }
 
-function probeTcpSocket(host, port, timeoutMs = 650) {
+function probeTcpSocketDetailed(host, port, timeoutMs = 650) {
   return new Promise((resolve) => {
     const start = Date.now();
     const socket = new net.Socket();
     let finished = false;
-    const done = (ok) => {
+    const done = (status) => {
       if (finished) return;
       finished = true;
       try {
@@ -644,18 +644,33 @@ function probeTcpSocket(host, port, timeoutMs = 650) {
       } catch {
         // Ignore
       }
-      resolve(ok ? Math.max(1, Date.now() - start) : null);
+      resolve({
+        status,
+        latencyMs: Math.max(1, Date.now() - start),
+      });
     };
     socket.setTimeout(timeoutMs);
-    socket.once('connect', () => done(true));
-    socket.once('timeout', () => done(false));
-    socket.once('error', () => done(false));
+    socket.once('connect', () => done('open'));
+    socket.once('timeout', () => done('timeout'));
+    socket.once('error', (err) => {
+      const code = err && err.code ? String(err.code).toUpperCase() : '';
+      if (code === 'ECONNREFUSED') {
+        done('refused');
+      } else {
+        done('timeout');
+      }
+    });
     try {
       socket.connect(port, host);
     } catch {
-      done(false);
+      done('timeout');
     }
   });
+}
+
+async function probeTcpSocket(host, port, timeoutMs = 650) {
+  const res = await probeTcpSocketDetailed(host, port, timeoutMs);
+  return res.status === 'open' ? res.latencyMs : null;
 }
 
 function probeHttpHeaders(host, port, timeoutMs = 1100) {
@@ -1286,24 +1301,37 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     }
   };
 
-  const preferredIp = await getPrimaryOutboundIpv4();
-  const ifaces = getLocalNetworkInterfaces(preferredIp);
-  const nonVirtualIfaces = ifaces.filter((x) => !x.virtual);
-  const activeIfaces = nonVirtualIfaces.length > 0 ? nonVirtualIfaces : ifaces;
-  const primary = activeIfaces[0] || null;
-  const ownIps = new Set(ifaces.map((i) => i.ip));
-  if (preferredIp) ownIps.add(preferredIp);
+  const socketsToClose = [];
+  try {
+    const preferredIp = await getPrimaryOutboundIpv4();
+    const ifaces = getLocalNetworkInterfaces(preferredIp);
+    const nonVirtualIfaces = ifaces.filter((x) => !x.virtual);
+    const activeIfaces = nonVirtualIfaces.length > 0 ? nonVirtualIfaces : ifaces;
+    const primary = activeIfaces[0] || null;
+    const ownIps = new Set(ifaces.map((i) => i.ip));
+    if (preferredIp) ownIps.add(preferredIp);
 
-  const activeSubnets = [];
-  for (const iface of activeIfaces) {
-    if (!activeSubnets.includes(iface.subnet)) {
-      activeSubnets.push(iface.subnet);
+    const activeSubnets = [];
+    if (preferredIp && isPrivateIpv4(preferredIp) && !isMobileHotspotSubnet(preferredIp)) {
+      const prefSub = preferredIp.split('.').slice(0, 3).join('.');
+      if (!activeSubnets.includes(prefSub)) {
+        activeSubnets.push(prefSub);
+      }
     }
-  }
+    for (const iface of activeIfaces) {
+      if (!activeSubnets.includes(iface.subnet)) {
+        activeSubnets.push(iface.subnet);
+      }
+    }
 
-  const displayLocalIp = primary ? primary.ip : preferredIp || null;
-  const displaySubnet =
-    activeSubnets[0] || (displayLocalIp ? displayLocalIp.split('.').slice(0, 3).join('.') : null);
+    const displayLocalIp =
+      preferredIp && isPrivateIpv4(preferredIp) && !isMobileHotspotSubnet(preferredIp)
+        ? preferredIp
+        : primary
+        ? primary.ip
+        : preferredIp || null;
+    const displaySubnet =
+      activeSubnets[0] || (displayLocalIp ? displayLocalIp.split('.').slice(0, 3).join('.') : null);
 
   emit({
     type: 'progress',
@@ -1320,7 +1348,6 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   const discoveredPassiveIps = new Set();
   const immediateProbedIps = new Set();
   const immediateProbePromises = [];
-  const socketsToClose = [];
 
   const rememberHint = (ip, name, source) => {
     if (!ip || ownIps.has(ip) || !isPrivateIpv4(ip)) return;
@@ -1380,14 +1407,16 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       for (const p of ports) {
         if (closed) break;
         if (p === 139 && seenKeys.has(`${ip}:445`)) continue;
-        const tcpMs = await probeTcpSocket(ip, p, 950);
-        if (tcpMs !== null && !closed) {
+        const tcpRes = await probeTcpSocketDetailed(ip, p, 950);
+        if (tcpRes.status === 'refused') {
+          rememberHint(ip, null, 'tcp-rst');
+        } else if (tcpRes.status === 'open' && !closed) {
           const hit = await probeSingleEndpoint(
             ip,
             p,
             950,
             undefined,
-            tcpMs,
+            tcpRes.latencyMs,
             nameHintsByIp.get(ip) || null
           );
           if (hit) emitHost(hit);
@@ -1658,15 +1687,21 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
           doneJobs += 1;
           continue;
         }
-        const tcpMs = await probeTcpSocket(target.host, target.port, target.timeoutMs);
+        const tcpRes = await probeTcpSocketDetailed(
+          target.host,
+          target.port,
+          target.timeoutMs
+        );
         doneJobs += 1;
-        if (tcpMs !== null && !closed) {
+        if (tcpRes.status === 'refused' && !closed) {
+          rememberHint(target.host, null, 'tcp-rst');
+        } else if (tcpRes.status === 'open' && !closed) {
           const enriched = await probeSingleEndpoint(
             target.host,
             target.port,
             Math.max(850, target.timeoutMs),
             undefined,
-            tcpMs,
+            tcpRes.latencyMs,
             nameHintsByIp.get(target.host) || null
           );
           if (enriched) {
@@ -1693,14 +1728,11 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     );
   };
 
-  await runJobBatch(wave1CoreJobs, 28);
-
-  // Surface live LAN neighbors detected via ARP/Get-NetNeighbor/NetBIOS/mDNS/SSDP that don't expose an open TCP share port yet
-  for (const ip of discoveredPassiveIps) {
-    if (closed || ownIps.has(ip) || openServiceIps.has(ip)) continue;
+  const emitPassiveIpEntry = (ip, macOverride, fallbackSource = 'arp') => {
+    if (closed || ownIps.has(ip) || openServiceIps.has(ip) || seenKeys.has(`${ip}:0`)) return;
     const resolvedName = nameHintsByIp.get(ip);
-    const mac = arpData.macByIp.get(ip);
-    const sourceTag = serviceSourceByIp.get(ip) || 'arp';
+    const mac = macOverride || arpData.macByIp.get(ip);
+    const sourceTag = serviceSourceByIp.get(ip) || fallbackSource;
     const isGateway = ip.endsWith('.1') || ip.endsWith('.254');
     emitHost({
       id: `${ip}:0`,
@@ -1719,6 +1751,13 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       macAddress: mac,
       hint: 'Détecté sur votre réseau local (partage de fichiers fermé ou pare-feu actif).',
     });
+  };
+
+  await runJobBatch(wave1CoreJobs, 28);
+
+  // Surface live LAN neighbors detected via ARP/Get-NetNeighbor/NetBIOS/mDNS/SSDP that don't expose an open TCP share port yet
+  for (const ip of discoveredPassiveIps) {
+    emitPassiveIpEntry(ip);
   }
 
   await runJobBatch(wave2FastSubnetJobs, 32);
@@ -1729,39 +1768,24 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   ]);
   await Promise.allSettled(immediateProbePromises);
 
-  // Second pass: pick up any newly populated ARP entries after the subnet scan
+  // Second pass: pick up any newly populated ARP entries or TCP-RST alive devices after the subnet scan
   if (!closed) {
     const postArp = await getArpDiscoveryData(ownIps);
     for (const ip of postArp.neighborIps) {
-      if (ownIps.has(ip) || openServiceIps.has(ip) || seenKeys.has(`${ip}:0`)) continue;
-      const resolvedName = nameHintsByIp.get(ip) || (await resolveHostDisplayName(ip));
-      const mac = postArp.macByIp.get(ip);
-      const isGateway = ip.endsWith('.1') || ip.endsWith('.254');
-      emitHost({
-        id: `${ip}:0`,
-        host: ip,
-        port: 8765,
-        name: resolvedName
-          ? `${resolvedName}`
-          : isGateway
-          ? `Routeur / Box · ${ip}`
-          : `Appareil Wi-Fi · ${ip}`,
-        protocol: 'Wi-Fi (LAN)',
-        latencyMs: 6,
-        corsReadable: false,
-        serviceType: 'arp',
-        shareAvailable: false,
-        macAddress: mac,
-        hint: 'Détecté sur votre réseau local (partage de fichiers fermé ou pare-feu actif).',
-      });
+      rememberHint(ip, null, 'arp');
     }
-  }
-
-  for (const sock of socketsToClose) {
-    try {
-      sock.close();
-    } catch {
-      // Ignore
+    const lateIps = Array.from(discoveredPassiveIps).filter(
+      (ip) => !ownIps.has(ip) && !openServiceIps.has(ip) && !seenKeys.has(`${ip}:0`)
+    );
+    await Promise.allSettled(
+      lateIps.slice(0, 32).map(async (ip) => {
+        if (closed || nameHintsByIp.has(ip)) return;
+        const resolved = await resolveHostDisplayName(ip);
+        if (resolved) nameHintsByIp.set(ip, resolved);
+      })
+    );
+    for (const ip of lateIps) {
+      emitPassiveIpEntry(ip, postArp.macByIp.get(ip));
     }
   }
 
@@ -1772,8 +1796,22 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     localIp: finalLocalIp,
     subnet: finalSubnet,
   });
-  if (!res.writableEnded) {
-    res.end();
+  } catch (err) {
+    emit({
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Erreur scan réseau local.',
+    });
+  } finally {
+    for (const sock of socketsToClose) {
+      try {
+        sock.close();
+      } catch {
+        // Ignore
+      }
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 }
 

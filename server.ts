@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const requireCjs = createRequire(import.meta.url);
 const desktopBridge = requireCjs('./electron/desktopBridge.cjs') as {
+  LAN_SHARE_PORT: number;
+  startWindowsWifiShareServer: (
+    port?: number,
+    onActivePort?: (port: number) => void
+  ) => Promise<http.Server | null>;
   handleDesktopBridgeRoute: (
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -25,6 +31,30 @@ const desktopBridge = requireCjs('./electron/desktopBridge.cjs') as {
   ) => Promise<boolean>;
 };
 
+let localWifiShareRunning = false;
+let localWifiSharePort = desktopBridge.LAN_SHARE_PORT || 8765;
+
+function getOwnLocalHostAddresses(): Set<string> {
+  const ips = new Set<string>(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const addrs of Object.values(ifaces)) {
+      if (!Array.isArray(addrs)) continue;
+      for (const addr of addrs) {
+        if (!addr?.address) continue;
+        const clean = addr.address.toLowerCase();
+        ips.add(clean);
+        if (addr.family === 'IPv4') {
+          ips.add(`::ffff:${clean}`);
+        }
+      }
+    }
+  } catch {
+    // Ignore interface lookup errors
+  }
+  return ips;
+}
+
 function isLocalLoopbackDesktopRequest(req: Request): boolean {
   if (
     req.headers['x-forwarded-for'] ||
@@ -34,20 +64,13 @@ function isLocalLoopbackDesktopRequest(req: Request): boolean {
   ) {
     return false;
   }
-  const remote = String(req.socket?.remoteAddress || '').toLowerCase();
-  const isLoopbackAddr =
-    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  if (!isLoopbackAddr) return false;
-  const hostHeader = String(req.headers.host || '').toLowerCase();
-  if (
-    hostHeader &&
-    !hostHeader.startsWith('localhost') &&
-    !hostHeader.startsWith('127.0.0.1') &&
-    !hostHeader.startsWith('[::1]')
-  ) {
-    return false;
-  }
-  return true;
+  const remote = String(req.socket?.remoteAddress || '')
+    .trim()
+    .toLowerCase();
+  const zoneIdx = remote.indexOf('%');
+  const cleanRemote = zoneIdx >= 0 ? remote.slice(0, zoneIdx) : remote;
+  const ownAddrs = getOwnLocalHostAddresses();
+  return ownAddrs.has(cleanRemote);
 }
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
@@ -187,8 +210,8 @@ async function startServer() {
         pathname,
         reqUrl,
         {
-          wifiShareRunning: false,
-          wifiShareActivePort: 8765,
+          wifiShareRunning: localWifiShareRunning,
+          wifiShareActivePort: localWifiSharePort,
           preParsedBody: req.method === 'POST' ? req.body : undefined,
         }
       );
@@ -867,6 +890,18 @@ async function startServer() {
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  }
+
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    desktopBridge
+      .startWindowsWifiShareServer(localWifiSharePort, (activePort) => {
+        localWifiSharePort = activePort;
+        localWifiShareRunning = true;
+      })
+      .then((srv) => {
+        if (srv) localWifiShareRunning = true;
+      })
+      .catch(() => {});
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

@@ -80,11 +80,18 @@ export async function probeDesktopBridgeAvailability(): Promise<boolean> {
     desktopBridgeDetected = false;
     return false;
   }
-  if (desktopBridgeDetected !== null) {
-    return desktopBridgeDetected;
+  if (desktopBridgeDetected === true) {
+    return true;
   }
   const hostname = window.location.hostname.toLowerCase();
-  if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '[::1]') {
+  const isLocalHostOrLan =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]' ||
+    isPrivateIpv4(hostname) ||
+    hostname.endsWith('.local') ||
+    !hostname.includes('.');
+  if (window.location.protocol === 'https:' || !isLocalHostOrLan) {
     desktopBridgeDetected = false;
     return false;
   }
@@ -101,7 +108,7 @@ export async function probeDesktopBridgeAvailability(): Promise<boolean> {
     })
     .catch(() => false)
     .then((ok) => {
-      desktopBridgeDetected = ok;
+      desktopBridgeDetected = ok ? true : null;
       return ok;
     })
     .finally(() => {
