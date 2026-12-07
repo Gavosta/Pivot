@@ -280,3 +280,45 @@ export interface BackgroundTransferTask {
   startedAt: number;
   finishedAt?: number;
 }
+
+export interface DeepCleanItem {
+  id: string;
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: number;
+  isDirectory?: boolean;
+  categoryId: string;
+  source: 'windows' | 'android' | 'pivot-idb';
+  reason?: string;
+  pivotFileId?: string;
+  defaultSelected: boolean;
+}
+
+export interface DeepCleanCategory {
+  id: string;
+  title: string;
+  description: string;
+  safetyLevel: 'safe' | 'review';
+  defaultSelected: boolean;
+  totalBytes: number;
+  itemCount: number;
+  items: DeepCleanItem[];
+}
+
+export interface DeepCleanScanResult {
+  scannedAt: number;
+  platform: 'windows' | 'android' | 'web';
+  totalReclaimableBytes: number;
+  recommendedBytes: number;
+  totalItems: number;
+  allFilesAccess: boolean;
+  categories: DeepCleanCategory[];
+}
+
+export interface DeepCleanDeleteResult {
+  deletedCount: number;
+  failedCount: number;
+  freedBytes: number;
+  errors: string[];
+}

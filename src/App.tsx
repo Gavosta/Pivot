@@ -58,7 +58,6 @@ import type {
 } from './types/files';
 import {
   ROOT_IDS,
-  cleanStorageItems,
   copyEntriesToDestination,
   createFolder,
   deleteNetworkConnection,
@@ -355,6 +354,7 @@ export default function App() {
   const [moveModalDefaultTab, setMoveModalDefaultTab] = useState<
     'mobile' | 'pivot' | 'servers' | 'desktop' | undefined
   >(undefined);
+  const [moveModalDefaultMode, setMoveModalDefaultMode] = useState<'copy' | 'move'>('copy');
 
   // Automatic Local Wi-Fi (LAN) scan state
   const [lanScanning, setLanScanning] = useState(false);
@@ -1461,11 +1461,13 @@ export default function App() {
   const handleOpenMoveModal = useCallback(
     (
       items: FileEntry[],
-      preferredTab?: 'mobile' | 'pivot' | 'servers' | 'desktop'
+      preferredTab?: 'mobile' | 'pivot' | 'servers' | 'desktop',
+      preferredMode: 'copy' | 'move' = 'copy'
     ) => {
       const movable = items.filter((item) => !item.isSystem && !item.trashed);
       if (movable.length === 0) return;
       setMoveModalDefaultTab(preferredTab);
+      setMoveModalDefaultMode(preferredMode);
       setMoveModalItems(movable);
     },
     []
@@ -1489,7 +1491,7 @@ export default function App() {
           ? destination.deleteSource
             ? 'move'
             : 'copy'
-          : 'move');
+          : moveModalDefaultMode);
       const shouldDeleteSource = effectiveMode === 'move';
 
       const destLabel =
@@ -5068,10 +5070,19 @@ export default function App() {
                           )}
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([previewEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                            onClick={() => handleOpenMoveModal([previewEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([previewEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-4 h-4" />
                           </button>
@@ -5247,10 +5258,19 @@ export default function App() {
                         <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([previewEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                            onClick={() => handleOpenMoveModal([previewEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([previewEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-3 h-3" />
                           </button>
@@ -5616,9 +5636,18 @@ export default function App() {
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
+                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
                             className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-4 h-4" />
@@ -5743,9 +5772,18 @@ export default function App() {
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
+                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
                             className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-4 h-4" />
@@ -5884,9 +5922,18 @@ export default function App() {
                         <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
+                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
                             className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-3 h-3" />
@@ -6013,9 +6060,18 @@ export default function App() {
                         <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           <button
                             type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry])}
-                            aria-label="Copier ou déplacer"
-                            title="Copier ou déplacer"
+                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
+                            aria-label="Copier"
+                            title="Copier"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
+                            aria-label="Déplacer"
+                            title="Déplacer"
                             className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
                           >
                             <FolderInput className="w-3 h-3" />
@@ -6809,10 +6865,19 @@ export default function App() {
                                 <>
                                   <button
                                     type="button"
-                                    onClick={() => handleOpenMoveModal([item])}
-                                    aria-label="Copier ou déplacer"
-                                    title="Copier ou déplacer"
-                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                                    onClick={() => handleOpenMoveModal([item], undefined, 'copy')}
+                                    aria-label="Copier"
+                                    title="Copier"
+                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                                  >
+                                    <Copy className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenMoveModal([item], undefined, 'move')}
+                                    aria-label="Déplacer"
+                                    title="Déplacer"
+                                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
                                   >
                                     <FolderInput className="w-4 h-4" />
                                   </button>
@@ -7024,10 +7089,19 @@ export default function App() {
                               )}
                               <button
                                 type="button"
-                                onClick={() => handleOpenMoveModal([item])}
-                                aria-label="Copier ou déplacer"
-                                title="Copier ou déplacer"
-                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                                onClick={() => handleOpenMoveModal([item], undefined, 'copy')}
+                                aria-label="Copier"
+                                title="Copier"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                              >
+                                <Copy className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenMoveModal([item], undefined, 'move')}
+                                aria-label="Déplacer"
+                                title="Déplacer"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
                               >
                                 <FolderInput className="w-3 h-3" />
                               </button>
@@ -8591,10 +8665,11 @@ export default function App() {
         <CleanerModal
           files={files}
           onClose={() => setCleanerOpen(false)}
-          onClean={async (opts) => {
-            const freed = await cleanStorageItems(opts);
+          onCleaned={async () => {
             await refreshData();
-            return freed;
+          }}
+          onRequestAllFilesAccess={async () => {
+            await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
           }}
         />
       )}
@@ -9246,11 +9321,15 @@ export default function App() {
           networks={networks}
           cloudAccounts={cloudAccounts}
           defaultTab={moveModalDefaultTab}
+          defaultMode={moveModalDefaultMode}
+          defaultDeleteSource={moveModalDefaultMode === 'move'}
+          confirmVerb={moveModalDefaultMode === 'move' ? 'Déplacer' : 'Copier'}
           allowDeleteSourceToggle={true}
           onCloudAccountUpdated={handleCloudAccountRefresh}
           onClose={() => {
             setMoveModalItems(null);
             setMoveModalDefaultTab(undefined);
+            setMoveModalDefaultMode('copy');
           }}
           onConfirmMove={handleConfirmMove}
           onRequestAllFilesAccess={async () => {
@@ -9305,9 +9384,9 @@ export default function App() {
               type="button"
               onClick={() => {
                 const chosen = files.filter((f) => selectedIds.has(f.id));
-                handleOpenMoveModal(chosen, 'servers');
+                handleOpenMoveModal(chosen, 'servers', 'copy');
               }}
-              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Server className="w-3.5 h-3.5" />
               Vers serveur / Cloud
@@ -9316,12 +9395,23 @@ export default function App() {
               type="button"
               onClick={() => {
                 const chosen = files.filter((f) => selectedIds.has(f.id));
-                handleOpenMoveModal(chosen);
+                handleOpenMoveModal(chosen, undefined, 'copy');
+              }}
+              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copier
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = files.filter((f) => selectedIds.has(f.id));
+                handleOpenMoveModal(chosen, undefined, 'move');
               }}
               className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <FolderInput className="w-3.5 h-3.5" />
-              Copier / Déplacer
+              Déplacer
             </button>
             <button
               type="button"
@@ -9382,9 +9472,9 @@ export default function App() {
                 const chosen = sortedDesktopItems
                   .filter((i) => selectedDesktopPaths.has(i.path))
                   .map(desktopItemToEntry);
-                handleOpenMoveModal(chosen, 'servers');
+                handleOpenMoveModal(chosen, 'servers', 'copy');
               }}
-              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Server className="w-3.5 h-3.5" />
               Vers serveur / Cloud
@@ -9395,12 +9485,25 @@ export default function App() {
                 const chosen = sortedDesktopItems
                   .filter((i) => selectedDesktopPaths.has(i.path))
                   .map(desktopItemToEntry);
-                handleOpenMoveModal(chosen);
+                handleOpenMoveModal(chosen, undefined, 'copy');
+              }}
+              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copier vers...
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems
+                  .filter((i) => selectedDesktopPaths.has(i.path))
+                  .map(desktopItemToEntry);
+                handleOpenMoveModal(chosen, undefined, 'move');
               }}
               className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <FolderInput className="w-3.5 h-3.5" />
-              Copier / Déplacer
+              Déplacer vers...
             </button>
             <button
               type="button"
@@ -9416,77 +9519,101 @@ export default function App() {
         </div>
       )}
 
-      {isMobileFolderView && mobileFolderState && selectedMobileKeys.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-lg bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center justify-between gap-2.5">
+      {isMobileFolderView && mobileFolderState && selectedMobileKeys.size > 0 && (() => {
+        const buildChosenMobileEntries = () => {
+          const chosen: FileEntry[] = [];
+          for (const key of selectedMobileKeys) {
+            if (key.startsWith('mobile-dir::')) {
+              const dirKey = key.slice('mobile-dir::'.length);
+              const dir = mobileFolderState.listing.directories.find(
+                (d) => (d.path || d.documentId) === dirKey
+              );
+              if (dir) {
+                chosen.push({
+                  id: key,
+                  name: dir.name,
+                  parentId: null,
+                  kind: 'folder',
+                  size: 0,
+                  mimeType: 'inode/directory',
+                  createdAt: Date.now(),
+                  modifiedAt: Date.now(),
+                  trashed: false,
+                  devicePath: dir.path,
+                  deviceUri: dir.uri,
+                  safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                  documentId: dir.documentId,
+                });
+              }
+            } else if (key.startsWith('mobile-fs::')) {
+              const fileKey = key.slice('mobile-fs::'.length);
+              const file = mobileFolderState.listing.files.find(
+                (f) => (f.path || f.uri) === fileKey
+              );
+              if (file) {
+                chosen.push({
+                  id: key,
+                  name: file.name,
+                  parentId: ROOT_IDS.DOCUMENTS,
+                  kind: detectKindFromFilename(file.name, file.mimeType),
+                  size: file.size,
+                  mimeType: file.mimeType,
+                  createdAt: file.modifiedAt,
+                  modifiedAt: file.modifiedAt,
+                  trashed: false,
+                  devicePath: file.path,
+                  deviceUri: file.uri,
+                  parentFolderName: file.parentFolder,
+                });
+              }
+            }
+          }
+          return chosen;
+        };
+        return (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
           <div className="min-w-0">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
               {selectedMobileKeys.size} élément{selectedMobileKeys.size > 1 ? 's' : ''}
             </p>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <button
               type="button"
               onClick={clearSelection}
-              className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
             >
               Annuler
             </button>
             <button
               type="button"
-              onClick={() => {
-                const chosen: FileEntry[] = [];
-                for (const key of selectedMobileKeys) {
-                  if (key.startsWith('mobile-dir::')) {
-                    const dirKey = key.slice('mobile-dir::'.length);
-                    const dir = mobileFolderState.listing.directories.find(
-                      (d) => (d.path || d.documentId) === dirKey
-                    );
-                    if (dir) {
-                      chosen.push({
-                        id: key,
-                        name: dir.name,
-                        parentId: null,
-                        kind: 'folder',
-                        size: 0,
-                        mimeType: 'inode/directory',
-                        createdAt: Date.now(),
-                        modifiedAt: Date.now(),
-                        trashed: false,
-                        devicePath: dir.path,
-                        deviceUri: dir.uri,
-                        safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
-                        documentId: dir.documentId,
-                      });
-                    }
-                  } else if (key.startsWith('mobile-fs::')) {
-                    const fileKey = key.slice('mobile-fs::'.length);
-                    const file = mobileFolderState.listing.files.find(
-                      (f) => (f.path || f.uri) === fileKey
-                    );
-                    if (file) {
-                      chosen.push({
-                        id: key,
-                        name: file.name,
-                        parentId: ROOT_IDS.DOCUMENTS,
-                        kind: detectKindFromFilename(file.name, file.mimeType),
-                        size: file.size,
-                        mimeType: file.mimeType,
-                        createdAt: file.modifiedAt,
-                        modifiedAt: file.modifiedAt,
-                        trashed: false,
-                        devicePath: file.path,
-                        deviceUri: file.uri,
-                        parentFolderName: file.parentFolder,
-                      });
-                    }
-                  }
-                }
-                handleOpenMoveModal(chosen);
-              }}
+              onClick={() =>
+                handleOpenMoveModal(buildChosenMobileEntries(), 'servers', 'copy')
+              }
+              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Server className="w-3.5 h-3.5" />
+              Vers serveur / Cloud
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleOpenMoveModal(buildChosenMobileEntries(), undefined, 'copy')
+              }
+              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copier
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleOpenMoveModal(buildChosenMobileEntries(), undefined, 'move')
+              }
               className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <FolderInput className="w-3.5 h-3.5" />
-              Copier / Déplacer
+              Déplacer
             </button>
             <button
               type="button"
@@ -9500,7 +9627,8 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {contextMenuState && (
         <div
@@ -9573,12 +9701,23 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setContextMenuState(null);
-                    handleOpenMoveModal(items.map(desktopItemToEntry));
+                    handleOpenMoveModal(items.map(desktopItemToEntry), undefined, 'copy');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Copy className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Copier vers...</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleOpenMoveModal(items.map(desktopItemToEntry), undefined, 'move');
                   }}
                   className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
                 >
                   <FolderInput className="w-3.5 h-3.5 text-sky-600" />
-                  <span>Copier / Déplacer vers...</span>
+                  <span>Déplacer vers...</span>
                 </button>
                 {single && (
                   <button
@@ -9757,12 +9896,23 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         setContextMenuState(null);
-                        handleOpenMoveModal(entries);
+                        handleOpenMoveModal(entries, undefined, 'copy');
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2.5 font-medium"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Copier vers...</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        handleOpenMoveModal(entries, undefined, 'move');
                       }}
                       className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
                     >
                       <FolderInput className="w-3.5 h-3.5 text-sky-600" />
-                      <span>Copier / Déplacer vers...</span>
+                      <span>Déplacer vers...</span>
                     </button>
                     {single && (
                       <button
@@ -9875,12 +10025,23 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setContextMenuState(null);
-                    handleOpenMoveModal([entry]);
+                    handleOpenMoveModal([entry], undefined, 'copy');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Copy className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Copier vers...</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleOpenMoveModal([entry], undefined, 'move');
                   }}
                   className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
                 >
                   <FolderInput className="w-3.5 h-3.5 text-sky-600" />
-                  <span>Copier / Déplacer vers...</span>
+                  <span>Déplacer vers...</span>
                 </button>
                 {!safTreeUri && (
                   <>

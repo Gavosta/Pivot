@@ -7,6 +7,7 @@ import {
   CheckSquare,
   ChevronRight,
   Cloud,
+  Copy,
   Download,
   FileArchive,
   FileSpreadsheet,
@@ -2431,10 +2432,25 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   setTransferTarget(null);
                   setTransferTargetPath('');
                 }}
-                className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1"
+                className="h-8 px-2.5 rounded-lg bg-indigo-500/80 hover:bg-indigo-600 text-xs font-semibold flex items-center gap-1"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copier → Serveur
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setServerTransferState({
+                    items: selectedItems,
+                    deleteFromServer: true,
+                  });
+                  setTransferTarget(null);
+                  setTransferTargetPath('');
+                }}
+                className="h-8 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-xs font-semibold flex items-center gap-1"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5" />
-                Vers autre serveur
+                Déplacer → Serveur
               </button>
               <button
                 type="button"
@@ -2555,8 +2571,23 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   }}
                   className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
                 >
+                  <Copy className="w-4 h-4 text-indigo-600" />
+                  Copier vers un autre serveur / Cloud
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionSheetItem;
+                    setActionSheetItem(null);
+                    setServerTransferState({ items: [target], deleteFromServer: true });
+                    setTransferTarget(null);
+                    setTransferTargetPath('');
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
+                >
                   <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                  Transférer vers un autre serveur / Cloud
+                  Déplacer vers un autre serveur / Cloud
                 </button>
 
                 <button
@@ -2873,19 +2904,40 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                       )}
                     </div>
 
-                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer p-2 rounded-lg bg-slate-50">
-                      <input
-                        type="checkbox"
-                        checked={serverTransferState.deleteFromServer}
-                        onChange={(e) =>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
                           setServerTransferState((prev) =>
-                            prev ? { ...prev, deleteFromServer: e.target.checked } : null
+                            prev ? { ...prev, deleteFromServer: false } : null
                           )
                         }
-                        className="w-4 h-4 accent-sky-600 rounded"
-                      />
-                      Déplacer (supprimer de {activeConn.name} après transfert)
-                    </label>
+                        className={`h-9 px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-colors ${
+                          !serverTransferState.deleteFromServer
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Copier (garder)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setServerTransferState((prev) =>
+                            prev ? { ...prev, deleteFromServer: true } : null
+                          )
+                        }
+                        className={`h-9 px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-colors ${
+                          serverTransferState.deleteFromServer
+                            ? 'bg-sky-600 text-white border-sky-600'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <FolderInput className="w-3.5 h-3.5" />
+                        Déplacer (suppr.)
+                      </button>
+                    </div>
 
                     {loadingTransferTargetFolders ? (
                       <p className="py-8 text-center text-xs text-slate-500">
@@ -2936,11 +2988,15 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleConfirmServerToServerTransfer()}
-                    className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                    className={`flex-1 h-10 px-4 rounded-xl text-white text-xs font-semibold ${
+                      serverTransferState.deleteFromServer
+                        ? 'bg-sky-600 hover:bg-sky-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
                   >
                     {serverTransferState.deleteFromServer
                       ? 'Déplacer ici'
-                      : 'Transférer ici'}
+                      : 'Copier ici'}
                   </button>
                 </div>
               )}
@@ -2965,7 +3021,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           onRequestAllFilesAccess={onRequestAllFilesAccess}
           onFolderCreated={onMobileFilesChanged}
           confirmVerb={
-            mobileTransferState.deleteFromServer ? 'Déplacer' : 'Enregistrer'
+            mobileTransferState.deleteFromServer ? 'Déplacer' : 'Copier'
           }
           customSubtitle={
             mobileTransferState.deleteFromServer

@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowRightLeft,
   CheckSquare,
   Cloud,
+  Copy,
   Download,
   FileText,
   Folder,
+  FolderInput,
   FolderPlus,
   RefreshCw,
   Square,
@@ -113,7 +114,10 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Unified Cloud -> Mobile / Pivot / Server / Cloud transfer modal state
-  const [transferSourceItems, setTransferSourceItems] = useState<CloudRemoteItem[] | null>(null);
+  const [transferRequest, setTransferRequest] = useState<{
+    items: CloudRemoteItem[];
+    mode: 'copy' | 'move';
+  } | null>(null);
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,19 +235,21 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const handleConfirmUnifiedTransfer = async (
     destination: MoveDestination
   ): Promise<string | void> => {
-    if (!transferSourceItems || transferSourceItems.length === 0) return;
-    const targetItems = [...transferSourceItems];
+    if (!transferRequest || transferRequest.items.length === 0) return;
+    const targetItems = [...transferRequest.items];
+    const requestedMode = transferRequest.mode;
     const accountSnapshot = liveAccount;
     const folderSnapshot = currentFolderId;
     setError(null);
     setStatusNote(null);
 
-    const shouldDeleteSource = destination.mode
-      ? destination.mode === 'move'
-      : Boolean(
+    const shouldDeleteSource =
+      (destination.mode ?? requestedMode) === 'move' ||
+      Boolean(
+        !destination.mode &&
           (destination.kind === 'lan-server' || destination.kind === 'cloud-account') &&
-            destination.deleteSource
-        );
+          destination.deleteSource
+      );
 
     const destLabel =
       destination.kind === 'lan-server'
@@ -1112,12 +1118,22 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                         <button
                           type="button"
                           disabled={busyId === item.id}
-                          onClick={() => setTransferSourceItems([item])}
-                          title="Copier ou déplacer"
-                          aria-label="Copier ou déplacer"
+                          onClick={() => setTransferRequest({ items: [item], mode: 'copy' })}
+                          title="Copier (garder l’original)"
+                          aria-label="Copier"
                           className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
                         >
-                          <ArrowRightLeft className="w-3.5 h-3.5" />
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => setTransferRequest({ items: [item], mode: 'move' })}
+                          title="Déplacer (supprimer l’original après transfert)"
+                          aria-label="Déplacer"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                        >
+                          <FolderInput className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"
@@ -1154,11 +1170,19 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTransferSourceItems(selectedCloudItems)}
+                  onClick={() => setTransferRequest({ items: selectedCloudItems, mode: 'copy' })}
+                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  Copier
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTransferRequest({ items: selectedCloudItems, mode: 'move' })}
                   className="h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5"
                 >
-                  <ArrowRightLeft className="w-3.5 h-3.5" />
-                  Copier / Déplacer
+                  <FolderInput className="w-3.5 h-3.5" />
+                  Déplacer
                 </button>
                 <button
                   type="button"
@@ -1186,9 +1210,9 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
       )}
 
       {/* Unified Cloud -> Mobile / Pivot / Server / Cloud Transfer Picker */}
-      {transferSourceItems && transferSourceItems.length > 0 && (
+      {transferRequest && transferRequest.items.length > 0 && (
         <MoveFilesModal
-          itemsToMove={transferSourceItems.map((it) => {
+          itemsToMove={transferRequest.items.map((it) => {
             const ts =
               typeof it.modifiedTime === 'number'
                 ? it.modifiedTime
@@ -1214,7 +1238,8 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           cloudAccounts={allCloudAccounts}
           excludeServerId={liveAccount.id}
           allowDeleteSourceToggle={true}
-          defaultMode="move"
+          defaultMode={transferRequest.mode}
+          defaultDeleteSource={transferRequest.mode === 'move'}
           defaultTab={
             Capacitor.isNativePlatform()
               ? 'mobile'
@@ -1223,12 +1248,12 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
               : 'servers'
           }
           onCloudAccountUpdated={handleAccountRefreshed}
-          onClose={() => setTransferSourceItems(null)}
+          onClose={() => setTransferRequest(null)}
           onConfirmMove={handleConfirmUnifiedTransfer}
           onRequestAllFilesAccess={onRequestAllFilesAccess}
           onFolderCreated={onMobileFilesChanged}
-          confirmVerb="Transférer"
-          customSubtitle="Choisissez Déplacer (sans doublon) ou Copier vers le mobile, Pivot ou un serveur"
+          confirmVerb={transferRequest.mode === 'move' ? 'Déplacer' : 'Copier'}
+          customSubtitle="Copier conserve les fichiers sur le Cloud · Déplacer les supprime après transfert"
         />
       )}
 

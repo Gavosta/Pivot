@@ -244,6 +244,7 @@ import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import org.json.JSONObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -6298,6 +6299,404 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     tmpZip.delete();
                 }
             }
+        }).start();
+    }
+
+    private static final class CleanerItemRecord {
+        String id;
+        String name;
+        String path;
+        long size;
+        long modifiedAt;
+        boolean isDirectory;
+        String categoryId;
+        String reason;
+        boolean defaultSelected;
+    }
+
+    private static final class DirMeasureResult {
+        long totalBytes = 0L;
+        int fileCount = 0;
+        long latestModified = 0L;
+    }
+
+    private DirMeasureResult measureAndroidDirSafe(File root, long deadlineMs, int maxEntries) {
+        DirMeasureResult out = new DirMeasureResult();
+        List<File> stack = new ArrayList<>();
+        stack.add(root);
+        int seen = 0;
+        while (!stack.isEmpty() && seen < maxEntries && System.currentTimeMillis() < deadlineMs) {
+            File cur = stack.remove(stack.size() - 1);
+            File[] children = cur.listFiles();
+            if (children == null) continue;
+            for (File ch : children) {
+                if (seen >= maxEntries || System.currentTimeMillis() >= deadlineMs) break;
+                seen++;
+                try {
+                    if (!ch.getCanonicalPath().equals(ch.getAbsolutePath()) && ch.isDirectory()) {
+                        continue;
+                    }
+                } catch (Exception ignored) {
+                }
+                if (ch.isDirectory()) {
+                    stack.add(ch);
+                } else if (ch.isFile()) {
+                    long len = ch.length();
+                    if (len > 0) out.totalBytes += len;
+                    out.fileCount++;
+                    long lm = ch.lastModified();
+                    if (lm > out.latestModified) out.latestModified = lm;
+                }
+            }
+        }
+        if (out.latestModified <= 0) out.latestModified = System.currentTimeMillis();
+        return out;
+    }
+
+    private boolean isProtectedAndroidCleanerPath(String rawPath) {
+        if (rawPath == null || rawPath.trim().isEmpty()) return true;
+        String trimmed = rawPath.trim();
+        if (trimmed.equals("/") || trimmed.length() < 6) return true;
+        String lower = trimmed.toLowerCase(Locale.US);
+        if (lower.contains("ota-bundles") || lower.contains("pivot-user-backup")) return true;
+        File extRoot = Environment.getExternalStorageDirectory();
+        if (extRoot != null && trimmed.equals(extRoot.getAbsolutePath())) return true;
+        if (getContext() != null) {
+            String filesRoot = getContext().getFilesDir().getAbsolutePath();
+            if (trimmed.equals(filesRoot)) return true;
+        }
+        String[] protectedSubdirs = new String[] {
+            "/dcim", "/pictures", "/movies", "/music", "/documents", "/download", "/downloads", "/android", "/android/data", "/android/obb"
+        };
+        if (extRoot != null) {
+            String baseLower = extRoot.getAbsolutePath().toLowerCase(Locale.US);
+            for (String sub : protectedSubdirs) {
+                if (lower.equals(baseLower + sub)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void addCleanerRecord(
+        Map<String, List<CleanerItemRecord>> buckets,
+        Set<String> seenPaths,
+        String catId,
+        String name,
+        String path,
+        long size,
+        long modifiedAt,
+        boolean isDirectory,
+        String reason,
+        boolean defaultSelected
+    ) {
+        if (path == null || seenPaths.contains(path) || isProtectedAndroidCleanerPath(path)) return;
+        seenPaths.add(path);
+        CleanerItemRecord rec = new CleanerItemRecord();
+        rec.id = "and-" + Integer.toHexString(path.hashCode()) + "-" + Math.max(0L, size);
+        rec.name = (name == null || name.isEmpty()) ? path : name;
+        rec.path = path;
+        rec.size = Math.max(0L, size);
+        rec.modifiedAt = modifiedAt > 0 ? modifiedAt : System.currentTimeMillis();
+        rec.isDirectory = isDirectory;
+        rec.categoryId = catId;
+        rec.reason = reason;
+        rec.defaultSelected = defaultSelected;
+        buckets.get(catId).add(rec);
+    }
+
+    @PluginMethod
+    public void scanDeepStorageJunk(PluginCall call) {
+        new Thread(() -> {
+            try {
+                boolean allFilesAccess = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+                long deadlineMs = System.currentTimeMillis() + 8500L;
+
+                Map<String, List<CleanerItemRecord>> buckets = new HashMap<>();
+                buckets.put("app_cache", new ArrayList<>());
+                buckets.put("thumbnails", new ArrayList<>());
+                buckets.put("temp_logs", new ArrayList<>());
+                buckets.put("apks_installers", new ArrayList<>());
+                buckets.put("duplicates_large", new ArrayList<>());
+                buckets.put("empty_items", new ArrayList<>());
+
+                Set<String> seenPaths = new HashSet<>();
+
+                // 1. Pivot internal & external cache directories (excluding ota-bundles)
+                List<File> ownCacheRoots = new ArrayList<>();
+                if (getContext().getCacheDir() != null) ownCacheRoots.add(getContext().getCacheDir());
+                if (getContext().getExternalCacheDir() != null) ownCacheRoots.add(getContext().getExternalCacheDir());
+                for (File cRoot : ownCacheRoots) {
+                    File[] children = cRoot.listFiles();
+                    if (children == null) continue;
+                    for (File ch : children) {
+                        if (ch.getName().contains("ota-bundles")) continue;
+                        if (ch.isDirectory()) {
+                            DirMeasureResult m = measureAndroidDirSafe(ch, deadlineMs, 6000);
+                            if (m.totalBytes > 0) {
+                                addCleanerRecord(buckets, seenPaths, "app_cache", "Cache Pivot — " + ch.getName(), ch.getAbsolutePath(), m.totalBytes, m.latestModified, true, m.fileCount + " fichier(s) en cache", true);
+                            }
+                        } else if (ch.isFile() && ch.length() > 0) {
+                            addCleanerRecord(buckets, seenPaths, "app_cache", ch.getName(), ch.getAbsolutePath(), ch.length(), ch.lastModified(), false, "Cache interne Pivot", true);
+                        }
+                    }
+                }
+
+                // 2. External storage scan (caches, thumbnails, temp/logs, APKs, duplicates, empty items)
+                File primaryRoot = Environment.getExternalStorageDirectory();
+                if (primaryRoot != null && primaryRoot.exists()) {
+                    // Explicit Android/data/*/cache scan where readable
+                    File androidData = new File(primaryRoot, "Android/data");
+                    if (androidData.exists() && androidData.isDirectory()) {
+                        File[] appDirs = androidData.listFiles();
+                        if (appDirs != null) {
+                            for (File appDir : appDirs) {
+                                if (System.currentTimeMillis() >= deadlineMs) break;
+                                if (!appDir.isDirectory()) continue;
+                                File cacheSub = new File(appDir, "cache");
+                                if (cacheSub.exists() && cacheSub.isDirectory()) {
+                                    DirMeasureResult m = measureAndroidDirSafe(cacheSub, deadlineMs, 4000);
+                                    if (m.totalBytes > 4096) {
+                                        addCleanerRecord(buckets, seenPaths, "app_cache", "Cache " + appDir.getName(), cacheSub.getAbsolutePath(), m.totalBytes, m.latestModified, true, m.fileCount + " fichier(s) en cache", true);
+                                    }
+                                }
+                                File codeCacheSub = new File(appDir, "code_cache");
+                                if (codeCacheSub.exists() && codeCacheSub.isDirectory()) {
+                                    DirMeasureResult m = measureAndroidDirSafe(codeCacheSub, deadlineMs, 3000);
+                                    if (m.totalBytes > 4096) {
+                                        addCleanerRecord(buckets, seenPaths, "app_cache", "Code Cache " + appDir.getName(), codeCacheSub.getAbsolutePath(), m.totalBytes, m.latestModified, true, m.fileCount + " fichier(s)", true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Iterative walk across external storage (excluding /Android/data and /Android/obb contents already handled)
+                    List<File> dirQueue = new ArrayList<>();
+                    List<Integer> depthQueue = new ArrayList<>();
+                    dirQueue.add(primaryRoot);
+                    depthQueue.add(0);
+
+                    String androidDataPath = new File(primaryRoot, "Android/data").getAbsolutePath();
+                    String androidObbPath = new File(primaryRoot, "Android/obb").getAbsolutePath();
+
+                    while (!dirQueue.isEmpty() && System.currentTimeMillis() < deadlineMs) {
+                        File cur = dirQueue.remove(0);
+                        int depth = depthQueue.remove(0);
+                        String curAbs = cur.getAbsolutePath();
+                        if (curAbs.equals(androidDataPath) || curAbs.equals(androidObbPath)) continue;
+
+                        File[] children = cur.listFiles();
+                        if (children == null) {
+                            continue;
+                        }
+                        if (children.length == 0 && depth > 0 && !isProtectedAndroidCleanerPath(curAbs)) {
+                            addCleanerRecord(buckets, seenPaths, "empty_items", cur.getName(), curAbs, 0L, cur.lastModified(), true, "Dossier vide", true);
+                            continue;
+                        }
+
+                        for (File ch : children) {
+                            if (System.currentTimeMillis() >= deadlineMs) break;
+                            String name = ch.getName();
+                            String lower = name.toLowerCase(Locale.US);
+                            String chAbs = ch.getAbsolutePath();
+
+                            if (ch.isDirectory()) {
+                                if (lower.equals(".thumbnails") || lower.equals(".thumbs") || lower.equals("thumbs")) {
+                                    DirMeasureResult m = measureAndroidDirSafe(ch, deadlineMs, 6000);
+                                    if (m.totalBytes > 0 || m.fileCount > 0) {
+                                        addCleanerRecord(buckets, seenPaths, "thumbnails", "Miniatures (" + (cur.getName().isEmpty() ? "Stockage" : cur.getName()) + ")", chAbs, m.totalBytes, m.latestModified, true, m.fileCount + " miniature(s)", true);
+                                    }
+                                    continue;
+                                }
+                                if (lower.equals(".cache") || lower.equals("cache") || lower.equals("tmp") || lower.equals("temp")) {
+                                    if (depth >= 1) {
+                                        DirMeasureResult m = measureAndroidDirSafe(ch, deadlineMs, 4000);
+                                        if (m.totalBytes > 4096) {
+                                            addCleanerRecord(buckets, seenPaths, "app_cache", cur.getName() + "/" + name, chAbs, m.totalBytes, m.latestModified, true, m.fileCount + " fichier(s)", true);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if (depth < 7 && !chAbs.equals(androidDataPath) && !chAbs.equals(androidObbPath)) {
+                                    dirQueue.add(ch);
+                                    depthQueue.add(depth + 1);
+                                }
+                            } else if (ch.isFile()) {
+                                long size = Math.max(0L, ch.length());
+                                long lm = ch.lastModified();
+                                if (size == 0L) {
+                                    addCleanerRecord(buckets, seenPaths, "empty_items", name, chAbs, 0L, lm, false, "Fichier vide (0 octet)", true);
+                                } else if (lower.startsWith(".trashed-") || lower.equals("thumbs.db") || lower.equals(".ds_store") || lower.endsWith(".thm")) {
+                                    addCleanerRecord(buckets, seenPaths, "thumbnails", name, chAbs, size, lm, false, "Miniature / corbeille système", true);
+                                } else if (lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".log") || lower.endsWith(".dmp") || lower.endsWith(".bak") || lower.endsWith(".crdownload") || lower.endsWith(".part") || lower.endsWith(".partial")) {
+                                    addCleanerRecord(buckets, seenPaths, "temp_logs", name, chAbs, size, lm, false, "Temporaire / journal / incomplet", true);
+                                } else if (lower.endsWith(".apk") || lower.endsWith(".xapk") || lower.endsWith(".apks") || lower.endsWith(".aab") || lower.endsWith(".obb")) {
+                                    addCleanerRecord(buckets, seenPaths, "apks_installers", name, chAbs, size, lm, false, "Installateur Android (" + cur.getName() + ")", false);
+                                } else if (name.matches(".*\\\\(\\\\d+\\\\)\\\\.[^.]+$") || lower.matches(".*-\\\\s*copie(\\\\s*\\\\(\\\\d+\\\\))?\\\\.[^.]+$") || ((lower.endsWith(".iso") || lower.endsWith(".img") || lower.endsWith(".bin")) && size > 50L * 1024L * 1024L)) {
+                                    addCleanerRecord(buckets, seenPaths, "duplicates_large", name, chAbs, size, lm, false, name.matches(".*\\\\(\\\\d+\\\\)\\\\.[^.]+$") ? "Copie en double probable" : "Gros fichier image disque", false);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Category metadata descriptors
+                String[][] catDefs = new String[][] {
+                    { "app_cache", "Caches d’applications & Pivot", "Caches temporaires des applications (sans supprimer vos comptes ni vos médias).", "safe", "1" },
+                    { "thumbnails", "Miniatures & fichiers cachés", "Vignettes de galerie et éléments résiduels (.thumbnails, .trashed).", "safe", "1" },
+                    { "temp_logs", "Temporaires, journaux & incomplets", "Fichiers .tmp, .log, .bak et téléchargements interrompus.", "safe", "1" },
+                    { "apks_installers", "Installateurs & paquets (.APK)", "Fichiers d’installation APK déjà téléchargés (vérifiez avant de supprimer).", "review", "0" },
+                    { "duplicates_large", "Doublons & gros résidus", "Fichiers en double (1), (2) et gros fichiers image disque.", "review", "0" },
+                    { "empty_items", "Dossiers vides & fichiers 0 octet", "Éléments vides qui encombrent vos répertoires.", "safe", "1" }
+                };
+
+                List<JSObject> categoryObjects = new ArrayList<>();
+                final Map<String, Long> categoryTotals = new HashMap<>();
+                long grandTotal = 0L;
+                int totalCount = 0;
+
+                for (String[] def : catDefs) {
+                    String catId = def[0];
+                    List<CleanerItemRecord> list = buckets.get(catId);
+                    if (list == null || list.isEmpty()) continue;
+
+                    // Sort items DESCENDING by size
+                    Collections.sort(list, (a, b) -> Long.compare(b.size, a.size));
+                    int limit = Math.min(250, list.size());
+                    JSArray itemsArr = new JSArray();
+                    long catBytes = 0L;
+                    for (int i = 0; i < limit; i++) {
+                        CleanerItemRecord it = list.get(i);
+                        catBytes += it.size;
+                        JSObject obj = new JSObject();
+                        obj.put("id", it.id);
+                        obj.put("name", it.name);
+                        obj.put("path", it.path);
+                        obj.put("size", it.size);
+                        obj.put("modifiedAt", it.modifiedAt);
+                        obj.put("isDirectory", it.isDirectory);
+                        obj.put("categoryId", it.categoryId);
+                        obj.put("source", "android");
+                        obj.put("reason", it.reason);
+                        obj.put("defaultSelected", it.defaultSelected);
+                        itemsArr.put(obj);
+                    }
+
+                    JSObject catObj = new JSObject();
+                    catObj.put("id", catId);
+                    catObj.put("title", def[1]);
+                    catObj.put("description", def[2]);
+                    catObj.put("safetyLevel", def[3]);
+                    catObj.put("defaultSelected", "1".equals(def[4]));
+                    catObj.put("totalBytes", catBytes);
+                    catObj.put("itemCount", limit);
+                    catObj.put("items", itemsArr);
+                    categoryObjects.add(catObj);
+                    categoryTotals.put(catId, catBytes);
+                    grandTotal += catBytes;
+                    totalCount += limit;
+                }
+
+                // Sort categories DESCENDING by totalBytes
+                Collections.sort(categoryObjects, (a, b) -> {
+                    String ida = a.optString("id", "");
+                    String idb = b.optString("id", "");
+                    long sa = categoryTotals.containsKey(ida) ? categoryTotals.get(ida) : 0L;
+                    long sb = categoryTotals.containsKey(idb) ? categoryTotals.get(idb) : 0L;
+                    return Long.compare(sb, sa);
+                });
+
+                JSArray catsArr = new JSArray();
+                for (JSObject c : categoryObjects) catsArr.put(c);
+
+                JSObject res = new JSObject();
+                res.put("scannedAt", System.currentTimeMillis());
+                res.put("allFilesAccess", allFilesAccess);
+                res.put("totalReclaimableBytes", grandTotal);
+                res.put("totalItems", totalCount);
+                res.put("categories", catsArr);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur lors de l’analyse du stockage : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void deleteDeepStorageItems(PluginCall call) {
+        JSArray items = call.getArray("items");
+        new Thread(() -> {
+            int deletedCount = 0;
+            int failedCount = 0;
+            long freedBytes = 0L;
+            JSArray errors = new JSArray();
+            List<String> scanPaths = new ArrayList<>();
+
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject obj = items.optJSONObject(i);
+                    if (obj == null) continue;
+                    String path = obj.optString("path", "");
+                    long declaredSize = obj.optLong("size", 0L);
+                    if (path.isEmpty() || isProtectedAndroidCleanerPath(path)) {
+                        failedCount++;
+                        continue;
+                    }
+                    File target = new File(path);
+                    if (!target.exists()) {
+                        deletedCount++;
+                        freedBytes += Math.max(0L, declaredSize);
+                        continue;
+                    }
+                    try {
+                        if (target.isDirectory()) {
+                            deleteDirectoryTree(target);
+                            if (!target.exists()) {
+                                deletedCount++;
+                                freedBytes += Math.max(0L, declaredSize);
+                            } else {
+                                failedCount++;
+                            }
+                        } else {
+                            long realLen = target.length();
+                            if (target.delete()) {
+                                deletedCount++;
+                                freedBytes += realLen > 0 ? realLen : Math.max(0L, declaredSize);
+                                scanPaths.add(path);
+                            } else {
+                                failedCount++;
+                                if (errors.length() < 8) {
+                                    errors.put(target.getName() + " : accès refusé");
+                                }
+                            }
+                        }
+                    } catch (Exception ex) {
+                        failedCount++;
+                        if (errors.length() < 8) {
+                            errors.put(target.getName() + " : " + ex.getMessage());
+                        }
+                    }
+                }
+            }
+
+            if (!scanPaths.isEmpty()) {
+                try {
+                    MediaScannerConnection.scanFile(
+                        getContext(),
+                        scanPaths.toArray(new String[0]),
+                        null,
+                        null
+                    );
+                } catch (Exception ignored) {
+                }
+            }
+
+            JSObject res = new JSObject();
+            res.put("deletedCount", deletedCount);
+            res.put("failedCount", failedCount);
+            res.put("freedBytes", freedBytes);
+            res.put("errors", errors);
+            call.resolve(res);
         }).start();
     }
 }

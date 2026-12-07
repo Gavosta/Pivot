@@ -1,5 +1,9 @@
 import { type PluginListenerHandle, registerPlugin } from '@capacitor/core';
-import type { InstalledAppEntry } from '../types/files';
+import type {
+  DeepCleanCategory,
+  DeepCleanDeleteResult,
+  InstalledAppEntry,
+} from '../types/files';
 
 export interface DeviceStorageStatusResult {
   granted: boolean;
@@ -246,6 +250,16 @@ export interface PivotDeviceSyncPlugin {
     tag?: string;
     buildId?: string;
   }): Promise<{ installed: boolean; basePath: string; fileCount: number }>;
+  scanDeepStorageJunk(): Promise<{
+    scannedAt: number;
+    allFilesAccess: boolean;
+    totalReclaimableBytes: number;
+    totalItems: number;
+    categories: DeepCleanCategory[];
+  }>;
+  deleteDeepStorageItems(options: {
+    items: Array<{ path: string; isDirectory?: boolean; size?: number }>;
+  }): Promise<DeepCleanDeleteResult>;
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;

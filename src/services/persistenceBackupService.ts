@@ -8,6 +8,7 @@ import type {
 } from '../types/files';
 
 const BACKUP_FILE_NAME = 'pivot-user-backup.json';
+const BACKUP_BAK_FILE_NAME = 'pivot-user-backup.bak.json';
 const DB_NAME = 'pivot_explorateur_db';
 const DB_VERSION = 2;
 const CLOUD_ACCOUNTS_KEY = 'pivot_cloud_accounts_v1';
@@ -34,6 +35,7 @@ export interface PersistentUserBackupPayload {
 let restorePromise: Promise<boolean> | null = null;
 let backupTimer: number | null = null;
 let backupInFlight: Promise<boolean> | null = null;
+let lifecycleBound = false;
 
 function isElectronEnv(): boolean {
   if (typeof window === 'undefined') return false;
@@ -169,12 +171,13 @@ async function buildCurrentSnapshot(): Promise<PersistentUserBackupPayload> {
 }
 
 async function writeSnapshotToDurableStorage(snapshot: PersistentUserBackupPayload): Promise<boolean> {
+  const serialized = JSON.stringify(snapshot);
   if (isElectronEnv()) {
     try {
       const res = await fetch('/__pivot_desktop/user-state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(snapshot),
+        body: serialized,
       });
       return res.ok;
     } catch {
@@ -185,8 +188,15 @@ async function writeSnapshotToDurableStorage(snapshot: PersistentUserBackupPaylo
   if (Capacitor.isNativePlatform()) {
     try {
       await Filesystem.writeFile({
+        path: BACKUP_BAK_FILE_NAME,
+        data: serialized,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      }).catch(() => {});
+      await Filesystem.writeFile({
         path: BACKUP_FILE_NAME,
-        data: JSON.stringify(snapshot),
+        data: serialized,
         directory: Directory.Data,
         encoding: Encoding.UTF8,
         recursive: true,
@@ -198,6 +208,25 @@ async function writeSnapshotToDurableStorage(snapshot: PersistentUserBackupPaylo
   }
 
   return false;
+}
+
+async function readNativeBackupFile(fileName: string): Promise<PersistentUserBackupPayload | null> {
+  try {
+    const file = await Filesystem.readFile({
+      path: fileName,
+      directory: Directory.Data,
+      encoding: Encoding.UTF8,
+    });
+    const text = typeof file.data === 'string' ? file.data : '';
+    if (!text) return null;
+    const parsed = JSON.parse(text) as PersistentUserBackupPayload;
+    if (parsed && parsed.version === 1) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 async function readSnapshotFromDurableStorage(): Promise<PersistentUserBackupPayload | null> {
@@ -219,22 +248,9 @@ async function readSnapshotFromDurableStorage(): Promise<PersistentUserBackupPay
   }
 
   if (Capacitor.isNativePlatform()) {
-    try {
-      const file = await Filesystem.readFile({
-        path: BACKUP_FILE_NAME,
-        directory: Directory.Data,
-        encoding: Encoding.UTF8,
-      });
-      const text = typeof file.data === 'string' ? file.data : '';
-      if (!text) return null;
-      const parsed = JSON.parse(text) as PersistentUserBackupPayload;
-      if (parsed && parsed.version === 1) {
-        return parsed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
+    const primary = await readNativeBackupFile(BACKUP_FILE_NAME);
+    if (primary) return primary;
+    return readNativeBackupFile(BACKUP_BAK_FILE_NAME);
   }
 
   return null;
@@ -243,6 +259,10 @@ async function readSnapshotFromDurableStorage(): Promise<PersistentUserBackupPay
 export async function backupPersistentStateNow(): Promise<boolean> {
   if (!isElectronEnv() && !Capacitor.isNativePlatform()) {
     return false;
+  }
+  if (backupTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(backupTimer);
+    backupTimer = null;
   }
   if (backupInFlight) return backupInFlight;
   backupInFlight = (async () => {
@@ -258,9 +278,34 @@ export async function backupPersistentStateNow(): Promise<boolean> {
   return backupInFlight;
 }
 
+function bindBackupLifecycleOnce(): void {
+  if (lifecycleBound || typeof window === 'undefined') return;
+  if (!isElectronEnv() && !Capacitor.isNativePlatform()) return;
+  lifecycleBound = true;
+
+  const flushOnExit = () => {
+    if (backupTimer !== null) {
+      window.clearTimeout(backupTimer);
+      backupTimer = null;
+    }
+    void backupPersistentStateNow();
+  };
+
+  window.addEventListener('pagehide', flushOnExit);
+  window.addEventListener('beforeunload', flushOnExit);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnExit();
+      }
+    });
+  }
+}
+
 export function schedulePersistentBackup(delayMs = 900): void {
   if (typeof window === 'undefined') return;
   if (!isElectronEnv() && !Capacitor.isNativePlatform()) return;
+  bindBackupLifecycleOnce();
   if (backupTimer !== null) {
     window.clearTimeout(backupTimer);
   }
@@ -274,29 +319,56 @@ export async function restorePersistentStateIfNeeded(): Promise<boolean> {
   if (!isElectronEnv() && !Capacitor.isNativePlatform()) {
     return false;
   }
+  bindBackupLifecycleOnce();
   if (restorePromise) return restorePromise;
 
   restorePromise = (async () => {
     try {
       const snapshot = await readSnapshotFromDurableStorage();
       if (!snapshot) {
-        // Seed initial backup if user already has data
         void backupPersistentStateNow();
         return false;
       }
 
       let restoredSomething = false;
 
-      // 1. Restore missing Cloud Accounts
+      // 1. Restore missing Cloud Accounts & replenish missing tokens/credentials from backup
       if (Array.isArray(snapshot.cloudAccounts) && snapshot.cloudAccounts.length > 0) {
         try {
           const rawExisting = localStorage.getItem(CLOUD_ACCOUNTS_KEY);
           const existing = rawExisting ? (JSON.parse(rawExisting) as CloudAccount[]) : [];
-          const existingIds = new Set(Array.isArray(existing) ? existing.map((a) => a.id) : []);
-          const missingAccounts = snapshot.cloudAccounts.filter((a) => a && a.id && !existingIds.has(a.id));
-          if (missingAccounts.length > 0) {
-            const merged = [...(Array.isArray(existing) ? existing : []), ...missingAccounts];
-            localStorage.setItem(CLOUD_ACCOUNTS_KEY, JSON.stringify(merged));
+          const existingList = Array.isArray(existing) ? existing : [];
+          const backupById = new Map<string, CloudAccount>(
+            snapshot.cloudAccounts.filter((a) => a && a.id).map((a) => [a.id, a])
+          );
+          let changedCloud = false;
+          const merged = existingList.map((localAcc) => {
+            const bak = backupById.get(localAcc.id);
+            if (!bak) return localAcc;
+            const patched: CloudAccount = { ...localAcc };
+            if (!patched.accessToken && bak.accessToken) {
+              patched.accessToken = bak.accessToken;
+              changedCloud = true;
+            }
+            if (!patched.refreshToken && bak.refreshToken) {
+              patched.refreshToken = bak.refreshToken;
+              changedCloud = true;
+            }
+            if (!patched.password && bak.password) {
+              patched.password = bak.password;
+              changedCloud = true;
+            }
+            return patched;
+          });
+          const existingIds = new Set(existingList.map((a) => a.id));
+          const missingAccounts = snapshot.cloudAccounts.filter(
+            (a) => a && a.id && !existingIds.has(a.id)
+          );
+          if (missingAccounts.length > 0 || changedCloud) {
+            localStorage.setItem(
+              CLOUD_ACCOUNTS_KEY,
+              JSON.stringify([...merged, ...missingAccounts])
+            );
             restoredSomething = true;
           }
         } catch {

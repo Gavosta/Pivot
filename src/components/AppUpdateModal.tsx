@@ -15,6 +15,7 @@ import {
   getCurrentAppInfo,
 } from '../services/appUpdateService';
 import { formatBytes } from '../services/fileStore';
+import { backupPersistentStateNow } from '../services/persistenceBackupService';
 
 interface AppUpdateModalProps {
   initialCheckResult?: UpdateCheckResult | null;
@@ -199,6 +200,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                         href={result.winInstallerAsset.browserDownloadUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() => void backupPersistentStateNow()}
                         className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -210,6 +212,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                         href={result.winPortableAsset.browserDownloadUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() => void backupPersistentStateNow()}
                         className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -221,6 +224,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                         href={result.apkAsset.browserDownloadUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() => void backupPersistentStateNow()}
                         className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 hover:text-sky-800 underline underline-offset-2"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -232,6 +236,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                         href={result.winInstallerAsset.browserDownloadUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() => void backupPersistentStateNow()}
                         className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
@@ -239,6 +244,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                       </a>
                     )}
                   </div>
+                  <p className="mt-2.5 text-[11px] text-slate-600 bg-white/75 rounded-lg px-2.5 py-1.5 border border-slate-200/70">
+                    Vos connexions serveurs, comptes Cloud, signatures et réglages sont conservés automatiquement durant la mise à jour.
+                  </p>
                 </div>
               </div>
 

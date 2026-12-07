@@ -1765,12 +1765,12 @@ export async function listSavedSignatures(): Promise<SavedSignature[]> {
 
 export async function saveSignatureProfile(sig: SavedSignature): Promise<void> {
   await idbPut('signatures', sig);
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
 }
 
 export async function deleteSignatureProfile(id: string): Promise<void> {
   await idbDelete('signatures', id);
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
 }
 
 export async function listNetworkConnections(): Promise<NetworkConnection[]> {
@@ -1780,12 +1780,12 @@ export async function listNetworkConnections(): Promise<NetworkConnection[]> {
 
 export async function saveNetworkConnection(conn: NetworkConnection): Promise<void> {
   await idbPut('networks', conn);
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
 }
 
 export async function deleteNetworkConnection(id: string): Promise<void> {
   await idbDelete('networks', id);
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
 }
 
 export async function downloadOrShareFile(entry: FileEntry, bytes: Uint8Array): Promise<void> {

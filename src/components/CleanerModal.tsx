@@ -1,161 +1,626 @@
-import React, { useState } from 'react';
-import { CheckCircle2, Sparkles, Trash2, X } from 'lucide-react';
-import type { FileEntry } from '../types/files';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileText,
+  Folder,
+  HardDrive,
+  Image as ImageIcon,
+  Loader2,
+  Package,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  DeepCleanCategory,
+  DeepCleanDeleteResult,
+  DeepCleanItem,
+  DeepCleanScanResult,
+  FileEntry,
+} from '../types/files';
+import {
+  executeDeepStorageClean,
+  scanDeepStorageJunk,
+} from '../services/deviceSyncService';
 import { formatBytes } from '../services/fileStore';
 
 interface CleanerModalProps {
   files: FileEntry[];
   onClose: () => void;
-  onClean: (options: { cleanCache: boolean; emptyTrash: boolean }) => Promise<number>;
+  onCleaned: () => Promise<void>;
+  onRequestAllFilesAccess?: () => Promise<void>;
+}
+
+function CategoryIcon({ categoryId }: { categoryId: string }) {
+  switch (categoryId) {
+    case 'app_cache':
+    case 'pivot_trash_cache':
+      return <HardDrive className="w-4 h-4 text-sky-600 shrink-0" />;
+    case 'thumbnails':
+      return <ImageIcon className="w-4 h-4 text-indigo-600 shrink-0" />;
+    case 'logs_dumps':
+      return <FileText className="w-4 h-4 text-amber-600 shrink-0" />;
+    case 'installers':
+    case 'apks_installers':
+      return <Package className="w-4 h-4 text-orange-600 shrink-0" />;
+    case 'incomplete_junk':
+    case 'duplicates_large':
+      return <Copy className="w-4 h-4 text-purple-600 shrink-0" />;
+    case 'empty_items':
+      return <Folder className="w-4 h-4 text-slate-600 shrink-0" />;
+    default:
+      return <Trash2 className="w-4 h-4 text-sky-600 shrink-0" />;
+  }
 }
 
 export const CleanerModal: React.FC<CleanerModalProps> = ({
   files,
   onClose,
-  onClean,
+  onCleaned,
+  onRequestAllFilesAccess,
 }) => {
-  const [cleanCache, setCleanCache] = useState(true);
-  const [emptyTrash, setEmptyTrash] = useState(true);
+  const [scanning, setScanning] = useState(true);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<DeepCleanScanResult | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [expandedCats, setExpandedCats] = useState<Set<string>>(new Set());
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [cleaning, setCleaning] = useState(false);
-  const [freedResult, setFreedResult] = useState<number | null>(null);
+  const [cleanResult, setCleanResult] = useState<DeepCleanDeleteResult | null>(null);
 
-  const cacheBytes = files
-    .filter((f) => !f.trashed && f.isCache && f.kind !== 'folder')
-    .reduce((acc, f) => acc + f.size, 0);
-  const trashItems = files.filter((f) => f.trashed);
-  const trashBytes = trashItems.reduce((acc, f) => acc + f.size, 0);
-
-  const selectedBytes =
-    (cleanCache ? cacheBytes : 0) + (emptyTrash ? trashBytes : 0);
-
-  const handleClean = async () => {
-    setCleaning(true);
+  const runDeepScan = useCallback(async () => {
+    setScanning(true);
+    setScanError(null);
+    setConfirmingDelete(false);
+    setCleanResult(null);
     try {
-      const freed = await onClean({ cleanCache, emptyTrash });
-      setFreedResult(freed);
+      const res = await scanDeepStorageJunk(files);
+      setScanResult(res);
+      const initialSelected = new Set<string>();
+      for (const cat of res.categories) {
+        for (const item of cat.items) {
+          if (item.defaultSelected) {
+            initialSelected.add(item.id);
+          }
+        }
+      }
+      setSelectedIds(initialSelected);
+      if (res.categories.length > 0) {
+        setExpandedCats(new Set([res.categories[0].id]));
+      } else {
+        setExpandedCats(new Set());
+      }
+    } catch (err) {
+      setScanError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’analyser le stockage en profondeur.'
+      );
+    } finally {
+      setScanning(false);
+    }
+  }, [files]);
+
+  useEffect(() => {
+    void runDeepScan();
+  }, [runDeepScan]);
+
+  const allItems = useMemo(() => {
+    if (!scanResult) return [] as DeepCleanItem[];
+    return scanResult.categories.flatMap((c) => c.items);
+  }, [scanResult]);
+
+  const selectedItems = useMemo(
+    () => allItems.filter((it) => selectedIds.has(it.id)),
+    [allItems, selectedIds]
+  );
+
+  const selectedBytes = useMemo(
+    () => selectedItems.reduce((acc, it) => acc + (it.size || 0), 0),
+    [selectedItems]
+  );
+
+  const keptBytes = useMemo(
+    () =>
+      Math.max(0, (scanResult?.totalReclaimableBytes || 0) - selectedBytes),
+    [scanResult, selectedBytes]
+  );
+
+  const toggleItem = (id: string) => {
+    setConfirmingDelete(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleCategoryAll = (cat: DeepCleanCategory) => {
+    setConfirmingDelete(false);
+    const catIds = cat.items.map((it) => it.id);
+    const allChecked = catIds.length > 0 && catIds.every((id) => selectedIds.has(id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allChecked) {
+        for (const id of catIds) next.delete(id);
+      } else {
+        for (const id of catIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleExpandCategory = (catId: string) => {
+    setExpandedCats((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) next.delete(catId);
+      else next.add(catId);
+      return next;
+    });
+  };
+
+  const selectAllItems = () => {
+    setConfirmingDelete(false);
+    setSelectedIds(new Set(allItems.map((it) => it.id)));
+  };
+
+  const selectRecommendedOnly = () => {
+    setConfirmingDelete(false);
+    setSelectedIds(
+      new Set(allItems.filter((it) => it.defaultSelected).map((it) => it.id))
+    );
+  };
+
+  const keepEverything = () => {
+    setConfirmingDelete(false);
+    setSelectedIds(new Set());
+  };
+
+  const handleExecuteClean = async () => {
+    if (selectedItems.length === 0) return;
+    setCleaning(true);
+    setConfirmingDelete(false);
+    try {
+      const res = await executeDeepStorageClean(selectedItems);
+      setCleanResult(res);
+      await onCleaned();
+    } catch (err) {
+      setScanError(
+        err instanceof Error ? err.message : 'Erreur pendant le nettoyage.'
+      );
     } finally {
       setCleaning(false);
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-sky-600" />
-            <h2 className="text-base font-semibold text-slate-900">
-              Nettoyeur de stockage
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fermer"
-            className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+  const platformBadgeLabel =
+    scanResult?.platform === 'windows'
+      ? 'Windows — Analyse système approfondie'
+      : scanResult?.platform === 'android'
+      ? 'Android — Analyse stockage complet'
+      : 'Pivot — Analyse locale';
 
-        <div className="p-5 space-y-4">
-          {freedResult !== null ? (
-            <div className="py-6 text-center space-y-3">
-              <div className="w-14 h-14 mx-auto rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                <CheckCircle2 className="w-8 h-8" />
-              </div>
-              <p className="text-lg font-semibold text-slate-900">
-                Nettoyage terminé
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-slate-900 truncate">
+                Nettoyage approfondi du stockage
+              </h2>
+              <p className="text-xs text-slate-500 truncate">
+                {platformBadgeLabel} · Trié du plus volumineux au plus petit
               </p>
-              <p className="text-sm text-slate-600 tabular-nums">
-                {formatBytes(freedResult)} libérés sur le stockage principal.
-              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {!scanning && !cleaning && (
               <button
                 type="button"
-                onClick={onClose}
-                className="mt-2 w-full h-11 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
+                onClick={() => void runDeepScan()}
+                title="Réanalyser"
+                className="h-9 px-2.5 rounded-xl text-slate-600 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5"
               >
-                Terminer
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Réanalyser</span>
               </button>
-            </div>
-          ) : (
-            <>
-              <div className="rounded-xl bg-sky-50/70 border border-sky-100 p-4 flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-medium text-sky-800">
-                    Espace récupérable
-                  </p>
-                  <p className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
-                    {formatBytes(selectedBytes)}
-                  </p>
-                </div>
-                <Trash2 className="w-7 h-7 text-sky-600" />
+            )}
+            <button
+              type="button"
+              disabled={cleaning}
+              onClick={onClose}
+              aria-label="Fermer"
+              className="min-w-[40px] min-h-[40px] -mr-1.5 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3.5">
+          {cleanResult ? (
+            <div className="py-6 text-center space-y-3.5">
+              <div className="w-16 h-16 mx-auto rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                <CheckCircle2 className="w-9 h-9" />
               </div>
-
-              <label className="flex items-center justify-between p-3.5 rounded-xl border border-slate-200 cursor-pointer hover:bg-slate-50 transition-colors">
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={cleanCache}
-                    onChange={(e) => setCleanCache(e.target.checked)}
-                    className="w-5 h-5 accent-sky-600 rounded"
-                  />
-                  <div>
-                    <p className="text-sm font-medium text-slate-900">
-                      Cache système &amp; miniatures
+              <div className="space-y-1">
+                <p className="text-lg font-semibold text-slate-900">
+                  Nettoyage terminé
+                </p>
+                <p className="text-sm text-slate-600 tabular-nums">
+                  <span className="font-bold text-emerald-700">
+                    {formatBytes(cleanResult.freedBytes)}
+                  </span>{' '}
+                  libérés ({cleanResult.deletedCount} élément
+                  {cleanResult.deletedCount > 1 ? 's' : ''} supprimé
+                  {cleanResult.deletedCount > 1 ? 's' : ''})
+                </p>
+                {cleanResult.failedCount > 0 && (
+                  <p className="text-xs text-amber-700">
+                    {cleanResult.failedCount} élément(s) verrouillé(s) par une application en cours d’exécution ont été ignorés sans erreur.
+                  </p>
+                )}
+              </div>
+              {cleanResult.errors.length > 0 && (
+                <div className="max-w-md mx-auto text-left rounded-xl bg-amber-50 border border-amber-200 p-3 text-[11px] text-amber-900 space-y-1">
+                  {cleanResult.errors.map((e, idx) => (
+                    <p key={idx} className="truncate">
+                      • {e}
                     </p>
-                    <p className="text-xs text-slate-500">
-                      Fichiers temporaires Android
-                    </p>
-                  </div>
+                  ))}
                 </div>
-                <span className="text-sm font-semibold text-slate-700 tabular-nums">
-                  {formatBytes(cacheBytes)}
-                </span>
-              </label>
-
-              <label className="flex items-center justify-between p-3.5 rounded-xl border border-slate-200 cursor-pointer hover:bg-slate-50 transition-colors">
-                <div className="flex items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={emptyTrash}
-                    onChange={(e) => setEmptyTrash(e.target.checked)}
-                    className="w-5 h-5 accent-sky-600 rounded"
-                  />
-                  <div>
-                    <p className="text-sm font-medium text-slate-900">
-                      Vider la Corbeille
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {trashItems.length} élément{trashItems.length > 1 ? 's' : ''} supprimé{trashItems.length > 1 ? 's' : ''}
-                    </p>
-                  </div>
-                </div>
-                <span className="text-sm font-semibold text-slate-700 tabular-nums">
-                  {formatBytes(trashBytes)}
-                </span>
-              </label>
-
-              <div className="flex items-center gap-3 pt-2">
+              )}
+              <div className="flex items-center justify-center gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => void runDeepScan()}
+                  className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Nouvelle analyse
+                </button>
                 <button
                   type="button"
                   onClick={onClose}
-                  className="flex-1 h-11 rounded-xl border border-slate-200 text-slate-700 text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="h-10 px-6 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                >
+                  Terminer
+                </button>
+              </div>
+            </div>
+          ) : scanning ? (
+            <div className="py-14 text-center space-y-3">
+              <Loader2 className="w-8 h-8 text-sky-600 animate-spin mx-auto" />
+              <div>
+                <p className="text-sm font-semibold text-slate-900">
+                  Analyse approfondie en cours...
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Recherche des caches, fichiers temporaires, journaux, miniatures, doublons et installateurs volumineux.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {scanError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{scanError}</span>
+                </div>
+              )}
+
+              {scanResult && scanResult.platform === 'android' && !scanResult.allFilesAccess && onRequestAllFilesAccess && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-amber-900">
+                      Accès complet aux fichiers recommandé
+                    </p>
+                    <p className="text-[11px] text-amber-800">
+                      Autorisez l’accès complet pour analyser tous les caches, APKs et résidus sur tout le mobile.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onRequestAllFilesAccess()}
+                    className="h-8 px-3 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 shrink-0"
+                  >
+                    Autoriser
+                  </button>
+                </div>
+              )}
+
+              {/* Summary Dashboard */}
+              <div className="rounded-2xl bg-gradient-to-br from-sky-50 to-slate-50 border border-sky-100 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-sky-800">
+                      Sélectionné pour suppression
+                    </p>
+                    <p className="text-2xl font-bold text-slate-900 tabular-nums mt-0.5">
+                      {formatBytes(selectedBytes)}
+                    </p>
+                    <p className="text-[11px] text-slate-500 tabular-nums">
+                      {selectedItems.length} sur {allItems.length} élément
+                      {allItems.length > 1 ? 's' : ''} sélectionné
+                      {selectedItems.length > 1 ? 's' : ''} · Conservé :{' '}
+                      <span className="font-semibold text-slate-700">
+                        {formatBytes(keptBytes)}
+                      </span>
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[11px] text-slate-500">Total détecté</p>
+                    <p className="text-sm font-semibold text-slate-800 tabular-nums">
+                      {formatBytes(scanResult?.totalReclaimableBytes || 0)}
+                    </p>
+                  </div>
+                </div>
+
+                {allItems.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-sky-100/80">
+                    <button
+                      type="button"
+                      onClick={selectRecommendedOnly}
+                      className="h-7 px-2.5 rounded-lg bg-white border border-sky-200 text-sky-700 hover:bg-sky-50 text-[11px] font-semibold"
+                    >
+                      Sélection sûre ({formatBytes(scanResult?.recommendedBytes || 0)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={selectAllItems}
+                      className="h-7 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-[11px] font-medium"
+                    >
+                      Tout sélectionner
+                    </button>
+                    <button
+                      type="button"
+                      onClick={keepEverything}
+                      className="h-7 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-[11px] font-medium"
+                    >
+                      Tout garder (décocher)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Categories List (Sorted Descending by Total Size) */}
+              {!scanResult || scanResult.categories.length === 0 ? (
+                <div className="py-10 text-center rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2">
+                  <ShieldCheck className="w-9 h-9 text-emerald-600 mx-auto" />
+                  <p className="text-sm font-semibold text-slate-900">
+                    Votre stockage est déjà propre
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Aucun fichier inutile ou résidu volumineux détecté pour le moment.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {scanResult.categories.map((cat) => {
+                    const isExpanded = expandedCats.has(cat.id);
+                    const catSelectedItems = cat.items.filter((it) =>
+                      selectedIds.has(it.id)
+                    );
+                    const catSelectedBytes = catSelectedItems.reduce(
+                      (acc, it) => acc + (it.size || 0),
+                      0
+                    );
+                    const allChecked =
+                      cat.items.length > 0 &&
+                      catSelectedItems.length === cat.items.length;
+                    const someChecked =
+                      catSelectedItems.length > 0 && !allChecked;
+
+                    return (
+                      <div
+                        key={cat.id}
+                        className="rounded-2xl border border-slate-200 bg-white overflow-hidden"
+                      >
+                        <div className="flex items-center gap-2.5 px-3.5 py-3 bg-slate-50/60 hover:bg-slate-50 transition-colors">
+                          <button
+                            type="button"
+                            onClick={() => toggleCategoryAll(cat)}
+                            aria-label={`Tout sélectionner ou garder dans ${cat.title}`}
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-sky-600 hover:bg-sky-50 shrink-0"
+                          >
+                            {allChecked ? (
+                              <CheckSquare className="w-4.5 h-4.5 text-sky-600" />
+                            ) : someChecked ? (
+                              <div className="w-4 h-4 rounded border-2 border-sky-600 bg-sky-100 flex items-center justify-center">
+                                <div className="w-2 h-0.5 bg-sky-700" />
+                              </div>
+                            ) : (
+                              <Square className="w-4.5 h-4.5 text-slate-400" />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandCategory(cat.id)}
+                            className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left"
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <div className="mt-0.5">
+                                <CategoryIcon categoryId={cat.id} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                    {cat.title}
+                                  </p>
+                                  {cat.safetyLevel === 'safe' ? (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                                      <ShieldCheck className="w-2.5 h-2.5" />
+                                      Sûr
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                                      <ShieldAlert className="w-2.5 h-2.5" />
+                                      À choisir
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-slate-500 line-clamp-1 mt-0.5">
+                                  {catSelectedItems.length}/{cat.itemCount} à supprimer ·{' '}
+                                  {cat.description}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="text-right">
+                                <p className="text-xs sm:text-sm font-bold text-slate-900 tabular-nums">
+                                  {formatBytes(cat.totalBytes)}
+                                </p>
+                                {catSelectedBytes > 0 && catSelectedBytes < cat.totalBytes && (
+                                  <p className="text-[10px] font-medium text-rose-600 tabular-nums">
+                                    -{formatBytes(catSelectedBytes)}
+                                  </p>
+                                )}
+                              </div>
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-slate-400" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-slate-400" />
+                              )}
+                            </div>
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto border-t border-slate-100">
+                            {cat.items.map((item) => {
+                              const checked = selectedIds.has(item.id);
+                              return (
+                                <label
+                                  key={item.id}
+                                  className={`flex items-center justify-between gap-2.5 px-3.5 py-2 cursor-pointer transition-colors ${
+                                    checked
+                                      ? 'bg-rose-50/35 hover:bg-rose-50/60'
+                                      : 'bg-white hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleItem(item.id)}
+                                      className="w-4 h-4 accent-rose-600 rounded shrink-0"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-xs font-medium text-slate-900 truncate">
+                                        {item.name}
+                                      </p>
+                                      <p className="text-[10px] text-slate-500 truncate">
+                                        {item.reason ? `${item.reason} · ` : ''}
+                                        {item.path}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span
+                                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                        checked
+                                          ? 'bg-rose-100 text-rose-700'
+                                          : 'bg-slate-100 text-slate-600'
+                                      }`}
+                                    >
+                                      {checked ? 'Supprimer' : 'Garder'}
+                                    </span>
+                                    <span className="text-xs font-semibold text-slate-800 tabular-nums min-w-[64px] text-right">
+                                      {formatBytes(item.size)}
+                                    </span>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        {!cleanResult && (
+          <div className="px-4 sm:px-5 py-3.5 border-t border-slate-100 bg-slate-50/80 shrink-0">
+            {confirmingDelete ? (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <p className="text-xs font-semibold text-rose-800">
+                  Supprimer définitivement {selectedItems.length} élément(s) ({formatBytes(selectedBytes)}) ?
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={cleaning}
+                    onClick={() => setConfirmingDelete(false)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cleaning}
+                    onClick={() => void handleExecuteClean()}
+                    className="h-9 px-4 rounded-xl bg-rose-600 text-white hover:bg-rose-700 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Confirmer la suppression
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={onClose}
+                  className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-100 disabled:opacity-50"
                 >
                   Annuler
                 </button>
                 <button
                   type="button"
-                  disabled={cleaning || selectedBytes === 0}
-                  onClick={handleClean}
-                  className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 transition-colors"
+                  disabled={scanning || cleaning || selectedItems.length === 0}
+                  onClick={() => setConfirmingDelete(true)}
+                  className="flex-1 h-10 px-4 rounded-xl bg-rose-600 text-white text-xs sm:text-sm font-semibold hover:bg-rose-700 disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                 >
-                  {cleaning ? 'Nettoyage...' : 'Nettoyer maintenant'}
+                  {cleaning ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Suppression en cours...
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-4 h-4" />
+                      Supprimer la sélection ({formatBytes(selectedBytes)})
+                    </>
+                  )}
                 </button>
               </div>
-            </>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

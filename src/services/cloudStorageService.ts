@@ -121,14 +121,14 @@ export function saveCloudAccount(account: CloudAccount): CloudAccount[] {
       ? existing.map((a) => (a.id === account.id ? account : a))
       : [account, ...existing];
   localStorage.setItem(CLOUD_ACCOUNTS_KEY, JSON.stringify(next));
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
   return next;
 }
 
 export function deleteCloudAccount(id: string): CloudAccount[] {
   const next = listCloudAccounts().filter((a) => a.id !== id);
   localStorage.setItem(CLOUD_ACCOUNTS_KEY, JSON.stringify(next));
-  schedulePersistentBackup();
+  schedulePersistentBackup(50);
   return next;
 }
 

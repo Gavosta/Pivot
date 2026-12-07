@@ -1,5 +1,9 @@
 import { Capacitor } from '@capacitor/core';
 import type {
+  DeepCleanCategory,
+  DeepCleanDeleteResult,
+  DeepCleanItem,
+  DeepCleanScanResult,
   DesktopDriveInfo,
   DesktopFsItem,
   DesktopUserFolder,
@@ -14,6 +18,7 @@ import {
   deleteSyncRoot,
   detectKindFromFilename,
   listSyncRoots,
+  permanentlyDeleteMultipleFiles,
   saveSyncRoot,
   uint8ToBase64,
   upsertSyncedEntries,
@@ -1010,4 +1015,171 @@ export async function transferMobilePath(params: {
     modifiedAt: Date.now(),
   };
 }
+
+function buildPivotTrashCacheCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const candidates = pivotFiles.filter(
+    (f) => !f.isSystem && f.kind !== 'folder' && (f.trashed || f.isCache)
+  );
+  if (candidates.length === 0) return null;
+  const items: DeepCleanItem[] = candidates
+    .map((f) => ({
+      id: `pivot-${f.id}`,
+      name: f.name,
+      path: f.trashed ? 'Corbeille Pivot' : 'Cache Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'pivot_trash_cache',
+      source: 'pivot-idb' as const,
+      reason: f.trashed ? 'Élément dans la corbeille Pivot' : 'Cache interne Pivot',
+      pivotFileId: f.id,
+      defaultSelected: true,
+    }))
+    .sort((a, b) => b.size - a.size);
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'pivot_trash_cache',
+    title: 'Corbeille & cache interne Pivot',
+    description: 'Fichiers supprimés ou mis en cache dans la bibliothèque Pivot.',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+export async function scanDeepStorageJunk(
+  pivotFiles: FileEntry[]
+): Promise<DeepCleanScanResult> {
+  let platform: 'windows' | 'android' | 'web' = 'web';
+  let allFilesAccess = true;
+  let categories: DeepCleanCategory[] = [];
+
+  if (Capacitor.isNativePlatform()) {
+    platform = 'android';
+    const nativeRes = await PivotDeviceSync.scanDeepStorageJunk();
+    allFilesAccess = Boolean(nativeRes.allFilesAccess);
+    categories = Array.isArray(nativeRes.categories) ? nativeRes.categories : [];
+  } else if (isElectronDesktop() || (await probeDesktopBridgeAvailability())) {
+    platform = 'windows';
+    const res = await fetch('/__pivot_desktop/cleaner/scan', { cache: 'no-store' });
+    if (!res.ok) {
+      throw new Error('Impossible d’analyser le stockage Windows.');
+    }
+    const json = (await res.json()) as DeepCleanScanResult;
+    categories = Array.isArray(json.categories) ? json.categories : [];
+  }
+
+  const pivotCat = buildPivotTrashCacheCategory(pivotFiles);
+  if (pivotCat) {
+    categories = [...categories, pivotCat];
+  }
+
+  // Normalize sorting: items descending by size, categories descending by totalBytes
+  const normalizedCategories = categories
+    .map((cat) => {
+      const sortedItems = [...(cat.items || [])].sort(
+        (a, b) => (b.size || 0) - (a.size || 0)
+      );
+      const totalBytes = sortedItems.reduce((acc, it) => acc + (it.size || 0), 0);
+      return {
+        ...cat,
+        items: sortedItems,
+        itemCount: sortedItems.length,
+        totalBytes,
+      };
+    })
+    .filter((cat) => cat.itemCount > 0)
+    .sort((a, b) => b.totalBytes - a.totalBytes);
+
+  let totalReclaimableBytes = 0;
+  let recommendedBytes = 0;
+  let totalItems = 0;
+  for (const cat of normalizedCategories) {
+    totalReclaimableBytes += cat.totalBytes;
+    totalItems += cat.itemCount;
+    for (const it of cat.items) {
+      if (it.defaultSelected) recommendedBytes += it.size || 0;
+    }
+  }
+
+  return {
+    scannedAt: Date.now(),
+    platform,
+    totalReclaimableBytes,
+    recommendedBytes,
+    totalItems,
+    allFilesAccess,
+    categories: normalizedCategories,
+  };
+}
+
+export async function executeDeepStorageClean(
+  selectedItems: DeepCleanItem[]
+): Promise<DeepCleanDeleteResult> {
+  let deletedCount = 0;
+  let failedCount = 0;
+  let freedBytes = 0;
+  const errors: string[] = [];
+
+  const pivotItems = selectedItems.filter(
+    (it) => it.source === 'pivot-idb' && it.pivotFileId
+  );
+  const windowsItems = selectedItems.filter((it) => it.source === 'windows');
+  const androidItems = selectedItems.filter((it) => it.source === 'android');
+
+  if (pivotItems.length > 0) {
+    const ids = pivotItems.map((it) => it.pivotFileId!).filter(Boolean);
+    await permanentlyDeleteMultipleFiles(ids, { syncToDevice: false });
+    deletedCount += pivotItems.length;
+    freedBytes += pivotItems.reduce((acc, it) => acc + (it.size || 0), 0);
+  }
+
+  if (windowsItems.length > 0) {
+    const res = await fetch('/__pivot_desktop/cleaner/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: windowsItems.map((it) => ({
+          path: it.path,
+          isDirectory: Boolean(it.isDirectory),
+          size: it.size || 0,
+        })),
+      }),
+    });
+    const json = (await res.json()) as DeepCleanDeleteResult & { error?: string };
+    if (!res.ok) {
+      failedCount += windowsItems.length;
+      errors.push(json.error || 'Erreur suppression Windows.');
+    } else {
+      deletedCount += Number(json.deletedCount || 0);
+      failedCount += Number(json.failedCount || 0);
+      freedBytes += Number(json.freedBytes || 0);
+      if (Array.isArray(json.errors)) errors.push(...json.errors);
+    }
+  }
+
+  if (androidItems.length > 0 && Capacitor.isNativePlatform()) {
+    const nativeRes = await PivotDeviceSync.deleteDeepStorageItems({
+      items: androidItems.map((it) => ({
+        path: it.path,
+        isDirectory: Boolean(it.isDirectory),
+        size: it.size || 0,
+      })),
+    });
+    deletedCount += Number(nativeRes.deletedCount || 0);
+    failedCount += Number(nativeRes.failedCount || 0);
+    freedBytes += Number(nativeRes.freedBytes || 0);
+    if (Array.isArray(nativeRes.errors)) errors.push(...nativeRes.errors);
+  }
+
+  return {
+    deletedCount,
+    failedCount,
+    freedBytes,
+    errors,
+  };
+}
+
 

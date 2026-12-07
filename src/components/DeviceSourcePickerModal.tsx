@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   CheckSquare,
+  Copy,
   Folder,
+  FolderInput,
   HardDrive,
   Monitor,
   Search,
@@ -55,9 +57,8 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   const [sourceTab, setSourceTab] = useState<'desktop' | 'mobile' | 'pivot'>(
     isDesktop ? 'desktop' : isNative ? 'mobile' : 'pivot'
   );
-  const [moveMode, setMoveMode] = useState(false);
   const [query, setQuery] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState<'copy' | 'move' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Desktop PC browser state
@@ -332,9 +333,9 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     }
   };
 
-  const handleConfirm = async () => {
+  const handleConfirm = async (moveMode: boolean) => {
     if (selectedCount === 0) return;
-    setSubmitting(true);
+    setSubmitting(moveMode ? 'move' : 'copy');
     setError(null);
     try {
       if (sourceTab === 'desktop') {
@@ -355,7 +356,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Échec du transfert.');
     } finally {
-      setSubmitting(false);
+      setSubmitting(null);
     }
   };
 
@@ -603,17 +604,11 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={moveMode}
-                onChange={(e) => setMoveMode(e.target.checked)}
-                className="w-4 h-4 accent-sky-600 rounded"
-              />
+            <span className="text-[11px] text-slate-500">
               {isDesktop
-                ? 'Déplacer (supprimer du PC après l’envoi)'
-                : 'Déplacer (supprimer de l’appareil après l’envoi)'}
-            </label>
+                ? 'Copier conserve vos fichiers sur le PC · Déplacer les supprime après transfert.'
+                : 'Copier conserve vos fichiers sur l’appareil · Déplacer les supprime après transfert.'}
+            </span>
             <button
               type="button"
               onClick={handleToggleAllVisible}
@@ -862,23 +857,31 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
+        <div className="px-4 py-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+            className="h-10 px-3.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
             Annuler
           </button>
           <button
             type="button"
-            disabled={selectedCount === 0 || submitting}
-            onClick={() => void handleConfirm()}
-            className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
+            disabled={selectedCount === 0 || submitting !== null}
+            onClick={() => void handleConfirm(false)}
+            className="flex-1 min-w-[120px] h-10 px-3.5 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold disabled:opacity-50 flex items-center justify-center gap-1.5"
           >
-            {submitting
-              ? 'Transfert en cours...'
-              : `${moveMode ? 'Déplacer' : 'Envoyer'} (${selectedCount})`}
+            <Copy className="w-3.5 h-3.5" />
+            {submitting === 'copy' ? 'Copie...' : `Copier (${selectedCount})`}
+          </button>
+          <button
+            type="button"
+            disabled={selectedCount === 0 || submitting !== null}
+            onClick={() => void handleConfirm(true)}
+            className="flex-1 min-w-[120px] h-10 px-3.5 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50 flex items-center justify-center gap-1.5"
+          >
+            <FolderInput className="w-3.5 h-3.5" />
+            {submitting === 'move' ? 'Déplacement...' : `Déplacer (${selectedCount})`}
           </button>
         </div>
       </div>

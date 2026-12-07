@@ -151,13 +151,13 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     return 'pivot';
   });
 
-  // Explicit Move vs Copy mode across all destinations (prevents accidental duplicate photos)
+  // Explicit Move vs Copy mode across all destinations (never delete source unless user chooses Déplacer)
   const [transferMode, setTransferMode] = useState<'move' | 'copy'>(() => {
     if (defaultMode) return defaultMode;
     if (defaultDeleteSource) return 'move';
     const lowerVerb = confirmVerb.toLowerCase();
-    if (lowerVerb.includes('copi') || lowerVerb.includes('enregistr')) return 'copy';
-    return 'move';
+    if (lowerVerb.includes('déplac') || lowerVerb.includes('deplac')) return 'move';
+    return 'copy';
   });
 
   // Android real storage browser state
@@ -546,7 +546,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     try {
       const effectiveMode: 'copy' | 'move' = allowDeleteSourceToggle
         ? transferMode
-        : defaultMode || 'move';
+        : defaultMode || 'copy';
       const deleteSource = effectiveMode === 'move';
       let resultTaskId: string | void;
       if (browseTab === 'mobile' && isNative) {

@@ -4774,6 +4774,569 @@ async function runWindowsDesktopUpdateWorker(payload, hostContext) {
   }
 }
 
+async function measureDirRecursiveSafe(rootDir, deadlineMs, maxEntries = 18000) {
+  let totalBytes = 0;
+  let count = 0;
+  let latestMtime = 0;
+  const stack = [rootDir];
+  while (stack.length > 0 && count < maxEntries && Date.now() < deadlineMs) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (count >= maxEntries || Date.now() >= deadlineMs) break;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile()) {
+        try {
+          const st = await fs.promises.stat(full);
+          totalBytes += st.size || 0;
+          if (st.mtimeMs > latestMtime) latestMtime = st.mtimeMs;
+          count += 1;
+        } catch {
+          // Ignore locked/inaccessible files
+        }
+      }
+    }
+  }
+  return { totalBytes, count, latestMtime: latestMtime || Date.now() };
+}
+
+function isProtectedCleanerPath(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return true;
+  const resolved = path.resolve(targetPath);
+  const lower = resolved.toLowerCase();
+  if (/^[a-z]:\\?$/i.test(resolved) || resolved === '/' || resolved.length < 6) {
+    return true;
+  }
+  if (lower.includes('pivot-user-backup') || lower.includes(`${path.sep}ota-dist`)) {
+    return true;
+  }
+  const home = os.homedir().toLowerCase();
+  const protectedExact = new Set([
+    home,
+    path.join(home, 'documents').toLowerCase(),
+    path.join(home, 'downloads').toLowerCase(),
+    path.join(home, 'desktop').toLowerCase(),
+    path.join(home, 'pictures').toLowerCase(),
+    path.join(home, 'videos').toLowerCase(),
+    path.join(home, 'music').toLowerCase(),
+    'c:\\windows',
+    'c:\\windows\\system32',
+    'c:\\users',
+    'c:\\program files',
+    'c:\\program files (x86)',
+  ]);
+  if (protectedExact.has(lower)) return true;
+  return false;
+}
+
+async function scanWindowsDeepStorageJunk(resolvedUserDir) {
+  const deadlineMs = Date.now() + 8000;
+  const homeDir = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+  const roamingAppData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const tempRoots = Array.from(
+    new Set(
+      [
+        os.tmpdir(),
+        process.env.TEMP,
+        process.env.TMP,
+        path.join(localAppData, 'Temp'),
+        path.join(winDir, 'Temp'),
+      ]
+        .filter(Boolean)
+        .map((p) => path.resolve(p))
+    )
+  );
+
+  const buckets = {
+    app_cache: {
+      id: 'app_cache',
+      title: 'Caches des applications & navigateurs',
+      description: 'Fichiers cache Chrome, Edge, Firefox, Discord, Spotify, VS Code et Pivot (sans toucher aux mots de passe ni favoris).',
+      safetyLevel: 'safe',
+      defaultSelected: true,
+      items: [],
+    },
+    temp_files: {
+      id: 'temp_files',
+      title: 'Fichiers temporaires Windows',
+      description: 'Résidus temporaires créés par les applications et Windows.',
+      safetyLevel: 'safe',
+      defaultSelected: true,
+      items: [],
+    },
+    logs_dumps: {
+      id: 'logs_dumps',
+      title: 'Journaux & rapports d’erreur',
+      description: 'Vidages mémoire (.dmp), rapports d’erreur Windows et anciens logs.',
+      safetyLevel: 'safe',
+      defaultSelected: true,
+      items: [],
+    },
+    thumbnails: {
+      id: 'thumbnails',
+      title: 'Cache des miniatures & icônes',
+      description: 'Caches de prévisualisation de l’Explorateur Windows (recréés automatiquement).',
+      safetyLevel: 'safe',
+      defaultSelected: true,
+      items: [],
+    },
+    installers: {
+      id: 'installers',
+      title: 'Installateurs & paquets système',
+      description: 'Fichiers d’installation (.exe, .msi, .iso, .cab) et cache Windows Update.',
+      safetyLevel: 'review',
+      defaultSelected: false,
+      items: [],
+    },
+    incomplete_junk: {
+      id: 'incomplete_junk',
+      title: 'Téléchargements incomplets & doublons',
+      description: 'Téléchargements interrompus (.crdownload, .part), fichiers vides et copies en double.',
+      safetyLevel: 'review',
+      defaultSelected: false,
+      items: [],
+    },
+  };
+
+  const seenPaths = new Set();
+  const pushItem = (catId, item) => {
+    if (!item || !item.path) return;
+    const norm = path.resolve(item.path).toLowerCase();
+    if (seenPaths.has(norm) || isProtectedCleanerPath(item.path)) return;
+    seenPaths.add(norm);
+    buckets[catId].items.push(item);
+  };
+
+  // 1. Browser & Desktop App Cache Folders
+  const cacheCandidates = [
+    { label: 'Google Chrome — Cache Web', dir: path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'Cache', 'Cache_Data') },
+    { label: 'Google Chrome — Code Cache', dir: path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'Code Cache') },
+    { label: 'Google Chrome — GPU Cache', dir: path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'GPUCache') },
+    { label: 'Microsoft Edge — Cache Web', dir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache', 'Cache_Data') },
+    { label: 'Microsoft Edge — Code Cache', dir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'Code Cache') },
+    { label: 'Microsoft Edge — GPU Cache', dir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'GPUCache') },
+    { label: 'Brave — Cache Web', dir: path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'Default', 'Cache', 'Cache_Data') },
+    { label: 'Discord — Cache', dir: path.join(roamingAppData, 'discord', 'Cache', 'Cache_Data') },
+    { label: 'Discord — Code Cache', dir: path.join(roamingAppData, 'discord', 'Code Cache') },
+    { label: 'Spotify — Stockage hors ligne / Cache', dir: path.join(localAppData, 'Spotify', 'Storage') },
+    { label: 'VS Code — CachedData', dir: path.join(roamingAppData, 'Code', 'CachedData') },
+    { label: 'VS Code — Cache', dir: path.join(roamingAppData, 'Code', 'Cache', 'Cache_Data') },
+    { label: 'npm — Cache paquets', dir: path.join(localAppData, 'npm-cache') },
+  ];
+
+  if (resolvedUserDir) {
+    cacheCandidates.push(
+      { label: 'Pivot — Cache Web', dir: path.join(resolvedUserDir, 'Cache', 'Cache_Data') },
+      { label: 'Pivot — Code Cache', dir: path.join(resolvedUserDir, 'Code Cache') },
+      { label: 'Pivot — GPU Cache', dir: path.join(resolvedUserDir, 'GPUCache') }
+    );
+  }
+
+  // Detect Firefox profile cache2 folders
+  try {
+    const ffRoot = path.join(localAppData, 'Mozilla', 'Firefox', 'Profiles');
+    if (fs.existsSync(ffRoot)) {
+      const profiles = await fs.promises.readdir(ffRoot, { withFileTypes: true });
+      for (const p of profiles) {
+        if (p.isDirectory()) {
+          cacheCandidates.push({
+            label: `Firefox (${p.name.slice(0, 14)}) — Cache`,
+            dir: path.join(ffRoot, p.name, 'cache2'),
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore Firefox discovery errors
+  }
+
+  for (const cand of cacheCandidates) {
+    if (Date.now() >= deadlineMs) break;
+    if (!fs.existsSync(cand.dir)) continue;
+    const stats = await measureDirRecursiveSafe(cand.dir, deadlineMs, 10000);
+    if (stats.totalBytes > 4096) {
+      pushItem('app_cache', {
+        id: `win-cache-${Buffer.from(cand.dir).toString('base64url').slice(0, 24)}`,
+        name: cand.label,
+        path: cand.dir,
+        size: stats.totalBytes,
+        modifiedAt: stats.latestMtime,
+        isDirectory: true,
+        categoryId: 'app_cache',
+        source: 'windows',
+        reason: `${stats.count} fichier(s) en cache`,
+        defaultSelected: true,
+      });
+    }
+  }
+
+  // 2. Temp Folders (individual items sorted later by largest first)
+  for (const tRoot of tempRoots) {
+    if (Date.now() >= deadlineMs) break;
+    if (!fs.existsSync(tRoot)) continue;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(tRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (Date.now() >= deadlineMs) break;
+      const lowerName = ent.name.toLowerCase();
+      if (lowerName.startsWith('pivot-ota-') || lowerName.startsWith('pivot-update-')) continue;
+      const full = path.join(tRoot, ent.name);
+      try {
+        if (ent.isDirectory()) {
+          const stats = await measureDirRecursiveSafe(full, deadlineMs, 3500);
+          if (stats.totalBytes > 0 || stats.count === 0) {
+            pushItem('temp_files', {
+              id: `win-temp-dir-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+              name: ent.name,
+              path: full,
+              size: stats.totalBytes,
+              modifiedAt: stats.latestMtime,
+              isDirectory: true,
+              categoryId: 'temp_files',
+              source: 'windows',
+              reason: stats.count === 0 ? 'Dossier temporaire vide' : `Dossier temporaire (${stats.count} fichiers)`,
+              defaultSelected: true,
+            });
+          }
+        } else if (ent.isFile()) {
+          const st = await fs.promises.stat(full);
+          const targetBucket =
+            lowerName.endsWith('.log') || lowerName.endsWith('.dmp') || lowerName.endsWith('.wer')
+              ? 'logs_dumps'
+              : 'temp_files';
+          pushItem(targetBucket, {
+            id: `win-temp-file-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size || 0,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: targetBucket,
+            source: 'windows',
+            reason: targetBucket === 'logs_dumps' ? 'Fichier journal / vidage' : 'Fichier temporaire',
+            defaultSelected: true,
+          });
+        }
+      } catch {
+        // Ignore locked entries
+      }
+    }
+  }
+
+  // 3. Crash Dumps, WER & Logs
+  const dumpDirs = [
+    path.join(localAppData, 'CrashDumps'),
+    path.join(localAppData, 'Microsoft', 'Windows', 'WER', 'ReportArchive'),
+    path.join(localAppData, 'Microsoft', 'Windows', 'WER', 'ReportQueue'),
+    path.join(winDir, 'Minidump'),
+  ];
+  for (const dDir of dumpDirs) {
+    if (Date.now() >= deadlineMs || !fs.existsSync(dDir)) continue;
+    try {
+      const entries = await fs.promises.readdir(dDir, { withFileTypes: true });
+      for (const ent of entries) {
+        const full = path.join(dDir, ent.name);
+        if (ent.isDirectory()) {
+          const stats = await measureDirRecursiveSafe(full, deadlineMs, 2000);
+          pushItem('logs_dumps', {
+            id: `win-dump-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: stats.totalBytes,
+            modifiedAt: stats.latestMtime,
+            isDirectory: true,
+            categoryId: 'logs_dumps',
+            source: 'windows',
+            reason: 'Rapport d’erreur Windows',
+            defaultSelected: true,
+          });
+        } else if (ent.isFile()) {
+          const st = await fs.promises.stat(full);
+          pushItem('logs_dumps', {
+            id: `win-dump-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size || 0,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'logs_dumps',
+            source: 'windows',
+            reason: 'Fichier de vidage / diagnostic',
+            defaultSelected: true,
+          });
+        }
+      }
+    } catch {
+      // Ignore permission denied
+    }
+  }
+
+  // 4. Explorer Thumbnails & Icon Caches
+  const explorerDir = path.join(localAppData, 'Microsoft', 'Windows', 'Explorer');
+  if (fs.existsSync(explorerDir) && Date.now() < deadlineMs) {
+    try {
+      const entries = await fs.promises.readdir(explorerDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isFile()) continue;
+        const lower = ent.name.toLowerCase();
+        if (!lower.startsWith('thumbcache_') && !lower.startsWith('iconcache_')) continue;
+        const full = path.join(explorerDir, ent.name);
+        try {
+          const st = await fs.promises.stat(full);
+          if (st.size > 0) {
+            pushItem('thumbnails', {
+              id: `win-thumb-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+              name: ent.name,
+              path: full,
+              size: st.size,
+              modifiedAt: st.mtimeMs || Date.now(),
+              isDirectory: false,
+              categoryId: 'thumbnails',
+              source: 'windows',
+              reason: 'Cache de miniatures Explorer',
+              defaultSelected: true,
+            });
+          }
+        } catch {
+          // Ignore locked db
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 5. Windows Update Download Cache
+  const wuDownload = path.join(winDir, 'SoftwareDistribution', 'Download');
+  if (fs.existsSync(wuDownload) && Date.now() < deadlineMs) {
+    try {
+      const stats = await measureDirRecursiveSafe(wuDownload, deadlineMs, 8000);
+      if (stats.totalBytes > 1024 * 1024) {
+        pushItem('installers', {
+          id: 'win-wu-download-cache',
+          name: 'Windows Update — Téléchargements en cache',
+          path: wuDownload,
+          size: stats.totalBytes,
+          modifiedAt: stats.latestMtime,
+          isDirectory: true,
+          categoryId: 'installers',
+          source: 'windows',
+          reason: `Cache mises à jour Windows (${stats.count} fichiers)`,
+          defaultSelected: true,
+        });
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // 6. User Downloads & Desktop: Installers, Incomplete downloads, Duplicates, Empty files
+  const downloadsDir = path.join(homeDir, 'Downloads');
+  const userScanQueue = [];
+  if (fs.existsSync(downloadsDir)) userScanQueue.push({ dir: downloadsDir, depth: 0 });
+  while (userScanQueue.length > 0 && Date.now() < deadlineMs) {
+    const { dir, depth } = userScanQueue.shift();
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (Date.now() >= deadlineMs) break;
+      const full = path.join(dir, ent.name);
+      const lower = ent.name.toLowerCase();
+      if (ent.isDirectory()) {
+        if (depth < 2) {
+          userScanQueue.push({ dir: full, depth: depth + 1 });
+        }
+        try {
+          const sub = await fs.promises.readdir(full);
+          if (sub.length === 0) {
+            pushItem('incomplete_junk', {
+              id: `win-empty-dir-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+              name: ent.name,
+              path: full,
+              size: 0,
+              modifiedAt: Date.now(),
+              isDirectory: true,
+              categoryId: 'incomplete_junk',
+              source: 'windows',
+              reason: 'Dossier vide dans Téléchargements',
+              defaultSelected: true,
+            });
+          }
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      try {
+        const st = await fs.promises.stat(full);
+        const ext = path.extname(lower);
+        const isIncomplete =
+          ext === '.crdownload' ||
+          ext === '.part' ||
+          ext === '.partial' ||
+          ext === '.tmp' ||
+          ext === '.temp' ||
+          lower.startsWith('~$');
+        const isInstaller =
+          (ext === '.exe' ||
+            ext === '.msi' ||
+            ext === '.msix' ||
+            ext === '.msp' ||
+            ext === '.cab' ||
+            ext === '.iso') &&
+          st.size >= 2 * 1024 * 1024;
+        const isDuplicate =
+          /\(\d+\)\.[^.]+$/i.test(ent.name) ||
+          /-\s*copie(\s*\(\d+\))?\.[^.]+$/i.test(ent.name);
+
+        if (isIncomplete || st.size === 0) {
+          pushItem('incomplete_junk', {
+            id: `win-inc-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size || 0,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'incomplete_junk',
+            source: 'windows',
+            reason: st.size === 0 ? 'Fichier vide (0 octet)' : 'Téléchargement incomplet / temporaire',
+            defaultSelected: true,
+          });
+        } else if (isInstaller) {
+          pushItem('installers', {
+            id: `win-inst-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'installers',
+            source: 'windows',
+            reason: 'Fichier d’installation dans Téléchargements',
+            defaultSelected: false,
+          });
+        } else if (isDuplicate) {
+          pushItem('incomplete_junk', {
+            id: `win-dup-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'incomplete_junk',
+            source: 'windows',
+            reason: 'Copie potentielle en double',
+            defaultSelected: false,
+          });
+        }
+      } catch {
+        // Ignore unreadable file
+      }
+    }
+  }
+
+  // Sort items descending by size, cap to top 250 largest per category, compute category totals & sort categories descending
+  const categories = Object.values(buckets)
+    .map((cat) => {
+      const sortedItems = cat.items
+        .sort((a, b) => (b.size || 0) - (a.size || 0))
+        .slice(0, 250);
+      const totalBytes = sortedItems.reduce((acc, it) => acc + (it.size || 0), 0);
+      return {
+        id: cat.id,
+        title: cat.title,
+        description: cat.description,
+        safetyLevel: cat.safetyLevel,
+        defaultSelected: cat.defaultSelected,
+        totalBytes,
+        itemCount: sortedItems.length,
+        items: sortedItems,
+      };
+    })
+    .filter((cat) => cat.itemCount > 0)
+    .sort((a, b) => b.totalBytes - a.totalBytes);
+
+  let totalReclaimableBytes = 0;
+  let recommendedBytes = 0;
+  let totalItems = 0;
+  for (const cat of categories) {
+    totalReclaimableBytes += cat.totalBytes;
+    totalItems += cat.itemCount;
+    for (const it of cat.items) {
+      if (it.defaultSelected) recommendedBytes += it.size || 0;
+    }
+  }
+
+  return {
+    scannedAt: Date.now(),
+    platform: 'windows',
+    totalReclaimableBytes,
+    recommendedBytes,
+    totalItems,
+    allFilesAccess: true,
+    categories,
+  };
+}
+
+async function deleteWindowsDeepStorageItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  let deletedCount = 0;
+  let failedCount = 0;
+  let freedBytes = 0;
+  const errors = [];
+
+  for (const entry of list) {
+    const rawPath = typeof entry === 'string' ? entry : entry?.path;
+    const declaredSize = typeof entry === 'object' && entry ? Number(entry.size || 0) : 0;
+    if (!rawPath || isProtectedCleanerPath(rawPath)) {
+      failedCount += 1;
+      continue;
+    }
+    const targetPath = path.resolve(rawPath);
+    try {
+      const st = await fs.promises.lstat(targetPath);
+      if (st.isDirectory()) {
+        // For directory caches (like Chrome Cache_Data or Windows Update Download), clean contents cleanly
+        await fs.promises.rm(targetPath, { recursive: true, force: true });
+        deletedCount += 1;
+        freedBytes += declaredSize > 0 ? declaredSize : 0;
+      } else {
+        const realSize = st.size || declaredSize || 0;
+        await fs.promises.unlink(targetPath);
+        deletedCount += 1;
+        freedBytes += realSize;
+      }
+    } catch (err) {
+      failedCount += 1;
+      if (errors.length < 8) {
+        const msg = err instanceof Error ? err.message : 'Verrouillé ou accès refusé';
+        errors.push(`${path.basename(targetPath)}: ${msg}`);
+      }
+    }
+  }
+
+  invalidateDesktopLibraryCache();
+  return { deletedCount, failedCount, freedBytes, errors };
+}
+
 async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}) {
   const {
     wifiShareRunning = false,
@@ -4815,15 +5378,29 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       (otaDistDir ? path.dirname(otaDistDir) : null) ||
       path.join(os.homedir(), '.pivot-user-data');
     const stateFilePath = path.join(resolvedUserDir, 'pivot-user-backup.json');
+    const bakFilePath = path.join(resolvedUserDir, 'pivot-user-backup.json.bak');
 
     if (req.method === 'GET') {
+      const tryReadStateFile = async (filePath) => {
+        if (!fs.existsSync(filePath)) return null;
+        const raw = await fs.promises.readFile(filePath, 'utf8');
+        if (!raw || !raw.trim()) return null;
+        return JSON.parse(raw);
+      };
       try {
-        if (!fs.existsSync(stateFilePath)) {
-          sendJson(res, 200, { ok: true, state: null });
-          return true;
+        let parsed = null;
+        try {
+          parsed = await tryReadStateFile(stateFilePath);
+        } catch {
+          parsed = null;
         }
-        const raw = await fs.promises.readFile(stateFilePath, 'utf8');
-        const parsed = JSON.parse(raw);
+        if (!parsed) {
+          try {
+            parsed = await tryReadStateFile(bakFilePath);
+          } catch {
+            parsed = null;
+          }
+        }
         sendJson(res, 200, { ok: true, state: parsed });
       } catch {
         sendJson(res, 200, { ok: true, state: null });
@@ -4835,6 +5412,9 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       try {
         const payload = await getJsonBody(32 * 1024 * 1024);
         await fs.promises.mkdir(resolvedUserDir, { recursive: true });
+        if (fs.existsSync(stateFilePath)) {
+          await fs.promises.copyFile(stateFilePath, bakFilePath).catch(() => {});
+        }
         const tmpFile = `${stateFilePath}.tmp-${process.pid}`;
         await fs.promises.writeFile(tmpFile, JSON.stringify(payload), 'utf8');
         try {
@@ -5180,6 +5760,35 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     } catch (err) {
       sendJson(res, 400, {
         error: err instanceof Error ? err.message : 'Erreur FTP Windows',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/cleaner/scan' && req.method === 'GET') {
+    const resolvedUserDir =
+      userDataDir ||
+      (appInfo && appInfo.userDataDir) ||
+      (otaDistDir ? path.dirname(otaDistDir) : null);
+    try {
+      const scanResult = await scanWindowsDeepStorageJunk(resolvedUserDir);
+      sendJson(res, 200, scanResult);
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : 'Erreur analyse stockage Windows.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/cleaner/delete' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const deleteResult = await deleteWindowsDeepStorageItems(payload?.items || []);
+      sendJson(res, 200, deleteResult);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur nettoyage Windows.',
       });
     }
     return true;
