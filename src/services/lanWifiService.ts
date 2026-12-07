@@ -31,6 +31,9 @@ export interface DiscoveredLanHost {
   latencyMs: number;
   corsReadable: boolean;
   serviceType?: string;
+  shareAvailable?: boolean;
+  macAddress?: string;
+  hint?: string;
 }
 
 export interface LanScanProgress {
@@ -41,6 +44,9 @@ export interface LanScanProgress {
   mixedContentRestricted: boolean;
   permissionDenied?: boolean;
 }
+
+let desktopBridgeDetected: boolean | null = null;
+let desktopBridgeProbePromise: Promise<boolean> | null = null;
 
 export function isElectronDesktop(): boolean {
   if (typeof window === 'undefined') return false;
@@ -56,7 +62,52 @@ export function isElectronDesktop(): boolean {
   ) {
     return true;
   }
-  return false;
+  return desktopBridgeDetected === true;
+}
+
+export async function probeDesktopBridgeAvailability(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  if (
+    (window as unknown as { pivotDesktop?: { isElectron?: boolean } }).pivotDesktop
+      ?.isElectron ||
+    (typeof navigator !== 'undefined' &&
+      /\bElectron\//i.test(navigator.userAgent || ''))
+  ) {
+    desktopBridgeDetected = true;
+    return true;
+  }
+  if (Capacitor.isNativePlatform()) {
+    desktopBridgeDetected = false;
+    return false;
+  }
+  if (desktopBridgeDetected !== null) {
+    return desktopBridgeDetected;
+  }
+  const hostname = window.location.hostname.toLowerCase();
+  if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '[::1]') {
+    desktopBridgeDetected = false;
+    return false;
+  }
+  if (desktopBridgeProbePromise) {
+    return desktopBridgeProbePromise;
+  }
+  desktopBridgeProbePromise = fetch('/__pivot_desktop/capabilities', {
+    cache: 'no-store',
+  })
+    .then(async (res) => {
+      if (!res.ok) return false;
+      const json = (await res.json()) as { available?: boolean };
+      return Boolean(json?.available);
+    })
+    .catch(() => false)
+    .then((ok) => {
+      desktopBridgeDetected = ok;
+      return ok;
+    })
+    .finally(() => {
+      desktopBridgeProbePromise = null;
+    });
+  return desktopBridgeProbePromise;
 }
 
 interface DesktopProxyResponse {
@@ -770,7 +821,10 @@ export async function scanLocalWifiNetwork(options: {
     };
   }
 
-  // Windows Electron Desktop native discovery (OS networkInterfaces + UDP SSDP + NetBIOS + /24 TCP scan)
+  // Windows Electron / Local PC bridge native discovery
+  if (!isElectronDesktop()) {
+    await probeDesktopBridgeAvailability();
+  }
   if (isElectronDesktop()) {
     const found: DiscoveredLanHost[] = [];
     const foundKeys = new Set<string>();
@@ -779,6 +833,19 @@ export async function scanLocalWifiNetwork(options: {
 
     const pushDesktopHost = (item: DiscoveredLanHost) => {
       if (!item) return;
+      if (item.shareAvailable !== false) {
+        const passiveId = `${item.host}:0`;
+        if (foundKeys.has(passiveId)) {
+          foundKeys.delete(passiveId);
+          const idx = found.findIndex((f) => f.id === passiveId);
+          if (idx >= 0) found.splice(idx, 1);
+        }
+      } else {
+        const hasOpenPort = found.some(
+          (f) => f.host === item.host && f.shareAvailable !== false
+        );
+        if (hasOpenPort) return;
+      }
       if (foundKeys.has(item.id)) return;
       foundKeys.add(item.id);
       found.push(item);

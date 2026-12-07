@@ -132,6 +132,7 @@ import {
   type LanScanProgress,
   getWifiStatus,
   isElectronDesktop,
+  probeDesktopBridgeAvailability,
   probeLanEndpoint,
   scanLocalWifiNetwork,
   startWifiShareServer,
@@ -182,6 +183,8 @@ export default function App() {
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
   const [networkInitialProtocol, setNetworkInitialProtocol] =
     useState<NetworkConnection['protocol']>('Wi-Fi (LAN)');
+  const [networkInitialHost, setNetworkInitialHost] = useState('');
+  const [networkInitialName, setNetworkInitialName] = useState('');
   const [activeLanBrowser, setActiveLanBrowser] =
     useState<NetworkConnection | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -455,6 +458,13 @@ export default function App() {
   useEffect(() => {
     if (isNativeAndroidDevice() || isElectronDesktop()) {
       void startWifiShareServer(8765).catch(() => {});
+    } else {
+      void probeDesktopBridgeAvailability().then((available) => {
+        if (available) {
+          void startWifiShareServer(8765).catch(() => {});
+          void refreshData();
+        }
+      });
     }
 
     refreshData().then(async () => {
@@ -592,13 +602,24 @@ export default function App() {
         onFound: (foundHost) => {
           if (!ctrl.signal.aborted) {
             setDiscoveredLanHosts((prev) => {
-              const idx = prev.findIndex((item) => item.id === foundHost.id);
+              let base = prev;
+              if (foundHost.shareAvailable !== false) {
+                base = prev.filter((item) => item.id !== `${foundHost.host}:0`);
+              } else if (
+                prev.some(
+                  (item) =>
+                    item.host === foundHost.host && item.shareAvailable !== false
+                )
+              ) {
+                return prev;
+              }
+              const idx = base.findIndex((item) => item.id === foundHost.id);
               if (idx >= 0) {
-                const next = [...prev];
+                const next = [...base];
                 next[idx] = foundHost;
                 return next;
               }
-              return [...prev, foundHost];
+              return [...base, foundHost];
             });
           }
         },
@@ -1123,10 +1144,13 @@ export default function App() {
   }, []);
 
   const refreshDesktopDrivesList = useCallback(async () => {
-    if (!isElectronDesktop()) return;
+    if (!isElectronDesktop()) {
+      const ok = await probeDesktopBridgeAvailability();
+      if (!ok) return;
+    }
     setLoadingDesktopDrives(true);
     try {
-      const drives = await listDesktopDrives();
+      const drives = await listDesktopDrives(true);
       setDesktopDrives(drives);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erreur lecture des disques.');
@@ -3523,6 +3547,8 @@ export default function App() {
                   lanScanAbortRef.current?.abort();
                   setLanScanning(false);
                   setNetworkInitialProtocol('Wi-Fi (LAN)');
+                  setNetworkInitialHost('');
+                  setNetworkInitialName('');
                   setNetworkModalOpen(true);
                 }}
                 className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
@@ -3544,6 +3570,8 @@ export default function App() {
                   lanScanAbortRef.current?.abort();
                   setLanScanning(false);
                   setNetworkInitialProtocol('SMB');
+                  setNetworkInitialHost('');
+                  setNetworkInitialName('');
                   setNetworkModalOpen(true);
                 }}
                 className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
@@ -3593,6 +3621,8 @@ export default function App() {
                     lanScanAbortRef.current?.abort();
                     setLanScanning(false);
                     setNetworkInitialProtocol('Wi-Fi (LAN)');
+                    setNetworkInitialHost('');
+                    setNetworkInitialName('');
                     setNetworkModalOpen(true);
                   }}
                   className="h-10 px-3.5 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-medium flex items-center gap-1.5"
@@ -3648,19 +3678,27 @@ export default function App() {
 
               {discoveredLanHosts.length > 0 ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {discoveredLanHosts.map((item) => {
+                  {[...discoveredLanHosts]
+                    .sort((a, b) => {
+                      const aReady = a.shareAvailable !== false ? 0 : 1;
+                      const bReady = b.shareAvailable !== false ? 0 : 1;
+                      if (aReady !== bReady) return aReady - bReady;
+                      return a.latencyMs - b.latencyMs;
+                    })
+                    .map((item) => {
+                    const isPassive = item.shareAvailable === false;
                     const savedMatch = networks.find(
                       (n) =>
                         n.host.toLowerCase() === item.host.toLowerCase() &&
-                        n.port === item.port
+                        (isPassive || n.port === item.port)
                     );
                     const displayName = savedMatch?.name || item.name;
                     const tempConn: NetworkConnection = savedMatch || {
                       id: `discovered-${item.id}`,
                       name: item.name,
-                      protocol: item.protocol,
+                      protocol: isPassive ? 'SMB' : item.protocol,
                       host: item.host,
-                      port: item.port,
+                      port: isPassive ? 445 : item.port,
                       username: 'anonymous',
                       anonymous: true,
                       connected: true,
@@ -3669,39 +3707,117 @@ export default function App() {
                     return (
                       <div
                         key={item.id}
-                        className="p-3 rounded-xl bg-white border border-sky-200/80 flex items-center justify-between gap-2.5"
+                        className={`p-3 rounded-xl bg-white border flex items-center justify-between gap-2.5 ${
+                          isPassive ? 'border-slate-200' : 'border-sky-200/80'
+                        }`}
                       >
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-900 truncate">
-                            {displayName}
-                          </p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 truncate">
+                              {displayName}
+                            </p>
+                            {isPassive && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                                Détecté Wi-Fi
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs font-mono text-slate-500 truncate">
-                            {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                            {isPassive
+                              ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · ${item.hint || 'Partage fermé / Pare-feu'}`
+                              : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setActiveLanBrowser(tempConn)}
-                            className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
-                          >
-                            Parcourir
-                          </button>
-                          {!savedMatch && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await saveNetworkConnection({
-                                  ...tempConn,
-                                  id: `net-${crypto.randomUUID()}`,
-                                });
-                                await refreshData();
-                                notify(`${item.name} enregistré dans Réseau`);
-                              }}
-                              className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
-                            >
-                              Enregistrer
-                            </button>
+                          {isPassive ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const candidatePorts: Array<{
+                                    port: number;
+                                    protocol: NetworkConnection['protocol'];
+                                  }> = [
+                                    { port: 8765, protocol: 'Wi-Fi (LAN)' },
+                                    { port: 445, protocol: 'SMB' },
+                                    { port: 21, protocol: 'FTP' },
+                                    { port: 2121, protocol: 'FTP' },
+                                    { port: 5005, protocol: 'WebDAV' },
+                                    { port: 80, protocol: 'Wi-Fi (LAN)' },
+                                    { port: 8080, protocol: 'Wi-Fi (LAN)' },
+                                  ];
+                                  let firstHit: DiscoveredLanHost | null = null;
+                                  for (const c of candidatePorts) {
+                                    const hit = await probeLanEndpoint(
+                                      item.host,
+                                      c.port,
+                                      1000,
+                                      undefined,
+                                      c.protocol
+                                    );
+                                    if (hit) {
+                                      firstHit = hit;
+                                      break;
+                                    }
+                                  }
+                                  if (firstHit) {
+                                    const resolvedHit = firstHit;
+                                    setDiscoveredLanHosts((prev) => [
+                                      ...prev.filter((x) => x.id !== `${item.host}:0`),
+                                      resolvedHit,
+                                    ]);
+                                    notify(
+                                      `Partage actif détecté sur ${item.host}:${resolvedHit.port} (${resolvedHit.protocol}).`
+                                    );
+                                  } else {
+                                    notify(
+                                      `Aucun port de partage ouvert sur ${item.host} (ouvrez Pivot ou activez le partage SMB/FTP).`
+                                    );
+                                  }
+                                }}
+                                className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                              >
+                                Tester
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNetworkInitialProtocol('SMB');
+                                  setNetworkInitialHost(item.host);
+                                  setNetworkInitialName(displayName);
+                                  setNetworkModalOpen(true);
+                                }}
+                                className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                              >
+                                Connecter
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setActiveLanBrowser(tempConn)}
+                                className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                              >
+                                Parcourir
+                              </button>
+                              {!savedMatch && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await saveNetworkConnection({
+                                      ...tempConn,
+                                      id: `net-${crypto.randomUUID()}`,
+                                    });
+                                    await refreshData();
+                                    notify(`${item.name} enregistré dans Réseau`);
+                                  }}
+                                  className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                                >
+                                  Enregistrer
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>
@@ -3841,6 +3957,8 @@ export default function App() {
       {networkModalOpen && (
         <NetworkModal
           initialProtocol={networkInitialProtocol}
+          initialHost={networkInitialHost}
+          initialName={networkInitialName}
           initialDiscoveredHosts={discoveredLanHosts}
           initialLocalIp={lanScanProgress?.localIp ?? null}
           initialScanComplete={

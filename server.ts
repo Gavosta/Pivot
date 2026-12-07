@@ -3,12 +3,52 @@ import express, { type Request, type Response } from 'express';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const requireCjs = createRequire(import.meta.url);
+const desktopBridge = requireCjs('./electron/desktopBridge.cjs') as {
+  handleDesktopBridgeRoute: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    reqUrl: URL,
+    options?: {
+      wifiShareRunning?: boolean;
+      wifiShareActivePort?: number;
+      preParsedBody?: unknown;
+    }
+  ) => Promise<boolean>;
+};
+
+function isLocalLoopbackDesktopRequest(req: Request): boolean {
+  if (
+    req.headers['x-forwarded-for'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['forwarded'] ||
+    req.headers['cf-connecting-ip']
+  ) {
+    return false;
+  }
+  const remote = String(req.socket?.remoteAddress || '').toLowerCase();
+  const isLoopbackAddr =
+    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!isLoopbackAddr) return false;
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  if (
+    hostHeader &&
+    !hostHeader.startsWith('localhost') &&
+    !hostHeader.startsWith('127.0.0.1') &&
+    !hostHeader.startsWith('[::1]')
+  ) {
+    return false;
+  }
+  return true;
+}
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
 const ALLOWED_WEBDAV_METHODS = new Set([
@@ -121,8 +161,46 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+  // ============================================================================
+  // Local Loopback Desktop Bridge (active only when running directly on user's PC)
+  // ============================================================================
+  app.use('/__pivot_desktop', async (req: Request, res: Response, next) => {
+    const pathname = `/__pivot_desktop${req.path === '/' ? '' : req.path}`;
+    if (!isLocalLoopbackDesktopRequest(req)) {
+      if (pathname === '/__pivot_desktop/capabilities') {
+        res.json({ available: false });
+        return;
+      }
+      res.status(403).json({
+        error: 'Le pont système local est uniquement accessible en local (localhost).',
+      });
+      return;
+    }
+    try {
+      const reqUrl = new URL(req.originalUrl || req.url || '/', 'http://127.0.0.1');
+      const handled = await desktopBridge.handleDesktopBridgeRoute(
+        req,
+        res,
+        pathname,
+        reqUrl,
+        {
+          wifiShareRunning: false,
+          wifiShareActivePort: 8765,
+          preParsedBody: req.method === 'POST' ? req.body : undefined,
+        }
+      );
+      if (!handled) next();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erreur pont bureau local',
+        });
+      }
+    }
+  });
 
   // ============================================================================
   // OAuth Callback Popup Landing Page (postMessage bridge for AI Studio iframe)

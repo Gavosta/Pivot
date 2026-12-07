@@ -20,6 +20,8 @@ import {
 
 interface NetworkModalProps {
   initialProtocol?: NetworkConnection['protocol'];
+  initialHost?: string;
+  initialName?: string;
   initialDiscoveredHosts?: DiscoveredLanHost[];
   initialLocalIp?: string | null;
   initialScanComplete?: boolean;
@@ -90,6 +92,8 @@ const HOME_PRESETS: Array<{
 
 export const NetworkModal: React.FC<NetworkModalProps> = ({
   initialProtocol = 'Wi-Fi (LAN)',
+  initialHost = '',
+  initialName = '',
   initialDiscoveredHosts = [],
   initialLocalIp = null,
   initialScanComplete = false,
@@ -100,10 +104,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const defaultPort =
     PROTOCOLS.find((p) => p.id === initialProtocol)?.defaultPort || '8765';
 
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
   const [protocol, setProtocol] =
     useState<NetworkConnection['protocol']>(initialProtocol);
-  const [host, setHost] = useState('');
+  const [host, setHost] = useState(initialHost);
   const [port, setPort] = useState(defaultPort);
   const [anonymous, setAnonymous] = useState(true);
   const [username, setUsername] = useState('');
@@ -149,13 +153,24 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           onFound: (foundHost) => {
             if (!ctrl.signal.aborted) {
               setDiscovered((prev) => {
-                const idx = prev.findIndex((x) => x.id === foundHost.id);
+                let base = prev;
+                if (foundHost.shareAvailable !== false) {
+                  base = prev.filter((x) => x.id !== `${foundHost.host}:0`);
+                } else if (
+                  prev.some(
+                    (x) =>
+                      x.host === foundHost.host && x.shareAvailable !== false
+                  )
+                ) {
+                  return prev;
+                }
+                const idx = base.findIndex((x) => x.id === foundHost.id);
                 if (idx >= 0) {
-                  const next = [...prev];
+                  const next = [...base];
                   next[idx] = foundHost;
                   return next;
                 }
-                return [...prev, foundHost];
+                return [...base, foundHost];
               });
             }
           },
@@ -187,9 +202,16 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   };
 
   const handleSelectDiscovered = (item: DiscoveredLanHost) => {
-    setProtocol(item.protocol);
     setName(item.name);
     setHost(item.host);
+    if (item.shareAvailable === false) {
+      if (protocol === 'Wi-Fi (LAN)') {
+        setProtocol('SMB');
+        setPort('445');
+      }
+      return;
+    }
+    setProtocol(item.protocol);
     setPort(String(item.port));
   };
 
@@ -336,19 +358,27 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               <div className="space-y-2 pt-1 max-h-48 overflow-y-auto">
                 {[...discovered]
                   .sort((a, b) => {
+                    const aReady = a.shareAvailable !== false ? 0 : 1;
+                    const bReady = b.shareAvailable !== false ? 0 : 1;
+                    if (aReady !== bReady) return aReady - bReady;
                     const aMatch = a.protocol === protocol ? 0 : 1;
                     const bMatch = b.protocol === protocol ? 0 : 1;
                     if (aMatch !== bMatch) return aMatch - bMatch;
                     return a.latencyMs - b.latencyMs;
                   })
                   .map((item) => {
-                  const selected = host === item.host && port === String(item.port);
+                  const isPassive = item.shareAvailable === false;
+                  const selected =
+                    host === item.host &&
+                    (isPassive || port === String(item.port));
                   return (
                     <div
                       key={item.id}
                       className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition-colors ${
                         selected
                           ? 'bg-white border-sky-500 ring-1 ring-sky-500'
+                          : isPassive
+                          ? 'bg-white/85 border-slate-200'
                           : 'bg-white border-sky-200'
                       }`}
                     >
@@ -357,19 +387,40 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                         onClick={() => handleSelectDiscovered(item)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <p className="font-semibold text-slate-900 truncate">{item.name}</p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">
+                            {item.name}
+                          </p>
+                          {isPassive && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                              Détecté Wi-Fi
+                            </span>
+                          )}
+                        </div>
                         <p className="font-mono text-[11px] text-slate-500 truncate">
-                          {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
+                          {isPassive
+                            ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · Partage fermé / Pare-feu`
+                            : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                         </p>
                       </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => handleQuickConnectDiscovered(item)}
-                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
-                      >
-                        Connecter
-                      </button>
+                      {isPassive ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectDiscovered(item)}
+                          className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-semibold shrink-0"
+                        >
+                          Utiliser IP
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleQuickConnectDiscovered(item)}
+                          className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
+                        >
+                          Connecter
+                        </button>
+                      )}
                     </div>
                   );
                 })}

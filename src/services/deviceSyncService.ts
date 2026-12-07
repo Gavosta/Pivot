@@ -17,7 +17,10 @@ import {
   uint8ToBase64,
   upsertSyncedEntries,
 } from './fileStore';
-import { isElectronDesktop } from './lanWifiService';
+import {
+  isElectronDesktop,
+  probeDesktopBridgeAvailability,
+} from './lanWifiService';
 import {
   type DeviceStorageStatusResult,
   PivotDeviceSync,
@@ -480,9 +483,15 @@ export async function subscribeToDeviceChanges(
   };
 }
 
-export async function listDesktopDrives(): Promise<DesktopDriveInfo[]> {
-  if (!isElectronDesktop()) return [];
-  const res = await fetch('/__pivot_desktop/drives', { cache: 'no-store' });
+export async function listDesktopDrives(
+  forceRefresh = false
+): Promise<DesktopDriveInfo[]> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return [];
+  }
+  const qs = forceRefresh ? '?refresh=1' : '';
+  const res = await fetch(`/__pivot_desktop/drives${qs}`, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error('Impossible de lister les disques de cet ordinateur.');
   }
