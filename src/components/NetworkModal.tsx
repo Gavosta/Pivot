@@ -547,7 +547,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               onClick={() => setShowAdvanced((v) => !v)}
               className="w-full flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-600 hover:bg-slate-100"
             >
-              <span>Options réseau avancées (Nom / Port {port})</span>
+              <span>Nom affiché &amp; options avancées</span>
               {showAdvanced ? (
                 <ChevronUp className="w-4 h-4" />
               ) : (
@@ -571,7 +571,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Port
+                    Port (auto : {defaultPort})
                   </label>
                   <input
                     type="number"

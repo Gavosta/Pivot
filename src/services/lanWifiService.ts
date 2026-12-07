@@ -66,13 +66,38 @@ export function getWifiStatus(): WifiStatusInfo {
   };
 }
 
-function formatNativePluginError(err: unknown, fallback: string): string {
+export function formatLanConnectionErrorMessage(
+  err: unknown,
+  host?: string,
+  fallback = 'Impossible de joindre cet appareil sur le réseau local Wi-Fi.'
+): string {
   const raw = err instanceof Error ? err.message : String(err || '');
   const lower = raw.toLowerCase();
   if (lower.includes('not implemented') || lower.includes('unimplemented')) {
     return 'Module Wi-Fi natif absent de cette version d’APK : installez la dernière mise à jour APK pour activer le partage Wi-Fi.';
   }
+  if (raw.startsWith('AUTH_REQUIRED:')) {
+    return raw;
+  }
+  if (
+    lower.includes('failed to connect') ||
+    lower.includes('sockettimeoutexception') ||
+    lower.includes('timed out') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('enetunreach')
+  ) {
+    const target = host ? ` (${host})` : '';
+    return `Impossible de joindre cet appareil${target} sur le Wi-Fi. Vérifiez qu’il est allumé sur le même réseau, installez le dernier fichier .apk (la mise à jour OTA seule ne modifie pas le module réseau Android), et vérifiez qu’Android autorise le réseau local pour Pivot.`;
+  }
+  if (lower.includes('econnrefused') || lower.includes('connection refused')) {
+    const target = host ? ` (${host})` : '';
+    return `Connexion refusée par l’appareil${target}. Vérifiez que le partage de fichiers est bien activé sur cet ordinateur ou serveur.`;
+  }
   return raw || fallback;
+}
+
+function formatNativePluginError(err: unknown, fallback: string): string {
+  return formatLanConnectionErrorMessage(err, undefined, fallback);
 }
 
 export async function startWifiShareServer(
@@ -161,14 +186,16 @@ export function formatConnectionAddress(
 ): string {
   const cleanSub = subPath.replace(/^\/+/, '');
   if (conn.protocol === 'SMB') {
-    const portSuffix = conn.port && conn.port !== 445 ? `:${conn.port}` : ':445';
+    const portSuffix = conn.port && conn.port !== 445 ? `:${conn.port}` : '';
     return `smb://${conn.host}${portSuffix}/${cleanSub}`;
   }
   if (conn.protocol === 'FTP') {
-    return `ftp://${conn.host}:${conn.port || 21}/${cleanSub}`;
+    const portSuffix = conn.port && conn.port !== 21 ? `:${conn.port}` : '';
+    return `ftp://${conn.host}${portSuffix}/${cleanSub}`;
   }
   if (conn.protocol === 'SFTP') {
-    return `sftp://${conn.host}:${conn.port || 22}/${cleanSub}`;
+    const portSuffix = conn.port && conn.port !== 22 ? `:${conn.port}` : '';
+    return `sftp://${conn.host}${portSuffix}/${cleanSub}`;
   }
   return `${normalizeLanUrl(conn.host, conn.port)}${cleanSub ? `/${cleanSub}` : ''}`;
 }
@@ -958,21 +985,25 @@ export async function browseFtpShare(
     !connection.username ||
     connection.username === 'invité';
   const ftpPath = subPath ? `/${subPath.replace(/^\/+/, '')}` : '/';
-  const res = await PivotDeviceSync.browseFtp({
-    host: connection.host,
-    port: connection.port || 21,
-    username: isAnon ? 'anonymous' : connection.username,
-    password: isAnon ? '' : connection.password || '',
-    anonymous: isAnon,
-    path: ftpPath,
-  });
-  return (res.items || []).map((item) => ({
-    name: item.name,
-    url: `ftp://${connection.host}:${connection.port}${item.path}`,
-    isDirectory: item.isDirectory,
-    size: item.size,
-    ftpPath: item.path,
-  }));
+  try {
+    const res = await PivotDeviceSync.browseFtp({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: ftpPath,
+    });
+    return (res.items || []).map((item) => ({
+      name: item.name,
+      url: `ftp://${connection.host}:${connection.port}${item.path}`,
+      isDirectory: item.isDirectory,
+      size: item.size,
+      ftpPath: item.path,
+    }));
+  } catch (err) {
+    throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+  }
 }
 
 export async function downloadFtpShareBytes(
@@ -986,20 +1017,24 @@ export async function downloadFtpShareBytes(
     Boolean(connection.anonymous) ||
     !connection.username ||
     connection.username === 'invité';
-  const res = await PivotDeviceSync.downloadFtpFile({
-    host: connection.host,
-    port: connection.port || 21,
-    username: isAnon ? 'anonymous' : connection.username,
-    password: isAnon ? '' : connection.password || '',
-    anonymous: isAnon,
-    path: remotePath,
-  });
-  const bin = atob(res.dataBase64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
+  try {
+    const res = await PivotDeviceSync.downloadFtpFile({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: remotePath,
+    });
+    const bin = atob(res.dataBase64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return { bytes: out, mimeType: 'application/octet-stream' };
+  } catch (err) {
+    throw new Error(formatLanConnectionErrorMessage(err, connection.host));
   }
-  return { bytes: out, mimeType: 'application/octet-stream' };
 }
 
 export async function browseSmbShare(
@@ -1016,26 +1051,30 @@ export async function browseSmbShare(
     subPath ||
     (connection.shareName ? connection.shareName.replace(/^\/+|\/+$/g, '') : '');
   const smbPath = effectiveSub ? `/${effectiveSub.replace(/^\/+/, '')}` : '/';
-  const res = await PivotDeviceSync.browseSmb({
-    host: connection.host,
-    port: connection.port || 445,
-    username: isAnon ? '' : connection.username || '',
-    password: isAnon ? '' : connection.password || '',
-    anonymous: isAnon,
-    path: smbPath,
-    shareName: connection.shareName,
-  });
-  return {
-    items: (res.items || []).map((item) => ({
-      name: item.name,
-      url: `smb://${connection.host}:${connection.port || 445}${item.path}`,
-      isDirectory: item.isDirectory,
-      size: item.size,
-      smbPath: item.path,
-      isShare: item.isShare,
-    })),
-    shareListingWarning: res.shareListingWarning,
-  };
+  try {
+    const res = await PivotDeviceSync.browseSmb({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: smbPath,
+      shareName: connection.shareName,
+    });
+    return {
+      items: (res.items || []).map((item) => ({
+        name: item.name,
+        url: `smb://${connection.host}:${connection.port || 445}${item.path}`,
+        isDirectory: item.isDirectory,
+        size: item.size,
+        smbPath: item.path,
+        isShare: item.isShare,
+      })),
+      shareListingWarning: res.shareListingWarning,
+    };
+  } catch (err) {
+    throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+  }
 }
 
 export async function downloadSmbShareBytes(
@@ -1046,20 +1085,24 @@ export async function downloadSmbShareBytes(
     throw new Error('Le téléchargement SMB nécessite l’application Android Pivot.');
   }
   const isAnon = Boolean(connection.anonymous);
-  const res = await PivotDeviceSync.downloadSmbFile({
-    host: connection.host,
-    port: connection.port || 445,
-    username: isAnon ? '' : connection.username || '',
-    password: isAnon ? '' : connection.password || '',
-    anonymous: isAnon,
-    path: remotePath,
-  });
-  const bin = atob(res.dataBase64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
+  try {
+    const res = await PivotDeviceSync.downloadSmbFile({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: remotePath,
+    });
+    const bin = atob(res.dataBase64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return { bytes: out, mimeType: 'application/octet-stream' };
+  } catch (err) {
+    throw new Error(formatLanConnectionErrorMessage(err, connection.host));
   }
-  return { bytes: out, mimeType: 'application/octet-stream' };
 }
 
 export async function fetchWifiLanFileBytes(

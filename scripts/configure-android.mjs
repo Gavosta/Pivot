@@ -2162,7 +2162,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             return;
         }
         new Thread(() -> {
-            Network wifiNet = findWifiOrEthernetNetwork();
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             long t0 = System.currentTimeMillis();
             try (Socket s = connectLanSocket(host, port, Math.max(250, Math.min(timeoutMs, 5000)), wifiNet, true)) {
                 int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
@@ -2949,7 +2949,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Socket ctrl = null;
             try {
-                Network wifiNet = findWifiOrEthernetNetwork();
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
                 ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
@@ -2992,7 +2992,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     call.resolve(res);
                 }
             } catch (Exception ex) {
-                call.reject("Erreur FTP : " + ex.getMessage());
+                String rawMsg = ex.getMessage() != null ? ex.getMessage() : "";
+                if (rawMsg.startsWith("AUTH_REQUIRED:")) {
+                    call.reject(rawMsg);
+                } else {
+                    call.reject(formatLanConnectionError(ex, host, port, "Erreur FTP"));
+                }
             } finally {
                 if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
             }
@@ -3010,7 +3015,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Socket ctrl = null;
             try {
-                Network wifiNet = findWifiOrEthernetNetwork();
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
                 ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
@@ -3037,7 +3042,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     call.resolve(res);
                 }
             } catch (Exception ex) {
-                call.reject("Erreur téléchargement FTP : " + ex.getMessage());
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur téléchargement FTP"));
             } finally {
                 if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
             }
@@ -3056,7 +3061,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Socket ctrl = null;
             try {
-                Network wifiNet = findWifiOrEthernetNetwork();
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
                 BufferedReader[] rArr = new BufferedReader[1];
                 OutputStream[] oArr = new OutputStream[1];
@@ -3079,7 +3084,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 res.put("uploaded", true);
                 call.resolve(res);
             } catch (Exception ex) {
-                call.reject("Erreur envoi FTP : " + ex.getMessage());
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur envoi FTP"));
             } finally {
                 if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
             }
@@ -3206,7 +3211,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     String reqPath = parsed.getFile();
                     if (reqPath == null || reqPath.isEmpty()) reqPath = "/";
 
-                    Network wifiNet = findWifiOrEthernetNetwork();
+                    Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
                     Socket sock;
                     if ("https".equals(proto)) {
                         SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -3387,6 +3392,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
+    private String formatLanConnectionError(Exception ex, String host, int port, String contextLabel) {
+        String raw = ex != null && ex.getMessage() != null ? ex.getMessage() : "";
+        String lower = raw.toLowerCase(Locale.ROOT);
+        if (raw.startsWith("AUTH_REQUIRED:")) {
+            return raw;
+        }
+        if (ex instanceof SocketTimeoutException || lower.contains("failed to connect") || lower.contains("timed out") || lower.contains("ehostunreach") || lower.contains("enetunreach")) {
+            return "Impossible de joindre " + host + " sur le réseau Wi-Fi. Vérifiez que le PC ou serveur est allumé sur le même Wi-Fi, que le dernier fichier .apk est installé (et non uniquement la mise à jour OTA), et qu’Android autorise l’accès au réseau local pour Pivot (Paramètres → Applications → Pivot).";
+        }
+        if (ex instanceof java.net.ConnectException || lower.contains("econnrefused") || lower.contains("connection refused")) {
+            return "Connexion refusée par " + host + " (service réseau inactif sur ce port). Vérifiez que le partage de fichiers Windows / NAS est bien activé.";
+        }
+        if (!raw.isEmpty()) {
+            return contextLabel + " : " + raw;
+        }
+        return contextLabel + " impossible vers " + host + ".";
+    }
+
     private Connection openSmbConnection(SMBClient[] outClient, String host, int port, int soTimeoutSec, Network wifiNet) throws Exception {
         int targetPort = port > 0 ? port : 445;
         if (wifiNet != null && isPrivateLanIpv4(host)) {
@@ -3438,7 +3461,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
 
         new Thread(() -> {
-            Network wifiNet = findWifiOrEthernetNetwork();
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
             try (Connection conn = openSmbConnection(clientHolder, host, port, 15, wifiNet)) {
                 Session session = connectAndAuthSmb(conn, user, pass, anonymous);
@@ -3531,7 +3554,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 res.put("items", items);
                 call.resolve(res);
             } catch (Exception ex) {
-                call.reject(ex.getMessage() != null ? ex.getMessage() : "Erreur connexion SMB.");
+                call.reject(formatLanConnectionError(ex, host, port, "Connexion SMB"));
             } finally {
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
@@ -3559,7 +3582,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String relFile = parts[1].replace('/', '\\\\');
 
         new Thread(() -> {
-            Network wifiNet = findWifiOrEthernetNetwork();
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
             try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
                 Session session = connectAndAuthSmb(conn, user, pass, anonymous);
@@ -3598,7 +3621,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
             } catch (Exception ex) {
-                call.reject("Erreur téléchargement SMB : " + ex.getMessage());
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur téléchargement SMB"));
             } finally {
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
@@ -3627,7 +3650,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String relFile = parts[1].replace('/', '\\\\');
 
         new Thread(() -> {
-            Network wifiNet = findWifiOrEthernetNetwork();
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
             SMBClient[] clientHolder = new SMBClient[1];
             try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
@@ -3655,7 +3678,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 res.put("uploaded", true);
                 call.resolve(res);
             } catch (Exception ex) {
-                call.reject("Erreur envoi SMB : " + ex.getMessage());
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur envoi SMB"));
             } finally {
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
