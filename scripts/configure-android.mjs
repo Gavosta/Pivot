@@ -2119,9 +2119,27 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     return;
                 }
 
+                String safTreeUriStr = call.getString("safTreeUri");
+                String documentIdArg = call.getString("documentId");
+
                 boolean copyOk = false;
                 if (sourceFile != null && sourceFile.exists()) {
                     copyOk = copyFileOrDirRecursive(sourceFile, destTarget, scannedPaths);
+                } else if (isDir && ((safTreeUriStr != null && !safTreeUriStr.isEmpty()) || (sourceUri != null && sourceUri.startsWith("content://")))) {
+                    try {
+                        Uri treeUri = (safTreeUriStr != null && !safTreeUriStr.isEmpty())
+                            ? Uri.parse(safTreeUriStr)
+                            : Uri.parse(sourceUri);
+                        String rootDocId = (documentIdArg != null && !documentIdArg.isEmpty())
+                            ? documentIdArg
+                            : DocumentsContract.getDocumentId(Uri.parse(sourceUri));
+                        copyOk = copySafDirectoryRecursive(treeUri, rootDocId, destTarget, scannedPaths);
+                    } catch (SecurityException secEx) {
+                        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                            needsAllFilesAccess = true;
+                        }
+                    } catch (Exception ignored) {
+                    }
                 } else if (!isDir && sourceUri != null && !sourceUri.isEmpty() && sourceUri.startsWith("content://")) {
                     try {
                         InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(sourceUri));
@@ -2400,7 +2418,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             + "Accept-Ranges: bytes\\r\\n"
             + "Access-Control-Allow-Origin: *\\r\\n"
             + "Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\\r\\n"
-            + "Access-Control-Allow-Headers: Content-Type, X-File-Name, Range\\r\\n"
+            + "Access-Control-Allow-Headers: Content-Type, X-File-Name, X-Relative-Dir, Range\\r\\n"
             + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\\r\\n"
             + "Server: Pivot-WiFi-Share/1.0\\r\\n"
             + "X-Pivot-Device: " + getDeviceDisplayLabel() + "\\r\\n"
@@ -2452,6 +2470,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             String acceptHeader = "";
             String rangeHeader = null;
             String xFileName = null;
+            String xRelDir = null;
             for (int i = 1; i < lines.length; i++) {
                 int idx = lines[i].indexOf(':');
                 if (idx <= 0) continue;
@@ -2465,6 +2484,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     rangeHeader = v.toLowerCase(Locale.ROOT);
                 } else if (k.equals("x-file-name")) {
                     xFileName = URLDecoder.decode(v, "UTF-8");
+                } else if (k.equals("x-relative-dir")) {
+                    xRelDir = URLDecoder.decode(v, "UTF-8");
                 }
             }
 
@@ -2474,6 +2495,28 @@ public class PivotDeviceSyncPlugin extends Plugin {
             if (qIdx >= 0) {
                 reqPath = rawTarget.substring(0, qIdx);
                 queryStr = rawTarget.substring(qIdx + 1);
+            }
+
+            if ((xRelDir == null || xRelDir.isEmpty()) && !queryStr.isEmpty()) {
+                for (String param : queryStr.split("&")) {
+                    if (param.startsWith("relDir=")) {
+                        xRelDir = URLDecoder.decode(param.substring(7), "UTF-8");
+                    }
+                }
+            }
+            String safeRelDir = sanitizeWifiRelDir(xRelDir);
+
+            if (method.equals("POST") && reqPath.equals("/mkdir")) {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    safeRelDir.isEmpty() ? "Pivot" : ("Pivot/" + safeRelDir));
+                if (!dir.exists()) dir.mkdirs();
+                scheduleDeviceChangeNotification();
+                JSObject ok = new JSObject();
+                ok.put("created", true);
+                ok.put("relDir", safeRelDir);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", ok.toString().getBytes(StandardCharsets.UTF_8));
+                client.close();
+                return;
             }
 
             if (method.equals("POST") || method.equals("PUT")) {
@@ -2493,11 +2536,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
                 fileName = new File(fileName).getName();
 
-                long savedBytes = saveReceivedWifiStream(fileName, bis, contentLength);
+                long savedBytes = saveReceivedWifiStream(fileName, safeRelDir, bis, contentLength);
                 scheduleDeviceChangeNotification();
                 JSObject ok = new JSObject();
                 ok.put("saved", true);
                 ok.put("name", fileName);
+                ok.put("relDir", safeRelDir);
                 ok.put("size", savedBytes);
                 writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", ok.toString().getBytes(StandardCharsets.UTF_8));
                 client.close();
@@ -2729,15 +2773,76 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
-    private long saveReceivedWifiStream(String fileName, InputStream in, long contentLength) throws Exception {
+    private boolean copySafDirectoryRecursive(Uri treeUri, String docId, File destDir, List<String> scannedPaths) throws Exception {
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            return false;
+        }
+        ContentResolver resolver = getContext().getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
+        String[] projection = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+            if (cursor == null) return true;
+            int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            while (cursor.moveToNext()) {
+                String childDocId = idCol >= 0 ? cursor.getString(idCol) : null;
+                String childName = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                String childMime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                if (childDocId == null || childName == null || childName.isEmpty() || childName.startsWith(".")) {
+                    continue;
+                }
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(childMime)) {
+                    File subDest = new File(destDir, childName);
+                    if (!copySafDirectoryRecursive(treeUri, childDocId, subDest, scannedPaths)) {
+                        return false;
+                    }
+                } else {
+                    Uri childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
+                    File childDest = resolveUniqueDestFile(destDir, childName);
+                    try (InputStream in = resolver.openInputStream(childUri)) {
+                        if (in != null) {
+                            copySingleStreamToFile(in, childDest);
+                            if (childDest.exists() && scannedPaths != null) {
+                                scannedPaths.add(childDest.getAbsolutePath());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private String sanitizeWifiRelDir(String rawRel) {
+        if (rawRel == null || rawRel.trim().isEmpty()) return "";
+        String[] parts = rawRel.replace('\\\\', '/').split("/");
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            String seg = p.trim();
+            if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) continue;
+            if (sb.length() > 0) sb.append("/");
+            sb.append(seg);
+        }
+        return sb.toString();
+    }
+
+    private long saveReceivedWifiStream(String fileName, String safeRelDir, InputStream in, long contentLength) throws Exception {
         byte[] chunk = new byte[65536];
         long written = 0;
+        String relFolder = (safeRelDir != null && !safeRelDir.isEmpty())
+            ? ("Pivot/" + safeRelDir)
+            : "Pivot";
         if (Build.VERSION.SDK_INT >= 29) {
             ContentResolver resolver = getContext().getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
             values.put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(fileName));
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pivot");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + relFolder);
             Uri inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (inserted != null) {
                 try (OutputStream os = resolver.openOutputStream(inserted)) {
@@ -2755,7 +2860,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 return written;
             }
         }
-        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pivot");
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), relFolder);
         if (!dir.exists()) dir.mkdirs();
         File target = resolveUniqueDestFile(dir, fileName);
         try (FileOutputStream fos = new FileOutputStream(target)) {

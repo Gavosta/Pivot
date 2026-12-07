@@ -166,6 +166,7 @@ import {
   type CloudPreviewPayload,
 } from './components/CloudBrowserModal';
 import { MoveFilesModal } from './components/MoveFilesModal';
+import { TransferProgressOverlay } from './components/TransferProgressOverlay';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import {
@@ -178,6 +179,7 @@ import {
   type LanScanProgress,
   createRemoteFolder,
   deleteRemoteItem,
+  ensureLanFolderPath,
   getWifiStatus,
   isElectronDesktop,
   probeDesktopBridgeAvailability,
@@ -187,6 +189,7 @@ import {
   transferDeviceEntryToServer,
   uploadWifiLanFile,
 } from './services/lanWifiService';
+import { startBackgroundTransfer } from './services/transferManager';
 
 type BrowseView =
   | { kind: 'home' }
@@ -1360,7 +1363,7 @@ export default function App() {
   );
 
   const handleConfirmMove = useCallback(
-    async (destination: MoveDestination) => {
+    async (destination: MoveDestination): Promise<string | void> => {
       if (!moveModalItems || moveModalItems.length === 0) return;
       const itemsSnapshot = [...moveModalItems];
       const hasMobileFs = itemsSnapshot.some(
@@ -1368,6 +1371,8 @@ export default function App() {
       );
       const hasDesktopFs = itemsSnapshot.some((i) => i.id.startsWith('desktop-fs::'));
       const currentFilesSnapshot = [...files];
+      const mobileFolderSnapshot = mobileFolderState;
+      const desktopDriveSnapshot = desktopDriveState;
 
       const effectiveMode: 'copy' | 'move' =
         destination.mode ??
@@ -1378,88 +1383,72 @@ export default function App() {
           : 'move');
       const shouldDeleteSource = effectiveMode === 'move';
 
-      let movedCount = 0;
-      let failedCount = 0;
-      let needsAllFilesAccess = false;
-      let lastErrorMessage: string | null = null;
+      const destLabel =
+        destination.kind === 'lan-server'
+          ? destination.connection.name
+          : destination.kind === 'cloud-account'
+          ? destination.account.name
+          : destination.kind === 'android-path'
+          ? destination.folderName
+          : destination.kind === 'desktop-path'
+          ? destination.driveLabel
+          : 'dossier Pivot';
 
-      const importDesktopFsRecursiveToPivotOrAndroid = async (
-        srcPath: string,
-        name: string,
-        isDirectory: boolean,
-        mimeType: string,
-        dest: MoveDestination
-      ) => {
-        if (isDirectory) {
-          let nextDest = dest;
-          if (dest.kind === 'pivot-folder') {
-            const createdFolder = await createFolder(name, dest.folderId);
-            nextDest = { kind: 'pivot-folder', folderId: createdFolder.id, mode: effectiveMode };
-          } else if (dest.kind === 'android-path' && isNativeAndroidDevice()) {
-            const created = await PivotDeviceSync.createDeviceDirectory({
-              parentPath: dest.dirPath,
-              name,
-            });
-            nextDest = {
-              kind: 'android-path',
-              dirPath: created.path || `${dest.dirPath.replace(/\/+$/, '')}/${name}`,
-              folderName: name,
-              pivotParentId: dest.pivotParentId,
-              mode: effectiveMode,
-            };
-          }
-          const listing = await listDesktopDirectory(srcPath);
-          for (const child of listing.items) {
-            await importDesktopFsRecursiveToPivotOrAndroid(
-              child.path,
-              child.name,
-              child.isDirectory,
-              child.mimeType,
-              nextDest
+      const transferTitle =
+        itemsSnapshot.length === 1
+          ? `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de « ${itemsSnapshot[0].name} »`
+          : `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de ${itemsSnapshot.length} éléments`;
+
+      clearSelection();
+
+      const { taskId } = startBackgroundTransfer({
+        title: transferTitle,
+        destinationLabel: destLabel,
+        totalItems: Math.max(1, itemsSnapshot.length),
+        run: async (reporter) => {
+          let movedCount = 0;
+          let failedCount = 0;
+          let needsAllFilesAccess = false;
+          let lastErrorMessage: string | null = null;
+
+          const countDesktopTree = async (
+            dirPath: string,
+            isDir: boolean,
+            size: number
+          ): Promise<{ items: number; bytes: number }> => {
+            if (!isDir) return { items: 1, bytes: size || 0 };
+            const listing = await listDesktopDirectory(dirPath).catch(() => ({
+              items: [] as DesktopFsItem[],
+            }));
+            let itemsSum = 1;
+            let bytesSum = 0;
+            for (const ch of listing.items || []) {
+              const sub = await countDesktopTree(ch.path, ch.isDirectory, ch.size);
+              itemsSum += sub.items;
+              bytesSum += sub.bytes;
+            }
+            return { items: itemsSum, bytes: bytesSum };
+          };
+
+          const countMobileDirTree = async (
+            entry: FileEntry
+          ): Promise<{ items: number; bytes: number }> => {
+            if (entry.kind !== 'folder') return { items: 1, bytes: entry.size || 0 };
+            const rawKey = entry.id.slice('mobile-dir::'.length);
+            const isSaf = Boolean(
+              (entry.deviceUri && entry.deviceUri.startsWith('content://')) ||
+                entry.safTreeUri ||
+                mobileFolderSnapshot?.safTreeUri
             );
-          }
-          if (shouldDeleteSource) {
-            await deleteDesktopPath(srcPath, true);
-          }
-          return;
-        }
-        const bytes = await readDesktopFileBytes(srcPath);
-        await saveBytesToDestination({
-          name,
-          bytes,
-          mimeType,
-          destination: dest,
-        });
-        if (shouldDeleteSource) {
-          await deleteDesktopPath(srcPath, false);
-        }
-      };
-
-      const importMobileEntryRecursiveToPivotOrDesktop = async (
-        entry: FileEntry,
-        dest: MoveDestination
-      ) => {
-        if (entry.kind === 'folder') {
-          let nextDest = dest;
-          if (dest.kind === 'pivot-folder') {
-            const createdFolder = await createFolder(entry.name, dest.folderId);
-            nextDest = { kind: 'pivot-folder', folderId: createdFolder.id, mode: effectiveMode };
-          } else if (dest.kind === 'desktop-path') {
-            const nextDir = joinDesktopFsPath(dest.dirPath, entry.name);
-            await createDesktopFolder(nextDir);
-            nextDest = { kind: 'desktop-path', dirPath: nextDir, driveLabel: entry.name, mode: effectiveMode };
-          }
-          const dirPath = entry.devicePath;
-          const safUri = entry.deviceUri;
-          const isSaf = Boolean(safUri && safUri.startsWith('content://'));
-          const listing = await listMobileDirectoryContents({
-            dirPath: isSaf ? undefined : dirPath,
-            safTreeUri: isSaf ? mobileFolderState?.safTreeUri : undefined,
-            documentId: isSaf ? entry.id.slice('mobile-dir::'.length) : undefined,
-          });
-          for (const subDir of listing.directories) {
-            await importMobileEntryRecursiveToPivotOrDesktop(
-              {
+            const listing = await listMobileDirectoryContents({
+              dirPath: isSaf ? undefined : entry.devicePath || rawKey,
+              safTreeUri: entry.safTreeUri || mobileFolderSnapshot?.safTreeUri,
+              documentId: entry.documentId || (isSaf ? rawKey : undefined),
+            }).catch(() => ({ directories: [], files: [] }));
+            let itemsSum = 1;
+            let bytesSum = 0;
+            for (const subDir of listing.directories || []) {
+              const sub = await countMobileDirTree({
                 id: `mobile-dir::${subDir.path || subDir.documentId}`,
                 name: subDir.name,
                 parentId: null,
@@ -1471,517 +1460,838 @@ export default function App() {
                 trashed: false,
                 devicePath: subDir.path,
                 deviceUri: subDir.uri,
-              },
-              nextDest
+                safTreeUri:
+                  subDir.safTreeUri ||
+                  entry.safTreeUri ||
+                  mobileFolderSnapshot?.safTreeUri,
+                documentId: subDir.documentId,
+              });
+              itemsSum += sub.items;
+              bytesSum += sub.bytes;
+            }
+            for (const f of listing.files || []) {
+              itemsSum += 1;
+              bytesSum += f.size || 0;
+            }
+            return { items: itemsSum, bytes: bytesSum };
+          };
+
+          const countPivotEntryTree = (
+            entry: FileEntry
+          ): { items: number; bytes: number } => {
+            if (entry.kind !== 'folder') return { items: 1, bytes: entry.size || 0 };
+            const children = currentFilesSnapshot.filter(
+              (f) => !f.trashed && f.parentId === entry.id
             );
-          }
-          for (const f of listing.files) {
-            await importMobileEntryRecursiveToPivotOrDesktop(
-              {
-                id: `mobile-fs::${f.path || f.uri}`,
-                name: f.name,
-                parentId: null,
-                kind: detectKindFromFilename(f.name, f.mimeType),
-                size: f.size,
-                mimeType: f.mimeType,
-                createdAt: f.modifiedAt,
-                modifiedAt: f.modifiedAt,
-                trashed: false,
-                devicePath: f.path,
-                deviceUri: f.uri,
-              },
-              nextDest
-            );
-          }
-          if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
-            const delRes = await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri });
-            if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
-          }
-          return;
-        }
-        const bytes = await readMobileFileBytes({ path: entry.devicePath, uri: entry.deviceUri });
-        await saveBytesToDestination({
-          name: entry.name,
-          bytes,
-          mimeType: entry.mimeType,
-          destination: dest,
-        });
-        if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
-          const delRes = await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri });
-          if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
-        }
-      };
-
-      if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
-        const destName =
-          destination.kind === 'lan-server'
-            ? destination.connection.name
-            : destination.account.name;
-        notify(
-          `${shouldDeleteSource ? 'Déplacement' : 'Copie'} vers « ${destName} »...`
-        );
-
-        const uploadSingleFileToServerOrCloud = async (
-          item: FileEntry,
-          targetSubPathOrFolderId: string
-        ) => {
-          if (item.id.startsWith('desktop-fs::')) {
-            const desktopPath = item.devicePath || item.id.slice('desktop-fs::'.length);
-            if (destination.kind === 'lan-server') {
-              await transferDeviceEntryToServer({
-                entry: { ...item, devicePath: desktopPath },
-                connection: destination.connection,
-                subPath: targetSubPathOrFolderId,
-              });
-            } else {
-              const bytes = await readDesktopFileBytes(desktopPath);
-              await uploadCloudFile(
-                destination.account,
-                targetSubPathOrFolderId,
-                item.name,
-                bytes,
-                item.mimeType || 'application/octet-stream',
-                handleCloudAccountRefresh
-              );
+            let itemsSum = 1;
+            let bytesSum = 0;
+            for (const ch of children) {
+              const sub = countPivotEntryTree(ch);
+              itemsSum += sub.items;
+              bytesSum += sub.bytes;
             }
-            if (shouldDeleteSource) {
-              await deleteDesktopPath(desktopPath, false);
+            return { items: itemsSum, bytes: bytesSum };
+          };
+
+          const countSingleItem = async (
+            item: FileEntry
+          ): Promise<{ items: number; bytes: number }> => {
+            if (item.id.startsWith('desktop-fs::')) {
+              const p = item.devicePath || item.id.slice('desktop-fs::'.length);
+              return countDesktopTree(p, item.kind === 'folder', item.size);
             }
-            return;
+            if (item.id.startsWith('mobile-dir::')) {
+              return countMobileDirTree(item);
+            }
+            if (item.id.startsWith('mobile-fs::')) {
+              return { items: 1, bytes: item.size || 0 };
+            }
+            return countPivotEntryTree(item);
+          };
+
+          const preCounts = new Map<string, { items: number; bytes: number }>();
+          try {
+            let totalItemsCount = 0;
+            let totalBytesCount = 0;
+            for (const item of itemsSnapshot) {
+              const c = await countSingleItem(item);
+              preCounts.set(item.id, c);
+              totalItemsCount += c.items;
+              totalBytesCount += c.bytes;
+            }
+            reporter.setTotals(Math.max(1, totalItemsCount), totalBytesCount);
+          } catch {
+            // Keep baseline totals
           }
 
-          if (item.id.startsWith('mobile-fs::')) {
-            if (destination.kind === 'lan-server') {
-              await transferDeviceEntryToServer({
-                entry: item,
-                connection: destination.connection,
-                subPath: targetSubPathOrFolderId,
-              });
-            } else {
-              const bytes = await readMobileFileBytes({
-                path: item.devicePath,
-                uri: item.deviceUri,
-              });
-              await uploadCloudFile(
-                destination.account,
-                targetSubPathOrFolderId,
-                item.name,
-                bytes,
-                item.mimeType || 'application/octet-stream',
-                handleCloudAccountRefresh
-              );
-            }
-            if (shouldDeleteSource) {
-              const delRes = await deleteMobilePath({
-                path: item.devicePath,
-                uri: item.deviceUri,
-              });
-              if (delRes.needsAllFilesAccess) {
-                needsAllFilesAccess = true;
+          const importDesktopFsRecursiveToPivotOrAndroid = async (
+            srcPath: string,
+            name: string,
+            isDirectory: boolean,
+            mimeType: string,
+            dest: MoveDestination
+          ) => {
+            if (isDirectory) {
+              reporter.setCurrentItem(name);
+              let nextDest = dest;
+              if (dest.kind === 'pivot-folder') {
+                const createdFolder = await createFolder(name, dest.folderId);
+                nextDest = {
+                  kind: 'pivot-folder',
+                  folderId: createdFolder.id,
+                  mode: effectiveMode,
+                };
+              } else if (dest.kind === 'android-path' && isNativeAndroidDevice()) {
+                const created = await PivotDeviceSync.createDeviceDirectory({
+                  parentPath: dest.dirPath,
+                  name,
+                });
+                nextDest = {
+                  kind: 'android-path',
+                  dirPath: created.path || `${dest.dirPath.replace(/\/+$/, '')}/${name}`,
+                  folderName: name,
+                  pivotParentId: dest.pivotParentId,
+                  mode: effectiveMode,
+                };
               }
+              const listing = await listDesktopDirectory(srcPath);
+              for (const child of listing.items) {
+                await importDesktopFsRecursiveToPivotOrAndroid(
+                  child.path,
+                  child.name,
+                  child.isDirectory,
+                  child.mimeType,
+                  nextDest
+                );
+              }
+              if (shouldDeleteSource) {
+                await deleteDesktopPath(srcPath, true);
+              }
+              reporter.advance({ items: 1, bytes: 0, currentItemName: name });
+              return;
             }
-            return;
-          }
-
-          // Standard Pivot / synced FileEntry
-          if (destination.kind === 'lan-server') {
-            await transferDeviceEntryToServer({
-              entry: item,
-              connection: destination.connection,
-              subPath: targetSubPathOrFolderId,
-            });
-          } else {
-            let bytes: Uint8Array | null = null;
-            if (
-              item.source === 'android-device' &&
-              (item.devicePath || item.deviceUri)
-            ) {
-              bytes = await readMobileFileBytes({
-                path: item.devicePath,
-                uri: item.deviceUri,
-              });
-            } else {
-              bytes = await getFileBlob(item.id);
-            }
-            if (!bytes) {
-              throw new Error(`Contenu introuvable pour ${item.name}`);
-            }
-            await uploadCloudFile(
-              destination.account,
-              targetSubPathOrFolderId,
-              item.name,
+            reporter.setCurrentItem(name);
+            const bytes = await readDesktopFileBytes(srcPath);
+            await saveBytesToDestination({
+              name,
               bytes,
-              item.mimeType || 'application/octet-stream',
-              handleCloudAccountRefresh
-            );
-          }
-
-          if (shouldDeleteSource) {
-            const delRes = await permanentlyDeleteMultipleFiles([item.id], {
-              syncToDevice: true,
+              mimeType,
+              destination: dest,
             });
-            if (delRes.needsAllFilesAccess) {
-              needsAllFilesAccess = true;
-            }
-          }
-        };
-
-        const ensureRemoteSubdir = async (
-          targetSubPathOrFolderId: string,
-          folderName: string
-        ): Promise<string> => {
-          let childTarget = targetSubPathOrFolderId;
-          if (destination.kind === 'lan-server') {
-            if (
-              destination.connection.protocol === 'SMB' ||
-              destination.connection.protocol === 'FTP' ||
-              destination.connection.protocol === 'WebDAV'
-            ) {
-              await createRemoteFolder(
-                destination.connection,
-                targetSubPathOrFolderId,
-                folderName
-              ).catch(() => {});
-              const cleanParent = targetSubPathOrFolderId.replace(/^\/+|\/+$/g, '');
-              childTarget = cleanParent ? `${cleanParent}/${folderName}` : folderName;
-            }
-          } else {
-            await createCloudFolder(
-              destination.account,
-              targetSubPathOrFolderId,
-              folderName,
-              handleCloudAccountRefresh
-            ).catch(() => {});
-            if (
-              destination.account.provider === 'google-drive' ||
-              destination.account.provider === 'onedrive'
-            ) {
-              const listed = await listCloudFolder(
-                destination.account,
-                targetSubPathOrFolderId,
-                handleCloudAccountRefresh
-              ).catch(() => []);
-              const found = listed.find(
-                (c) =>
-                  c.isDirectory &&
-                  c.name.toLowerCase() === folderName.toLowerCase()
-              );
-              if (found) {
-                childTarget = found.path;
-              }
-            } else {
-              const cleanParent = targetSubPathOrFolderId.replace(/^\/+|\/+$/g, '');
-              childTarget = cleanParent ? `${cleanParent}/${folderName}` : folderName;
-            }
-          }
-          return childTarget;
-        };
-
-        const uploadEntryRecursive = async (
-          item: FileEntry,
-          targetSubPathOrFolderId: string
-        ) => {
-          if (item.kind !== 'folder') {
-            await uploadSingleFileToServerOrCloud(item, targetSubPathOrFolderId);
-            movedCount += 1;
-            return;
-          }
-
-          const childTarget = await ensureRemoteSubdir(
-            targetSubPathOrFolderId,
-            item.name
-          );
-
-          if (item.id.startsWith('desktop-fs::')) {
-            const desktopDirPath = item.id.slice('desktop-fs::'.length);
-            const listing = await listDesktopDirectory(desktopDirPath);
-            for (const child of listing.items) {
-              const childEntry: FileEntry = {
-                id: `desktop-fs::${child.path}`,
-                name: child.name,
-                parentId: null,
-                kind: child.isDirectory
-                  ? 'folder'
-                  : detectKindFromFilename(child.name, child.mimeType),
-                size: child.size,
-                mimeType: child.mimeType,
-                createdAt: child.modifiedAt,
-                modifiedAt: child.modifiedAt,
-                trashed: false,
-                devicePath: child.path,
-              };
-              await uploadEntryRecursive(childEntry, childTarget);
-            }
             if (shouldDeleteSource) {
-              await deleteDesktopPath(desktopDirPath, true);
+              await deleteDesktopPath(srcPath, false);
             }
-            movedCount += 1;
-            return;
-          }
-
-          if (item.id.startsWith('mobile-dir::')) {
-            const rawKey = item.id.slice('mobile-dir::'.length);
-            const isSaf = Boolean(item.deviceUri && item.deviceUri.startsWith('content://'));
-            const listing = await listMobileDirectoryContents({
-              dirPath: isSaf ? undefined : item.devicePath || rawKey,
-              safTreeUri: isSaf ? mobileFolderState?.safTreeUri : undefined,
-              documentId: isSaf ? rawKey : undefined,
+            reporter.advance({
+              items: 1,
+              bytes: bytes.byteLength,
+              currentItemName: name,
             });
-            for (const subDir of listing.directories) {
-              await uploadEntryRecursive(
-                {
-                  id: `mobile-dir::${subDir.path || subDir.documentId}`,
-                  name: subDir.name,
-                  parentId: null,
-                  kind: 'folder',
-                  size: 0,
-                  mimeType: 'inode/directory',
-                  createdAt: Date.now(),
-                  modifiedAt: Date.now(),
-                  trashed: false,
-                  devicePath: subDir.path,
-                  deviceUri: subDir.uri,
-                },
-                childTarget
+          };
+
+          const importMobileEntryRecursiveToPivotOrDesktop = async (
+            entry: FileEntry,
+            dest: MoveDestination
+          ) => {
+            if (entry.kind === 'folder') {
+              reporter.setCurrentItem(entry.name);
+              let nextDest = dest;
+              if (dest.kind === 'pivot-folder') {
+                const createdFolder = await createFolder(entry.name, dest.folderId);
+                nextDest = {
+                  kind: 'pivot-folder',
+                  folderId: createdFolder.id,
+                  mode: effectiveMode,
+                };
+              } else if (dest.kind === 'desktop-path') {
+                const nextDir = joinDesktopFsPath(dest.dirPath, entry.name);
+                await createDesktopFolder(nextDir);
+                nextDest = {
+                  kind: 'desktop-path',
+                  dirPath: nextDir,
+                  driveLabel: entry.name,
+                  mode: effectiveMode,
+                };
+              }
+              const rawKey = entry.id.startsWith('mobile-dir::')
+                ? entry.id.slice('mobile-dir::'.length)
+                : '';
+              const dirPath = entry.devicePath;
+              const safUri = entry.deviceUri;
+              const isSaf = Boolean(
+                (safUri && safUri.startsWith('content://')) ||
+                  entry.safTreeUri ||
+                  mobileFolderSnapshot?.safTreeUri
               );
+              const listing = await listMobileDirectoryContents({
+                dirPath: isSaf ? undefined : dirPath || rawKey,
+                safTreeUri: entry.safTreeUri || mobileFolderSnapshot?.safTreeUri,
+                documentId: entry.documentId || (isSaf ? rawKey : undefined),
+              });
+              for (const subDir of listing.directories) {
+                await importMobileEntryRecursiveToPivotOrDesktop(
+                  {
+                    id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                    name: subDir.name,
+                    parentId: null,
+                    kind: 'folder',
+                    size: 0,
+                    mimeType: 'inode/directory',
+                    createdAt: Date.now(),
+                    modifiedAt: Date.now(),
+                    trashed: false,
+                    devicePath: subDir.path,
+                    deviceUri: subDir.uri,
+                    safTreeUri:
+                      subDir.safTreeUri ||
+                      entry.safTreeUri ||
+                      mobileFolderSnapshot?.safTreeUri,
+                    documentId: subDir.documentId,
+                  },
+                  nextDest
+                );
+              }
+              for (const f of listing.files) {
+                await importMobileEntryRecursiveToPivotOrDesktop(
+                  {
+                    id: `mobile-fs::${f.path || f.uri}`,
+                    name: f.name,
+                    parentId: null,
+                    kind: detectKindFromFilename(f.name, f.mimeType),
+                    size: f.size,
+                    mimeType: f.mimeType,
+                    createdAt: f.modifiedAt,
+                    modifiedAt: f.modifiedAt,
+                    trashed: false,
+                    devicePath: f.path,
+                    deviceUri: f.uri,
+                  },
+                  nextDest
+                );
+              }
+              if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
+                const delRes = await deleteMobilePath({
+                  path: entry.devicePath,
+                  uri: entry.deviceUri,
+                });
+                if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+              }
+              reporter.advance({
+                items: 1,
+                bytes: 0,
+                currentItemName: entry.name,
+              });
+              return;
             }
-            for (const f of listing.files) {
-              await uploadEntryRecursive(
-                {
-                  id: `mobile-fs::${f.path || f.uri}`,
-                  name: f.name,
-                  parentId: null,
-                  kind: detectKindFromFilename(f.name, f.mimeType),
-                  size: f.size,
-                  mimeType: f.mimeType,
-                  createdAt: f.modifiedAt,
-                  modifiedAt: f.modifiedAt,
-                  trashed: false,
-                  devicePath: f.path,
-                  deviceUri: f.uri,
-                },
-                childTarget
-              );
-            }
-            if (shouldDeleteSource && (item.devicePath || item.deviceUri)) {
+            reporter.setCurrentItem(entry.name);
+            const bytes = await readMobileFileBytes({
+              path: entry.devicePath,
+              uri: entry.deviceUri,
+            });
+            await saveBytesToDestination({
+              name: entry.name,
+              bytes,
+              mimeType: entry.mimeType,
+              destination: dest,
+            });
+            if (shouldDeleteSource && (entry.devicePath || entry.deviceUri)) {
               const delRes = await deleteMobilePath({
-                path: item.devicePath,
-                uri: item.deviceUri,
+                path: entry.devicePath,
+                uri: entry.deviceUri,
               });
               if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
             }
-            movedCount += 1;
-            return;
-          }
-
-          const children = currentFilesSnapshot.filter(
-            (f) => !f.trashed && f.parentId === item.id
-          );
-          for (const child of children) {
-            await uploadEntryRecursive(child, childTarget);
-          }
-
-          if (shouldDeleteSource) {
-            await permanentlyDeleteMultipleFiles([item.id], {
-              syncToDevice: true,
+            reporter.advance({
+              items: 1,
+              bytes: bytes.byteLength,
+              currentItemName: entry.name,
             });
-          }
-          movedCount += 1;
-        };
+          };
 
-        for (const item of itemsSnapshot) {
-          try {
-            const initialTarget =
-              destination.kind === 'lan-server'
-                ? destination.subPath
-                : destination.folderPathOrId;
-            await uploadEntryRecursive(item, initialTarget);
-          } catch (err) {
-            if (!lastErrorMessage && err instanceof Error && err.message) {
-              lastErrorMessage = err.message;
-            }
-            failedCount += 1;
-          }
-        }
-      } else {
-        const standardIds = itemsSnapshot
-          .filter(
-            (i) =>
-              !i.id.startsWith('mobile-fs::') &&
-              !i.id.startsWith('mobile-dir::') &&
-              !i.id.startsWith('desktop-fs::')
-          )
-          .map((i) => i.id);
-
-        if (standardIds.length > 0) {
-          if (effectiveMode === 'copy') {
-            const res = await copyEntriesToDestination(standardIds, destination);
-            movedCount += res.copiedCount;
-            failedCount += res.failedCount;
-            if (res.needsAllFilesAccess) {
-              needsAllFilesAccess = true;
-            }
-          } else {
-            const res = await moveEntriesToDestination(standardIds, destination);
-            movedCount += res.movedCount;
-            failedCount += res.failedCount;
-            if (res.needsAllFilesAccess) {
-              needsAllFilesAccess = true;
-            }
-          }
-        }
-
-        const desktopFsItems = itemsSnapshot.filter((i) =>
-          i.id.startsWith('desktop-fs::')
-        );
-        if (desktopFsItems.length > 0 && destination.kind === 'desktop-path') {
-          try {
-            const fromPaths = desktopFsItems.map((i) =>
-              i.id.slice('desktop-fs::'.length)
-            );
-            const res =
-              effectiveMode === 'copy'
-                ? await copyDesktopPaths(fromPaths, destination.dirPath)
-                : await moveDesktopPaths(fromPaths, destination.dirPath);
-            movedCount += res.processedCount;
-            failedCount += res.skippedCount;
-          } catch (err) {
-            if (!lastErrorMessage && err instanceof Error && err.message) {
-              lastErrorMessage = err.message;
-            }
-            failedCount += desktopFsItems.length;
-          }
-        } else {
-          for (const item of desktopFsItems) {
-            try {
-              const desktopPath = item.id.slice('desktop-fs::'.length);
-              await importDesktopFsRecursiveToPivotOrAndroid(
-                desktopPath,
-                item.name,
-                item.kind === 'folder',
-                item.mimeType,
-                destination
-              );
-              movedCount += 1;
-            } catch (err) {
-              if (!lastErrorMessage && err instanceof Error && err.message) {
-                lastErrorMessage = err.message;
+          if (
+            destination.kind === 'lan-server' ||
+            destination.kind === 'cloud-account'
+          ) {
+            const uploadSingleFileToServerOrCloud = async (
+              item: FileEntry,
+              targetSubPathOrFolderId: string
+            ): Promise<number> => {
+              reporter.setCurrentItem(item.name);
+              if (item.id.startsWith('desktop-fs::')) {
+                const desktopPath =
+                  item.devicePath || item.id.slice('desktop-fs::'.length);
+                let byteLen = item.size || 0;
+                if (destination.kind === 'lan-server') {
+                  await transferDeviceEntryToServer({
+                    entry: { ...item, devicePath: desktopPath },
+                    connection: destination.connection,
+                    subPath: targetSubPathOrFolderId,
+                  });
+                } else {
+                  const bytes = await readDesktopFileBytes(desktopPath);
+                  byteLen = bytes.byteLength;
+                  await uploadCloudFile(
+                    destination.account,
+                    targetSubPathOrFolderId,
+                    item.name,
+                    bytes,
+                    item.mimeType || 'application/octet-stream',
+                    handleCloudAccountRefresh
+                  );
+                }
+                if (shouldDeleteSource) {
+                  await deleteDesktopPath(desktopPath, false);
+                }
+                return byteLen;
               }
-              failedCount += 1;
-            }
-          }
-        }
 
-        const mobileFsItems = itemsSnapshot.filter(
-          (i) => i.id.startsWith('mobile-fs::') || i.id.startsWith('mobile-dir::')
-        );
-        for (const item of mobileFsItems) {
-          try {
-            if (destination.kind === 'android-path' && isNativeAndroidDevice()) {
-              const res = await transferMobilePath({
-                sourcePath: item.devicePath,
-                sourceUri: item.deviceUri,
-                targetDirPath: destination.dirPath,
-                name: item.name,
-                mode: effectiveMode,
-                isDirectory: item.kind === 'folder',
-              });
-              if (res.ok) {
-                movedCount += 1;
+              if (item.id.startsWith('mobile-fs::')) {
+                let byteLen = item.size || 0;
+                if (destination.kind === 'lan-server') {
+                  await transferDeviceEntryToServer({
+                    entry: item,
+                    connection: destination.connection,
+                    subPath: targetSubPathOrFolderId,
+                  });
+                } else {
+                  const bytes = await readMobileFileBytes({
+                    path: item.devicePath,
+                    uri: item.deviceUri,
+                  });
+                  byteLen = bytes.byteLength;
+                  await uploadCloudFile(
+                    destination.account,
+                    targetSubPathOrFolderId,
+                    item.name,
+                    bytes,
+                    item.mimeType || 'application/octet-stream',
+                    handleCloudAccountRefresh
+                  );
+                }
+                if (shouldDeleteSource) {
+                  const delRes = await deleteMobilePath({
+                    path: item.devicePath,
+                    uri: item.deviceUri,
+                  });
+                  if (delRes.needsAllFilesAccess) {
+                    needsAllFilesAccess = true;
+                  }
+                }
+                return byteLen;
+              }
+
+              // Standard Pivot / synced FileEntry
+              let byteLen = item.size || 0;
+              if (destination.kind === 'lan-server') {
+                await transferDeviceEntryToServer({
+                  entry: item,
+                  connection: destination.connection,
+                  subPath: targetSubPathOrFolderId,
+                });
               } else {
-                if (res.needsAllFilesAccess) needsAllFilesAccess = true;
+                let bytes: Uint8Array | null = null;
+                if (
+                  item.source === 'android-device' &&
+                  (item.devicePath || item.deviceUri)
+                ) {
+                  bytes = await readMobileFileBytes({
+                    path: item.devicePath,
+                    uri: item.deviceUri,
+                  });
+                } else {
+                  bytes = await getFileBlob(item.id);
+                }
+                if (!bytes) {
+                  throw new Error(`Contenu introuvable pour ${item.name}`);
+                }
+                byteLen = bytes.byteLength;
+                await uploadCloudFile(
+                  destination.account,
+                  targetSubPathOrFolderId,
+                  item.name,
+                  bytes,
+                  item.mimeType || 'application/octet-stream',
+                  handleCloudAccountRefresh
+                );
+              }
+
+              if (shouldDeleteSource) {
+                const delRes = await permanentlyDeleteMultipleFiles([item.id], {
+                  syncToDevice: true,
+                });
+                if (delRes.needsAllFilesAccess) {
+                  needsAllFilesAccess = true;
+                }
+              }
+              return byteLen;
+            };
+
+            const ensureRemoteSubdir = async (
+              targetSubPathOrFolderId: string,
+              folderName: string
+            ): Promise<string> => {
+              if (destination.kind === 'lan-server') {
+                return ensureLanFolderPath(
+                  destination.connection,
+                  targetSubPathOrFolderId,
+                  folderName
+                );
+              }
+              let childTarget = targetSubPathOrFolderId;
+              await createCloudFolder(
+                destination.account,
+                targetSubPathOrFolderId,
+                folderName,
+                handleCloudAccountRefresh
+              ).catch(() => {});
+              if (
+                destination.account.provider === 'google-drive' ||
+                destination.account.provider === 'onedrive'
+              ) {
+                const listed = await listCloudFolder(
+                  destination.account,
+                  targetSubPathOrFolderId,
+                  handleCloudAccountRefresh
+                ).catch(() => []);
+                const found = listed.find(
+                  (c) =>
+                    c.isDirectory &&
+                    c.name.toLowerCase() === folderName.toLowerCase()
+                );
+                if (found) {
+                  childTarget = found.path;
+                }
+              } else {
+                const cleanParent = targetSubPathOrFolderId.replace(/^\/+|\/+$/g, '');
+                childTarget = cleanParent
+                  ? `${cleanParent}/${folderName}`
+                  : folderName;
+              }
+              return childTarget;
+            };
+
+            const uploadEntryRecursive = async (
+              item: FileEntry,
+              targetSubPathOrFolderId: string
+            ) => {
+              if (item.kind !== 'folder') {
+                const uploadedBytes = await uploadSingleFileToServerOrCloud(
+                  item,
+                  targetSubPathOrFolderId
+                );
+                movedCount += 1;
+                reporter.advance({
+                  items: 1,
+                  bytes: uploadedBytes,
+                  currentItemName: item.name,
+                });
+                return;
+              }
+
+              reporter.setCurrentItem(item.name);
+              const childTarget = await ensureRemoteSubdir(
+                targetSubPathOrFolderId,
+                item.name
+              );
+
+              if (item.id.startsWith('desktop-fs::')) {
+                const desktopDirPath = item.id.slice('desktop-fs::'.length);
+                const listing = await listDesktopDirectory(desktopDirPath);
+                for (const child of listing.items) {
+                  const childEntry: FileEntry = {
+                    id: `desktop-fs::${child.path}`,
+                    name: child.name,
+                    parentId: null,
+                    kind: child.isDirectory
+                      ? 'folder'
+                      : detectKindFromFilename(child.name, child.mimeType),
+                    size: child.size,
+                    mimeType: child.mimeType,
+                    createdAt: child.modifiedAt,
+                    modifiedAt: child.modifiedAt,
+                    trashed: false,
+                    devicePath: child.path,
+                  };
+                  await uploadEntryRecursive(childEntry, childTarget);
+                }
+                if (shouldDeleteSource) {
+                  await deleteDesktopPath(desktopDirPath, true);
+                }
+                movedCount += 1;
+                reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
+                return;
+              }
+
+              if (item.id.startsWith('mobile-dir::')) {
+                const rawKey = item.id.slice('mobile-dir::'.length);
+                const isSaf = Boolean(
+                  (item.deviceUri && item.deviceUri.startsWith('content://')) ||
+                    item.safTreeUri ||
+                    mobileFolderSnapshot?.safTreeUri
+                );
+                const listing = await listMobileDirectoryContents({
+                  dirPath: isSaf ? undefined : item.devicePath || rawKey,
+                  safTreeUri:
+                    item.safTreeUri || mobileFolderSnapshot?.safTreeUri,
+                  documentId: item.documentId || (isSaf ? rawKey : undefined),
+                });
+                for (const subDir of listing.directories) {
+                  await uploadEntryRecursive(
+                    {
+                      id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                      name: subDir.name,
+                      parentId: null,
+                      kind: 'folder',
+                      size: 0,
+                      mimeType: 'inode/directory',
+                      createdAt: Date.now(),
+                      modifiedAt: Date.now(),
+                      trashed: false,
+                      devicePath: subDir.path,
+                      deviceUri: subDir.uri,
+                      safTreeUri:
+                        subDir.safTreeUri ||
+                        item.safTreeUri ||
+                        mobileFolderSnapshot?.safTreeUri,
+                      documentId: subDir.documentId,
+                    },
+                    childTarget
+                  );
+                }
+                for (const f of listing.files) {
+                  await uploadEntryRecursive(
+                    {
+                      id: `mobile-fs::${f.path || f.uri}`,
+                      name: f.name,
+                      parentId: null,
+                      kind: detectKindFromFilename(f.name, f.mimeType),
+                      size: f.size,
+                      mimeType: f.mimeType,
+                      createdAt: f.modifiedAt,
+                      modifiedAt: f.modifiedAt,
+                      trashed: false,
+                      devicePath: f.path,
+                      deviceUri: f.uri,
+                    },
+                    childTarget
+                  );
+                }
+                if (shouldDeleteSource && (item.devicePath || item.deviceUri)) {
+                  const delRes = await deleteMobilePath({
+                    path: item.devicePath,
+                    uri: item.deviceUri,
+                  });
+                  if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
+                }
+                movedCount += 1;
+                reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
+                return;
+              }
+
+              const children = currentFilesSnapshot.filter(
+                (f) => !f.trashed && f.parentId === item.id
+              );
+              for (const child of children) {
+                await uploadEntryRecursive(child, childTarget);
+              }
+
+              if (shouldDeleteSource) {
+                await permanentlyDeleteMultipleFiles([item.id], {
+                  syncToDevice: true,
+                });
+              }
+              movedCount += 1;
+              reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
+            };
+
+            for (const item of itemsSnapshot) {
+              try {
+                const initialTarget =
+                  destination.kind === 'lan-server'
+                    ? destination.subPath
+                    : destination.folderPathOrId;
+                await uploadEntryRecursive(item, initialTarget);
+              } catch (err) {
+                if (!lastErrorMessage && err instanceof Error && err.message) {
+                  lastErrorMessage = err.message;
+                }
                 failedCount += 1;
               }
+            }
+          } else {
+            const standardIds = itemsSnapshot
+              .filter(
+                (i) =>
+                  !i.id.startsWith('mobile-fs::') &&
+                  !i.id.startsWith('mobile-dir::') &&
+                  !i.id.startsWith('desktop-fs::')
+              )
+              .map((i) => i.id);
+
+            if (standardIds.length > 0) {
+              const handleEntryProgress = ({
+                items = 0,
+                bytes,
+                currentName,
+              }: {
+                items?: number;
+                bytes?: number;
+                currentName?: string;
+              }) => {
+                if (items <= 0) {
+                  if (currentName) reporter.setCurrentItem(currentName);
+                  return;
+                }
+                reporter.advance({
+                  items,
+                  bytes: bytes || 0,
+                  currentItemName: currentName,
+                });
+              };
+              if (effectiveMode === 'copy') {
+                const res = await copyEntriesToDestination(
+                  standardIds,
+                  destination,
+                  handleEntryProgress
+                );
+                movedCount += res.copiedCount;
+                failedCount += res.failedCount;
+                if (res.needsAllFilesAccess) {
+                  needsAllFilesAccess = true;
+                }
+              } else {
+                const res = await moveEntriesToDestination(
+                  standardIds,
+                  destination,
+                  handleEntryProgress
+                );
+                movedCount += res.movedCount;
+                failedCount += res.failedCount;
+                if (res.needsAllFilesAccess) {
+                  needsAllFilesAccess = true;
+                }
+              }
+            }
+
+            const desktopFsItems = itemsSnapshot.filter((i) =>
+              i.id.startsWith('desktop-fs::')
+            );
+            if (desktopFsItems.length > 0 && destination.kind === 'desktop-path') {
+              try {
+                reporter.setCurrentItem(desktopFsItems[0].name);
+                const fromPaths = desktopFsItems.map((i) =>
+                  i.id.slice('desktop-fs::'.length)
+                );
+                const res =
+                  effectiveMode === 'copy'
+                    ? await copyDesktopPaths(fromPaths, destination.dirPath)
+                    : await moveDesktopPaths(fromPaths, destination.dirPath);
+                movedCount += res.processedCount;
+                failedCount += res.skippedCount;
+                let batchItems = 0;
+                let batchBytes = 0;
+                for (const dItem of desktopFsItems) {
+                  const pc = preCounts.get(dItem.id);
+                  batchItems += pc?.items ?? 1;
+                  batchBytes += pc?.bytes ?? dItem.size ?? 0;
+                }
+                reporter.advance({
+                  items: batchItems,
+                  bytes: batchBytes,
+                  currentItemName: desktopFsItems[desktopFsItems.length - 1].name,
+                });
+              } catch (err) {
+                if (!lastErrorMessage && err instanceof Error && err.message) {
+                  lastErrorMessage = err.message;
+                }
+                failedCount += desktopFsItems.length;
+              }
             } else {
-              await importMobileEntryRecursiveToPivotOrDesktop(item, destination);
-              movedCount += 1;
+              for (const item of desktopFsItems) {
+                try {
+                  const desktopPath = item.id.slice('desktop-fs::'.length);
+                  await importDesktopFsRecursiveToPivotOrAndroid(
+                    desktopPath,
+                    item.name,
+                    item.kind === 'folder',
+                    item.mimeType,
+                    destination
+                  );
+                  movedCount += 1;
+                } catch (err) {
+                  if (!lastErrorMessage && err instanceof Error && err.message) {
+                    lastErrorMessage = err.message;
+                  }
+                  failedCount += 1;
+                }
+              }
             }
-          } catch (err) {
-            if (!lastErrorMessage && err instanceof Error && err.message) {
-              lastErrorMessage = err.message;
+
+            const mobileFsItems = itemsSnapshot.filter(
+              (i) => i.id.startsWith('mobile-fs::') || i.id.startsWith('mobile-dir::')
+            );
+            for (const item of mobileFsItems) {
+              try {
+                if (destination.kind === 'android-path' && isNativeAndroidDevice()) {
+                  reporter.setCurrentItem(item.name);
+                  let reportedItems = 0;
+                  let reportedBytes = 0;
+                  const res = await transferMobilePath({
+                    sourcePath: item.devicePath,
+                    sourceUri: item.deviceUri,
+                    safTreeUri:
+                      item.safTreeUri || mobileFolderSnapshot?.safTreeUri,
+                    documentId:
+                      item.documentId ||
+                      (item.id.startsWith('mobile-dir::')
+                        ? item.id.slice('mobile-dir::'.length)
+                        : undefined),
+                    targetDirPath: destination.dirPath,
+                    name: item.name,
+                    mode: effectiveMode,
+                    isDirectory: item.kind === 'folder',
+                    onProgress: ({ items, bytes, currentName }) => {
+                      const incItems = items ?? 1;
+                      const incBytes = bytes ?? 0;
+                      reportedItems += incItems;
+                      reportedBytes += incBytes;
+                      reporter.advance({
+                        items: incItems,
+                        bytes: incBytes,
+                        currentItemName: currentName || item.name,
+                      });
+                    },
+                  });
+                  if (res.ok) {
+                    const expected = preCounts.get(item.id);
+                    const remItems = Math.max(
+                      0,
+                      (expected?.items ?? 1) - reportedItems
+                    );
+                    const remBytes = Math.max(
+                      0,
+                      (expected?.bytes ?? item.size ?? 0) - reportedBytes
+                    );
+                    if (remItems > 0 || remBytes > 0) {
+                      reporter.advance({
+                        items: remItems,
+                        bytes: remBytes,
+                        currentItemName: item.name,
+                      });
+                    }
+                    movedCount += 1;
+                  } else {
+                    if (res.needsAllFilesAccess) needsAllFilesAccess = true;
+                    if (res.error && !lastErrorMessage) {
+                      lastErrorMessage = res.error;
+                    }
+                    failedCount += 1;
+                  }
+                } else {
+                  await importMobileEntryRecursiveToPivotOrDesktop(item, destination);
+                  movedCount += 1;
+                }
+              } catch (err) {
+                if (!lastErrorMessage && err instanceof Error && err.message) {
+                  lastErrorMessage = err.message;
+                }
+                failedCount += 1;
+              }
             }
-            failedCount += 1;
           }
-        }
-      }
 
-      setMoveModalItems(null);
-      setMoveModalDefaultTab(undefined);
-      clearSelection();
-      await refreshData();
+          await refreshData();
 
-      if (hasMobileFs && mobileFolderState) {
-        try {
-          const updatedListing = await listMobileDirectoryContents({
-            dirPath: mobileFolderState.listing.currentPath,
-            safTreeUri: mobileFolderState.safTreeUri,
-            documentId: mobileFolderState.documentId,
-          });
-          setMobileFolderState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  listing: {
-                    ...updatedListing,
-                    directories: updatedListing.directories.filter(
-                      (d) => !d.name.startsWith('.')
-                    ),
-                  },
-                }
-              : null
-          );
-        } catch {
-          // Ignore refresh error
-        }
-      }
+          if (hasMobileFs && mobileFolderSnapshot) {
+            try {
+              const updatedListing = await listMobileDirectoryContents({
+                dirPath: mobileFolderSnapshot.listing.currentPath,
+                safTreeUri: mobileFolderSnapshot.safTreeUri,
+                documentId: mobileFolderSnapshot.documentId,
+              });
+              setMobileFolderState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      listing: {
+                        ...updatedListing,
+                        directories: updatedListing.directories.filter(
+                          (d) => !d.name.startsWith('.')
+                        ),
+                      },
+                    }
+                  : null
+              );
+            } catch {
+              // Ignore refresh error
+            }
+          }
 
-      if ((hasDesktopFs || destination.kind === 'desktop-path') && desktopDriveState) {
-        try {
-          const listing = await listDesktopDirectory(desktopDriveState.currentPath);
-          setDesktopDriveState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  items: listing.items,
-                  parentPath: listing.parentPath,
-                }
-              : null
-          );
-        } catch {
-          // Ignore refresh error
-        }
-      }
+          if (
+            (hasDesktopFs || destination.kind === 'desktop-path') &&
+            desktopDriveSnapshot
+          ) {
+            try {
+              const listing = await listDesktopDirectory(
+                desktopDriveSnapshot.currentPath
+              );
+              setDesktopDriveState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: listing.items,
+                      parentPath: listing.parentPath,
+                    }
+                  : null
+              );
+            } catch {
+              // Ignore refresh error
+            }
+          }
 
-      if (needsAllFilesAccess && isNativeAndroidDevice()) {
-        notify(
-          'Autorisez « Accès pour gérer tous les fichiers » pour déplacer les fichiers sur tout le mobile.'
-        );
-        void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
-      } else if (failedCount > 0 && movedCount === 0) {
-        notify(lastErrorMessage || 'Impossible de transférer vers cet emplacement.');
-      } else if (failedCount > 0) {
-        notify(`${movedCount} transféré(s), ${failedCount} non transféré(s).`);
-      } else {
-        const isServerTransfer =
-          destination.kind === 'lan-server' || destination.kind === 'cloud-account';
-        notify(
-          movedCount === 1
-            ? isServerTransfer
+          if (needsAllFilesAccess && isNativeAndroidDevice()) {
+            const msg =
+              'Autorisez « Accès pour gérer tous les fichiers » pour déplacer les fichiers sur tout le mobile.';
+            notify(msg);
+            void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+            throw new Error(msg);
+          }
+
+          if (failedCount > 0 && movedCount === 0) {
+            const msg = lastErrorMessage || 'Impossible de transférer vers cet emplacement.';
+            notify(msg);
+            throw new Error(msg);
+          }
+
+          if (failedCount > 0) {
+            const msg = `${movedCount} transféré(s), ${failedCount} non transféré(s).`;
+            notify(msg);
+            return msg;
+          }
+
+          const isServerTransfer =
+            destination.kind === 'lan-server' || destination.kind === 'cloud-account';
+          const summary =
+            movedCount === 1
+              ? isServerTransfer
+                ? shouldDeleteSource
+                  ? 'Élément déplacé.'
+                  : 'Élément copié.'
+                : effectiveMode === 'copy'
+                ? 'Élément copié.'
+                : 'Élément déplacé.'
+              : isServerTransfer
               ? shouldDeleteSource
-                ? 'Élément déplacé.'
-                : 'Élément copié.'
+                ? `${movedCount} éléments déplacés.`
+                : `${movedCount} éléments copiés.`
               : effectiveMode === 'copy'
-              ? 'Élément copié.'
-              : 'Élément déplacé.'
-            : isServerTransfer
-            ? shouldDeleteSource
-              ? `${movedCount} éléments déplacés.`
-              : `${movedCount} éléments copiés.`
-            : effectiveMode === 'copy'
-            ? `${movedCount} éléments copiés.`
-            : `${movedCount} éléments déplacés.`
-        );
-      }
+              ? `${movedCount} éléments copiés.`
+              : `${movedCount} éléments déplacés.`;
+          notify(summary);
+          return summary;
+        },
+      });
+
+      return taskId;
     },
     [
       clearSelection,
@@ -4484,6 +4794,8 @@ export default function App() {
                     trashed: false,
                     devicePath: dir.path,
                     deviceUri: dir.uri,
+                    safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                    documentId: dir.documentId,
                   };
                   return (
                     <div
@@ -4533,7 +4845,7 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      {!mobileSelectionMode && !dir.safTreeUri && (
+                      {!mobileSelectionMode && (
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
@@ -4544,34 +4856,38 @@ export default function App() {
                           >
                             <FolderInput className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleRenameMobileFolderItem({
-                                name: dir.name,
-                                path: dir.path,
-                                uri: dir.uri,
-                              })
-                            }
-                            aria-label="Renommer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                          >
-                            <Pencil className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleDeleteMobileFolderItem({
-                                name: dir.name,
-                                path: dir.path,
-                                uri: dir.uri,
-                              })
-                            }
-                            aria-label="Supprimer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {!dir.safTreeUri && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRenameMobileFolderItem({
+                                    name: dir.name,
+                                    path: dir.path,
+                                    uri: dir.uri,
+                                  })
+                                }
+                                aria-label="Renommer"
+                                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                              >
+                                <Pencil className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDeleteMobileFolderItem({
+                                    name: dir.name,
+                                    path: dir.path,
+                                    uri: dir.uri,
+                                  })
+                                }
+                                aria-label="Supprimer"
+                                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -4698,6 +5014,8 @@ export default function App() {
                     trashed: false,
                     devicePath: dir.path,
                     deviceUri: dir.uri,
+                    safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                    documentId: dir.documentId,
                   };
                   return (
                     <div
@@ -4749,7 +5067,7 @@ export default function App() {
                           </p>
                         </div>
                       </button>
-                      {!mobileSelectionMode && !dir.safTreeUri && (
+                      {!mobileSelectionMode && (
                         <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           <button
                             type="button"
@@ -4760,34 +5078,38 @@ export default function App() {
                           >
                             <FolderInput className="w-3 h-3" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleRenameMobileFolderItem({
-                                name: dir.name,
-                                path: dir.path,
-                                uri: dir.uri,
-                              })
-                            }
-                            aria-label="Renommer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
-                          >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleDeleteMobileFolderItem({
-                                name: dir.name,
-                                path: dir.path,
-                                uri: dir.uri,
-                              })
-                            }
-                            aria-label="Supprimer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
+                          {!dir.safTreeUri && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRenameMobileFolderItem({
+                                    name: dir.name,
+                                    path: dir.path,
+                                    uri: dir.uri,
+                                  })
+                                }
+                                aria-label="Renommer"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDeleteMobileFolderItem({
+                                    name: dir.name,
+                                    path: dir.path,
+                                    uri: dir.uri,
+                                  })
+                                }
+                                aria-label="Supprimer"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -8160,6 +8482,8 @@ export default function App() {
                         trashed: false,
                         devicePath: dir.path,
                         deviceUri: dir.uri,
+                        safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                        documentId: dir.documentId,
                       });
                     }
                   } else if (key.startsWith('mobile-fs::')) {
@@ -8205,6 +8529,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <TransferProgressOverlay />
 
       {statusMessage && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs sm:text-sm font-medium px-4 py-2.5 rounded-xl shadow-xl">

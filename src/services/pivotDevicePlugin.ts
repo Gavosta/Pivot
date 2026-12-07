@@ -209,6 +209,8 @@ export interface PivotDeviceSyncPlugin {
   transferDevicePath(options: {
     sourcePath?: string;
     sourceUri?: string;
+    safTreeUri?: string;
+    documentId?: string;
     targetDirPath: string;
     name?: string;
     fileName?: string;

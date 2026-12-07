@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import type {
   DesktopDriveInfo,
   DesktopFsItem,
@@ -18,11 +19,18 @@ import type {
   FileEntry,
 } from '../types/files';
 import {
+  getMobileStorageRoots,
   listDesktopDirectory,
   listDesktopDrives,
   listDesktopUserFolders,
+  listMobileDirectoryContents,
 } from '../services/deviceSyncService';
-import { formatBytes } from '../services/fileStore';
+import {
+  type DeviceDirectoryItem,
+  type DeviceStorageRoot,
+  type SafTreeRoot,
+} from '../services/pivotDevicePlugin';
+import { detectKindFromFilename, formatBytes } from '../services/fileStore';
 import { isElectronDesktop } from '../services/lanWifiService';
 
 interface DeviceSourcePickerModalProps {
@@ -42,9 +50,10 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   onConfirmMobileEntries,
   onOpenSystemFilePicker,
 }) => {
-  const isDesktop = isElectronDesktop();
-  const [sourceTab, setSourceTab] = useState<'desktop' | 'pivot'>(
-    isDesktop ? 'desktop' : 'pivot'
+  const isNative = Capacitor.isNativePlatform();
+  const isDesktop = !isNative && isElectronDesktop();
+  const [sourceTab, setSourceTab] = useState<'desktop' | 'mobile' | 'pivot'>(
+    isDesktop ? 'desktop' : isNative ? 'mobile' : 'pivot'
   );
   const [moveMode, setMoveMode] = useState(false);
   const [query, setQuery] = useState('');
@@ -60,6 +69,30 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   const [loadingDesktop, setLoadingDesktop] = useState(false);
   const [selectedDesktopByPath, setSelectedDesktopByPath] = useState<
     Map<string, DesktopFsItem>
+  >(new Map());
+
+  // Android Mobile real storage browser state
+  const [mobileRoots, setMobileRoots] = useState<DeviceStorageRoot[]>([]);
+  const [mobileSafTrees, setMobileSafTrees] = useState<SafTreeRoot[]>([]);
+  const [mobileCurrentPath, setMobileCurrentPath] = useState('');
+  const [mobileParentPath, setMobileParentPath] = useState('');
+  const [mobileSafUri, setMobileSafUri] = useState<string | undefined>(undefined);
+  const [mobileDirs, setMobileDirs] = useState<DeviceDirectoryItem[]>([]);
+  const [mobileFiles, setMobileFiles] = useState<
+    Array<{
+      id: string;
+      name: string;
+      path: string;
+      uri: string;
+      size: number;
+      mimeType: string;
+      modifiedAt: number;
+      parentFolder: string;
+    }>
+  >([]);
+  const [loadingMobile, setLoadingMobile] = useState(false);
+  const [selectedMobileByKey, setSelectedMobileByKey] = useState<
+    Map<string, FileEntry>
   >(new Map());
 
   // Pivot library selection state
@@ -82,6 +115,32 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
       setLoadingDesktop(false);
     }
   }, []);
+
+  const loadMobilePath = useCallback(
+    async (opts: { dirPath?: string; safTreeUri?: string; documentId?: string }) => {
+      setLoadingMobile(true);
+      setError(null);
+      try {
+        const listing = await listMobileDirectoryContents(opts);
+        setMobileCurrentPath(listing.currentPath || '');
+        setMobileParentPath(listing.parentPath || '');
+        setMobileSafUri(opts.safTreeUri);
+        setMobileDirs(
+          (listing.directories || []).filter((d) => !d.name.startsWith('.'))
+        );
+        setMobileFiles(listing.files || []);
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible d’ouvrir ce dossier du mobile.'
+        );
+      } finally {
+        setLoadingMobile(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!isDesktop) return;
@@ -115,6 +174,33 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     };
   }, [isDesktop, loadDesktopPath]);
 
+  useEffect(() => {
+    if (!isNative) return;
+    let active = true;
+    (async () => {
+      setLoadingMobile(true);
+      try {
+        const res = await getMobileStorageRoots();
+        if (!active) return;
+        setMobileRoots(res.roots || []);
+        setMobileSafTrees(res.safTrees || []);
+        const startPath = res.roots?.[0]?.path || '/storage/emulated/0';
+        await loadMobilePath({ dirPath: startPath });
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error ? err.message : 'Impossible de lister le stockage mobile.'
+          );
+        }
+      } finally {
+        if (active) setLoadingMobile(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isNative, loadMobilePath]);
+
   const filteredDesktopItems = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = q
@@ -125,6 +211,47 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
       return a.name.localeCompare(b.name, 'fr');
     });
   }, [desktopItems, query]);
+
+  const mobileDirEntries = useMemo<FileEntry[]>(() => {
+    const q = query.trim().toLowerCase();
+    return mobileDirs
+      .filter((d) => !q || d.name.toLowerCase().includes(q))
+      .map((dir) => ({
+        id: `mobile-dir::${dir.path || dir.documentId}`,
+        name: dir.name,
+        parentId: null,
+        kind: 'folder' as const,
+        size: 0,
+        mimeType: 'inode/directory',
+        createdAt: Date.now(),
+        modifiedAt: Date.now(),
+        trashed: false,
+        devicePath: dir.path,
+        deviceUri: dir.uri,
+        safTreeUri: dir.safTreeUri || mobileSafUri,
+        documentId: dir.documentId,
+      }));
+  }, [mobileDirs, mobileSafUri, query]);
+
+  const mobileFileEntries = useMemo<FileEntry[]>(() => {
+    const q = query.trim().toLowerCase();
+    return mobileFiles
+      .filter((f) => !q || f.name.toLowerCase().includes(q))
+      .map((f) => ({
+        id: `mobile-fs::${f.path || f.uri}`,
+        name: f.name,
+        parentId: null,
+        kind: detectKindFromFilename(f.name, f.mimeType),
+        size: f.size,
+        mimeType: f.mimeType,
+        createdAt: f.modifiedAt,
+        modifiedAt: f.modifiedAt,
+        trashed: false,
+        devicePath: f.path,
+        deviceUri: f.uri,
+        parentFolderName: f.parentFolder,
+      }));
+  }, [mobileFiles, query]);
 
   const pivotCandidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -140,13 +267,26 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   }, [allMobileFiles, query]);
 
   const selectedCount =
-    sourceTab === 'desktop' ? selectedDesktopByPath.size : selectedPivotIds.size;
+    sourceTab === 'desktop'
+      ? selectedDesktopByPath.size
+      : sourceTab === 'mobile'
+      ? selectedMobileByKey.size
+      : selectedPivotIds.size;
 
   const toggleDesktopItem = (item: DesktopFsItem) => {
     setSelectedDesktopByPath((prev) => {
       const next = new Map(prev);
       if (next.has(item.path)) next.delete(item.path);
       else next.set(item.path, item);
+      return next;
+    });
+  };
+
+  const toggleMobileEntry = (entry: FileEntry) => {
+    setSelectedMobileByKey((prev) => {
+      const next = new Map(prev);
+      if (next.has(entry.id)) next.delete(entry.id);
+      else next.set(entry.id, entry);
       return next;
     });
   };
@@ -162,6 +302,22 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
           for (const i of filteredDesktopItems) next.delete(i.path);
         } else {
           for (const i of filteredDesktopItems) next.set(i.path, i);
+        }
+        return next;
+      });
+      return;
+    }
+
+    if (sourceTab === 'mobile') {
+      const combined = [...mobileDirEntries, ...mobileFileEntries];
+      const allSelected =
+        combined.length > 0 && combined.every((e) => selectedMobileByKey.has(e.id));
+      setSelectedMobileByKey((prev) => {
+        const next = new Map(prev);
+        if (allSelected) {
+          for (const e of combined) next.delete(e.id);
+        } else {
+          for (const e of combined) next.set(e.id, e);
         }
         return next;
       });
@@ -184,6 +340,11 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
       if (sourceTab === 'desktop') {
         await onConfirmDesktopItems(
           Array.from(selectedDesktopByPath.values()),
+          moveMode
+        );
+      } else if (sourceTab === 'mobile') {
+        await onConfirmMobileEntries(
+          Array.from(selectedMobileByKey.values()),
           moveMode
         );
       } else {
@@ -223,22 +384,39 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
           </button>
         </div>
 
-        {/* Source Tabs on Windows Desktop */}
-        {isDesktop && (
+        {/* Source Tabs */}
+        {(isDesktop || isNative) && (
           <div className="px-4 pt-2.5 pb-1 flex items-center gap-1.5 border-b border-slate-100 bg-slate-50/40">
-            <button
-              type="button"
-              onClick={() => setSourceTab('desktop')}
-              className={`flex-1 h-8 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                sourceTab === 'desktop'
-                  ? 'bg-sky-600 text-white shadow-xs'
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              <Monitor className="w-3.5 h-3.5" />
-              Disques &amp; dossiers PC
-              {selectedDesktopByPath.size > 0 && ` (${selectedDesktopByPath.size})`}
-            </button>
+            {isDesktop && (
+              <button
+                type="button"
+                onClick={() => setSourceTab('desktop')}
+                className={`flex-1 h-8 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  sourceTab === 'desktop'
+                    ? 'bg-sky-600 text-white shadow-xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                Disques &amp; dossiers PC
+                {selectedDesktopByPath.size > 0 && ` (${selectedDesktopByPath.size})`}
+              </button>
+            )}
+            {isNative && (
+              <button
+                type="button"
+                onClick={() => setSourceTab('mobile')}
+                className={`flex-1 h-8 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  sourceTab === 'mobile'
+                    ? 'bg-sky-600 text-white shadow-xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                Tout le mobile
+                {selectedMobileByKey.size > 0 && ` (${selectedMobileByKey.size})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSourceTab('pivot')}
@@ -331,6 +509,82 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
             </>
           )}
 
+          {sourceTab === 'mobile' && isNative && (
+            <>
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {mobileRoots.map((rt) => {
+                  const active =
+                    !mobileSafUri &&
+                    mobileCurrentPath.startsWith(rt.path);
+                  return (
+                    <button
+                      key={rt.id}
+                      type="button"
+                      onClick={() => void loadMobilePath({ dirPath: rt.path })}
+                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <HardDrive className="w-3 h-3 text-sky-600" />
+                      {rt.label}
+                    </button>
+                  );
+                })}
+                {mobileSafTrees.map((tree) => (
+                  <button
+                    key={tree.uri}
+                    type="button"
+                    onClick={() =>
+                      void loadMobilePath({
+                        safTreeUri: tree.uri,
+                        documentId: tree.documentId,
+                      })
+                    }
+                    className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                      mobileSafUri === tree.uri
+                        ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Folder className="w-3 h-3 text-amber-500" />
+                    {tree.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5">
+                {mobileParentPath && !mobileSafUri && (
+                  <button
+                    type="button"
+                    onClick={() => void loadMobilePath({ dirPath: mobileParentPath })}
+                    aria-label="Dossier parent"
+                    className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 shrink-0"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <p className="text-[11px] font-mono text-slate-700 truncate flex-1">
+                  {mobileCurrentPath || 'Stockage interne'}
+                </p>
+                {onOpenSystemFilePicker && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSystemFilePicker();
+                    }}
+                    className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] font-medium text-slate-700 flex items-center gap-1 shrink-0"
+                  >
+                    <Upload className="w-3 h-3" />
+                    Système
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -340,6 +594,8 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
               placeholder={
                 sourceTab === 'desktop'
                   ? 'Filtrer ce dossier PC...'
+                  : sourceTab === 'mobile'
+                  ? 'Filtrer ce dossier du mobile...'
                   : 'Rechercher un dossier ou fichier...'
               }
               className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
@@ -443,6 +699,112 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                         </button>
                       )}
                     </div>
+                  );
+                })}
+              </div>
+            )
+          ) : sourceTab === 'mobile' && isNative ? (
+            loadingMobile ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                Lecture du dossier mobile...
+              </p>
+            ) : mobileDirEntries.length === 0 && mobileFileEntries.length === 0 ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                Aucun dossier ou fichier ici.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                {mobileDirEntries.map((dirEntry, idx) => {
+                  const rawDir = mobileDirs.find(
+                    (d) => `mobile-dir::${d.path || d.documentId}` === dirEntry.id
+                  );
+                  const checked = selectedMobileByKey.has(dirEntry.id);
+                  return (
+                    <div
+                      key={`${dirEntry.id}-${idx}`}
+                      className={`flex items-center justify-between gap-2 px-3 py-2 transition-colors ${
+                        checked ? 'bg-sky-50' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleMobileEntry(dirEntry)}
+                        aria-label={checked ? 'Désélectionner' : 'Sélectionner'}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                      >
+                        {checked ? (
+                          <CheckSquare className="w-4 h-4 text-sky-600" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-400" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!rawDir) return;
+                          void loadMobilePath({
+                            dirPath: rawDir.safTreeUri ? undefined : rawDir.path,
+                            safTreeUri: rawDir.safTreeUri || mobileSafUri,
+                            documentId: rawDir.documentId,
+                          });
+                        }}
+                        className="flex-1 flex items-center gap-2 min-w-0 text-left"
+                      >
+                        <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                            {dirEntry.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                            Dossier — cocher à gauche ou ouvrir
+                          </p>
+                        </div>
+                      </button>
+                      {rawDir && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void loadMobilePath({
+                              dirPath: rawDir.safTreeUri ? undefined : rawDir.path,
+                              safTreeUri: rawDir.safTreeUri || mobileSafUri,
+                              documentId: rawDir.documentId,
+                            })
+                          }
+                          className="h-7 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-100 shrink-0"
+                        >
+                          Ouvrir
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {mobileFileEntries.map((fileEntry) => {
+                  const checked = selectedMobileByKey.has(fileEntry.id);
+                  return (
+                    <button
+                      key={fileEntry.id}
+                      type="button"
+                      onClick={() => toggleMobileEntry(fileEntry)}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors ${
+                        checked ? 'bg-sky-50' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {checked ? (
+                          <CheckSquare className="w-4 h-4 text-sky-600 shrink-0" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-300 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                            {fileEntry.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                            {formatBytes(fileEntry.size)}
+                          </p>
+                        </div>
+                      </div>
+                    </button>
                   );
                 })}
               </div>

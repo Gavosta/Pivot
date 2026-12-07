@@ -2734,7 +2734,7 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
       const corsHeaders = {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-File-Name, Range',
+        'Access-Control-Allow-Headers': 'Content-Type, X-File-Name, X-Relative-Dir, Range',
         'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
         Server: 'Pivot-WiFi-Share/1.0',
         'X-Pivot-Device': hostnameLabel,
@@ -2755,6 +2755,32 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
         const hostHeader = req.headers.host || `${ifaces[0]?.ip || '127.0.0.1'}:${activePort}`;
         const baseUrl = `http://${hostHeader}`;
 
+        const sanitizeRelSegments = (rawRel) => {
+          if (!rawRel) return [];
+          return String(rawRel)
+            .split(/[\\/]+/)
+            .map((s) => s.trim())
+            .filter((s) => s && s !== '.' && s !== '..');
+        };
+
+        if (reqPath === '/mkdir' && req.method === 'POST') {
+          const xRelHeader = req.headers['x-relative-dir'];
+          let rawRel = xRelHeader ? decodeURIComponent(String(xRelHeader)) : '';
+          if (!rawRel) rawRel = reqUrl.searchParams.get('relDir') || '';
+          const relSegments = sanitizeRelSegments(rawRel);
+          const downloadsDir = path.join(os.homedir(), 'Downloads');
+          const baseDir = fs.existsSync(downloadsDir) ? downloadsDir : os.homedir();
+          const targetDir = relSegments.length > 0 ? path.join(baseDir, ...relSegments) : baseDir;
+          await fs.promises.mkdir(targetDir, { recursive: true });
+          refreshWindowsSharedIndex();
+          res.writeHead(200, {
+            ...corsHeaders,
+            'Content-Type': 'application/json; charset=utf-8',
+          });
+          res.end(JSON.stringify({ created: true, relDir: relSegments.join('/') }));
+          return;
+        }
+
         if (req.method === 'POST' || req.method === 'PUT') {
           const xFileHeader = req.headers['x-file-name'];
           let rawName = xFileHeader ? decodeURIComponent(String(xFileHeader)) : '';
@@ -2762,9 +2788,16 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
           if (!rawName && reqPath.length > 1 && reqPath !== '/upload') {
             rawName = decodeURIComponent(reqPath.slice(reqPath.lastIndexOf('/') + 1));
           }
+          const xRelHeader = req.headers['x-relative-dir'];
+          let rawRel = xRelHeader ? decodeURIComponent(String(xRelHeader)) : '';
+          if (!rawRel) rawRel = reqUrl.searchParams.get('relDir') || '';
+          const relSegments = sanitizeRelSegments(rawRel);
+
           const safeName = path.basename(rawName || `transfert-${Date.now()}.bin`);
           const downloadsDir = path.join(os.homedir(), 'Downloads');
-          const destDir = fs.existsSync(downloadsDir) ? downloadsDir : os.homedir();
+          const baseDir = fs.existsSync(downloadsDir) ? downloadsDir : os.homedir();
+          const destDir = relSegments.length > 0 ? path.join(baseDir, ...relSegments) : baseDir;
+          await fs.promises.mkdir(destDir, { recursive: true });
           const destPath = path.join(destDir, safeName);
           const written = await pipeStreamToFile(req, destPath);
           refreshWindowsSharedIndex();
@@ -2772,7 +2805,14 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
             ...corsHeaders,
             'Content-Type': 'application/json; charset=utf-8',
           });
-          res.end(JSON.stringify({ saved: true, name: safeName, size: written }));
+          res.end(
+            JSON.stringify({
+              saved: true,
+              name: safeName,
+              relDir: relSegments.join('/'),
+              size: written,
+            })
+          );
           return;
         }
 

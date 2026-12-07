@@ -887,9 +887,16 @@ function isDescendantFolder(
   return false;
 }
 
+export type EntryTransferProgress = (info: {
+  items?: number;
+  bytes?: number;
+  currentName?: string;
+}) => void;
+
 export async function moveEntriesToDestination(
   ids: string[],
-  destination: MoveDestination
+  destination: MoveDestination,
+  onProgress?: EntryTransferProgress
 ): Promise<{
   movedCount: number;
   failedCount: number;
@@ -908,6 +915,7 @@ export async function moveEntriesToDestination(
   for (const id of ids) {
     const entry = byId.get(id);
     if (!entry || entry.isSystem) continue;
+    onProgress?.({ items: 0, currentName: entry.name });
 
     if (destination.kind === 'desktop-path') {
       try {
@@ -915,6 +923,7 @@ export async function moveEntriesToDestination(
           const nextDir = joinDesktopFsPath(destination.dirPath, entry.name);
           await createDesktopFsDir(nextDir);
           const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
+          let childFailures = 0;
           if (children.length > 0) {
             const subRes = await moveEntriesToDestination(
               children.map((c) => c.id),
@@ -923,13 +932,18 @@ export async function moveEntriesToDestination(
                 dirPath: nextDir,
                 driveLabel: entry.name,
                 mode: 'move',
-              }
+              },
+              onProgress
             );
+            childFailures = subRes.failedCount;
             failedCount += subRes.failedCount;
             if (subRes.needsAllFilesAccess) needsAllFilesAccess = true;
           }
-          await idbDelete('files', entry.id);
+          if (childFailures === 0) {
+            await idbDelete('files', entry.id);
+          }
           movedCount += 1;
+          onProgress?.({ items: 1, currentName: entry.name });
           continue;
         }
 
@@ -949,6 +963,7 @@ export async function moveEntriesToDestination(
           await idbDelete('blobs', entry.id).catch(() => {});
           await idbDelete('files', entry.id);
           movedCount += 1;
+          onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
           continue;
         }
 
@@ -963,6 +978,7 @@ export async function moveEntriesToDestination(
         await idbDelete('blobs', entry.id).catch(() => {});
         await idbDelete('files', entry.id);
         movedCount += 1;
+        onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
       } catch {
         failedCount += 1;
       }
@@ -991,7 +1007,8 @@ export async function moveEntriesToDestination(
                 folderName: entry.name,
                 pivotParentId: targetPivotId,
                 mode: 'move',
-              }
+              },
+              onProgress
             );
             if (subRes.needsAllFilesAccess) needsAllFilesAccess = true;
             failedCount += subRes.failedCount;
@@ -1003,6 +1020,7 @@ export async function moveEntriesToDestination(
             modifiedAt: Date.now(),
           });
           movedCount += 1;
+          onProgress?.({ items: 1, currentName: entry.name });
           continue;
         }
         if (!isDescendantFolder(allFiles, targetPivotId, entry.id)) {
@@ -1013,6 +1031,7 @@ export async function moveEntriesToDestination(
             modifiedAt: Date.now(),
           });
           movedCount += 1;
+          onProgress?.({ items: 1, currentName: entry.name });
         }
         continue;
       }
@@ -1039,6 +1058,7 @@ export async function moveEntriesToDestination(
                 modifiedAt: res.modifiedAt || Date.now(),
               });
               movedCount += 1;
+              onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
               continue;
             }
             if (res.needsAllFilesAccess) {
@@ -1076,6 +1096,7 @@ export async function moveEntriesToDestination(
                 modifiedAt: written.modifiedAt || Date.now(),
               });
               movedCount += 1;
+              onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
               continue;
             }
           } catch {
@@ -1128,6 +1149,7 @@ export async function moveEntriesToDestination(
               modifiedAt: res.modifiedAt || Date.now(),
             });
             movedCount += 1;
+            onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
             continue;
           }
           if (res.needsAllFilesAccess) {
@@ -1173,6 +1195,7 @@ export async function moveEntriesToDestination(
             modifiedAt: Date.now(),
           });
           movedCount += 1;
+          onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
           continue;
         }
       }
@@ -1185,6 +1208,7 @@ export async function moveEntriesToDestination(
       modifiedAt: Date.now(),
     });
     movedCount += 1;
+    onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
   }
 
   return { movedCount, failedCount, needsAllFilesAccess };
@@ -1192,7 +1216,8 @@ export async function moveEntriesToDestination(
 
 export async function copyEntriesToDestination(
   ids: string[],
-  destination: MoveDestination
+  destination: MoveDestination,
+  onProgress?: EntryTransferProgress
 ): Promise<{
   copiedCount: number;
   failedCount: number;
@@ -1239,6 +1264,7 @@ export async function copyEntriesToDestination(
     dest: MoveDestination
   ): Promise<void> => {
     if (entry.isSystem) return;
+    onProgress?.({ items: 0, currentName: entry.name });
 
     if (entry.kind === 'folder') {
       if (dest.kind === 'desktop-path') {
@@ -1254,6 +1280,7 @@ export async function copyEntriesToDestination(
           });
         }
         copiedCount += 1;
+        onProgress?.({ items: 1, currentName: entry.name });
         return;
       }
 
@@ -1295,6 +1322,7 @@ export async function copyEntriesToDestination(
         await copySingleEntry(child, nextDest);
       }
       copiedCount += 1;
+      onProgress?.({ items: 1, currentName: entry.name });
       return;
     }
 
@@ -1334,6 +1362,7 @@ export async function copyEntriesToDestination(
           };
           await idbPut('files', dupEntry);
           copiedCount += 1;
+          onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
           return;
         }
         if (nativeRes?.needsAllFilesAccess) {
@@ -1363,6 +1392,7 @@ export async function copyEntriesToDestination(
         return;
       }
       copiedCount += 1;
+      onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
       return;
     }
 
@@ -1378,6 +1408,7 @@ export async function copyEntriesToDestination(
       destination: dest,
     });
     copiedCount += 1;
+    onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
   };
 
   for (const id of ids) {

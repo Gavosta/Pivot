@@ -50,6 +50,7 @@ import {
   deleteRemoteItem,
   downloadRemoteItemBytes,
   downloadRemoteToMobileFolder,
+  ensureLanFolderPath,
   formatConnectionAddress,
   getRemoteDirectStreamUrl,
   isElectronDesktop,
@@ -66,13 +67,20 @@ import {
 } from '../services/cloudStorageService';
 import {
   type MoveDestination,
+  createFolder,
   detectKindFromFilename,
   formatBytes,
   joinDesktopFsPath,
   permanentlyDeleteMultipleFiles,
   saveBytesToDestination,
 } from '../services/fileStore';
-import { createDesktopFolder } from '../services/deviceSyncService';
+import {
+  createDesktopFolder,
+  deleteMobilePath,
+  listMobileDirectoryContents,
+} from '../services/deviceSyncService';
+import { PivotDeviceSync } from '../services/pivotDevicePlugin';
+import { startBackgroundTransfer } from '../services/transferManager';
 import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
 
@@ -1042,200 +1050,266 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
-  const handleConfirmTransferToMobile = async (destination: MoveDestination) => {
+  const handleConfirmTransferToMobile = async (
+    destination: MoveDestination
+  ): Promise<string | void> => {
     if (!mobileTransferState || mobileTransferState.items.length === 0) return;
     const { items: targets, deleteFromServer } = mobileTransferState;
-    setMobileTransferState(null);
+    const currentConn = activeConn;
+    const currentSubPath = subPath;
     setError(null);
 
     const effectiveDelete = destination.mode
       ? destination.mode === 'move'
-      : deleteFromServer || Boolean(
-          (destination.kind === 'lan-server' || destination.kind === 'cloud-account') &&
+      : deleteFromServer ||
+        Boolean(
+          (destination.kind === 'lan-server' ||
+            destination.kind === 'cloud-account') &&
             destination.deleteSource
         );
 
+    const destLabel =
+      destination.kind === 'lan-server'
+        ? destination.connection.name
+        : destination.kind === 'cloud-account'
+        ? destination.account.name
+        : destination.kind === 'android-path'
+        ? destination.folderName
+        : destination.kind === 'desktop-path'
+        ? destination.driveLabel
+        : 'dossier Pivot';
+
+    const titleText =
+      targets.length === 1
+        ? `${effectiveDelete ? 'Déplacement' : 'Copie'} de « ${targets[0].name} »`
+        : `${effectiveDelete ? 'Déplacement' : 'Copie'} de ${targets.length} éléments`;
+
     if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
-      const destName =
-        destination.kind === 'lan-server'
-          ? destination.connection.name
-          : destination.account.name;
-      setBusyMessage(
-        `${effectiveDelete ? 'Déplacement' : 'Transfert'} vers « ${destName} »...`
-      );
-      try {
-        const result = await transferBetweenServers({
-          source: {
-            kind: 'lan',
-            connection: activeConn,
-            items: targets,
-          },
-          destination:
-            destination.kind === 'lan-server'
-              ? {
-                  kind: 'lan',
-                  connection: destination.connection,
-                  subPath: destination.subPath,
-                }
-              : {
-                  kind: 'cloud',
-                  account: destination.account,
-                  folderPathOrId: destination.folderPathOrId,
-                  onAccountRefreshed: onCloudAccountUpdated,
-                },
-          deleteSource: effectiveDelete,
-          onProgress: ({ transferredFiles: count, currentName }) => {
-            setBusyMessage(`Transfert (${count} fichier(s)) · ${currentName}`);
-          },
-        });
-        setSelectionMode(false);
-        setSelectedKeys(new Set());
-        if (effectiveDelete) {
-          await loadDirectory(subPath);
-        }
-        setStatusNote(
-          `${result.transferredFiles} fichier${
+      const { taskId } = startBackgroundTransfer({
+        title: titleText,
+        destinationLabel: destLabel,
+        totalItems: Math.max(1, targets.length),
+        run: async (reporter) => {
+          const result = await transferBetweenServers({
+            source: {
+              kind: 'lan',
+              connection: currentConn,
+              items: targets,
+            },
+            destination:
+              destination.kind === 'lan-server'
+                ? {
+                    kind: 'lan',
+                    connection: destination.connection,
+                    subPath: destination.subPath,
+                  }
+                : {
+                    kind: 'cloud',
+                    account: destination.account,
+                    folderPathOrId: destination.folderPathOrId,
+                    onAccountRefreshed: onCloudAccountUpdated,
+                  },
+            deleteSource: effectiveDelete,
+            onProgress: ({
+              transferredFiles,
+              totalFiles,
+              transferredBytes,
+              totalBytes,
+              currentName,
+            }) => {
+              reporter.setProgress({
+                completedItems: transferredFiles,
+                totalItems: totalFiles,
+                transferredBytes,
+                totalBytes,
+                currentItemName: currentName,
+              });
+            },
+          });
+          setSelectionMode(false);
+          setSelectedKeys(new Set());
+          if (effectiveDelete) {
+            void loadDirectory(currentSubPath, currentConn);
+          }
+          const summary = `${result.transferredFiles} élément${
             result.transferredFiles > 1 ? 's' : ''
           } ${effectiveDelete ? 'déplacé' : 'transféré'}${
             result.transferredFiles > 1 ? 's' : ''
-          } vers « ${destName} ».`
-        );
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Transfert vers ce serveur échoué.'
-        );
-      } finally {
-        setBusyMessage(null);
-      }
-      return;
+          } vers « ${destLabel} ».`;
+          setStatusNote(summary);
+          return summary;
+        },
+      });
+      return taskId;
     }
 
-    setBusyMessage(
-      `${effectiveDelete ? 'Déplacement' : 'Copie'} vers le mobile...`
-    );
-    try {
-      let transferredFiles = 0;
+    const { taskId } = startBackgroundTransfer({
+      title: titleText,
+      destinationLabel: destLabel,
+      totalItems: Math.max(1, targets.length),
+      run: async (reporter) => {
+        const countRemoteTree = async (
+          item: LanRemoteItem,
+          parentSub: string
+        ): Promise<{ items: number; bytes: number }> => {
+          if (!item.isDirectory) {
+            return { items: 1, bytes: item.size || 0 };
+          }
+          const nextPath = buildSubPathForDirectory(currentConn, parentSub, item);
+          const res = await fetchDirectoryItems(currentConn, nextPath).catch(() => ({
+            items: [] as LanRemoteItem[],
+          }));
+          let itemsSum = 1;
+          let bytesSum = 0;
+          for (const child of res.items || []) {
+            const sub = await countRemoteTree(child, nextPath);
+            itemsSum += sub.items;
+            bytesSum += sub.bytes;
+          }
+          return { items: itemsSum, bytes: bytesSum };
+        };
 
-      const transferSingleRemoteFile = async (
-        remoteFile: LanRemoteItem,
-        dest: MoveDestination,
-        relSubDir = ''
-      ) => {
-        setBusyMessage(
-          `${effectiveDelete ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
-        );
-        let finalDest: MoveDestination = dest;
-        if (dest.kind === 'android-path' && relSubDir) {
-          finalDest = {
-            ...dest,
-            dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
-            folderName: relSubDir.split('/').pop() || dest.folderName,
-          };
-        } else if (dest.kind === 'desktop-path' && relSubDir) {
-          const nextDir = relSubDir
-            .split('/')
-            .filter(Boolean)
-            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
-          await createDesktopFolder(nextDir).catch(() => {});
-          finalDest = {
-            ...dest,
-            dirPath: nextDir,
-            driveLabel: relSubDir.split('/').pop() || dest.driveLabel,
-          };
+        try {
+          let totalCount = 0;
+          let totalByteSize = 0;
+          for (const t of targets) {
+            const sub = await countRemoteTree(t, currentSubPath);
+            totalCount += sub.items;
+            totalByteSize += sub.bytes;
+          }
+          reporter.setTotals(Math.max(1, totalCount), totalByteSize);
+        } catch {
+          // Keep initial baseline
         }
 
-        if (Capacitor.isNativePlatform() && finalDest.kind === 'android-path') {
-          await downloadRemoteToMobileFolder({
-            connection: activeConn,
-            item: remoteFile,
-            targetDirPath: finalDest.dirPath,
-          });
-        } else {
-          const { bytes, mimeType } = await downloadRemoteItemBytes(
-            activeConn,
-            remoteFile
-          );
-          await saveBytesToDestination({
-            name: remoteFile.name,
-            bytes,
-            mimeType,
-            destination: finalDest,
-          });
-        }
-        transferredFiles += 1;
-      };
+        let transferredFiles = 0;
 
-      const transferFolderRecursive = async (
-        folderItem: LanRemoteItem,
-        folderPath: string,
-        dest: MoveDestination,
-        relParent = ''
-      ) => {
-        const nextRel = relParent ? `${relParent}/${folderItem.name}` : folderItem.name;
-        if (dest.kind === 'desktop-path') {
-          const nextDir = nextRel
-            .split('/')
-            .filter(Boolean)
-            .reduce((acc, part) => joinDesktopFsPath(acc, part), dest.dirPath);
-          await createDesktopFolder(nextDir).catch(() => {});
-        }
-        const res = await fetchDirectoryItems(activeConn, folderPath);
-        for (const child of res.items || []) {
-          if (child.isDirectory) {
-            const subChildPath = buildSubPathForDirectory(
-              activeConn,
-              folderPath,
-              child
-            );
-            await transferFolderRecursive(child, subChildPath, dest, nextRel);
+        const transferSingleRemoteFile = async (
+          remoteFile: LanRemoteItem,
+          dest: MoveDestination
+        ) => {
+          reporter.setCurrentItem(remoteFile.name);
+          let byteCount = remoteFile.size || 0;
+          if (Capacitor.isNativePlatform() && dest.kind === 'android-path') {
+            await downloadRemoteToMobileFolder({
+              connection: currentConn,
+              item: remoteFile,
+              targetDirPath: dest.dirPath,
+            });
           } else {
-            await transferSingleRemoteFile(child, dest, nextRel);
+            const { bytes, mimeType } = await downloadRemoteItemBytes(
+              currentConn,
+              remoteFile
+            );
+            byteCount = bytes.byteLength;
+            await saveBytesToDestination({
+              name: remoteFile.name,
+              bytes,
+              mimeType,
+              destination: dest,
+            });
+          }
+          transferredFiles += 1;
+          reporter.advance({
+            items: 1,
+            bytes: byteCount,
+            currentItemName: remoteFile.name,
+          });
+        };
+
+        const transferFolderRecursive = async (
+          folderItem: LanRemoteItem,
+          folderPath: string,
+          dest: MoveDestination
+        ) => {
+          reporter.setCurrentItem(folderItem.name);
+          let nextDest: MoveDestination = dest;
+          if (dest.kind === 'pivot-folder') {
+            const createdFolder = await createFolder(folderItem.name, dest.folderId);
+            nextDest = {
+              kind: 'pivot-folder',
+              folderId: createdFolder.id,
+              mode: dest.mode,
+            };
+          } else if (dest.kind === 'desktop-path') {
+            const nextDir = joinDesktopFsPath(dest.dirPath, folderItem.name);
+            await createDesktopFolder(nextDir).catch(() => {});
+            nextDest = {
+              ...dest,
+              dirPath: nextDir,
+              driveLabel: folderItem.name,
+            };
+          } else if (dest.kind === 'android-path') {
+            const cleanBase = dest.dirPath.replace(/\/+$/, '');
+            let resolvedDir = `${cleanBase}/${folderItem.name}`;
+            if (Capacitor.isNativePlatform()) {
+              const created = await PivotDeviceSync.createDeviceDirectory({
+                parentPath: cleanBase,
+                name: folderItem.name,
+              }).catch(() => ({ path: resolvedDir }));
+              if (created.path) resolvedDir = created.path;
+            }
+            nextDest = {
+              ...dest,
+              dirPath: resolvedDir,
+              folderName: folderItem.name,
+            };
+          }
+
+          const res = await fetchDirectoryItems(currentConn, folderPath);
+          for (const child of res.items || []) {
+            if (child.isDirectory) {
+              const subChildPath = buildSubPathForDirectory(
+                currentConn,
+                folderPath,
+                child
+              );
+              await transferFolderRecursive(child, subChildPath, nextDest);
+            } else {
+              await transferSingleRemoteFile(child, nextDest);
+            }
+          }
+          reporter.advance({
+            items: 1,
+            bytes: 0,
+            currentItemName: folderItem.name,
+          });
+        };
+
+        for (const target of targets) {
+          if (target.isDirectory) {
+            const dirPath = buildSubPathForDirectory(
+              currentConn,
+              currentSubPath,
+              target
+            );
+            await transferFolderRecursive(target, dirPath, destination);
+          } else {
+            await transferSingleRemoteFile(target, destination);
+          }
+          if (effectiveDelete && !target.isShare) {
+            await deleteRemoteItem(currentConn, target);
           }
         }
-      };
 
-      for (const target of targets) {
-        if (target.isDirectory) {
-          const dirPath = buildSubPathForDirectory(activeConn, subPath, target);
-          await transferFolderRecursive(target, dirPath, destination);
-        } else {
-          await transferSingleRemoteFile(target, destination);
+        if (onMobileFilesChanged) {
+          await onMobileFilesChanged();
         }
-        if (effectiveDelete && !target.isShare) {
-          await deleteRemoteItem(activeConn, target);
+        setSelectionMode(false);
+        setSelectedKeys(new Set());
+        if (effectiveDelete) {
+          void loadDirectory(currentSubPath, currentConn);
         }
-      }
-
-      if (onMobileFilesChanged) {
-        await onMobileFilesChanged();
-      }
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      if (effectiveDelete) {
-        await loadDirectory(subPath);
-      }
-      const destName =
-        destination.kind === 'android-path'
-          ? destination.folderName
-          : destination.kind === 'desktop-path'
-          ? destination.driveLabel
-          : 'dossier Pivot';
-      setStatusNote(
-        `${transferredFiles} fichier${transferredFiles > 1 ? 's' : ''} ${
-          effectiveDelete ? 'déplacé' : 'enregistré'
-        }${transferredFiles > 1 ? 's' : ''} vers « ${destName} ».`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de transférer vers ce dossier du mobile.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
+        const summary = `${transferredFiles} fichier${
+          transferredFiles > 1 ? 's' : ''
+        } ${effectiveDelete ? 'déplacé' : 'enregistré'}${
+          transferredFiles > 1 ? 's' : ''
+        } vers « ${destLabel} ».`;
+        setStatusNote(summary);
+        return summary;
+      },
+    });
+    return taskId;
   };
 
   const openServerMoveBrowser = async (targets: LanRemoteItem[]) => {
@@ -1337,50 +1411,68 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     const { items: targets, deleteFromServer } = serverTransferState;
     const dest = transferTarget;
     const destPath = transferTargetPath;
+    const currentConn = activeConn;
+    const currentSubPath = subPath;
     setServerTransferState(null);
     setTransferTarget(null);
     setError(null);
     setStatusNote(null);
-    setBusyMessage('Transfert serveur à serveur en cours...');
-    try {
-      const result = await transferBetweenServers({
-        source: {
-          kind: 'lan',
-          connection: activeConn,
-          items: targets,
-        },
-        destination:
-          dest.kind === 'lan'
-            ? { kind: 'lan', connection: dest.conn, subPath: destPath }
-            : {
-                kind: 'cloud',
-                account: dest.account,
-                folderPathOrId: destPath,
-                onAccountRefreshed: onCloudAccountUpdated,
-              },
-        deleteSource: deleteFromServer,
-        onProgress: ({ transferredFiles, currentName }) => {
-          setBusyMessage(`Transfert (${transferredFiles} fichier(s)) · ${currentName}`);
-        },
-      });
-      setSelectionMode(false);
-      setSelectedKeys(new Set());
-      if (deleteFromServer) {
-        await loadDirectory(subPath);
-      }
-      const destName = dest.kind === 'lan' ? dest.conn.name : dest.account.name;
-      setStatusNote(
-        `${result.transferredFiles} fichier${result.transferredFiles > 1 ? 's' : ''} ${
-          deleteFromServer ? 'déplacé' : 'transféré'
-        }${result.transferredFiles > 1 ? 's' : ''} vers ${destName}.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Transfert serveur à serveur échoué.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
+
+    const destName = dest.kind === 'lan' ? dest.conn.name : dest.account.name;
+    startBackgroundTransfer({
+      title:
+        targets.length === 1
+          ? `${deleteFromServer ? 'Déplacement' : 'Transfert'} de « ${targets[0].name} »`
+          : `${deleteFromServer ? 'Déplacement' : 'Transfert'} de ${targets.length} éléments`,
+      destinationLabel: destName,
+      totalItems: Math.max(1, targets.length),
+      run: async (reporter) => {
+        const result = await transferBetweenServers({
+          source: {
+            kind: 'lan',
+            connection: currentConn,
+            items: targets,
+          },
+          destination:
+            dest.kind === 'lan'
+              ? { kind: 'lan', connection: dest.conn, subPath: destPath }
+              : {
+                  kind: 'cloud',
+                  account: dest.account,
+                  folderPathOrId: destPath,
+                  onAccountRefreshed: onCloudAccountUpdated,
+                },
+          deleteSource: deleteFromServer,
+          onProgress: ({
+            transferredFiles,
+            totalFiles,
+            transferredBytes,
+            totalBytes,
+            currentName,
+          }) => {
+            reporter.setProgress({
+              completedItems: transferredFiles,
+              totalItems: totalFiles,
+              transferredBytes,
+              totalBytes,
+              currentItemName: currentName,
+            });
+          },
+        });
+        setSelectionMode(false);
+        setSelectedKeys(new Set());
+        if (deleteFromServer) {
+          void loadDirectory(currentSubPath, currentConn);
+        }
+        const summary = `${result.transferredFiles} élément${
+          result.transferredFiles > 1 ? 's' : ''
+        } ${deleteFromServer ? 'déplacé' : 'transféré'}${
+          result.transferredFiles > 1 ? 's' : ''
+        } vers ${destName}.`;
+        setStatusNote(summary);
+        return summary;
+      },
+    });
   };
 
   const handleSendChosenDesktopItems = async (
@@ -1388,36 +1480,49 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     moveMode: boolean
   ) => {
     if (itemsToSend.length === 0) return;
+    const currentConn = activeConn;
+    const currentSubPath = subPath;
     setMobilePickerOpen(false);
-    setBusyMessage(
-      `${moveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
-    );
     setError(null);
-    try {
-      const res = await transferDesktopItemsToServer({
-        items: itemsToSend,
-        connection: activeConn,
-        subPath,
-        moveMode,
-        onProgress: ({ transferredFiles, currentName }) => {
-          setBusyMessage(
-            `${moveMode ? 'Déplacement' : 'Envoi'} (${transferredFiles}) · ${currentName}`
-          );
-        },
-      });
-      await loadDirectory(subPath);
-      setStatusNote(
-        `${res.transferredFiles} fichier${res.transferredFiles > 1 ? 's' : ''} ${
-          moveMode ? 'déplacé' : 'ajouté'
-        }${res.transferredFiles > 1 ? 's' : ''} vers ${activeConn.name}.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Envoi depuis le PC échoué.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
+    startBackgroundTransfer({
+      title:
+        itemsToSend.length === 1
+          ? `${moveMode ? 'Déplacement' : 'Envoi'} de « ${itemsToSend[0].name} »`
+          : `${moveMode ? 'Déplacement' : 'Envoi'} de ${itemsToSend.length} éléments PC`,
+      destinationLabel: currentConn.name,
+      totalItems: Math.max(1, itemsToSend.length),
+      run: async (reporter) => {
+        const res = await transferDesktopItemsToServer({
+          items: itemsToSend,
+          connection: currentConn,
+          subPath: currentSubPath,
+          moveMode,
+          onProgress: ({
+            transferredFiles,
+            totalFiles,
+            transferredBytes,
+            totalBytes,
+            currentName,
+          }) => {
+            reporter.setProgress({
+              completedItems: transferredFiles,
+              totalItems: totalFiles,
+              transferredBytes,
+              totalBytes,
+              currentItemName: currentName,
+            });
+          },
+        });
+        void loadDirectory(currentSubPath, currentConn);
+        const summary = `${res.transferredFiles} élément${
+          res.transferredFiles > 1 ? 's' : ''
+        } ${moveMode ? 'déplacé' : 'ajouté'}${
+          res.transferredFiles > 1 ? 's' : ''
+        } vers ${currentConn.name}.`;
+        setStatusNote(summary);
+        return summary;
+      },
+    });
   };
 
   const handleSendChosenMobileEntries = async (
@@ -1425,77 +1530,215 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     moveMode: boolean
   ) => {
     if (chosen.length === 0) return;
+    const currentConn = activeConn;
+    const currentSubPath = subPath;
+    const filesSnapshot = [...allMobileFiles];
     setMobilePickerOpen(false);
-    setBusyMessage(
-      `${moveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
-    );
     setError(null);
-    try {
-      let sent = 0;
-      const sentIds: string[] = [];
 
-      const sendMobileEntryRecursive = async (
-        entry: FileEntry,
-        targetSubPath: string
-      ) => {
-        if (entry.kind === 'folder') {
-          let nextRemoteSub = targetSubPath;
-          if (
-            activeConn.protocol === 'SMB' ||
-            activeConn.protocol === 'FTP' ||
-            activeConn.protocol === 'WebDAV'
-          ) {
-            await createRemoteFolder(activeConn, targetSubPath, entry.name).catch(
-              () => {}
+    startBackgroundTransfer({
+      title:
+        chosen.length === 1
+          ? `${moveMode ? 'Déplacement' : 'Envoi'} de « ${chosen[0].name} »`
+          : `${moveMode ? 'Déplacement' : 'Envoi'} de ${chosen.length} éléments`,
+      destinationLabel: currentConn.name,
+      totalItems: Math.max(1, chosen.length),
+      run: async (reporter) => {
+        const countEntryTree = async (
+          entry: FileEntry
+        ): Promise<{ items: number; bytes: number }> => {
+          if (entry.kind !== 'folder') {
+            return { items: 1, bytes: entry.size || 0 };
+          }
+          let itemsSum = 1;
+          let bytesSum = 0;
+          if (entry.id.startsWith('mobile-dir::')) {
+            const rawKey = entry.id.slice('mobile-dir::'.length);
+            const isSaf = Boolean(
+              (entry.deviceUri && entry.deviceUri.startsWith('content://')) ||
+                entry.safTreeUri
             );
-            const cleanParent = targetSubPath.replace(/^\/+|\/+$/g, '');
-            nextRemoteSub = cleanParent ? `${cleanParent}/${entry.name}` : entry.name;
+            const listing = await listMobileDirectoryContents({
+              dirPath: isSaf ? undefined : entry.devicePath || rawKey,
+              safTreeUri: entry.safTreeUri,
+              documentId: entry.documentId || (isSaf ? rawKey : undefined),
+            }).catch(() => ({ directories: [], files: [] }));
+            for (const subDir of listing.directories || []) {
+              const sub = await countEntryTree({
+                id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                name: subDir.name,
+                parentId: null,
+                kind: 'folder',
+                size: 0,
+                mimeType: 'inode/directory',
+                createdAt: Date.now(),
+                modifiedAt: Date.now(),
+                trashed: false,
+                devicePath: subDir.path,
+                deviceUri: subDir.uri,
+                safTreeUri: subDir.safTreeUri || entry.safTreeUri,
+                documentId: subDir.documentId,
+              });
+              itemsSum += sub.items;
+              bytesSum += sub.bytes;
+            }
+            for (const f of listing.files || []) {
+              itemsSum += 1;
+              bytesSum += f.size || 0;
+            }
+          } else {
+            const children = filesSnapshot.filter(
+              (f) => !f.trashed && f.parentId === entry.id
+            );
+            for (const child of children) {
+              const sub = await countEntryTree(child);
+              itemsSum += sub.items;
+              bytesSum += sub.bytes;
+            }
           }
-          const children = allMobileFiles.filter(
-            (f) => !f.trashed && f.parentId === entry.id
-          );
-          for (const child of children) {
-            await sendMobileEntryRecursive(child, nextRemoteSub);
+          return { items: itemsSum, bytes: bytesSum };
+        };
+
+        try {
+          let totalCount = 0;
+          let totalBytes = 0;
+          for (const c of chosen) {
+            const sub = await countEntryTree(c);
+            totalCount += sub.items;
+            totalBytes += sub.bytes;
           }
-          sentIds.push(entry.id);
-          return;
+          reporter.setTotals(Math.max(1, totalCount), totalBytes);
+        } catch {
+          // Keep baseline
         }
 
-        setBusyMessage(
-          `${moveMode ? 'Déplacement' : 'Envoi'} (${sent}) · ${entry.name}`
-        );
-        await transferDeviceEntryToServer({
-          entry,
-          connection: activeConn,
-          subPath: targetSubPath,
-        });
-        sent += 1;
-        sentIds.push(entry.id);
-      };
+        let sent = 0;
+        const pivotSentIds: string[] = [];
 
-      for (const entry of chosen) {
-        await sendMobileEntryRecursive(entry, subPath);
-      }
+        const sendMobileEntryRecursive = async (
+          entry: FileEntry,
+          targetSubPath: string
+        ) => {
+          if (entry.kind === 'folder') {
+            reporter.setCurrentItem(entry.name);
+            const nextRemoteSub = await ensureLanFolderPath(
+              currentConn,
+              targetSubPath,
+              entry.name
+            );
+            if (entry.id.startsWith('mobile-dir::')) {
+              const rawKey = entry.id.slice('mobile-dir::'.length);
+              const isSaf = Boolean(
+                (entry.deviceUri && entry.deviceUri.startsWith('content://')) ||
+                  entry.safTreeUri
+              );
+              const listing = await listMobileDirectoryContents({
+                dirPath: isSaf ? undefined : entry.devicePath || rawKey,
+                safTreeUri: entry.safTreeUri,
+                documentId: entry.documentId || (isSaf ? rawKey : undefined),
+              });
+              for (const subDir of listing.directories || []) {
+                await sendMobileEntryRecursive(
+                  {
+                    id: `mobile-dir::${subDir.path || subDir.documentId}`,
+                    name: subDir.name,
+                    parentId: null,
+                    kind: 'folder',
+                    size: 0,
+                    mimeType: 'inode/directory',
+                    createdAt: Date.now(),
+                    modifiedAt: Date.now(),
+                    trashed: false,
+                    devicePath: subDir.path,
+                    deviceUri: subDir.uri,
+                    safTreeUri: subDir.safTreeUri || entry.safTreeUri,
+                    documentId: subDir.documentId,
+                  },
+                  nextRemoteSub
+                );
+              }
+              for (const f of listing.files || []) {
+                await sendMobileEntryRecursive(
+                  {
+                    id: `mobile-fs::${f.path || f.uri}`,
+                    name: f.name,
+                    parentId: null,
+                    kind: detectKindFromFilename(f.name, f.mimeType),
+                    size: f.size,
+                    mimeType: f.mimeType,
+                    createdAt: f.modifiedAt,
+                    modifiedAt: f.modifiedAt,
+                    trashed: false,
+                    devicePath: f.path,
+                    deviceUri: f.uri,
+                  },
+                  nextRemoteSub
+                );
+              }
+              if (moveMode && (entry.devicePath || entry.deviceUri)) {
+                await deleteMobilePath({
+                  path: entry.devicePath,
+                  uri: entry.deviceUri,
+                }).catch(() => {});
+              }
+            } else {
+              const children = filesSnapshot.filter(
+                (f) => !f.trashed && f.parentId === entry.id
+              );
+              for (const child of children) {
+                await sendMobileEntryRecursive(child, nextRemoteSub);
+              }
+              pivotSentIds.push(entry.id);
+            }
+            sent += 1;
+            reporter.advance({ items: 1, bytes: 0, currentItemName: entry.name });
+            return;
+          }
 
-      if (moveMode && sentIds.length > 0) {
-        await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
-        if (onMobileFilesChanged) {
+          reporter.setCurrentItem(entry.name);
+          await transferDeviceEntryToServer({
+            entry,
+            connection: currentConn,
+            subPath: targetSubPath,
+          });
+          if (moveMode) {
+            if (entry.id.startsWith('mobile-fs::')) {
+              await deleteMobilePath({
+                path: entry.devicePath,
+                uri: entry.deviceUri,
+              }).catch(() => {});
+            } else {
+              pivotSentIds.push(entry.id);
+            }
+          }
+          sent += 1;
+          reporter.advance({
+            items: 1,
+            bytes: entry.size || 0,
+            currentItemName: entry.name,
+          });
+        };
+
+        for (const entry of chosen) {
+          await sendMobileEntryRecursive(entry, currentSubPath);
+        }
+
+        if (moveMode && pivotSentIds.length > 0) {
+          await permanentlyDeleteMultipleFiles(pivotSentIds, { syncToDevice: true });
+          if (onMobileFilesChanged) {
+            await onMobileFilesChanged();
+          }
+        } else if (moveMode && onMobileFilesChanged) {
           await onMobileFilesChanged();
         }
-      }
-      await loadDirectory(subPath);
-      setStatusNote(
-        `${sent} élément${sent > 1 ? 's' : ''} ${
+        void loadDirectory(currentSubPath, currentConn);
+        const summary = `${sent} élément${sent > 1 ? 's' : ''} ${
           moveMode ? 'déplacé' : 'ajouté'
-        }${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Envoi depuis le mobile échoué.'
-      );
-    } finally {
-      setBusyMessage(null);
-    }
+        }${sent > 1 ? 's' : ''} vers ${currentConn.name}.`;
+        setStatusNote(summary);
+        return summary;
+      },
+    });
   };
 
   const pseudoFileEntriesForMoveModal = useMemo<FileEntry[]>(() => {

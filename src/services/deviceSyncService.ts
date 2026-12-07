@@ -838,10 +838,13 @@ export async function writeMobileFileBytes(params: {
 export async function transferMobilePath(params: {
   sourcePath?: string;
   sourceUri?: string;
+  safTreeUri?: string;
+  documentId?: string;
   targetDirPath: string;
   name: string;
   mode: 'copy' | 'move';
   isDirectory?: boolean;
+  onProgress?: (info: { items?: number; bytes?: number; currentName?: string }) => void;
 }): Promise<{
   ok: boolean;
   newPath?: string;
@@ -867,24 +870,35 @@ export async function transferMobilePath(params: {
     }
   }
 
+  let nativeNeedsAllFiles = false;
   try {
     const res = await PivotDeviceSync.transferDevicePath({
       sourcePath: params.sourcePath,
       sourceUri: params.sourceUri,
+      safTreeUri: params.safTreeUri,
+      documentId: params.documentId,
       targetDirPath: cleanTargetDir,
       name: params.name,
       mode: params.mode,
       isDirectory: params.isDirectory,
     });
-    if (res && typeof res.ok === 'boolean') {
+    if (res && res.ok) {
+      params.onProgress?.({ items: 1, currentName: params.name });
+      return res;
+    }
+    if (res?.needsAllFilesAccess) {
+      nativeNeedsAllFiles = true;
+    }
+    if (res && typeof res.ok === 'boolean' && !params.isDirectory) {
       return res;
     }
   } catch {
-    // Fallback below for pre-OTA APK builds that don't yet have native transferDevicePath
+    // Fallback below for pre-OTA APK builds or SAF directory trees
   }
 
-  // Fallback path (compatible with existing APK binaries)
+  // Fallback path (compatible with existing APK binaries & SAF directory trees)
   if (!params.isDirectory) {
+    params.onProgress?.({ items: 0, currentName: params.name });
     if (params.mode === 'move') {
       const moved = await PivotDeviceSync.moveDeviceFile({
         sourcePath: params.sourcePath,
@@ -892,6 +906,9 @@ export async function transferMobilePath(params: {
         targetDirPath: cleanTargetDir,
         fileName: params.name,
       });
+      if (moved.moved) {
+        params.onProgress?.({ items: 1, currentName: params.name });
+      }
       return {
         ok: Boolean(moved.moved),
         newPath: moved.newPath,
@@ -910,6 +927,9 @@ export async function transferMobilePath(params: {
       name: params.name,
       bytes,
     });
+    if (written.path) {
+      params.onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: params.name });
+    }
     return {
       ok: Boolean(written.path),
       newPath: written.path,
@@ -919,7 +939,10 @@ export async function transferMobilePath(params: {
     };
   }
 
-  // Recursive JS fallback for directories when native transferDevicePath isn't present
+  // Recursive JS fallback for directories (including SAF trees)
+  const isSaf = Boolean(
+    params.safTreeUri || (params.sourceUri && params.sourceUri.startsWith('content://'))
+  );
   const destSubDir = `${cleanTargetDir}/${params.name}`;
   const created = await PivotDeviceSync.createDeviceDirectory({
     parentPath: cleanTargetDir,
@@ -928,17 +951,30 @@ export async function transferMobilePath(params: {
   if (!created.created && created.needsAllFilesAccess) {
     return { ok: false, needsAllFilesAccess: true };
   }
-  const listing = await PivotDeviceSync.listDeviceDirectoryContents({
-    dirPath: params.sourcePath,
-  });
+  const actualDestDir = created.path || destSubDir;
+  let listing;
+  try {
+    listing = await PivotDeviceSync.listDeviceDirectoryContents({
+      dirPath: isSaf ? undefined : params.sourcePath,
+      safTreeUri: params.safTreeUri || (isSaf ? params.sourceUri : undefined),
+      documentId: params.documentId,
+    });
+  } catch {
+    if (nativeNeedsAllFiles) {
+      return { ok: false, needsAllFilesAccess: true };
+    }
+    return { ok: false };
+  }
+
   for (const childFile of listing.files || []) {
     const fileRes = await transferMobilePath({
       sourcePath: childFile.path,
       sourceUri: childFile.uri,
-      targetDirPath: created.path || destSubDir,
+      targetDirPath: actualDestDir,
       name: childFile.name,
       mode: params.mode,
       isDirectory: false,
+      onProgress: params.onProgress,
     });
     if (!fileRes.ok) {
       return fileRes;
@@ -947,22 +983,31 @@ export async function transferMobilePath(params: {
   for (const childDir of listing.directories || []) {
     const dirRes = await transferMobilePath({
       sourcePath: childDir.path,
-      targetDirPath: created.path || destSubDir,
+      sourceUri: childDir.uri,
+      safTreeUri: childDir.safTreeUri || params.safTreeUri,
+      documentId: childDir.documentId,
+      targetDirPath: actualDestDir,
       name: childDir.name,
       mode: params.mode,
       isDirectory: true,
+      onProgress: params.onProgress,
     });
     if (!dirRes.ok) {
       return dirRes;
     }
   }
-  if (params.mode === 'move' && params.sourcePath) {
-    await PivotDeviceSync.deleteDeviceFile({ path: params.sourcePath }).catch(() => {});
+  if (params.mode === 'move' && (params.sourcePath || params.sourceUri)) {
+    await PivotDeviceSync.deleteDeviceFile({
+      path: params.sourcePath,
+      uri: params.sourceUri,
+    }).catch(() => {});
   }
+  params.onProgress?.({ items: 1, currentName: params.name });
   return {
     ok: true,
-    newPath: created.path || destSubDir,
+    newPath: actualDestDir,
     parentFolderName: cleanTargetDir.split('/').pop() || '',
     modifiedAt: Date.now(),
   };
 }
+

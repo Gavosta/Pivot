@@ -30,6 +30,8 @@ export interface FileEntry {
   syncRootId?: string;
   relativePath?: string;
   parentFolderName?: string;
+  safTreeUri?: string;
+  documentId?: string;
 }
 
 export interface InstalledAppEntry {
@@ -219,3 +221,19 @@ export type ExplorerTab = 'local' | 'library' | 'network';
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';
 
+export interface BackgroundTransferTask {
+  id: string;
+  title: string;
+  destinationLabel: string;
+  status: 'running' | 'done' | 'error';
+  percent: number;
+  completedItems: number;
+  totalItems: number;
+  transferredBytes: number;
+  totalBytes: number;
+  currentItemName: string;
+  resultMessage?: string;
+  errorMessage?: string;
+  startedAt: number;
+  finishedAt?: number;
+}

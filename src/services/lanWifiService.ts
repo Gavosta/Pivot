@@ -1708,10 +1708,15 @@ export async function uploadWifiLanFile(
   );
 
   const isWebDav = connection.protocol === 'WebDAV';
-  const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+  const rawCleanSub = subPath.replace(/^\/+|\/+$/g, '');
+  const wifiRelDir = rawCleanSub.replace(/^folder\//i, '').replace(/^\/+|\/+$/g, '');
   const targetUrl = isWebDav
-    ? `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(fileName)}`
-    : `${baseUrl}/upload?name=${encodeURIComponent(fileName)}`;
+    ? `${baseUrl}/${rawCleanSub ? `${rawCleanSub}/` : ''}${encodeURIComponent(fileName)}`
+    : `${baseUrl}/upload?name=${encodeURIComponent(fileName)}${
+        wifiRelDir ? `&relDir=${encodeURIComponent(wifiRelDir)}` : ''
+      }`;
+  const wifiRelHeaders: Record<string, string> =
+    !isWebDav && wifiRelDir ? { 'X-Relative-Dir': encodeURIComponent(wifiRelDir) } : {};
 
   if (Capacitor.isNativePlatform()) {
     if (isWebDav) {
@@ -1736,6 +1741,7 @@ export async function uploadWifiLanFile(
       headers: {
         'Content-Type': mimeType,
         'X-File-Name': encodeURIComponent(fileName),
+        ...wifiRelHeaders,
         ...authHeaders,
       },
       data: uint8ToBase64(bytes),
@@ -1754,6 +1760,7 @@ export async function uploadWifiLanFile(
       headers: {
         'Content-Type': mimeType,
         'X-File-Name': encodeURIComponent(fileName),
+        ...wifiRelHeaders,
         ...authHeaders,
       },
       bodyBytes: bytes,
@@ -1769,6 +1776,7 @@ export async function uploadWifiLanFile(
     headers: {
       'Content-Type': mimeType,
       'X-File-Name': encodeURIComponent(fileName),
+      ...wifiRelHeaders,
       ...authHeaders,
     },
     body: new Blob([new Uint8Array(bytes)]),
@@ -1887,6 +1895,47 @@ export async function createRemoteFolder(
     if (!res.ok) {
       throw new Error(`Création de dossier WebDAV refusée (HTTP ${res.status}).`);
     }
+    return;
+  }
+
+  if (connection.protocol === 'Wi-Fi (LAN)') {
+    const baseUrl = normalizeLanUrl(connection.host, connection.port);
+    const cleanSub = subPath
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/^folder\//i, '')
+      .replace(/^\/+|\/+$/g, '');
+    const nextRel = cleanSub ? `${cleanSub}/${cleanName}` : cleanName;
+    const authHeaders = buildBasicAuthHeaders(
+      connection.username,
+      connection.password,
+      connection.anonymous
+    );
+    const targetUrl = `${baseUrl}/mkdir?relDir=${encodeURIComponent(nextRel)}`;
+    const reqHeaders = {
+      'X-Relative-Dir': encodeURIComponent(nextRel),
+      ...authHeaders,
+    };
+    if (Capacitor.isNativePlatform()) {
+      await CapacitorHttp.request({
+        url: targetUrl,
+        method: 'POST',
+        headers: reqHeaders,
+        responseType: 'text',
+      }).catch(() => {});
+      return;
+    }
+    if (isElectronDesktop()) {
+      await desktopHttpProxy({
+        url: targetUrl,
+        method: 'POST',
+        headers: reqHeaders,
+      }).catch(() => {});
+      return;
+    }
+    await fetch(targetUrl, {
+      method: 'POST',
+      headers: reqHeaders,
+    }).catch(() => {});
     return;
   }
 
@@ -2366,9 +2415,12 @@ export function buildServerTransferEndpoint(
     };
   }
 
+  const wifiRelDir = cleanSub.replace(/^folder\//i, '').replace(/^\/+|\/+$/g, '');
   const writeUrl = isWebDav
     ? `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(fName)}`
-    : `${baseUrl}/upload?name=${encodeURIComponent(fName)}`;
+    : `${baseUrl}/upload?name=${encodeURIComponent(fName)}${
+        wifiRelDir ? `&relDir=${encodeURIComponent(wifiRelDir)}` : ''
+      }`;
 
   return {
     protocol: isWebDav ? 'webdav' : 'wifi-lan',
@@ -2376,7 +2428,12 @@ export function buildServerTransferEndpoint(
     method: isWebDav ? 'PUT' : 'POST',
     headers: {
       ...authHeaders,
-      ...(isWebDav ? {} : { 'X-File-Name': encodeURIComponent(fName) }),
+      ...(isWebDav
+        ? {}
+        : {
+            'X-File-Name': encodeURIComponent(fName),
+            ...(wifiRelDir ? { 'X-Relative-Dir': encodeURIComponent(wifiRelDir) } : {}),
+          }),
     },
   };
 }
@@ -2517,19 +2574,24 @@ async function listLanChildrenForItem(
   );
 }
 
-async function ensureLanFolderPath(
+export async function ensureLanFolderPath(
   connection: NetworkConnection,
   parentSubPath: string,
   folderName: string
 ): Promise<string> {
   const cleanParent = parentSubPath.replace(/^\/+|\/+$/g, '');
-  const nextPath = cleanParent ? `${cleanParent}/${folderName}` : folderName;
+  const normalizedParent =
+    connection.protocol === 'Wi-Fi (LAN)'
+      ? cleanParent.replace(/^folder\//i, '').replace(/^\/+|\/+$/g, '')
+      : cleanParent;
+  const nextPath = normalizedParent ? `${normalizedParent}/${folderName}` : folderName;
   if (
     connection.protocol === 'SMB' ||
     connection.protocol === 'FTP' ||
-    connection.protocol === 'WebDAV'
+    connection.protocol === 'WebDAV' ||
+    connection.protocol === 'Wi-Fi (LAN)'
   ) {
-    await createRemoteFolder(connection, cleanParent, folderName).catch(() => {});
+    await createRemoteFolder(connection, normalizedParent, folderName).catch(() => {});
     return nextPath;
   }
   return cleanParent;
@@ -2565,18 +2627,65 @@ export async function transferBetweenServers(params: {
   deleteSource?: boolean;
   onProgress?: (info: {
     transferredFiles: number;
+    totalFiles?: number;
+    transferredBytes?: number;
+    totalBytes?: number;
     currentName: string;
   }) => void;
 }): Promise<{ transferredFiles: number; totalBytes: number }> {
   const { source, destination, deleteSource = false, onProgress } = params;
   let transferredFiles = 0;
   let totalBytes = 0;
+  let knownTotalFiles = Math.max(1, source.items.length);
+  let knownTotalBytes = 0;
+
+  const countRemoteTree = async (item: LanRemoteItem | CloudRemoteItem): Promise<{ files: number; bytes: number }> => {
+    if (!item.isDirectory) {
+      return { files: 1, bytes: item.size || 0 };
+    }
+    const children =
+      source.kind === 'lan'
+        ? await listLanChildrenForItem(source.connection, item as LanRemoteItem).catch(() => [])
+        : await listCloudFolder(
+            source.account,
+            (item as CloudRemoteItem).path,
+            source.onAccountRefreshed
+          ).catch(() => []);
+    let filesCount = 1;
+    let bytesSum = 0;
+    for (const child of children) {
+      const sub = await countRemoteTree(child);
+      filesCount += sub.files;
+      bytesSum += sub.bytes;
+    }
+    return { files: filesCount, bytes: bytesSum };
+  };
+
+  try {
+    let fSum = 0;
+    let bSum = 0;
+    for (const rootItem of source.items) {
+      const c = await countRemoteTree(rootItem);
+      fSum += c.files;
+      bSum += c.bytes;
+    }
+    knownTotalFiles = Math.max(1, fSum);
+    knownTotalBytes = bSum;
+  } catch {
+    // Keep baseline count
+  }
 
   const transferSingleFile = async (
     srcItem: LanRemoteItem | CloudRemoteItem,
     destTarget: string
   ) => {
-    onProgress?.({ transferredFiles, currentName: srcItem.name });
+    onProgress?.({
+      transferredFiles,
+      totalFiles: knownTotalFiles,
+      transferredBytes: totalBytes,
+      totalBytes: knownTotalBytes,
+      currentName: srcItem.name,
+    });
 
     if (source.kind === 'lan' && destination.kind === 'lan') {
       const srcEndpoint = buildServerTransferEndpoint(source.connection, {
@@ -2596,7 +2705,13 @@ export async function transferBetweenServers(params: {
         });
         transferredFiles += 1;
         totalBytes += res.bytes || srcItem.size || 0;
-        onProgress?.({ transferredFiles, currentName: srcItem.name });
+        onProgress?.({
+          transferredFiles,
+          totalFiles: knownTotalFiles,
+          transferredBytes: totalBytes,
+          totalBytes: knownTotalBytes,
+          currentName: srcItem.name,
+        });
         return;
       }
 
@@ -2616,7 +2731,13 @@ export async function transferBetweenServers(params: {
         }
         transferredFiles += 1;
         totalBytes += json.bytes || srcItem.size || 0;
-        onProgress?.({ transferredFiles, currentName: srcItem.name });
+        onProgress?.({
+          transferredFiles,
+          totalFiles: knownTotalFiles,
+          transferredBytes: totalBytes,
+          totalBytes: knownTotalBytes,
+          currentName: srcItem.name,
+        });
         return;
       }
 
@@ -2633,7 +2754,13 @@ export async function transferBetweenServers(params: {
       );
       transferredFiles += 1;
       totalBytes += bytes.byteLength;
-      onProgress?.({ transferredFiles, currentName: srcItem.name });
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes: totalBytes,
+        totalBytes: knownTotalBytes,
+        currentName: srcItem.name,
+      });
       return;
     }
 
@@ -2652,7 +2779,13 @@ export async function transferBetweenServers(params: {
       );
       transferredFiles += 1;
       totalBytes += bytes.byteLength;
-      onProgress?.({ transferredFiles, currentName: srcItem.name });
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes: totalBytes,
+        totalBytes: knownTotalBytes,
+        currentName: srcItem.name,
+      });
       return;
     }
 
@@ -2671,7 +2804,13 @@ export async function transferBetweenServers(params: {
       );
       transferredFiles += 1;
       totalBytes += bytes.byteLength;
-      onProgress?.({ transferredFiles, currentName: fileName });
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes: totalBytes,
+        totalBytes: knownTotalBytes,
+        currentName: fileName,
+      });
       return;
     }
 
@@ -2691,7 +2830,13 @@ export async function transferBetweenServers(params: {
       );
       transferredFiles += 1;
       totalBytes += bytes.byteLength;
-      onProgress?.({ transferredFiles, currentName: fileName });
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes: totalBytes,
+        totalBytes: knownTotalBytes,
+        currentName: fileName,
+      });
     }
   };
 
@@ -2722,6 +2867,14 @@ export async function transferBetweenServers(params: {
       for (const child of children) {
         await transferNodeRecursive(child, nextDest);
       }
+      transferredFiles += 1;
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes: totalBytes,
+        totalBytes: knownTotalBytes,
+        currentName: item.name,
+      });
       return;
     }
 
@@ -2778,7 +2931,13 @@ export async function transferDesktopItemsToServer(params: {
   connection: NetworkConnection;
   subPath: string;
   moveMode?: boolean;
-  onProgress?: (info: { transferredFiles: number; currentName: string }) => void;
+  onProgress?: (info: {
+    transferredFiles: number;
+    totalFiles?: number;
+    transferredBytes?: number;
+    totalBytes?: number;
+    currentName: string;
+  }) => void;
 }): Promise<{ transferredFiles: number }> {
   const { items, connection, subPath, moveMode = false, onProgress } = params;
   if (connection.protocol === 'SMB' && !subPath.replace(/^\/+|\/+$/g, '')) {
@@ -2786,6 +2945,36 @@ export async function transferDesktopItemsToServer(params: {
   }
 
   let transferredFiles = 0;
+  let transferredBytes = 0;
+  let knownTotalFiles = Math.max(1, items.length);
+  let knownTotalBytes = 0;
+
+  const countDesktopTree = async (item: DesktopFsItem): Promise<{ files: number; bytes: number }> => {
+    if (!item.isDirectory) return { files: 1, bytes: item.size || 0 };
+    const children = await fetchDesktopChildren(item.path).catch(() => []);
+    let f = 1;
+    let b = 0;
+    for (const ch of children) {
+      const sub = await countDesktopTree(ch);
+      f += sub.files;
+      b += sub.bytes;
+    }
+    return { files: f, bytes: b };
+  };
+
+  try {
+    let fSum = 0;
+    let bSum = 0;
+    for (const item of items) {
+      const c = await countDesktopTree(item);
+      fSum += c.files;
+      bSum += c.bytes;
+    }
+    knownTotalFiles = Math.max(1, fSum);
+    knownTotalBytes = bSum;
+  } catch {
+    // Keep baseline count
+  }
 
   const sendNode = async (item: DesktopFsItem, targetSub: string) => {
     if (item.isDirectory) {
@@ -2797,10 +2986,24 @@ export async function transferDesktopItemsToServer(params: {
       if (moveMode) {
         await deleteDesktopFsPath(item.path, true);
       }
+      transferredFiles += 1;
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes,
+        totalBytes: knownTotalBytes,
+        currentName: item.name,
+      });
       return;
     }
 
-    onProgress?.({ transferredFiles, currentName: item.name });
+    onProgress?.({
+      transferredFiles,
+      totalFiles: knownTotalFiles,
+      transferredBytes,
+      totalBytes: knownTotalBytes,
+      currentName: item.name,
+    });
     const dest = buildServerTransferEndpoint(connection, {
       subPath: targetSub,
       fileName: item.name,
@@ -2814,7 +3017,7 @@ export async function transferDesktopItemsToServer(params: {
         dest,
       }),
     });
-    const json = (await resp.json()) as { transferred?: boolean; error?: string };
+    const json = (await resp.json()) as { transferred?: boolean; bytes?: number; error?: string };
     if (!resp.ok || json.error) {
       throw new Error(json.error || `Échec du transfert de ${item.name}`);
     }
@@ -2822,7 +3025,14 @@ export async function transferDesktopItemsToServer(params: {
       await deleteDesktopFsPath(item.path, false);
     }
     transferredFiles += 1;
-    onProgress?.({ transferredFiles, currentName: item.name });
+    transferredBytes += json.bytes || item.size || 0;
+    onProgress?.({
+      transferredFiles,
+      totalFiles: knownTotalFiles,
+      transferredBytes,
+      totalBytes: knownTotalBytes,
+      currentName: item.name,
+    });
   };
 
   for (const item of items) {
@@ -2838,7 +3048,13 @@ export async function transferDesktopItemsToCloud(params: {
   folderPathOrId: string;
   moveMode?: boolean;
   onAccountRefreshed?: (updated: CloudAccount) => void;
-  onProgress?: (info: { transferredFiles: number; currentName: string }) => void;
+  onProgress?: (info: {
+    transferredFiles: number;
+    totalFiles?: number;
+    transferredBytes?: number;
+    totalBytes?: number;
+    currentName: string;
+  }) => void;
 }): Promise<{ transferredFiles: number }> {
   const {
     items,
@@ -2850,6 +3066,36 @@ export async function transferDesktopItemsToCloud(params: {
   } = params;
 
   let transferredFiles = 0;
+  let transferredBytes = 0;
+  let knownTotalFiles = Math.max(1, items.length);
+  let knownTotalBytes = 0;
+
+  const countDesktopTree = async (item: DesktopFsItem): Promise<{ files: number; bytes: number }> => {
+    if (!item.isDirectory) return { files: 1, bytes: item.size || 0 };
+    const children = await fetchDesktopChildren(item.path).catch(() => []);
+    let f = 1;
+    let b = 0;
+    for (const ch of children) {
+      const sub = await countDesktopTree(ch);
+      f += sub.files;
+      b += sub.bytes;
+    }
+    return { files: f, bytes: b };
+  };
+
+  try {
+    let fSum = 0;
+    let bSum = 0;
+    for (const item of items) {
+      const c = await countDesktopTree(item);
+      fSum += c.files;
+      bSum += c.bytes;
+    }
+    knownTotalFiles = Math.max(1, fSum);
+    knownTotalBytes = bSum;
+  } catch {
+    // Keep baseline count
+  }
 
   const sendNode = async (item: DesktopFsItem, targetFolderIdOrPath: string) => {
     if (item.isDirectory) {
@@ -2866,10 +3112,24 @@ export async function transferDesktopItemsToCloud(params: {
       if (moveMode) {
         await deleteDesktopFsPath(item.path, true);
       }
+      transferredFiles += 1;
+      onProgress?.({
+        transferredFiles,
+        totalFiles: knownTotalFiles,
+        transferredBytes,
+        totalBytes: knownTotalBytes,
+        currentName: item.name,
+      });
       return;
     }
 
-    onProgress?.({ transferredFiles, currentName: item.name });
+    onProgress?.({
+      transferredFiles,
+      totalFiles: knownTotalFiles,
+      transferredBytes,
+      totalBytes: knownTotalBytes,
+      currentName: item.name,
+    });
     const qs = new URLSearchParams({ path: item.path });
     const readRes = await fetch(`/__pivot_desktop/fs/read?${qs.toString()}`, {
       cache: 'no-store',
@@ -2890,7 +3150,14 @@ export async function transferDesktopItemsToCloud(params: {
       await deleteDesktopFsPath(item.path, false);
     }
     transferredFiles += 1;
-    onProgress?.({ transferredFiles, currentName: item.name });
+    transferredBytes += bytes.byteLength;
+    onProgress?.({
+      transferredFiles,
+      totalFiles: knownTotalFiles,
+      transferredBytes,
+      totalBytes: knownTotalBytes,
+      currentName: item.name,
+    });
   };
 
   for (const item of items) {

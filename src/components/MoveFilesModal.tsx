@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -12,6 +12,7 @@ import {
   FolderPlus,
   HardDrive,
   Image as ImageIcon,
+  Loader2,
   Music,
   Scissors,
   Server,
@@ -33,6 +34,7 @@ import type {
 import {
   ROOT_IDS,
   createFolder,
+  formatBytes,
   joinDesktopFsPath,
   mapDeviceDirPathToPivotRoot,
   type MoveDestination,
@@ -60,12 +62,16 @@ import {
   getCloudProviderMeta,
   listCloudFolder,
 } from '../services/cloudStorageService';
+import {
+  markTaskDisplayedInline,
+  useTransferTask,
+} from '../services/transferManager';
 
 interface MoveFilesModalProps {
   itemsToMove: FileEntry[];
   allFiles: FileEntry[];
   onClose: () => void;
-  onConfirmMove: (destination: MoveDestination) => Promise<void>;
+  onConfirmMove: (destination: MoveDestination) => Promise<string | void>;
   onRequestAllFilesAccess?: () => Promise<void>;
   onFolderCreated?: () => Promise<void>;
   customTitle?: string;
@@ -187,6 +193,26 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const desktopPathRef = useRef<string>('');
+  const activeTask = useTransferTask(activeTaskId);
+
+  useEffect(() => {
+    if (!activeTaskId) return;
+    markTaskDisplayedInline(activeTaskId, true);
+    return () => {
+      markTaskDisplayedInline(activeTaskId, false);
+    };
+  }, [activeTaskId]);
+
+  useEffect(() => {
+    if (!activeTask || activeTask.status !== 'done') return;
+    const timer = window.setTimeout(() => {
+      markTaskDisplayedInline(activeTask.id, false);
+      onClose();
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [activeTask, onClose]);
 
   const visibleNetworks = useMemo(
     () => networks.filter((n) => n.id !== excludeServerId),
@@ -250,14 +276,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       const nextPath =
         targetDirPath !== undefined
           ? targetDirPath
-          : desktopPath || userFolders[0]?.path || drives[0]?.rootPath || '';
+          : desktopPathRef.current || userFolders[0]?.path || drives[0]?.rootPath || '';
       if (!nextPath) {
         setDesktopDirs([]);
+        desktopPathRef.current = '';
         setDesktopPath('');
         setDesktopParentPath(null);
         return;
       }
       const listing = await listDesktopDirectory(nextPath);
+      desktopPathRef.current = listing.path;
       setDesktopPath(listing.path);
       setDesktopParentPath(listing.parentPath);
       setDesktopDirs(listing.items.filter((i) => i.isDirectory));
@@ -268,7 +296,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     } finally {
       setLoadingDesktop(false);
     }
-  }, [desktopPath]);
+  }, []);
 
   useEffect(() => {
     if (browseTab === 'desktop' && isDesktop) {
@@ -520,9 +548,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         ? transferMode
         : defaultMode || 'move';
       const deleteSource = effectiveMode === 'move';
+      let resultTaskId: string | void;
       if (browseTab === 'mobile' && isNative) {
         const sampleKind = itemsToMove[0]?.kind || 'document';
-        await onConfirmMove({
+        resultTaskId = await onConfirmMove({
           kind: 'android-path',
           dirPath: currentPath,
           folderName: currentAndroidFolderName,
@@ -532,7 +561,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       } else if (browseTab === 'desktop' && isDesktop) {
         const parts = desktopPath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
         const driveLabel = parts[parts.length - 1] || desktopPath;
-        await onConfirmMove({
+        resultTaskId = await onConfirmMove({
           kind: 'desktop-path',
           dirPath: desktopPath,
           driveLabel,
@@ -540,7 +569,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         });
       } else if (browseTab === 'servers' && selectedServer) {
         if (selectedServer.kind === 'lan') {
-          await onConfirmMove({
+          resultTaskId = await onConfirmMove({
             kind: 'lan-server',
             connection: selectedServer.conn,
             subPath: serverSubPath,
@@ -548,7 +577,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             mode: effectiveMode,
           });
         } else {
-          await onConfirmMove({
+          resultTaskId = await onConfirmMove({
             kind: 'cloud-account',
             account: selectedServer.account,
             folderPathOrId: serverSubPath,
@@ -557,11 +586,14 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           });
         }
       } else {
-        await onConfirmMove({
+        resultTaskId = await onConfirmMove({
           kind: 'pivot-folder',
           folderId: pivotParentId,
           mode: effectiveMode,
         });
+      }
+      if (typeof resultTaskId === 'string' && resultTaskId) {
+        setActiveTaskId(resultTaskId);
       }
     } finally {
       setSubmitting(false);
@@ -1334,39 +1366,96 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           )}
         </div>
 
-        {/* Footer CTA */}
-        <div className="px-4 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
-          >
-            Annuler
-          </button>
-          <button
-            type="button"
-            disabled={
-              submitting ||
-              (browseTab === 'servers' && (!selectedServer || needsSmbShareSelection)) ||
-              (browseTab === 'desktop' && !desktopPath)
-            }
-            onClick={() => void handleMoveHere()}
-            className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 shadow-xs"
-          >
-            <Check className="w-4 h-4 shrink-0" />
-            <span className="truncate">
-              {submitting
-                ? 'Transfert en cours...'
-                : browseTab === 'servers' && !selectedServer
-                ? 'Choisissez un serveur'
-                : needsSmbShareSelection
-                ? 'Ouvrez un partage SMB'
-                : browseTab === 'desktop' && !desktopPath
-                ? 'Choisissez un disque'
-                : `${ctaVerb} vers « ${destinationDisplayName} »`}
-            </span>
-          </button>
-        </div>
+        {/* Inline Live Transfer Progress + Background Close */}
+        {activeTask ? (
+          <div className="px-4 py-3.5 border-t border-slate-100 bg-sky-50/70 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2
+                  className={`w-4 h-4 shrink-0 ${
+                    activeTask.status === 'running'
+                      ? 'text-sky-600 animate-spin'
+                      : activeTask.status === 'done'
+                      ? 'text-emerald-600'
+                      : 'text-rose-600'
+                  }`}
+                />
+                <p className="text-xs font-semibold text-slate-900 truncate">
+                  {activeTask.status === 'done'
+                    ? activeTask.resultMessage || 'Transfert terminé'
+                    : activeTask.status === 'error'
+                    ? activeTask.errorMessage || 'Erreur lors du transfert'
+                    : activeTask.currentItemName || 'Transfert en cours...'}
+                </p>
+              </div>
+              <span className="text-xs font-bold tabular-nums px-2 py-0.5 rounded-md bg-white border border-sky-200 text-sky-700 shrink-0">
+                {activeTask.percent}%
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-white border border-sky-100 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-200 ${
+                  activeTask.status === 'done'
+                    ? 'bg-emerald-500'
+                    : activeTask.status === 'error'
+                    ? 'bg-rose-500'
+                    : 'bg-sky-600'
+                }`}
+                style={{ width: `${Math.max(4, activeTask.percent)}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-600 tabular-nums">
+                {activeTask.completedItems}/{activeTask.totalItems} élément(s)
+                {activeTask.totalBytes > 0
+                  ? ` · ${formatBytes(activeTask.transferredBytes)}/${formatBytes(activeTask.totalBytes)}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-8 px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                {activeTask.status === 'running'
+                  ? 'Fermer (continuer en arrière-plan)'
+                  : 'Fermer'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="px-4 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              Annuler
+            </button>
+            <button
+              type="button"
+              disabled={
+                submitting ||
+                (browseTab === 'servers' && (!selectedServer || needsSmbShareSelection)) ||
+                (browseTab === 'desktop' && !desktopPath)
+              }
+              onClick={() => void handleMoveHere()}
+              className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 shadow-xs"
+            >
+              <Check className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {submitting
+                  ? 'Démarrage...'
+                  : browseTab === 'servers' && !selectedServer
+                  ? 'Choisissez un serveur'
+                  : needsSmbShareSelection
+                  ? 'Ouvrez un partage SMB'
+                  : browseTab === 'desktop' && !desktopPath
+                  ? 'Choisissez un disque'
+                  : `${ctaVerb} vers « ${destinationDisplayName} »`}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
