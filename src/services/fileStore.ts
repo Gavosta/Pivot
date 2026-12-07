@@ -678,22 +678,26 @@ export type MoveDestination =
       dirPath: string;
       folderName: string;
       pivotParentId?: string;
+      mode?: 'copy' | 'move';
     }
   | {
       kind: 'pivot-folder';
       folderId: string;
+      mode?: 'copy' | 'move';
     }
   | {
       kind: 'lan-server';
       connection: NetworkConnection;
       subPath: string;
       deleteSource?: boolean;
+      mode?: 'copy' | 'move';
     }
   | {
       kind: 'cloud-account';
       account: CloudAccount;
       folderPathOrId: string;
       deleteSource?: boolean;
+      mode?: 'copy' | 'move';
     };
 
 export function mapDeviceDirPathToPivotRoot(
@@ -756,6 +760,37 @@ export async function moveEntriesToDestination(
         const targetPivotId =
           destination.pivotParentId ||
           mapDeviceDirPathToPivotRoot(destination.dirPath, entry.kind);
+        if (Capacitor.isNativePlatform()) {
+          const cleanTargetDir = destination.dirPath.replace(/\/+$/, '');
+          const created = await PivotDeviceSync.createDeviceDirectory({
+            parentPath: cleanTargetDir,
+            name: entry.name,
+          }).catch(() => ({ created: false, path: '', needsAllFilesAccess: false }));
+          const nextDirPath = created.path || `${cleanTargetDir}/${entry.name}`;
+          const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
+          if (children.length > 0) {
+            const subRes = await moveEntriesToDestination(
+              children.map((c) => c.id),
+              {
+                kind: 'android-path',
+                dirPath: nextDirPath,
+                folderName: entry.name,
+                pivotParentId: targetPivotId,
+                mode: 'move',
+              }
+            );
+            if (subRes.needsAllFilesAccess) needsAllFilesAccess = true;
+            failedCount += subRes.failedCount;
+          }
+          await idbPut('files', {
+            ...entry,
+            parentId: targetPivotId,
+            parentFolderName: destination.folderName,
+            modifiedAt: Date.now(),
+          });
+          movedCount += 1;
+          continue;
+        }
         if (!isDescendantFolder(allFiles, targetPivotId, entry.id)) {
           await idbPut('files', {
             ...entry,
@@ -900,6 +935,171 @@ export async function moveEntriesToDestination(
   }
 
   return { movedCount, failedCount, needsAllFilesAccess };
+}
+
+export async function copyEntriesToDestination(
+  ids: string[],
+  destination: MoveDestination
+): Promise<{
+  copiedCount: number;
+  failedCount: number;
+  needsAllFilesAccess: boolean;
+}> {
+  if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
+    return { copiedCount: 0, failedCount: ids.length, needsAllFilesAccess: false };
+  }
+
+  const allFiles = await idbGetAll<FileEntry>('files');
+  const byId = new Map(allFiles.map((f) => [f.id, f]));
+  let copiedCount = 0;
+  let failedCount = 0;
+  let needsAllFilesAccess = false;
+
+  const readEntryBytesSafe = async (entry: FileEntry): Promise<Uint8Array | null> => {
+    const cached = await getFileBlob(entry.id);
+    if (cached) return cached;
+    if (
+      Capacitor.isNativePlatform() &&
+      entry.source === 'android-device' &&
+      (entry.devicePath || entry.deviceUri)
+    ) {
+      try {
+        const res = await PivotDeviceSync.readDeviceFile({
+          path: entry.devicePath,
+          uri: entry.deviceUri,
+        });
+        const bin = atob(res.dataBase64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const copySingleEntry = async (
+    entry: FileEntry,
+    dest: MoveDestination
+  ): Promise<void> => {
+    if (entry.isSystem) return;
+
+    if (entry.kind === 'folder') {
+      const targetPivotId =
+        dest.kind === 'pivot-folder'
+          ? dest.folderId
+          : dest.kind === 'android-path'
+          ? dest.pivotParentId || mapDeviceDirPathToPivotRoot(dest.dirPath, 'folder')
+          : ROOT_IDS.PRIMARY;
+
+      if (isDescendantFolder(allFiles, targetPivotId, entry.id)) {
+        failedCount += 1;
+        return;
+      }
+
+      const clonedFolder = await createFolder(entry.name, targetPivotId);
+      let nextDest: MoveDestination = { kind: 'pivot-folder', folderId: clonedFolder.id };
+
+      if (dest.kind === 'android-path' && Capacitor.isNativePlatform()) {
+        const cleanDir = dest.dirPath.replace(/\/+$/, '');
+        const created = await PivotDeviceSync.createDeviceDirectory({
+          parentPath: cleanDir,
+          name: entry.name,
+        }).catch(() => ({ created: false, path: '', needsAllFilesAccess: false }));
+        if (created.needsAllFilesAccess) {
+          needsAllFilesAccess = true;
+        }
+        nextDest = {
+          kind: 'android-path',
+          dirPath: created.path || `${cleanDir}/${entry.name}`,
+          folderName: entry.name,
+          pivotParentId: clonedFolder.id,
+          mode: 'copy',
+        };
+      }
+
+      const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
+      for (const child of children) {
+        await copySingleEntry(child, nextDest);
+      }
+      copiedCount += 1;
+      return;
+    }
+
+    if (
+      dest.kind === 'android-path' &&
+      Capacitor.isNativePlatform() &&
+      entry.source === 'android-device' &&
+      (entry.devicePath || entry.deviceUri)
+    ) {
+      try {
+        const nativeRes = await PivotDeviceSync.copyDeviceFile({
+          sourcePath: entry.devicePath,
+          sourceUri: entry.deviceUri,
+          targetDirPath: dest.dirPath,
+          name: entry.name,
+          isDirectory: false,
+        });
+        if (nativeRes?.ok && nativeRes.newPath) {
+          const nextParentId =
+            dest.pivotParentId || mapDeviceDirPathToPivotRoot(dest.dirPath, entry.kind);
+          const now = Date.now();
+          const newName = nativeRes.newPath.split('/').pop() || entry.name;
+          const dupEntry: FileEntry = {
+            id: `file-${crypto.randomUUID()}`,
+            name: newName,
+            parentId: nextParentId,
+            kind: entry.kind,
+            size: entry.size,
+            mimeType: entry.mimeType,
+            createdAt: now,
+            modifiedAt: nativeRes.modifiedAt || now,
+            trashed: false,
+            source: 'android-device',
+            devicePath: nativeRes.newPath,
+            deviceUri: nativeRes.newUri,
+            parentFolderName: nativeRes.parentFolderName || dest.folderName,
+          };
+          await idbPut('files', dupEntry);
+          copiedCount += 1;
+          return;
+        }
+        if (nativeRes?.needsAllFilesAccess) {
+          needsAllFilesAccess = true;
+        }
+      } catch {
+        // Fallback to byte read + write below
+      }
+    }
+
+    const bytes = await readEntryBytesSafe(entry);
+    if (!bytes) {
+      failedCount += 1;
+      return;
+    }
+    await saveBytesToDestination({
+      name: entry.name,
+      bytes,
+      mimeType: entry.mimeType,
+      destination: dest,
+    });
+    copiedCount += 1;
+  };
+
+  for (const id of ids) {
+    const entry = byId.get(id);
+    if (!entry || entry.isSystem) continue;
+    try {
+      await copySingleEntry(entry, destination);
+    } catch {
+      failedCount += 1;
+    }
+  }
+
+  return { copiedCount, failedCount, needsAllFilesAccess };
 }
 
 export async function saveBytesToDestination(params: {

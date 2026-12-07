@@ -4,6 +4,7 @@ import {
   Check,
   ChevronRight,
   Cloud,
+  Copy,
   Download,
   FileText,
   Folder,
@@ -12,6 +13,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   Music,
+  Scissors,
   Server,
   ShieldAlert,
   Smartphone,
@@ -64,6 +66,7 @@ interface MoveFilesModalProps {
   onCloudAccountUpdated?: (updated: CloudAccount) => void;
   allowDeleteSourceToggle?: boolean;
   defaultDeleteSource?: boolean;
+  defaultMode?: 'copy' | 'move';
   defaultTab?: 'mobile' | 'pivot' | 'servers';
 }
 
@@ -115,14 +118,24 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   cloudAccounts = [],
   excludeServerId,
   onCloudAccountUpdated,
-  allowDeleteSourceToggle = false,
+  allowDeleteSourceToggle = true,
   defaultDeleteSource = false,
+  defaultMode,
   defaultTab,
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot' | 'servers'>(() => {
     if (defaultTab === 'mobile' && !isNative) return 'pivot';
     return defaultTab || (isNative ? 'mobile' : 'pivot');
+  });
+
+  // Explicit Move vs Copy mode across all destinations (prevents accidental duplicate photos)
+  const [transferMode, setTransferMode] = useState<'move' | 'copy'>(() => {
+    if (defaultMode) return defaultMode;
+    if (defaultDeleteSource) return 'move';
+    const lowerVerb = confirmVerb.toLowerCase();
+    if (lowerVerb.includes('copi') || lowerVerb.includes('enregistr')) return 'copy';
+    return 'move';
   });
 
   // Android real storage browser state
@@ -144,8 +157,6 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [serverTrail, setServerTrail] = useState<Array<{ path: string; label: string }>>([]);
   const [loadingServerFolders, setLoadingServerFolders] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
-  const [deleteSourceOnServerMove, setDeleteSourceOnServerMove] =
-    useState(defaultDeleteSource);
 
   // Create subfolder inline input
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -423,6 +434,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     if (browseTab === 'servers' && !selectedServer) return;
     setSubmitting(true);
     try {
+      const effectiveMode: 'copy' | 'move' = allowDeleteSourceToggle
+        ? transferMode
+        : defaultMode || 'move';
+      const deleteSource = effectiveMode === 'move';
       if (browseTab === 'mobile' && isNative) {
         const sampleKind = itemsToMove[0]?.kind || 'document';
         await onConfirmMove({
@@ -430,17 +445,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           dirPath: currentPath,
           folderName: currentAndroidFolderName,
           pivotParentId: mapDeviceDirPathToPivotRoot(currentPath, sampleKind),
+          mode: effectiveMode,
         });
       } else if (browseTab === 'servers' && selectedServer) {
-        const deleteSource = allowDeleteSourceToggle
-          ? deleteSourceOnServerMove
-          : defaultDeleteSource;
         if (selectedServer.kind === 'lan') {
           await onConfirmMove({
             kind: 'lan-server',
             connection: selectedServer.conn,
             subPath: serverSubPath,
             deleteSource,
+            mode: effectiveMode,
           });
         } else {
           await onConfirmMove({
@@ -448,12 +462,14 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             account: selectedServer.account,
             folderPathOrId: serverSubPath,
             deleteSource,
+            mode: effectiveMode,
           });
         }
       } else {
         await onConfirmMove({
           kind: 'pivot-folder',
           folderId: pivotParentId,
+          mode: effectiveMode,
         });
       }
     } finally {
@@ -461,16 +477,15 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     }
   };
 
+  const actionVerb = transferMode === 'move' ? 'Déplacer' : 'Copier';
+
   const summaryLabel =
     customTitle ||
     (itemsToMove.length === 1
-      ? `${confirmVerb} « ${itemsToMove[0].name} »`
-      : `${confirmVerb} ${itemsToMove.length} éléments`);
+      ? `${actionVerb} « ${itemsToMove[0].name} »`
+      : `${actionVerb} ${itemsToMove.length} éléments`);
 
-  const ctaVerb =
-    browseTab === 'servers' && allowDeleteSourceToggle && deleteSourceOnServerMove
-      ? 'Déplacer'
-      : confirmVerb;
+  const ctaVerb = actionVerb;
 
   const destinationDisplayName =
     browseTab === 'mobile' && isNative
@@ -593,6 +608,65 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           </button>
         </div>
 
+        {/* Action Mode Selector: Déplacer (supprimer source) vs Copier (garder source) */}
+        {allowDeleteSourceToggle && (
+          <div className="px-4 pt-2.5">
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200/80">
+              <button
+                type="button"
+                onClick={() => setTransferMode('move')}
+                className={`px-2.5 py-2 rounded-lg text-left transition-all flex items-center gap-2 ${
+                  transferMode === 'move'
+                    ? 'bg-white text-slate-900 shadow-xs ring-1 ring-sky-500/40'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <div
+                  className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                    transferMode === 'move'
+                      ? 'bg-sky-600 text-white'
+                      : 'bg-slate-200/80 text-slate-600'
+                  }`}
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold leading-tight">Déplacer</p>
+                  <p className="text-[10px] text-slate-500 truncate">
+                    Supprime l’original (sans doublon)
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTransferMode('copy')}
+                className={`px-2.5 py-2 rounded-lg text-left transition-all flex items-center gap-2 ${
+                  transferMode === 'copy'
+                    ? 'bg-white text-slate-900 shadow-xs ring-1 ring-indigo-500/40'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <div
+                  className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                    transferMode === 'copy'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-200/80 text-slate-600'
+                  }`}
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold leading-tight">Copier</p>
+                  <p className="text-[10px] text-slate-500 truncate">
+                    Garde l’original et duplique
+                  </p>
+                </div>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Body */}
         <div className="p-4 overflow-y-auto flex-1 space-y-3">
           {browseTab === 'mobile' && isNative ? (
@@ -702,7 +776,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 </div>
               ) : deviceDirs.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. Vous pouvez déplacer directement dans « {currentAndroidFolderName} ».
+                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {currentAndroidFolderName} ».
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
@@ -880,18 +954,6 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     </form>
                   )}
 
-                  {allowDeleteSourceToggle && (
-                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer px-3 py-2 rounded-xl bg-slate-50 border border-slate-200/70">
-                      <input
-                        type="checkbox"
-                        checked={deleteSourceOnServerMove}
-                        onChange={(e) => setDeleteSourceOnServerMove(e.target.checked)}
-                        className="w-4 h-4 accent-sky-600 rounded"
-                      />
-                      Déplacer (supprimer la copie d’origine après le transfert)
-                    </label>
-                  )}
-
                   {serverError && (
                     <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
                       {serverError}
@@ -992,7 +1054,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
               {pivotSubfolders.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. Déplacez directement dans « {currentPivotTitle} ».
+                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {currentPivotTitle} ».
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">

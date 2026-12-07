@@ -602,6 +602,58 @@ export async function deleteDesktopPath(
   }
 }
 
+export async function copyDesktopPaths(
+  fromPaths: string[],
+  toDirPath: string
+): Promise<{ processedCount: number; skippedCount: number; errors: string[] }> {
+  const res = await fetch('/__pivot_desktop/fs/copy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fromPaths, toDirPath }),
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    processedCount?: number;
+    skippedCount?: number;
+    errors?: string[];
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de copier sur le disque.');
+  }
+  return {
+    processedCount: Number(json.processedCount || 0),
+    skippedCount: Number(json.skippedCount || 0),
+    errors: Array.isArray(json.errors) ? json.errors : [],
+  };
+}
+
+export async function moveDesktopPaths(
+  fromPaths: string[],
+  toDirPath: string
+): Promise<{ processedCount: number; skippedCount: number; errors: string[] }> {
+  const res = await fetch('/__pivot_desktop/fs/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fromPaths, toDirPath }),
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    processedCount?: number;
+    skippedCount?: number;
+    errors?: string[];
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de déplacer sur le disque.');
+  }
+  return {
+    processedCount: Number(json.processedCount || 0),
+    skippedCount: Number(json.skippedCount || 0),
+    errors: Array.isArray(json.errors) ? json.errors : [],
+  };
+}
+
 export interface MobileFolderListing {
   rootPath: string;
   currentPath: string;
@@ -692,4 +744,136 @@ export async function writeMobileFileBytes(params: {
     name: params.name,
     dataBase64: uint8ToBase64(params.bytes),
   });
+}
+
+export async function transferMobilePath(params: {
+  sourcePath?: string;
+  sourceUri?: string;
+  targetDirPath: string;
+  name: string;
+  mode: 'copy' | 'move';
+  isDirectory?: boolean;
+}): Promise<{
+  ok: boolean;
+  newPath?: string;
+  newUri?: string;
+  parentFolderName?: string;
+  modifiedAt?: number;
+  needsAllFilesAccess?: boolean;
+  error?: string;
+}> {
+  if (!Capacitor.isNativePlatform()) {
+    return { ok: false };
+  }
+  const cleanTargetDir = params.targetDirPath.replace(/\/+$/, '');
+
+  // Descendant guard on JS side as well
+  if (params.isDirectory && params.sourcePath) {
+    const cleanSrc = params.sourcePath.replace(/\/+$/, '');
+    if (cleanTargetDir === cleanSrc || cleanTargetDir.startsWith(`${cleanSrc}/`)) {
+      return {
+        ok: false,
+        error: 'Impossible de transférer un dossier dans lui-même.',
+      };
+    }
+  }
+
+  try {
+    const res = await PivotDeviceSync.transferDevicePath({
+      sourcePath: params.sourcePath,
+      sourceUri: params.sourceUri,
+      targetDirPath: cleanTargetDir,
+      name: params.name,
+      mode: params.mode,
+      isDirectory: params.isDirectory,
+    });
+    if (res && typeof res.ok === 'boolean') {
+      return res;
+    }
+  } catch {
+    // Fallback below for pre-OTA APK builds that don't yet have native transferDevicePath
+  }
+
+  // Fallback path (compatible with existing APK binaries)
+  if (!params.isDirectory) {
+    if (params.mode === 'move') {
+      const moved = await PivotDeviceSync.moveDeviceFile({
+        sourcePath: params.sourcePath,
+        sourceUri: params.sourceUri,
+        targetDirPath: cleanTargetDir,
+        fileName: params.name,
+      });
+      return {
+        ok: Boolean(moved.moved),
+        newPath: moved.newPath,
+        newUri: moved.newUri,
+        parentFolderName: moved.parentFolderName,
+        modifiedAt: moved.modifiedAt,
+        needsAllFilesAccess: moved.needsAllFilesAccess,
+      };
+    }
+    const bytes = await readMobileFileBytes({
+      path: params.sourcePath,
+      uri: params.sourceUri,
+    });
+    const written = await writeMobileFileBytes({
+      dirPath: cleanTargetDir,
+      name: params.name,
+      bytes,
+    });
+    return {
+      ok: Boolean(written.path),
+      newPath: written.path,
+      newUri: written.uri,
+      parentFolderName: cleanTargetDir.split('/').pop() || '',
+      modifiedAt: written.modifiedAt,
+    };
+  }
+
+  // Recursive JS fallback for directories when native transferDevicePath isn't present
+  const destSubDir = `${cleanTargetDir}/${params.name}`;
+  const created = await PivotDeviceSync.createDeviceDirectory({
+    parentPath: cleanTargetDir,
+    name: params.name,
+  });
+  if (!created.created && created.needsAllFilesAccess) {
+    return { ok: false, needsAllFilesAccess: true };
+  }
+  const listing = await PivotDeviceSync.listDeviceDirectoryContents({
+    dirPath: params.sourcePath,
+  });
+  for (const childFile of listing.files || []) {
+    const fileRes = await transferMobilePath({
+      sourcePath: childFile.path,
+      sourceUri: childFile.uri,
+      targetDirPath: created.path || destSubDir,
+      name: childFile.name,
+      mode: params.mode,
+      isDirectory: false,
+    });
+    if (!fileRes.ok) {
+      return fileRes;
+    }
+  }
+  for (const childDir of listing.directories || []) {
+    const dirRes = await transferMobilePath({
+      sourcePath: childDir.path,
+      targetDirPath: created.path || destSubDir,
+      name: childDir.name,
+      mode: params.mode,
+      isDirectory: true,
+    });
+    if (!dirRes.ok) {
+      return dirRes;
+    }
+  }
+  if (params.mode === 'move' && params.sourcePath) {
+    await PivotDeviceSync.deleteDeviceFile({ path: params.sourcePath }).catch(() => {});
+  }
+  return {
+    ok: true,
+    newPath: created.path || destSubDir,
+    parentFolderName: cleanTargetDir.split('/').pop() || '',
+    modifiedAt: Date.now(),
+  };
 }

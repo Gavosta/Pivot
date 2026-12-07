@@ -1,13 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRightLeft,
+  CheckSquare,
   Cloud,
   Download,
   FileText,
   Folder,
   FolderPlus,
   RefreshCw,
+  Square,
   Trash2,
   Upload,
   X,
@@ -86,12 +88,14 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [confirmDeleteItem, setConfirmDeleteItem] = useState<CloudRemoteItem | null>(null);
+  const [confirmDeleteItems, setConfirmDeleteItems] = useState<CloudRemoteItem[] | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Unified Cloud -> Mobile / Pivot / Server / Cloud transfer modal state
-  const [transferSourceItem, setTransferSourceItem] = useState<CloudRemoteItem | null>(null);
+  const [transferSourceItems, setTransferSourceItems] = useState<CloudRemoteItem[] | null>(null);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -129,10 +133,30 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   );
 
   useEffect(() => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
     loadFolder(currentFolderId);
   }, [currentFolderId, loadFolder]);
 
+  const selectedCloudItems = useMemo(
+    () => items.filter((it) => selectedIds.has(it.id)),
+    [items, selectedIds]
+  );
+
+  const toggleSelectCloudItem = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const handleOpenItem = async (item: CloudRemoteItem) => {
+    if (selectionMode) {
+      toggleSelectCloudItem(item.id);
+      return;
+    }
     if (item.isDirectory) {
       setBreadcrumbs((prev) => [...prev, { id: item.path, name: item.name }]);
       return;
@@ -186,25 +210,37 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   };
 
   const handleConfirmUnifiedTransfer = async (destination: MoveDestination) => {
-    if (!transferSourceItem) return;
-    const item = transferSourceItem;
-    setTransferSourceItem(null);
+    if (!transferSourceItems || transferSourceItems.length === 0) return;
+    const targetItems = [...transferSourceItems];
+    setTransferSourceItems(null);
     setError(null);
     setStatusNote(null);
 
+    const shouldDeleteSource = destination.mode
+      ? destination.mode === 'move'
+      : Boolean(
+          (destination.kind === 'lan-server' || destination.kind === 'cloud-account') &&
+            destination.deleteSource
+        );
+
     if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
-      const del = Boolean(destination.deleteSource);
       const targetName =
         destination.kind === 'lan-server'
           ? destination.connection.name
           : destination.account.name;
-      setBusyMessage(`Transfert de « ${item.name} » vers « ${targetName} »...`);
+      setBusyMessage(
+        `Transfert de ${
+          targetItems.length === 1
+            ? `« ${targetItems[0].name} »`
+            : `${targetItems.length} éléments`
+        } vers « ${targetName} »...`
+      );
       try {
         const result = await transferBetweenServers({
           source: {
             kind: 'cloud',
             account: liveAccount,
-            items: [item],
+            items: targetItems,
             onAccountRefreshed: handleAccountRefreshed,
           },
           destination:
@@ -220,18 +256,20 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                   folderPathOrId: destination.folderPathOrId,
                   onAccountRefreshed: handleAccountRefreshed,
                 },
-          deleteSource: del,
+          deleteSource: shouldDeleteSource,
           onProgress: ({ transferredFiles, currentName }) => {
             setBusyMessage(`Transfert (${transferredFiles} fichier(s)) · ${currentName}`);
           },
         });
-        if (del) {
+        setSelectionMode(false);
+        setSelectedIds(new Set());
+        if (shouldDeleteSource) {
           await loadFolder(currentFolderId);
         }
         setStatusNote(
           `${result.transferredFiles} fichier${
             result.transferredFiles > 1 ? 's' : ''
-          } ${del ? 'déplacé' : 'transféré'}${
+          } ${shouldDeleteSource ? 'déplacé' : 'transféré'}${
             result.transferredFiles > 1 ? 's' : ''
           } vers « ${targetName} ».`
         );
@@ -246,7 +284,13 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
     }
 
     // Destination is Mobile or Pivot folder
-    setBusyMessage(`Enregistrement de « ${item.name} »...`);
+    setBusyMessage(
+      `${shouldDeleteSource ? 'Déplacement' : 'Enregistrement'} de ${
+        targetItems.length === 1
+          ? `« ${targetItems[0].name} »`
+          : `${targetItems.length} éléments`
+      }...`
+    );
     try {
       let savedCount = 0;
 
@@ -297,10 +341,21 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
         }
       };
 
-      if (item.isDirectory) {
-        await saveCloudFolderRecursive(item, destination);
-      } else {
-        await saveCloudFileToDest(item, destination);
+      for (const item of targetItems) {
+        if (item.isDirectory) {
+          await saveCloudFolderRecursive(item, destination);
+        } else {
+          await saveCloudFileToDest(item, destination);
+        }
+        if (shouldDeleteSource) {
+          await deleteCloudRemoteItem(liveAccount, item, handleAccountRefreshed);
+        }
+      }
+
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+      if (shouldDeleteSource) {
+        await loadFolder(currentFolderId);
       }
 
       if (onMobileFilesChanged) {
@@ -311,9 +366,9 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           ? destination.folderName
           : 'dossier Pivot';
       setStatusNote(
-        `${savedCount} fichier${savedCount > 1 ? 's' : ''} enregistré${
-          savedCount > 1 ? 's' : ''
-        } vers « ${destName} ».`
+        `${savedCount} fichier${savedCount > 1 ? 's' : ''} ${
+          shouldDeleteSource ? 'déplacé' : 'enregistré'
+        }${savedCount > 1 ? 's' : ''} vers « ${destName} ».`
       );
     } catch (err) {
       setError(
@@ -370,13 +425,17 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   };
 
   const confirmAndDelete = async () => {
-    if (!confirmDeleteItem) return;
-    const item = confirmDeleteItem;
-    setConfirmDeleteItem(null);
-    setBusyId(item.id);
+    if (!confirmDeleteItems || confirmDeleteItems.length === 0) return;
+    const targets = [...confirmDeleteItems];
+    setConfirmDeleteItems(null);
+    setBusyId(targets[0].id);
     setError(null);
     try {
-      await deleteCloudRemoteItem(liveAccount, item, handleAccountRefreshed);
+      for (const item of targets) {
+        await deleteCloudRemoteItem(liveAccount, item, handleAccountRefreshed);
+      }
+      setSelectionMode(false);
+      setSelectedIds(new Set());
       await loadFolder(currentFolderId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Suppression impossible.');
@@ -461,21 +520,63 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
         </div>
 
         <div className="p-4 overflow-y-auto flex-1 space-y-3">
-          {breadcrumbs.length > 0 && (
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setBreadcrumbs((prev) => prev.slice(0, -1))}
-                className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                Retour
-              </button>
-              <div className="text-xs text-slate-500 truncate">
-                Racine / {breadcrumbs.map((b) => b.name).join(' / ')}
-              </div>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              {breadcrumbs.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setBreadcrumbs((prev) => prev.slice(0, -1))}
+                    className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200 shrink-0"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Retour
+                  </button>
+                  <div className="text-xs text-slate-500 truncate">
+                    Racine / {breadcrumbs.map((b) => b.name).join(' / ')}
+                  </div>
+                </>
+              )}
             </div>
-          )}
+            {items.length > 0 && (
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectionMode) {
+                      setSelectionMode(false);
+                      setSelectedIds(new Set());
+                    } else {
+                      setSelectionMode(true);
+                    }
+                  }}
+                  className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 ${
+                    selectionMode
+                      ? 'bg-sky-600 border-sky-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  {selectionMode ? 'Terminer' : 'Sélectionner'}
+                </button>
+                {selectionMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedIds.size >= items.length) {
+                        setSelectedIds(new Set());
+                      } else {
+                        setSelectedIds(new Set(items.map((i) => i.id)));
+                      }
+                    }}
+                    className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-800 hover:bg-slate-200 text-xs font-medium"
+                  >
+                    {selectedIds.size >= items.length ? 'Tout désél.' : 'Tout sél.'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           {busyMessage && (
             <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 font-medium flex items-center gap-2">
@@ -518,149 +619,201 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
-              {items.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-slate-50 transition-colors"
-                >
-                  <button
-                    type="button"
-                    disabled={busyId === item.id}
-                    onClick={() => handleOpenItem(item)}
-                    className="flex-1 flex items-center gap-3 min-w-0 text-left"
+              {items.map((item) => {
+                const isSelected = selectedIds.has(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex items-center justify-between gap-2 px-3.5 py-2.5 transition-colors ${
+                      isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                    }`}
                   >
-                    {item.isDirectory ? (
-                      <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                    ) : (
-                      <FileText className="w-5 h-5 text-sky-600 shrink-0" />
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 truncate">
-                        {item.name}
-                      </p>
-                      <p className="text-xs text-slate-500 tabular-nums truncate">
-                        {item.isDirectory
-                          ? 'Dossier'
-                          : item.size !== undefined
-                          ? formatBytes(item.size)
-                          : 'Fichier'}
-                        {item.modifiedTime
-                          ? ` · ${new Date(item.modifiedTime).toLocaleDateString('fr-FR')}`
-                          : ''}
-                      </p>
-                    </div>
-                  </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {!item.isDirectory && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busyId === item.id}
-                          onClick={() => handleOpenItem(item)}
-                          className="h-8 px-2.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1"
-                        >
-                          {busyId === item.id ? '...' : 'Ouvrir'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === item.id}
-                          onClick={() => void handleDownloadToDevice(item)}
-                          title="Télécharger vers Pivot"
-                          aria-label="Télécharger vers Pivot"
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </button>
-                      </>
+                    {selectionMode && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectCloudItem(item.id)}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-300" />
+                        )}
+                      </button>
                     )}
                     <button
                       type="button"
                       disabled={busyId === item.id}
-                      onClick={() => setTransferSourceItem(item)}
-                      title="Déplacer ou transférer"
-                      aria-label="Déplacer ou transférer"
-                      className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
+                      onClick={() => handleOpenItem(item)}
+                      className="flex-1 flex items-center gap-3 min-w-0 text-left"
                     >
-                      <ArrowRightLeft className="w-3.5 h-3.5" />
+                      {item.isDirectory ? (
+                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                      ) : (
+                        <FileText className="w-5 h-5 text-sky-600 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-slate-900 truncate">
+                          {item.name}
+                        </p>
+                        <p className="text-xs text-slate-500 tabular-nums truncate">
+                          {item.isDirectory
+                            ? 'Dossier'
+                            : item.size !== undefined
+                            ? formatBytes(item.size)
+                            : 'Fichier'}
+                          {item.modifiedTime
+                            ? ` · ${new Date(item.modifiedTime).toLocaleDateString('fr-FR')}`
+                            : ''}
+                        </p>
+                      </div>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busyId === item.id}
-                      onClick={() => setConfirmDeleteItem(item)}
-                      aria-label="Supprimer du Cloud"
-                      className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!selectionMode && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!item.isDirectory && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busyId === item.id}
+                              onClick={() => handleOpenItem(item)}
+                              className="h-8 px-2.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1"
+                            >
+                              {busyId === item.id ? '...' : 'Ouvrir'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === item.id}
+                              onClick={() => void handleDownloadToDevice(item)}
+                              title="Télécharger vers Pivot"
+                              aria-label="Télécharger vers Pivot"
+                              className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => setTransferSourceItems([item])}
+                          title="Copier ou déplacer"
+                          aria-label="Copier ou déplacer"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50"
+                        >
+                          <ArrowRightLeft className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => setConfirmDeleteItems([item])}
+                          aria-label="Supprimer du Cloud"
+                          className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
+            </div>
+          )}
+
+          {selectedCloudItems.length > 0 && (
+            <div className="sticky bottom-0 z-10 bg-slate-900 text-white rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-xl">
+              <span className="text-xs sm:text-sm font-semibold tabular-nums">
+                {selectedCloudItems.length} sélectionné{selectedCloudItems.length > 1 ? 's' : ''}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMode(false);
+                    setSelectedIds(new Set());
+                  }}
+                  className="h-8 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTransferSourceItems(selectedCloudItems)}
+                  className="h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                  Copier / Déplacer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteItems(selectedCloudItems)}
+                  className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Supprimer
+                </button>
+              </div>
             </div>
           )}
         </div>
       </div>
 
       {/* Unified Cloud -> Mobile / Pivot / Server / Cloud Transfer Picker */}
-      {transferSourceItem && (
+      {transferSourceItems && transferSourceItems.length > 0 && (
         <MoveFilesModal
-          itemsToMove={[
-            {
-              id: `cloud-transfer::${transferSourceItem.id}`,
-              name: transferSourceItem.name,
+          itemsToMove={transferSourceItems.map((it) => {
+            const ts =
+              typeof it.modifiedTime === 'number'
+                ? it.modifiedTime
+                : it.modifiedTime
+                ? Date.parse(String(it.modifiedTime)) || Date.now()
+                : Date.now();
+            return {
+              id: `cloud-transfer::${it.id}`,
+              name: it.name,
               parentId: null,
-              kind: transferSourceItem.isDirectory
+              kind: it.isDirectory
                 ? 'folder'
-                : detectKindFromFilename(
-                    transferSourceItem.name,
-                    transferSourceItem.mimeType
-                  ),
-              size: transferSourceItem.size || 0,
-              mimeType:
-                transferSourceItem.mimeType || 'application/octet-stream',
-              createdAt:
-                typeof transferSourceItem.modifiedTime === 'number'
-                  ? transferSourceItem.modifiedTime
-                  : transferSourceItem.modifiedTime
-                  ? Date.parse(String(transferSourceItem.modifiedTime)) || Date.now()
-                  : Date.now(),
-              modifiedAt:
-                typeof transferSourceItem.modifiedTime === 'number'
-                  ? transferSourceItem.modifiedTime
-                  : transferSourceItem.modifiedTime
-                  ? Date.parse(String(transferSourceItem.modifiedTime)) || Date.now()
-                  : Date.now(),
+                : detectKindFromFilename(it.name, it.mimeType),
+              size: it.size || 0,
+              mimeType: it.mimeType || 'application/octet-stream',
+              createdAt: ts,
+              modifiedAt: ts,
               trashed: false,
-            },
-          ]}
+            };
+          })}
           allFiles={allMobileFiles}
           networks={allConnections}
           cloudAccounts={allCloudAccounts}
           excludeServerId={liveAccount.id}
           allowDeleteSourceToggle={true}
+          defaultMode="move"
           defaultTab={Capacitor.isNativePlatform() ? 'mobile' : 'servers'}
           onCloudAccountUpdated={handleAccountRefreshed}
-          onClose={() => setTransferSourceItem(null)}
+          onClose={() => setTransferSourceItems(null)}
           onConfirmMove={handleConfirmUnifiedTransfer}
           onRequestAllFilesAccess={onRequestAllFilesAccess}
           onFolderCreated={onMobileFilesChanged}
           confirmVerb="Transférer"
-          customSubtitle="Choisissez le mobile, un dossier Pivot ou un serveur enregistré"
+          customSubtitle="Choisissez Déplacer (sans doublon) ou Copier vers le mobile, Pivot ou un serveur"
         />
       )}
 
-      {confirmDeleteItem && (
+      {confirmDeleteItems && confirmDeleteItems.length > 0 && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl p-5 space-y-4">
             <h3 className="text-base font-semibold text-slate-900">
               Confirmer la suppression
             </h3>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Voulez-vous vraiment supprimer « {confirmDeleteItem.name} » de {meta.shortLabel} ?
+              {confirmDeleteItems.length === 1
+                ? `Voulez-vous vraiment supprimer « ${confirmDeleteItems[0].name} » de ${meta.shortLabel} ?`
+                : `Voulez-vous vraiment supprimer ${confirmDeleteItems.length} éléments sélectionnés de ${meta.shortLabel} ?`}
             </p>
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => setConfirmDeleteItem(null)}
+                onClick={() => setConfirmDeleteItems(null)}
                 className="flex-1 h-10 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50"
               >
                 Annuler

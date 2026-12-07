@@ -188,6 +188,43 @@ export interface PivotDeviceSyncPlugin {
     modifiedAt?: number;
     needsAllFilesAccess?: boolean;
   }>;
+  copyDeviceFile(options: {
+    sourcePath?: string;
+    sourceUri?: string;
+    targetDirPath: string;
+    fileName?: string;
+    name?: string;
+    isDirectory?: boolean;
+  }): Promise<{
+    ok?: boolean;
+    copied?: boolean;
+    moved?: boolean;
+    newPath?: string;
+    newUri?: string;
+    parentFolderName?: string;
+    modifiedAt?: number;
+    needsAllFilesAccess?: boolean;
+    error?: string;
+  }>;
+  transferDevicePath(options: {
+    sourcePath?: string;
+    sourceUri?: string;
+    targetDirPath: string;
+    name?: string;
+    fileName?: string;
+    mode: 'copy' | 'move';
+    isDirectory?: boolean;
+  }): Promise<{
+    ok: boolean;
+    copied?: boolean;
+    moved?: boolean;
+    newPath?: string;
+    newUri?: string;
+    parentFolderName?: string;
+    modifiedAt?: number;
+    needsAllFilesAccess?: boolean;
+    error?: string;
+  }>;
   transferDeviceToRemote(options: {
     sourcePath?: string;
     sourceUri?: string;

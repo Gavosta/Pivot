@@ -1273,6 +1273,66 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }).start();
     }
 
+    private boolean deleteFileOrDirRecursive(File target, List<String> scannedPaths) {
+        if (target == null || !target.exists()) return false;
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteFileOrDirRecursive(child, scannedPaths);
+                }
+            }
+        }
+        String p = target.getAbsolutePath();
+        boolean ok = target.delete();
+        if (ok && scannedPaths != null) {
+            scannedPaths.add(p);
+        }
+        return ok;
+    }
+
+    private void copySingleStreamToFile(InputStream in, File destFile) throws Exception {
+        try (InputStream srcIn = in; FileOutputStream dstOut = new FileOutputStream(destFile)) {
+            byte[] buf = new byte[32768];
+            int read;
+            while ((read = srcIn.read(buf)) != -1) {
+                dstOut.write(buf, 0, read);
+            }
+            dstOut.flush();
+        }
+    }
+
+    private boolean copyFileOrDirRecursive(File src, File dest, List<String> scannedPaths) {
+        try {
+            if (src.isDirectory()) {
+                if (!dest.exists() && !dest.mkdirs()) {
+                    return false;
+                }
+                File[] children = src.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        File childDest = new File(dest, child.getName());
+                        if (!copyFileOrDirRecursive(child, childDest, scannedPaths)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            if (dest.getParentFile() != null && !dest.getParentFile().exists()) {
+                dest.getParentFile().mkdirs();
+            }
+            copySingleStreamToFile(new FileInputStream(src), dest);
+            if (dest.exists() && scannedPaths != null) {
+                scannedPaths.add(dest.getAbsolutePath());
+                return true;
+            }
+            return dest.exists();
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
     @PluginMethod
     public void deleteDeviceFile(PluginCall call) {
         String path = call.getString("path");
@@ -1280,38 +1340,44 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             boolean deleted = false;
             boolean needsAllFilesAccess = false;
+            List<String> scannedPaths = new ArrayList<>();
             if (path != null && !path.isEmpty()) {
                 try {
                     File f = new File(path);
                     if (f.exists()) {
-                        deleted = f.delete();
+                        deleted = deleteFileOrDirRecursive(f, scannedPaths);
                     }
                 } catch (Exception ignored) {
                 }
             }
-            if (uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
+            if (!deleted && uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
                 Uri parsedUri = Uri.parse(uriStr);
                 try {
-                    if (!deleted && DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
+                    if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
                         deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
                     }
                 } catch (Exception ignored) {
                 }
-                try {
-                    int count = getContext().getContentResolver().delete(parsedUri, null, null);
-                    if (count > 0) deleted = true;
-                } catch (SecurityException secEx) {
-                    if (!deleted && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-                        needsAllFilesAccess = true;
+                if (!deleted) {
+                    try {
+                        int count = getContext().getContentResolver().delete(parsedUri, null, null);
+                        if (count > 0) deleted = true;
+                    } catch (SecurityException secEx) {
+                        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                            needsAllFilesAccess = true;
+                        }
+                    } catch (Exception ignored) {
                     }
-                } catch (Exception ignored) {
                 }
             }
             if (!deleted && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
                 needsAllFilesAccess = true;
             }
-            if (path != null && !path.isEmpty()) {
-                MediaScannerConnection.scanFile(getContext(), new String[] { path }, null, null);
+            if (path != null && !path.isEmpty() && scannedPaths.isEmpty()) {
+                scannedPaths.add(path);
+            }
+            if (!scannedPaths.isEmpty()) {
+                MediaScannerConnection.scanFile(getContext(), scannedPaths.toArray(new String[0]), null, null);
             }
             JSObject res = new JSObject();
             res.put("deleted", deleted);
@@ -1321,14 +1387,18 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private File resolveUniqueDestFile(File targetDir, String desiredName) {
+        return resolveUniqueDestPath(targetDir, desiredName, false);
+    }
+
+    private File resolveUniqueDestPath(File targetDir, String desiredName, boolean isDirectory) {
         String safeName = (desiredName == null || desiredName.trim().isEmpty())
-            ? "fichier"
+            ? (isDirectory ? "dossier" : "fichier")
             : desiredName.replace("/", "_").replace("\\\\", "_").trim();
         File candidate = new File(targetDir, safeName);
         if (!candidate.exists()) {
             return candidate;
         }
-        int dot = safeName.lastIndexOf('.');
+        int dot = isDirectory ? -1 : safeName.lastIndexOf('.');
         String stem = dot > 0 ? safeName.substring(0, dot) : safeName;
         String ext = dot > 0 ? safeName.substring(dot) : "";
         for (int i = 1; i < 500; i++) {
@@ -1912,6 +1982,210 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject("Erreur déplacement fichier mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void copyDeviceFile(PluginCall call) {
+        call.getData().put("mode", "copy");
+        transferDevicePath(call);
+    }
+
+    @PluginMethod
+    public void transferDevicePath(PluginCall call) {
+        String sourcePath = call.getString("sourcePath");
+        String sourceUri = call.getString("sourceUri");
+        String targetDirPath = call.getString("targetDirPath");
+        String desiredNameArg = call.getString("name");
+        if (desiredNameArg == null || desiredNameArg.trim().isEmpty()) {
+            desiredNameArg = call.getString("fileName");
+        }
+        String mode = call.getString("mode", "move");
+        boolean isMove = !"copy".equalsIgnoreCase(mode);
+        boolean isDirHint = call.getBoolean("isDirectory", false);
+
+        if (targetDirPath == null || targetDirPath.trim().isEmpty()) {
+            call.reject("Dossier de destination requis.");
+            return;
+        }
+
+        final String finalDesiredNameArg = desiredNameArg;
+        new Thread(() -> {
+            boolean needsAllFilesAccess = false;
+            try {
+                File targetDir = new File(targetDirPath);
+                if (!targetDir.exists()) {
+                    targetDir.mkdirs();
+                }
+                if (!targetDir.exists() || !targetDir.isDirectory()) {
+                    if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                        needsAllFilesAccess = true;
+                    }
+                    JSObject fail = new JSObject();
+                    fail.put("ok", false);
+                    fail.put("copied", false);
+                    fail.put("moved", false);
+                    fail.put("needsAllFilesAccess", needsAllFilesAccess);
+                    call.resolve(fail);
+                    return;
+                }
+
+                File sourceFile = (sourcePath != null && !sourcePath.isEmpty())
+                    ? new File(sourcePath)
+                    : null;
+                boolean isDir = (sourceFile != null && sourceFile.exists())
+                    ? sourceFile.isDirectory()
+                    : isDirHint;
+
+                if (sourceFile != null && sourceFile.exists() && isDir) {
+                    String sAbs = sourceFile.getAbsolutePath().replaceAll("/+$", "");
+                    String tAbs = targetDir.getAbsolutePath().replaceAll("/+$", "");
+                    if (tAbs.equals(sAbs) || tAbs.startsWith(sAbs + File.separator)) {
+                        JSObject fail = new JSObject();
+                        fail.put("ok", false);
+                        fail.put("copied", false);
+                        fail.put("moved", false);
+                        fail.put("error", "Impossible de transférer un dossier dans lui-même.");
+                        call.resolve(fail);
+                        return;
+                    }
+                }
+
+                String desiredName = (finalDesiredNameArg != null && !finalDesiredNameArg.trim().isEmpty())
+                    ? finalDesiredNameArg.trim()
+                    : (sourceFile != null ? sourceFile.getName() : (isDir ? "dossier" : "fichier"));
+
+                if (isMove && sourceFile != null && sourceFile.exists()) {
+                    File currentParent = sourceFile.getParentFile();
+                    if (currentParent != null
+                        && currentParent.getAbsolutePath().equals(targetDir.getAbsolutePath())) {
+                        JSObject same = new JSObject();
+                        same.put("ok", true);
+                        same.put("moved", true);
+                        same.put("copied", false);
+                        same.put("newPath", sourceFile.getAbsolutePath());
+                        same.put("newUri", Uri.fromFile(sourceFile).toString());
+                        same.put("parentFolderName", targetDir.getName());
+                        same.put("modifiedAt", sourceFile.lastModified());
+                        call.resolve(same);
+                        return;
+                    }
+                }
+
+                File destTarget = resolveUniqueDestPath(targetDir, desiredName, isDir);
+                List<String> scannedPaths = new ArrayList<>();
+
+                // Fast path when moving on same filesystem
+                if (isMove && sourceFile != null && sourceFile.exists() && sourceFile.renameTo(destTarget)) {
+                    scannedPaths.add(sourceFile.getAbsolutePath());
+                    scannedPaths.add(destTarget.getAbsolutePath());
+                    MediaScannerConnection.scanFile(getContext(), scannedPaths.toArray(new String[0]), null, null);
+                    JSObject res = new JSObject();
+                    res.put("ok", true);
+                    res.put("moved", true);
+                    res.put("copied", false);
+                    res.put("newPath", destTarget.getAbsolutePath());
+                    res.put("newUri", Uri.fromFile(destTarget).toString());
+                    res.put("parentFolderName", targetDir.getName());
+                    res.put("modifiedAt", destTarget.lastModified());
+                    call.resolve(res);
+                    return;
+                }
+
+                boolean copyOk = false;
+                if (sourceFile != null && sourceFile.exists()) {
+                    copyOk = copyFileOrDirRecursive(sourceFile, destTarget, scannedPaths);
+                } else if (!isDir && sourceUri != null && !sourceUri.isEmpty() && sourceUri.startsWith("content://")) {
+                    try {
+                        InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(sourceUri));
+                        if (in != null) {
+                            copySingleStreamToFile(in, destTarget);
+                            copyOk = destTarget.exists();
+                            if (copyOk) {
+                                scannedPaths.add(destTarget.getAbsolutePath());
+                            }
+                        }
+                    } catch (SecurityException secEx) {
+                        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                            needsAllFilesAccess = true;
+                        }
+                    }
+                }
+
+                if (!copyOk || !destTarget.exists()) {
+                    if (destTarget.exists()) {
+                        deleteFileOrDirRecursive(destTarget, null);
+                    }
+                    if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                        needsAllFilesAccess = true;
+                    }
+                    JSObject fail = new JSObject();
+                    fail.put("ok", false);
+                    fail.put("copied", false);
+                    fail.put("moved", false);
+                    fail.put("needsAllFilesAccess", needsAllFilesAccess);
+                    call.resolve(fail);
+                    return;
+                }
+
+                if (isMove) {
+                    boolean sourceDeleted = false;
+                    if (sourceFile != null && sourceFile.exists()) {
+                        sourceDeleted = deleteFileOrDirRecursive(sourceFile, scannedPaths);
+                    } else {
+                        sourceDeleted = true;
+                    }
+                    if (!sourceDeleted && sourceUri != null && !sourceUri.isEmpty() && sourceUri.startsWith("content://")) {
+                        Uri parsedUri = Uri.parse(sourceUri);
+                        try {
+                            if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
+                                sourceDeleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        if (!sourceDeleted) {
+                            try {
+                                int count = getContext().getContentResolver().delete(parsedUri, null, null);
+                                if (count > 0) sourceDeleted = true;
+                            } catch (SecurityException secEx) {
+                                if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                                    needsAllFilesAccess = true;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+
+                    if (!sourceDeleted) {
+                        deleteFileOrDirRecursive(destTarget, null);
+                        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                            needsAllFilesAccess = true;
+                        }
+                        JSObject fail = new JSObject();
+                        fail.put("ok", false);
+                        fail.put("copied", false);
+                        fail.put("moved", false);
+                        fail.put("needsAllFilesAccess", needsAllFilesAccess);
+                        call.resolve(fail);
+                        return;
+                    }
+                }
+
+                if (!scannedPaths.isEmpty()) {
+                    MediaScannerConnection.scanFile(getContext(), scannedPaths.toArray(new String[0]), null, null);
+                }
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("moved", isMove);
+                res.put("copied", !isMove);
+                res.put("newPath", destTarget.getAbsolutePath());
+                res.put("newUri", Uri.fromFile(destTarget).toString());
+                res.put("parentFolderName", targetDir.getName());
+                res.put("modifiedAt", destTarget.lastModified());
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur transfert mobile : " + ex.getMessage());
             }
         }).start();
     }

@@ -1046,9 +1046,14 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     setMobileTransferState(null);
     setError(null);
 
+    const effectiveDelete = destination.mode
+      ? destination.mode === 'move'
+      : deleteFromServer || Boolean(
+          (destination.kind === 'lan-server' || destination.kind === 'cloud-account') &&
+            destination.deleteSource
+        );
+
     if (destination.kind === 'lan-server' || destination.kind === 'cloud-account') {
-      const effectiveDelete =
-        deleteFromServer || Boolean(destination.deleteSource);
       const destName =
         destination.kind === 'lan-server'
           ? destination.connection.name
@@ -1106,7 +1111,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
 
     setBusyMessage(
-      `${deleteFromServer ? 'Déplacement' : 'Copie'} vers le mobile...`
+      `${effectiveDelete ? 'Déplacement' : 'Copie'} vers le mobile...`
     );
     try {
       let transferredFiles = 0;
@@ -1117,7 +1122,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         relSubDir = ''
       ) => {
         setBusyMessage(
-          `${deleteFromServer ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
+          `${effectiveDelete ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
         );
         const finalDest: MoveDestination =
           dest.kind === 'android-path' && relSubDir
@@ -1178,7 +1183,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         } else {
           await transferSingleRemoteFile(target, destination);
         }
-        if (deleteFromServer && !target.isShare) {
+        if (effectiveDelete && !target.isShare) {
           await deleteRemoteItem(activeConn, target);
         }
       }
@@ -1188,7 +1193,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       }
       setSelectionMode(false);
       setSelectedKeys(new Set());
-      if (deleteFromServer) {
+      if (effectiveDelete) {
         await loadDirectory(subPath);
       }
       const destName =
@@ -1197,7 +1202,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           : 'dossier Pivot';
       setStatusNote(
         `${transferredFiles} fichier${transferredFiles > 1 ? 's' : ''} ${
-          deleteFromServer ? 'déplacé' : 'enregistré'
+          effectiveDelete ? 'déplacé' : 'enregistré'
         }${transferredFiles > 1 ? 's' : ''} vers « ${destName} ».`
       );
     } catch (err) {
@@ -2749,6 +2754,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           excludeServerId={activeConn.id}
           onCloudAccountUpdated={onCloudAccountUpdated}
           defaultDeleteSource={mobileTransferState.deleteFromServer}
+          defaultMode={mobileTransferState.deleteFromServer ? 'move' : 'copy'}
           onClose={() => setMobileTransferState(null)}
           onConfirmMove={handleConfirmTransferToMobile}
           onRequestAllFilesAccess={onRequestAllFilesAccess}
