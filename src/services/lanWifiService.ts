@@ -543,13 +543,20 @@ export async function scanLocalWifiNetwork(options: {
         nativeIp = fallbackIp;
         nativeSubnet = fallbackIp.split('.').slice(0, 3).join('.');
         const ownOctet = Number.parseInt(fallbackIp.split('.')[3], 10);
-        const queue: Array<{ host: string; port: number }> = [];
+        const queue: Array<{
+          host: string;
+          port: number;
+          protocol?: DiscoveredLanHost['protocol'];
+        }> = [];
         for (let o = 1; o <= 254; o += 1) {
           if (o === ownOctet) continue;
-          queue.push({ host: `${nativeSubnet}.${o}`, port: 8765 });
-          queue.push({ host: `${nativeSubnet}.${o}`, port: 8080 });
-          queue.push({ host: `${nativeSubnet}.${o}`, port: 5005 });
-          queue.push({ host: `${nativeSubnet}.${o}`, port: 80 });
+          const ip = `${nativeSubnet}.${o}`;
+          queue.push({ host: ip, port: 445, protocol: 'SMB' });
+          queue.push({ host: ip, port: 8765, protocol: 'Wi-Fi (LAN)' });
+          queue.push({ host: ip, port: 21, protocol: 'FTP' });
+          queue.push({ host: ip, port: 8080, protocol: 'Wi-Fi (LAN)' });
+          queue.push({ host: ip, port: 5005, protocol: 'WebDAV' });
+          queue.push({ host: ip, port: 80, protocol: 'Wi-Fi (LAN)' });
         }
         let done = 0;
         let ptr = 0;
@@ -558,7 +565,13 @@ export async function scanLocalWifiNetwork(options: {
             const idx = ptr;
             ptr += 1;
             const target = queue[idx];
-            const hit = await probeLanEndpoint(target.host, target.port, 350, signal);
+            const hit = await probeLanEndpoint(
+              target.host,
+              target.port,
+              450,
+              signal,
+              target.protocol
+            );
             done += 1;
             if (hit) pushHost(hit);
             if (done % 16 === 0) {

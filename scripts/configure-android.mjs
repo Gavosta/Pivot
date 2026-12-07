@@ -5,6 +5,7 @@ import path from 'node:path';
 const runNumber = Number.parseInt(process.argv[2] || '1', 10) || 1;
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
 const buildGradlePath = path.resolve('android/app/build.gradle');
+const variablesGradlePath = path.resolve('android/variables.gradle');
 const proguardRulesPath = path.resolve('android/app/proguard-rules.pro');
 const javaPkgDir = path.resolve('android/app/src/main/java/com/pivot/explorateur');
 const mainActivityPath = path.join(javaPkgDir, 'MainActivity.java');
@@ -22,13 +23,13 @@ const permissionTags = [
   '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
   '<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />',
-  '<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />',
   '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />',
 ];
 
 const blockedPermissions = [
   'android.permission.REQUEST_INSTALL_PACKAGES',
   'android.permission.QUERY_ALL_PACKAGES',
+  'android.permission.ACCESS_LOCAL_NETWORK',
 ];
 
 if (fs.existsSync(manifestPath)) {
@@ -97,10 +98,25 @@ if (fs.existsSync(manifestPath)) {
   console.log('Configured AndroidManifest.xml with clean Scoped Storage & <queries> permissions.');
 }
 
+if (fs.existsSync(variablesGradlePath)) {
+  let varsGradle = fs.readFileSync(variablesGradlePath, 'utf8');
+  varsGradle = varsGradle.replace(/targetSdkVersion\s*=\s*\d+/, 'targetSdkVersion = 35');
+  fs.writeFileSync(variablesGradlePath, varsGradle, 'utf8');
+  console.log('Configured variables.gradle targetSdkVersion=35.');
+}
+
 if (fs.existsSync(buildGradlePath)) {
   let gradle = fs.readFileSync(buildGradlePath, 'utf8');
   gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${runNumber}`);
   gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "1.0.${runNumber}"`);
+  if (/targetSdk(?:Version)?\s*=?\s*[^\r\n]+/.test(gradle)) {
+    gradle = gradle.replace(/targetSdk(?:Version)?\s*=?\s*[^\r\n]+/g, 'targetSdkVersion 35');
+  } else if (gradle.includes('minSdkVersion rootProject.ext.minSdkVersion')) {
+    gradle = gradle.replace(
+      'minSdkVersion rootProject.ext.minSdkVersion',
+      'minSdkVersion rootProject.ext.minSdkVersion\n        targetSdkVersion 35'
+    );
+  }
 
   if (process.env.PIVOT_KEYSTORE_PATH && !gradle.includes('signingConfigs')) {
     gradle = gradle.replace(
@@ -159,7 +175,7 @@ if (fs.existsSync(buildGradlePath)) {
   }
 
   fs.writeFileSync(buildGradlePath, gradle, 'utf8');
-  console.log(`Configured build.gradle versionCode=${runNumber}, versionName=1.0.${runNumber}`);
+  console.log(`Configured build.gradle versionCode=${runNumber}, versionName=1.0.${runNumber}, targetSdkVersion=35`);
 }
 
 if (fs.existsSync(proguardRulesPath)) {
@@ -315,12 +331,6 @@ import javax.net.ssl.SSLSocketFactory;
             strings = {
                 Manifest.permission.NEARBY_WIFI_DEVICES
             }
-        ),
-        @Permission(
-            alias = "localNetwork",
-            strings = {
-                "android.permission.ACCESS_LOCAL_NETWORK"
-            }
         )
     }
 )
@@ -335,8 +345,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private volatile boolean wifiShareRunning = false;
     private volatile int wifiSharePort = 8765;
     private volatile ExecutorService wifiShareExecutor;
-    private volatile boolean localNetPermPrompted = false;
-    private volatile boolean wifiPermPrompted = false;
     private final Map<String, JSObject> sharedFileIndex = new ConcurrentHashMap<>();
     private final Runnable notifyChangeRunnable = new Runnable() {
         @Override
@@ -1840,29 +1848,52 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return null;
     }
 
-    private Socket createLanAwareSocket(String host, Network wifiNet) {
+    private Socket connectLanSocket(String host, int port, int timeoutMs, Network wifiNet, boolean retryOnTimeout) throws Exception {
         if (wifiNet != null && isPrivateLanIpv4(host)) {
+            Socket wifiSock = null;
             try {
-                return wifiNet.getSocketFactory().createSocket();
-            } catch (Exception ignored) {
+                wifiSock = wifiNet.getSocketFactory().createSocket();
+                wifiSock.connect(new InetSocketAddress(host, port), timeoutMs);
+                return wifiSock;
+            } catch (java.net.ConnectException refusedEx) {
+                if (wifiSock != null) {
+                    try { wifiSock.close(); } catch (Exception ignored) {}
+                }
+                throw refusedEx;
+            } catch (Exception firstEx) {
+                if (wifiSock != null) {
+                    try { wifiSock.close(); } catch (Exception ignored) {}
+                }
+                if (!retryOnTimeout && (firstEx instanceof SocketTimeoutException)) {
+                    throw firstEx;
+                }
             }
         }
-        return new Socket();
+        Socket directSock = new Socket();
+        try {
+            directSock.connect(new InetSocketAddress(host, port), timeoutMs);
+            return directSock;
+        } catch (Exception ex) {
+            try { directSock.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
     }
 
-    private void bindDatagramSocketToWifi(DatagramSocket ds, Network wifiNet) {
+    private boolean bindDatagramSocketToWifi(DatagramSocket ds, Network wifiNet) {
         if (ds != null && wifiNet != null && Build.VERSION.SDK_INT >= 23) {
             try {
                 wifiNet.bindSocket(ds);
+                return true;
             } catch (Exception ignored) {
+                return false;
             }
         }
+        return false;
     }
 
     private String probeHttpServerLabel(String host, int port, Network wifiNet) {
-        try (Socket s = createLanAwareSocket(host, wifiNet)) {
-            s.connect(new InetSocketAddress(host, port), 450);
-            s.setSoTimeout(550);
+        try (Socket s = connectLanSocket(host, port, 550, wifiNet, true)) {
+            s.setSoTimeout(600);
             OutputStream os = s.getOutputStream();
             String req = "GET / HTTP/1.1\\r\\nHost: " + host + ":" + port + "\\r\\nAccept: application/json\\r\\nConnection: close\\r\\n\\r\\n";
             os.write(req.getBytes(StandardCharsets.UTF_8));
@@ -1952,18 +1983,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private String queryNetbiosName(String ip, Network wifiNet) {
-        try (DatagramSocket ds = new DatagramSocket()) {
-            bindDatagramSocketToWifi(ds, wifiNet);
-            ds.setSoTimeout(300);
-            byte[] q = buildNbstatQueryPacket();
-            ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
-            byte[] buf = new byte[1024];
-            DatagramPacket resp = new DatagramPacket(buf, buf.length);
-            ds.receive(resp);
-            return parseNbstatResponseName(buf, resp.getLength());
-        } catch (Exception ignored) {
-            return null;
+        byte[] q = buildNbstatQueryPacket();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (DatagramSocket ds = new DatagramSocket()) {
+                if (attempt == 0 && wifiNet != null) {
+                    bindDatagramSocketToWifi(ds, wifiNet);
+                }
+                ds.setSoTimeout(350);
+                ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
+                byte[] buf = new byte[1024];
+                DatagramPacket resp = new DatagramPacket(buf, buf.length);
+                ds.receive(resp);
+                String parsed = parseNbstatResponseName(buf, resp.getLength());
+                if (parsed != null && !parsed.isEmpty()) return parsed;
+            } catch (Exception ignored) {
+            }
+            if (wifiNet == null) break;
         }
+        return null;
     }
 
     private byte[] buildMdnsPtrQuery(String[] names) throws Exception {
@@ -2085,8 +2122,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             Network wifiNet = findWifiOrEthernetNetwork();
             long t0 = System.currentTimeMillis();
-            try (Socket s = createLanAwareSocket(host, wifiNet)) {
-                s.connect(new InetSocketAddress(host, port), Math.max(250, Math.min(timeoutMs, 5000)));
+            try (Socket s = connectLanSocket(host, port, Math.max(250, Math.min(timeoutMs, 5000)), wifiNet, true)) {
                 int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                 String resolvedName = null;
                 if (port == 445 || port == 139) {
@@ -2124,38 +2160,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return null;
     }
 
-    private boolean isRuntimePermDefinedAndDenied(String permission) {
-        try {
-            getContext().getPackageManager().getPermissionInfo(permission, 0);
-            return ContextCompat.checkSelfPermission(getContext(), permission) != PackageManager.PERMISSION_GRANTED;
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
     @PluginMethod
     public void discoverLanDevices(PluginCall call) {
-        if (!localNetPermPrompted && isRuntimePermDefinedAndDenied("android.permission.ACCESS_LOCAL_NETWORK")) {
-            localNetPermPrompted = true;
-            requestPermissionForAlias("localNetwork", call, "onLocalNetworkPermissionResult");
-            return;
-        }
-        if (!wifiPermPrompted && Build.VERSION.SDK_INT >= 33 && isRuntimePermDefinedAndDenied(Manifest.permission.NEARBY_WIFI_DEVICES)) {
-            wifiPermPrompted = true;
-            requestPermissionForAlias("wifi", call, "onLocalNetworkPermissionResult");
-            return;
-        }
-        runDiscoverLanDevices(call);
-    }
-
-    @PermissionCallback
-    private void onLocalNetworkPermissionResult(PluginCall call) {
-        if (call == null) return;
-        if (!wifiPermPrompted && Build.VERSION.SDK_INT >= 33 && isRuntimePermDefinedAndDenied(Manifest.permission.NEARBY_WIFI_DEVICES)) {
-            wifiPermPrompted = true;
-            requestPermissionForAlias("wifi", call, "onLocalNetworkPermissionResult");
-            return;
-        }
         runDiscoverLanDevices(call);
     }
 
@@ -2269,8 +2275,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         for (int qp : quickPorts) {
                             if (qp == 139 && foundMap.containsKey(ip + ":445")) continue;
                             long t0 = System.currentTimeMillis();
-                            try (Socket s = createLanAwareSocket(ip, wifiNet)) {
-                                s.connect(new InetSocketAddress(ip, qp), 450);
+                            try (Socket s = connectLanSocket(ip, qp, qp == 445 ? 850 : 500, wifiNet, true)) {
                                 int lat = (int) Math.max(1, System.currentTimeMillis() - t0);
                                 String lbl = (qp == 8765 || qp == 8080) ? probeHttpServerLabel(ip, qp, wifiNet) : null;
                                 recorder.add(ip, qp, lbl, null, lat, null);
@@ -2298,15 +2303,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
             // 1A: SSDP / UPnP M-SEARCH
             udpPool.submit(() -> {
-                try (DatagramSocket ds = new DatagramSocket()) {
+                DatagramSocket ds = null;
+                try {
+                    ds = new DatagramSocket();
                     bindDatagramSocketToWifi(ds, wifiNet);
                     ds.setSoTimeout(450);
                     String msearch = "M-SEARCH * HTTP/1.1\\r\\nHOST: 239.255.255.250:1900\\r\\nMAN: \\"ssdp:discover\\"\\r\\nMX: 2\\r\\nST: ssdp:all\\r\\n\\r\\n";
                     byte[] payload = msearch.getBytes(StandardCharsets.UTF_8);
                     InetAddress group = InetAddress.getByName("239.255.255.250");
-                    ds.send(new DatagramPacket(payload, payload.length, group, 1900));
+                    try {
+                        ds.send(new DatagramPacket(payload, payload.length, group, 1900));
+                    } catch (Exception boundSendEx) {
+                        try { ds.close(); } catch (Exception ignored) {}
+                        ds = new DatagramSocket();
+                        ds.setSoTimeout(450);
+                        ds.send(new DatagramPacket(payload, payload.length, group, 1900));
+                    }
 
-                    long deadline = System.currentTimeMillis() + 2000;
+                    long deadline = System.currentTimeMillis() + 2200;
                     byte[] buf = new byte[2048];
                     while (System.currentTimeMillis() < deadline) {
                         try {
@@ -2347,32 +2361,66 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    if (ds != null) {
+                        try { ds.close(); } catch (Exception ignored) {}
+                    }
                     udpLatch.countDown();
                 }
             });
 
             // 1B: NetBIOS Broadcast + Direct Unicast NBSTAT Sweep (discovers Windows PCs, Macs & Samba NAS on UDP 137)
             udpPool.submit(() -> {
-                try (DatagramSocket ds = new DatagramSocket()) {
+                DatagramSocket ds = null;
+                try {
+                    ds = new DatagramSocket();
                     bindDatagramSocketToWifi(ds, wifiNet);
                     ds.setBroadcast(true);
                     ds.setSoTimeout(400);
                     byte[] q = buildNbstatQueryPacket();
                     if (subnetRef != null) {
+                        boolean switchedToUnbound = false;
                         try {
                             ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(subnetRef + ".255"), 137));
-                        } catch (Exception ignored) {}
-                        // Also unicast-ping the /24 subnet (50-byte UDP datagrams complete in <40ms and reach hosts that drop broadcast)
+                        } catch (Exception boundEx) {
+                            if (wifiNet != null) {
+                                try { ds.close(); } catch (Exception ignored) {}
+                                ds = new DatagramSocket();
+                                ds.setBroadcast(true);
+                                ds.setSoTimeout(400);
+                                switchedToUnbound = true;
+                                try {
+                                    ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(subnetRef + ".255"), 137));
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                        // Unicast-ping the /24 subnet with tiny pacing so Wi-Fi TX queue does not drop frames
                         for (int octet = 1; octet <= 254; octet++) {
                             String ip = subnetRef + "." + octet;
                             if (ip.equals(ownIpRef)) continue;
                             try {
                                 ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
-                            } catch (Exception ignored) {}
+                                if ((octet & 31) == 0) {
+                                    Thread.sleep(2);
+                                }
+                            } catch (Exception sendEx) {
+                                if (!switchedToUnbound && wifiNet != null) {
+                                    switchedToUnbound = true;
+                                    try { ds.close(); } catch (Exception ignored) {}
+                                    ds = new DatagramSocket();
+                                    ds.setBroadcast(true);
+                                    ds.setSoTimeout(400);
+                                    try {
+                                        ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(ip), 137));
+                                    } catch (Exception ignored) {}
+                                }
+                            }
                         }
+                        try {
+                            ds.send(new DatagramPacket(q, q.length, InetAddress.getByName(subnetRef + ".255"), 137));
+                        } catch (Exception ignored) {}
                     }
 
-                    long deadline = System.currentTimeMillis() + 2200;
+                    long deadline = System.currentTimeMillis() + 2400;
                     byte[] buf = new byte[1024];
                     while (System.currentTimeMillis() < deadline) {
                         try {
@@ -2394,6 +2442,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    if (ds != null) {
+                        try { ds.close(); } catch (Exception ignored) {}
+                    }
                     udpLatch.countDown();
                 }
             });
@@ -2416,9 +2467,17 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         "_afpovertcp._tcp.local",
                         "_workstation._tcp.local"
                     });
-                    ms.send(new DatagramPacket(query, query.length, mdnsGroup, 5353));
+                    try {
+                        ms.send(new DatagramPacket(query, query.length, mdnsGroup, 5353));
+                    } catch (Exception boundMdnsEx) {
+                        try { ms.close(); } catch (Exception ignored) {}
+                        ms = new MulticastSocket();
+                        ms.setTimeToLive(255);
+                        ms.setSoTimeout(450);
+                        ms.send(new DatagramPacket(query, query.length, mdnsGroup, 5353));
+                    }
 
-                    long deadline = System.currentTimeMillis() + 2000;
+                    long deadline = System.currentTimeMillis() + 2200;
                     byte[] buf = new byte[4096];
                     Map<String, String> mdnsTargetToIp = new HashMap<>();
                     List<String[]> mdnsSrvs = new ArrayList<>();
@@ -2500,9 +2559,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             });
 
-            // 1D: WS-Discovery Probe (239.255.255.250:3702)
+            // 1D: WS-Discovery Probe (239.255.255.250:3702) — discovers Windows 10/11 PCs even when NetBIOS is off
             udpPool.submit(() -> {
-                try (DatagramSocket ds = new DatagramSocket()) {
+                DatagramSocket ds = null;
+                try {
+                    ds = new DatagramSocket();
                     bindDatagramSocketToWifi(ds, wifiNet);
                     ds.setSoTimeout(450);
                     String msgId = "urn:uuid:" + java.util.UUID.randomUUID().toString();
@@ -2519,10 +2580,18 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         + "</soap:Envelope>";
                     byte[] payload = wsd.getBytes(StandardCharsets.UTF_8);
                     InetAddress group = InetAddress.getByName("239.255.255.250");
-                    ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+                    try {
+                        ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+                    } catch (Exception boundWsdEx) {
+                        try { ds.close(); } catch (Exception ignored) {}
+                        ds = new DatagramSocket();
+                        ds.setSoTimeout(450);
+                        ds.send(new DatagramPacket(payload, payload.length, group, 3702));
+                    }
 
-                    long deadline = System.currentTimeMillis() + 2000;
+                    long deadline = System.currentTimeMillis() + 2200;
                     byte[] buf = new byte[4096];
+                    Pattern wsdIpPat = Pattern.compile("https?://([0-9]+\\\\.[0-9]+\\\\.[0-9]+\\\\.[0-9]+)");
                     while (System.currentTimeMillis() < deadline) {
                         try {
                             DatagramPacket p = new DatagramPacket(buf, buf.length);
@@ -2531,20 +2600,31 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             if (senderIp != null && !senderIp.equals(ownIpRef) && isLanOrVpnIpv4(senderIp)) {
                                 helperRef.probeImmediate(senderIp);
                             }
+                            String xml = new String(buf, 0, p.getLength(), StandardCharsets.UTF_8);
+                            Matcher xm = wsdIpPat.matcher(xml);
+                            while (xm.find()) {
+                                String xIp = xm.group(1);
+                                if (xIp != null && !xIp.equals(ownIpRef) && isLanOrVpnIpv4(xIp)) {
+                                    helperRef.probeImmediate(xIp);
+                                }
+                            }
                         } catch (SocketTimeoutException ignored) {
                         }
                     }
                 } catch (Exception ignored) {
                 } finally {
+                    if (ds != null) {
+                        try { ds.close(); } catch (Exception ignored) {}
+                    }
                     udpLatch.countDown();
                 }
             });
 
-            // 2. Immediately start Phase A1 TCP scan (SMB 445 + Pivot Share 8765) concurrently with UDP discovery
+            // 2. Immediately start Phase A1 TCP scan (SMB 445 first across all IPs, then Pivot Share 8765)
             if (!targetIps.isEmpty()) {
                 final int[] priorityPorts = new int[] { 445, 8765 };
                 final int totalTasks1 = targetIps.size() * priorityPorts.length;
-                ExecutorService poolA1 = Executors.newFixedThreadPool(64);
+                ExecutorService poolA1 = Executors.newFixedThreadPool(36);
                 CountDownLatch latchA1 = new CountDownLatch(totalTasks1);
                 AtomicInteger completedIps1 = new AtomicInteger(0);
                 final Map<String, AtomicInteger> perIpRem1 = new ConcurrentHashMap<>();
@@ -2552,13 +2632,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     perIpRem1.put(ip, new AtomicInteger(priorityPorts.length));
                 }
 
-                for (final String host : targetIps) {
-                    for (final int port : priorityPorts) {
+                for (final int port : priorityPorts) {
+                    for (final String host : targetIps) {
                         poolA1.submit(() -> {
                             try {
                                 long t0 = System.currentTimeMillis();
-                                try (Socket s = createLanAwareSocket(host, wifiNet)) {
-                                    s.connect(new InetSocketAddress(host, port), 450);
+                                try (Socket s = connectLanSocket(host, port, 750, wifiNet, false)) {
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     recorder.add(host, port, null, null, latency, null);
                                 } catch (java.net.ConnectException refusedEx) {
@@ -2579,15 +2658,49 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
                 try {
-                    latchA1.await(6, TimeUnit.SECONDS);
+                    latchA1.await(12, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
                 poolA1.shutdownNow();
 
+                // Safety net: if wifiNet binding silently dropped SYNs and found 0 SMB hosts, retry 445 via default routing
+                boolean anySmbFound = false;
+                for (String k : foundMap.keySet()) {
+                    if (k.endsWith(":445")) {
+                        anySmbFound = true;
+                        break;
+                    }
+                }
+                if (!anySmbFound && wifiNet != null) {
+                    ExecutorService poolSmbRetry = Executors.newFixedThreadPool(36);
+                    CountDownLatch latchSmbRetry = new CountDownLatch(targetIps.size());
+                    for (final String host : targetIps) {
+                        poolSmbRetry.submit(() -> {
+                            try {
+                                long t0 = System.currentTimeMillis();
+                                try (Socket s = connectLanSocket(host, 445, 700, null, false)) {
+                                    int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
+                                    recorder.add(host, 445, null, "SMB", latency, null);
+                                } catch (java.net.ConnectException refusedEx) {
+                                    liveIps.add(host);
+                                } catch (Exception ignored) {
+                                }
+                            } finally {
+                                latchSmbRetry.countDown();
+                            }
+                        });
+                    }
+                    try {
+                        latchSmbRetry.await(6, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                    poolSmbRetry.shutdownNow();
+                }
+
                 // Phase A2: Secondary common file-sharing ports (FTP 2121/21, HTTP 8080, WebDAV 5005)
                 final int[] secondaryPrimaryPorts = new int[] { 2121, 21, 8080, 5005 };
                 final int totalTasks2 = targetIps.size() * secondaryPrimaryPorts.length;
-                ExecutorService poolA2 = Executors.newFixedThreadPool(48);
+                ExecutorService poolA2 = Executors.newFixedThreadPool(36);
                 CountDownLatch latchA2 = new CountDownLatch(totalTasks2);
                 AtomicInteger completedIps2 = new AtomicInteger(0);
                 final Map<String, AtomicInteger> perIpRem2 = new ConcurrentHashMap<>();
@@ -2600,8 +2713,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         poolA2.submit(() -> {
                             try {
                                 long t0 = System.currentTimeMillis();
-                                try (Socket s = createLanAwareSocket(host, wifiNet)) {
-                                    s.connect(new InetSocketAddress(host, port), 350);
+                                try (Socket s = connectLanSocket(host, port, 400, wifiNet, false)) {
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     recorder.add(host, port, null, null, latency, null);
                                 } catch (java.net.ConnectException refusedEx) {
@@ -2622,25 +2734,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                 }
                 try {
-                    latchA2.await(5, TimeUnit.SECONDS);
+                    latchA2.await(6, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
                 poolA2.shutdownNow();
             }
 
-            try { udpLatch.await(300, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            try { udpLatch.await(400, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
             udpPool.shutdownNow();
             instantProbePool.shutdown();
             try { instantProbePool.awaitTermination(1500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
             instantProbePool.shutdownNow();
 
-            // 4. Phase B: Name resolution + deep-probe all live hosts
+            // 4. Phase B: Name resolution + deep-probe all live hosts (including 445 retry with timeout fallback)
             if (isPrivateLanIpv4(gatewayIp) && !gatewayIp.equals(ownIpRef)) {
                 liveIps.add(gatewayIp);
             }
             if (!liveIps.isEmpty()) {
                 final int[] secondaryPorts = new int[] {
-                    139, 80, 443, 5000, 5001, 5006, 8000, 8008, 8081, 8096, 8200, 8888, 9000, 9090, 9999, 3721, 2221, 22
+                    445, 139, 80, 443, 5000, 5001, 5006, 8000, 8008, 8081, 8096, 8200, 8888, 9000, 9090, 9999, 3721, 2221, 22
                 };
                 ExecutorService poolB = Executors.newFixedThreadPool(24);
                 CountDownLatch latchB = new CountDownLatch(liveIps.size());
@@ -2661,10 +2773,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 }
                             }
                             for (int port : secondaryPorts) {
+                                if (port == 445 && foundMap.containsKey(liveHost + ":445")) continue;
                                 if (port == 139 && foundMap.containsKey(liveHost + ":445")) continue;
                                 long t0 = System.currentTimeMillis();
-                                try (Socket s = createLanAwareSocket(liveHost, wifiNet)) {
-                                    s.connect(new InetSocketAddress(liveHost, port), 320);
+                                try (Socket s = connectLanSocket(liveHost, port, port == 445 ? 850 : 350, wifiNet, true)) {
                                     int latency = (int) Math.max(1, System.currentTimeMillis() - t0);
                                     String label = null;
                                     if (port == 8765 || port == 8080 || port == 80 || port == 5000 || port == 5001 || port == 8000 || port == 8096 || port == 8200 || port == 8888 || port == 9000) {
@@ -2680,7 +2792,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     });
                 }
                 try {
-                    latchB.await(4, TimeUnit.SECONDS);
+                    latchB.await(5, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {
                 }
                 poolB.shutdownNow();
@@ -2700,7 +2812,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             res.put("localIp", localIp);
             res.put("subnet", subnet);
             res.put("devices", devices);
-            res.put("permissionDenied", isRuntimePermDefinedAndDenied("android.permission.ACCESS_LOCAL_NETWORK"));
+            res.put("permissionDenied", false);
             call.resolve(res);
         }).start();
     }
@@ -2736,8 +2848,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private Socket connectAndLoginFtp(String host, int port, String user, String pass, boolean anonymous, Network wifiNet, BufferedReader[] outReader, OutputStream[] outCtrl) throws Exception {
-        Socket ctrl = createLanAwareSocket(host, wifiNet);
-        ctrl.connect(new InetSocketAddress(host, port), 5000);
+        Socket ctrl = connectLanSocket(host, port, 5000, wifiNet, true);
         ctrl.setSoTimeout(10000);
         BufferedReader reader = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
         OutputStream ctrlOut = ctrl.getOutputStream();
@@ -2788,8 +2899,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     readFtpResponse(reader);
                 }
                 InetSocketAddress dataAddr = openFtpPassiveSocket(reader, ctrlOut);
-                try (Socket dataSock = createLanAwareSocket(dataAddr.getHostString(), wifiNet)) {
-                    dataSock.connect(dataAddr, 5000);
+                try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 5000, wifiNet, true)) {
                     ctrlOut.write("LIST\\r\\n".getBytes(StandardCharsets.UTF_8));
                     ctrlOut.flush();
                     readFtpResponse(reader);
@@ -2843,8 +2953,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 OutputStream[] oArr = new OutputStream[1];
                 ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
                 InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
-                try (Socket dataSock = createLanAwareSocket(dataAddr.getHostString(), wifiNet)) {
-                    dataSock.connect(dataAddr, 5000);
+                try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 5000, wifiNet, true)) {
                     oArr[0].write(("RETR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
                     oArr[0].flush();
                     String resp = readFtpResponse(rArr[0]);
@@ -2891,8 +3000,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 OutputStream[] oArr = new OutputStream[1];
                 ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
                 InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
-                try (Socket dataSock = createLanAwareSocket(dataAddr.getHostString(), wifiNet)) {
-                    dataSock.connect(dataAddr, 5000);
+                try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 5000, wifiNet, true)) {
                     oArr[0].write(("STOR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
                     oArr[0].flush();
                     String resp = readFtpResponse(rArr[0]);
@@ -3040,8 +3148,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     Socket sock;
                     if ("https".equals(proto)) {
                         SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                        Socket raw = createLanAwareSocket(host, wifiNet);
-                        raw.connect(new InetSocketAddress(host, port), 15000);
+                        Socket raw = connectLanSocket(host, port, 15000, wifiNet, true);
                         raw.setSoTimeout(25000);
                         SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
                         try {
@@ -3053,8 +3160,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         ssl.startHandshake();
                         sock = ssl;
                     } else {
-                        sock = createLanAwareSocket(host, wifiNet);
-                        sock.connect(new InetSocketAddress(host, port), 15000);
+                        sock = connectLanSocket(host, port, 15000, wifiNet, true);
                         sock.setSoTimeout(25000);
                     }
 
@@ -3219,6 +3325,41 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
+    private Connection openSmbConnection(SMBClient[] outClient, String host, int port, int soTimeoutSec, Network wifiNet) throws Exception {
+        int targetPort = port > 0 ? port : 445;
+        if (wifiNet != null && isPrivateLanIpv4(host)) {
+            SMBClient wifiClient = null;
+            try {
+                SmbConfig wifiCfg = SmbConfig.builder()
+                    .withTimeout(10, TimeUnit.SECONDS)
+                    .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
+                    .withSocketFactory(wifiNet.getSocketFactory())
+                    .build();
+                wifiClient = new SMBClient(wifiCfg);
+                Connection conn = wifiClient.connect(host, targetPort);
+                outClient[0] = wifiClient;
+                return conn;
+            } catch (Exception firstEx) {
+                if (wifiClient != null) {
+                    try { wifiClient.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        SmbConfig defaultCfg = SmbConfig.builder()
+            .withTimeout(10, TimeUnit.SECONDS)
+            .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
+            .build();
+        SMBClient defaultClient = new SMBClient(defaultCfg);
+        try {
+            Connection conn = defaultClient.connect(host, targetPort);
+            outClient[0] = defaultClient;
+            return conn;
+        } catch (Exception ex) {
+            try { defaultClient.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
+    }
+
     @PluginMethod
     public void browseSmb(PluginCall call) {
         String host = call.getString("host", "").trim();
@@ -3236,16 +3377,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
         new Thread(() -> {
             Network wifiNet = findWifiOrEthernetNetwork();
-            SmbConfig.Builder cfgBuilder = SmbConfig.builder()
-                .withTimeout(10, TimeUnit.SECONDS)
-                .withSoTimeout(15, TimeUnit.SECONDS);
-            if (wifiNet != null && isPrivateLanIpv4(host)) {
-                cfgBuilder.withSocketFactory(wifiNet.getSocketFactory());
-            }
-            SmbConfig config = cfgBuilder.build();
-            try (SMBClient client = new SMBClient(config);
-                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
-
+            SMBClient[] clientHolder = new SMBClient[1];
+            try (Connection conn = openSmbConnection(clientHolder, host, port, 15, wifiNet)) {
                 Session session = connectAndAuthSmb(conn, user, pass, anonymous);
                 String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
                 if (cleanPath.isEmpty() && explicitShare != null && !explicitShare.trim().isEmpty()) {
@@ -3337,6 +3470,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject(ex.getMessage() != null ? ex.getMessage() : "Erreur connexion SMB.");
+            } finally {
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
             }
         }).start();
     }
@@ -3361,16 +3498,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
         new Thread(() -> {
             Network wifiNet = findWifiOrEthernetNetwork();
-            SmbConfig.Builder cfgBuilder = SmbConfig.builder()
-                .withTimeout(10, TimeUnit.SECONDS)
-                .withSoTimeout(20, TimeUnit.SECONDS);
-            if (wifiNet != null && isPrivateLanIpv4(host)) {
-                cfgBuilder.withSocketFactory(wifiNet.getSocketFactory());
-            }
-            SmbConfig config = cfgBuilder.build();
-            try (SMBClient client = new SMBClient(config);
-                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
-
+            SMBClient[] clientHolder = new SMBClient[1];
+            try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
                 Session session = connectAndAuthSmb(conn, user, pass, anonymous);
                 try (Share rawShare = session.connectShare(shareName)) {
                     if (!(rawShare instanceof DiskShare)) {
@@ -3408,6 +3537,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             } catch (Exception ex) {
                 call.reject("Erreur téléchargement SMB : " + ex.getMessage());
+            } finally {
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
             }
         }).start();
     }
@@ -3433,16 +3566,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
         new Thread(() -> {
             Network wifiNet = findWifiOrEthernetNetwork();
-            SmbConfig.Builder cfgBuilder = SmbConfig.builder()
-                .withTimeout(10, TimeUnit.SECONDS)
-                .withSoTimeout(20, TimeUnit.SECONDS);
-            if (wifiNet != null && isPrivateLanIpv4(host)) {
-                cfgBuilder.withSocketFactory(wifiNet.getSocketFactory());
-            }
-            SmbConfig config = cfgBuilder.build();
-            try (SMBClient client = new SMBClient(config);
-                 Connection conn = client.connect(host, port > 0 ? port : 445)) {
-
+            SMBClient[] clientHolder = new SMBClient[1];
+            try (Connection conn = openSmbConnection(clientHolder, host, port, 20, wifiNet)) {
                 byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
                 Session session = connectAndAuthSmb(conn, user, pass, anonymous);
                 try (Share rawShare = session.connectShare(shareName)) {
@@ -3469,6 +3594,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject("Erreur envoi SMB : " + ex.getMessage());
+            } finally {
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
             }
         }).start();
     }
