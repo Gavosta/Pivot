@@ -305,6 +305,7 @@ import com.hierynomus.smbj.auth.AuthenticationContext;
 import com.hierynomus.smbj.common.SMBRuntimeException;
 import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
+import com.hierynomus.smbj.share.Directory;
 import com.hierynomus.smbj.share.DiskShare;
 import com.hierynomus.smbj.share.Share;
 import com.rapid7.client.dcerpc.mssrvs.ServerService;
@@ -1783,7 +1784,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             + "Content-Type: " + contentType + "\\r\\n"
             + "Content-Length: " + body.length + "\\r\\n"
             + "Access-Control-Allow-Origin: *\\r\\n"
-            + "Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\\r\\n"
+            + "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\\r\\n"
             + "Access-Control-Allow-Headers: Content-Type, X-File-Name\\r\\n"
             + "Server: Pivot-WiFi-Share/1.0\\r\\n"
             + "X-Pivot-Device: " + getDeviceDisplayLabel() + "\\r\\n"
@@ -1913,6 +1914,42 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
                 String path = meta.optString("path", "");
                 String uriStr = meta.optString("uri", "");
+
+                if (method.equals("DELETE")) {
+                    boolean deleted = false;
+                    if (path != null && !path.isEmpty()) {
+                        File targetFile = new File(path);
+                        if (targetFile.exists()) {
+                            deleted = targetFile.delete();
+                            if (deleted) {
+                                MediaScannerConnection.scanFile(getContext(), new String[] { targetFile.getAbsolutePath() }, null, null);
+                            }
+                        }
+                    }
+                    if (!deleted && uriStr != null && uriStr.startsWith("content://")) {
+                        try {
+                            Uri parsedUri = Uri.parse(uriStr);
+                            if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
+                                deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                            } else {
+                                deleted = getContext().getContentResolver().delete(parsedUri, null, null) > 0;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (!deleted) {
+                        writeHttpResponse(out, 403, "Forbidden", "text/plain", "Cannot delete file".getBytes(StandardCharsets.UTF_8));
+                        client.close();
+                        return;
+                    }
+                    sharedFileIndex.remove(id);
+                    scheduleDeviceChangeNotification();
+                    JSObject ok = new JSObject();
+                    ok.put("deleted", true);
+                    writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", ok.toString().getBytes(StandardCharsets.UTF_8));
+                    client.close();
+                    return;
+                }
+
                 String mime = meta.optString("mimeType", "application/octet-stream");
                 InputStream fis = null;
                 if (uriStr != null && uriStr.startsWith("content://")) {
@@ -3468,6 +3505,182 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }).start();
     }
 
+    @PluginMethod
+    public void createFtpFolder(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String path = call.getString("path", "").trim();
+        if (host.isEmpty() || path.isEmpty()) {
+            call.reject("Chemin du dossier FTP requis.");
+            return;
+        }
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
+                oArr[0].write(("MKD " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                oArr[0].flush();
+                String resp = readFtpResponse(rArr[0]);
+                if (resp.startsWith("5")) {
+                    call.reject("Création dossier FTP refusée : " + resp);
+                    return;
+                }
+                JSObject res = new JSObject();
+                res.put("created", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur création dossier FTP"));
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    private void deleteFtpDirectoryRecursive(
+        BufferedReader reader,
+        OutputStream ctrlOut,
+        Network wifiNet,
+        String dirPath
+    ) throws Exception {
+        ctrlOut.write(("CWD " + dirPath + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        String cwdResp = readFtpResponse(reader);
+        if (!cwdResp.startsWith("5")) {
+            InetSocketAddress dataAddr = openFtpPassiveSocket(reader, ctrlOut);
+            List<String[]> children = new ArrayList<>();
+            try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 5000, wifiNet, true)) {
+                ctrlOut.write("LIST\\r\\n".getBytes(StandardCharsets.UTF_8));
+                ctrlOut.flush();
+                readFtpResponse(reader);
+                BufferedReader dataReader = new BufferedReader(new InputStreamReader(dataSock.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                while ((line = dataReader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    String[] tokens = trimmed.split("\\\\s+", 9);
+                    if (tokens.length < 9) continue;
+                    String name = tokens[8];
+                    if (name.equals(".") || name.equals("..")) continue;
+                    children.add(new String[] { name, trimmed.startsWith("d") ? "1" : "0" });
+                }
+            }
+            readFtpResponse(reader);
+            String prefix = dirPath.replaceAll("/+$", "");
+            for (String[] child : children) {
+                String childPath = prefix + "/" + child[0];
+                if ("1".equals(child[1])) {
+                    deleteFtpDirectoryRecursive(reader, ctrlOut, wifiNet, childPath);
+                } else {
+                    ctrlOut.write(("DELE " + childPath + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    ctrlOut.flush();
+                    readFtpResponse(reader);
+                }
+            }
+        }
+        ctrlOut.write("CWD /\\r\\n".getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        readFtpResponse(reader);
+        ctrlOut.write(("RMD " + dirPath + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+        ctrlOut.flush();
+        String rmdResp = readFtpResponse(reader);
+        if (rmdResp.startsWith("5")) {
+            throw new Exception("Suppression dossier FTP refusée : " + rmdResp);
+        }
+    }
+
+    @PluginMethod
+    public void deleteFtpPath(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String path = call.getString("path", "").trim();
+        boolean isDirectory = Boolean.TRUE.equals(call.getBoolean("isDirectory", false));
+        if (host.isEmpty() || path.isEmpty() || path.equals("/")) {
+            call.reject("Chemin FTP invalide.");
+            return;
+        }
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
+                if (isDirectory) {
+                    deleteFtpDirectoryRecursive(rArr[0], oArr[0], wifiNet, path);
+                } else {
+                    oArr[0].write(("DELE " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String resp = readFtpResponse(rArr[0]);
+                    if (resp.startsWith("5")) {
+                        call.reject("Suppression FTP refusée : " + resp);
+                        return;
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("deleted", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur suppression FTP"));
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void renameFtpPath(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 21);
+        String user = call.getString("username", "anonymous");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String fromPath = call.getString("fromPath", "").trim();
+        String toPath = call.getString("toPath", "").trim();
+        if (host.isEmpty() || fromPath.isEmpty() || toPath.isEmpty()) {
+            call.reject("Chemins FTP requis pour renommer ou déplacer.");
+            return;
+        }
+        new Thread(() -> {
+            Socket ctrl = null;
+            try {
+                Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
+                oArr[0].write(("RNFR " + fromPath + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                oArr[0].flush();
+                String r1 = readFtpResponse(rArr[0]);
+                if (r1.startsWith("5") || r1.startsWith("4")) {
+                    call.reject("Source FTP introuvable : " + r1);
+                    return;
+                }
+                oArr[0].write(("RNTO " + toPath + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                oArr[0].flush();
+                String r2 = readFtpResponse(rArr[0]);
+                if (r2.startsWith("5") || r2.startsWith("4")) {
+                    call.reject("Déplacement / renommage FTP refusé : " + r2);
+                    return;
+                }
+                JSObject res = new JSObject();
+                res.put("renamed", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur renommage FTP"));
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
     // =========================================================================
     // Native HTTP/1.1 WebDAV Socket Client (supports PROPFIND, MKCOL, PUT, etc.)
     // =========================================================================
@@ -3553,6 +3766,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
         allowedMethods.add("PUT");
         allowedMethods.add("DELETE");
         allowedMethods.add("MKCOL");
+        allowedMethods.add("MOVE");
+        allowedMethods.add("COPY");
         allowedMethods.add("HEAD");
         allowedMethods.add("OPTIONS");
 
@@ -4358,6 +4573,230 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Erreur envoi SMB"));
+            } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void createSmbFolder(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawPath = call.getString("path", "");
+
+        String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
+        String[] parts = cleanPath.split("/", 2);
+        if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+            call.reject("Ouvrez d'abord un partage SMB avant de créer un dossier.");
+            return;
+        }
+        String shareName = parts[0];
+        String relDir = parts[1].replace('/', '\\\\');
+
+        new Thread(() -> {
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+            SMBClient[] clientHolder = new SMBClient[1];
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    15,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Partage SMB invalide.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    String[] segments = relDir.split("\\\\\\\\");
+                    StringBuilder acc = new StringBuilder();
+                    for (String seg : segments) {
+                        if (seg == null || seg.isEmpty()) continue;
+                        if (acc.length() > 0) acc.append("\\\\");
+                        acc.append(seg);
+                        String cur = acc.toString();
+                        if (!diskShare.folderExists(cur)) {
+                            diskShare.mkdir(cur);
+                        }
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("created", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur création dossier SMB"));
+            } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void deleteSmbPath(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawPath = call.getString("path", "");
+        boolean isDirectory = Boolean.TRUE.equals(call.getBoolean("isDirectory", false));
+
+        String cleanPath = rawPath == null ? "" : rawPath.replaceAll("^/+|/+$", "");
+        String[] parts = cleanPath.split("/", 2);
+        if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+            call.reject("Impossible de supprimer la racine du partage SMB.");
+            return;
+        }
+        String shareName = parts[0];
+        String relTarget = parts[1].replace('/', '\\\\');
+
+        new Thread(() -> {
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+            SMBClient[] clientHolder = new SMBClient[1];
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    20,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Partage SMB invalide.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    if (isDirectory || diskShare.folderExists(relTarget)) {
+                        diskShare.rmdir(relTarget, true);
+                    } else {
+                        diskShare.rm(relTarget);
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("deleted", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur suppression SMB"));
+            } finally {
+                if (connHolder[0] != null) {
+                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                }
+                if (clientHolder[0] != null) {
+                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void renameSmbPath(PluginCall call) {
+        String host = call.getString("host", "").trim();
+        int port = call.getInt("port", 445);
+        String user = call.getString("username", "");
+        String pass = call.getString("password", "");
+        boolean anonymous = Boolean.TRUE.equals(call.getBoolean("anonymous", false));
+        String rawFrom = call.getString("fromPath", "");
+        String rawTo = call.getString("toPath", "");
+
+        String cleanFrom = rawFrom == null ? "" : rawFrom.replaceAll("^/+|/+$", "");
+        String cleanTo = rawTo == null ? "" : rawTo.replaceAll("^/+|/+$", "");
+        String[] fromParts = cleanFrom.split("/", 2);
+        String[] toParts = cleanTo.split("/", 2);
+        if (host.isEmpty() || fromParts.length < 2 || toParts.length < 2 || fromParts[1].isEmpty() || toParts[1].isEmpty()) {
+            call.reject("Chemins SMB invalides pour renommer ou déplacer.");
+            return;
+        }
+        if (!fromParts[0].equalsIgnoreCase(toParts[0])) {
+            call.reject("Le déplacement SMB direct doit rester dans le même partage réseau.");
+            return;
+        }
+        String shareName = fromParts[0];
+        String relFrom = fromParts[1].replace('/', '\\\\');
+        String relTo = toParts[1].replace('/', '\\\\');
+
+        new Thread(() -> {
+            Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+            SMBClient[] clientHolder = new SMBClient[1];
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(
+                    clientHolder,
+                    connHolder,
+                    host,
+                    port,
+                    20,
+                    wifiNet,
+                    user,
+                    pass,
+                    anonymous
+                );
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) {
+                        call.reject("Partage SMB invalide.");
+                        return;
+                    }
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    EnumSet<SMB2ShareAccess> shareAccess = EnumSet.of(
+                        SMB2ShareAccess.FILE_SHARE_READ,
+                        SMB2ShareAccess.FILE_SHARE_WRITE,
+                        SMB2ShareAccess.FILE_SHARE_DELETE
+                    );
+                    if (diskShare.folderExists(relFrom)) {
+                        try (Directory smbDir = diskShare.openDirectory(
+                            relFrom,
+                            EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                            null,
+                            shareAccess,
+                            SMB2CreateDisposition.FILE_OPEN,
+                            null
+                        )) {
+                            smbDir.rename(relTo, true);
+                        }
+                    } else {
+                        try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
+                            relFrom,
+                            EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                            null,
+                            shareAccess,
+                            SMB2CreateDisposition.FILE_OPEN,
+                            null
+                        )) {
+                            smbFile.rename(relTo, true);
+                        }
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("renamed", true);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject(formatLanConnectionError(ex, host, port, "Erreur déplacement / renommage SMB"));
             } finally {
                 if (connHolder[0] != null) {
                     try { connHolder[0].close(); } catch (Exception ignored) {}

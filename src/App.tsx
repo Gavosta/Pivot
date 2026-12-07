@@ -50,6 +50,7 @@ import {
   createFolder,
   deleteNetworkConnection,
   deleteSignatureProfile,
+  detectKindFromFilename,
   downloadOrShareFile,
   formatBytes,
   formatDateRelative,
@@ -102,26 +103,26 @@ import { DocEditorModal, type DocEditorTarget } from './components/DocEditorModa
 import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
-import { WifiLanBrowserModal } from './components/WifiLanBrowserModal';
+import {
+  type RemoteEditPayload,
+  WifiLanBrowserModal,
+} from './components/WifiLanBrowserModal';
 import { MoveFilesModal } from './components/MoveFilesModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
+import { AppUpdateModal } from './components/AppUpdateModal';
 import {
   type UpdateCheckResult,
-  type UpdateProgressEvent,
-  applyOneClickAppUpdate,
   checkForAppUpdate,
 } from './services/appUpdateService';
 import {
   type DiscoveredLanHost,
   type LanScanProgress,
-  getWifiShareStatus,
   getWifiStatus,
   probeLanEndpoint,
   scanLocalWifiNetwork,
   startWifiShareServer,
-  stopWifiShareServer,
+  uploadWifiLanFile,
 } from './services/lanWifiService';
-import type { WifiShareStatusResult } from './services/pivotDevicePlugin';
 
 type BrowseView =
   | { kind: 'home' }
@@ -168,9 +169,16 @@ export default function App() {
     useState<NetworkConnection['protocol']>('Wi-Fi (LAN)');
   const [activeLanBrowser, setActiveLanBrowser] =
     useState<NetworkConnection | null>(null);
-  const [isUpdatingApp, setIsUpdatingApp] = useState(false);
-  const [appUpdateProgress, setAppUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateModalAutoStart, setUpdateModalAutoStart] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [remoteEditSession, setRemoteEditSession] = useState<{
+    syntheticId: string;
+    connection: NetworkConnection;
+    subPath: string;
+    itemName: string;
+    mimeType: string;
+  } | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -197,15 +205,13 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [moveModalItems, setMoveModalItems] = useState<FileEntry[] | null>(null);
 
-  // Automatic Local Wi-Fi (LAN) scan & device share state
+  // Automatic Local Wi-Fi (LAN) scan state
   const [lanScanning, setLanScanning] = useState(false);
   const [lanScanProgress, setLanScanProgress] = useState<LanScanProgress | null>(null);
   const [discoveredLanHosts, setDiscoveredLanHosts] = useState<DiscoveredLanHost[]>([]);
   const [savedReachability, setSavedReachability] = useState<
     Record<string, { checking: boolean; reachable: boolean | null; latencyMs?: number }>
   >({});
-  const [wifiShareStatus, setWifiShareStatus] = useState<WifiShareStatusResult | null>(null);
-  const [togglingWifiShare, setTogglingWifiShare] = useState(false);
   const lanScanAbortRef = useRef<AbortController | null>(null);
   const networksRef = useRef<NetworkConnection[]>([]);
 
@@ -259,36 +265,10 @@ export default function App() {
     setTimeout(() => setStatusMessage(null), 3200);
   }, []);
 
-  const handleInstantAppUpdate = useCallback(async () => {
-    if (isUpdatingApp) return;
-    setIsUpdatingApp(true);
-    setAppUpdateProgress({
-      stage: 'checking',
-      percent: 8,
-      message: 'Vérification de la mise à jour...',
-    });
-    try {
-      const latest = await checkForAppUpdate();
-      setUpdateCheckResult(latest);
-      if (!latest.hasUpdate) {
-        notify(`Pivot est déjà à jour (${latest.latestVersionLabel}).`);
-        setIsUpdatingApp(false);
-        setAppUpdateProgress(null);
-        return;
-      }
-      await applyOneClickAppUpdate(latest, (ev) => {
-        setAppUpdateProgress(ev);
-      });
-    } catch (err) {
-      notify(
-        err instanceof Error
-          ? err.message
-          : 'La mise à jour n’a pas pu être appliquée.'
-      );
-      setIsUpdatingApp(false);
-      setAppUpdateProgress(null);
-    }
-  }, [isUpdatingApp, notify]);
+  const openAppUpdateDialog = useCallback((autoStart = false) => {
+    setUpdateModalAutoStart(autoStart);
+    setUpdateModalOpen(true);
+  }, []);
 
   const refreshData = useCallback(async () => {
     const [allFiles, allSigs, allNets] = await Promise.all([
@@ -326,7 +306,10 @@ export default function App() {
     }
 
     const netsDigest = allNets
-      .map((n) => `${n.id}:${n.connected}:${n.lastSyncedAt}:${n.host}:${n.port}`)
+      .map(
+        (n) =>
+          `${n.id}:${n.name}:${n.protocol}:${n.host}:${n.port}:${n.username || ''}:${Boolean(n.anonymous)}:${n.shareName || ''}:${n.connected}:${n.lastSyncedAt}`
+      )
       .join('|');
     if (netsDigest !== lastNetsDigestRef.current) {
       lastNetsDigestRef.current = netsDigest;
@@ -421,6 +404,10 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (isNativeAndroidDevice()) {
+      void startWifiShareServer(8765).catch(() => {});
+    }
+
     refreshData().then(async () => {
       if (isNativeAndroidDevice() && !autoStoragePromptedRef.current) {
         let alreadyPrompted = false;
@@ -577,14 +564,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
       if (isNativeAndroidDevice()) {
-        getWifiShareStatus().then(async (status) => {
-          if (status?.running) {
-            setWifiShareStatus(status);
-          } else {
-            const started = await startWifiShareServer(8765);
-            setWifiShareStatus(started);
-          }
-        });
+        void startWifiShareServer(8765).catch(() => {});
       }
       runLocalWifiScan();
     } else {
@@ -1068,15 +1048,62 @@ export default function App() {
       onConfirm: async (val) => {
         const clean = val.trim();
         if (!clean) return;
-        await saveNetworkConnection({
+        const updatedConn = {
           ...conn,
           name: clean,
-        });
+        };
+        await saveNetworkConnection(updatedConn);
+        setActiveLanBrowser((prev) =>
+          prev && prev.id === conn.id ? updatedConn : prev
+        );
         await refreshData();
         notify(`Connexion renommée en « ${clean} ».`);
       },
     });
   };
+
+  const handleEditRemoteFile = useCallback(
+    async (payload: RemoteEditPayload) => {
+      const syntheticId = `remote-edit::${Date.now()}::${payload.item.name}`;
+      const kind = detectKindFromFilename(payload.item.name, payload.mimeType);
+      const nowTs = Date.now();
+      const syntheticEntry: FileEntry = {
+        id: syntheticId,
+        name: payload.item.name,
+        parentId: ROOT_IDS.DOWNLOADS,
+        kind,
+        size: payload.bytes.byteLength,
+        mimeType: payload.mimeType || 'application/octet-stream',
+        createdAt: nowTs,
+        modifiedAt: nowTs,
+        trashed: false,
+      };
+      setRemoteEditSession({
+        syntheticId,
+        connection: payload.connection,
+        subPath: payload.subPath,
+        itemName: payload.item.name,
+        mimeType: payload.mimeType || 'application/octet-stream',
+      });
+      if (kind === 'pdf') {
+        setActivePdf({ entry: syntheticEntry, bytes: payload.bytes });
+      } else if (kind === 'word') {
+        const html = await parseWordDocumentToHtml(payload.bytes, payload.item.name);
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: syntheticId,
+            name: payload.item.name,
+            parentId: ROOT_IDS.DOWNLOADS,
+          },
+          initialHtml: html,
+        });
+      } else {
+        setActivePreview({ entry: syntheticEntry, bytes: payload.bytes });
+      }
+    },
+    []
+  );
 
   const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
     const childCounts = new Map<string, number>();
@@ -1312,31 +1339,12 @@ export default function App() {
         onCreateBlankDoc={handleCreateBlankWordDoc}
         onImportFiles={() => fileInputRef.current?.click()}
         onCreateFolder={handleCreateFolder}
-        onOpenAppUpdate={() => void handleInstantAppUpdate()}
+        onOpenAppUpdate={() => openAppUpdateDialog(false)}
         hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
-        isUpdatingApp={isUpdatingApp}
+        isUpdatingApp={updateModalOpen}
       />
 
-      {isUpdatingApp && appUpdateProgress ? (
-        <div className="bg-sky-50 border-b border-sky-200 px-4 py-2.5">
-          <div className="max-w-6xl mx-auto space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
-              <span className="font-medium text-sky-950 truncate">
-                {appUpdateProgress.message}
-              </span>
-              <span className="font-mono font-semibold text-sky-700 tabular-nums shrink-0">
-                {appUpdateProgress.percent}%
-              </span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-sky-100 overflow-hidden">
-              <div
-                className="h-full bg-sky-600 transition-all duration-200"
-                style={{ width: `${appUpdateProgress.percent}%` }}
-              />
-            </div>
-          </div>
-        </div>
-      ) : updateCheckResult?.hasUpdate ? (
+      {updateCheckResult?.hasUpdate && (
         <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -1347,14 +1355,14 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => void handleInstantAppUpdate()}
+              onClick={() => openAppUpdateDialog(true)}
               className="h-8 px-3.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-xs font-semibold shrink-0 transition-colors"
             >
               Mettre à jour maintenant
             </button>
           </div>
         </div>
-      ) : null}
+      )}
 
       {/* Primary 3-Tab Navigation (LOCAL / BIBLIOTHÈQUE / RÉSEAU) */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -2740,97 +2748,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Device Wi-Fi Share Server Card (makes this Android device visible to other Pivot phones & PCs) */}
-            {isNativeAndroidDevice() && (
-              <div
-                className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
-                  wifiShareStatus?.error && !wifiShareStatus?.running
-                    ? 'border-amber-200 bg-amber-50/70'
-                    : 'border-emerald-200 bg-emerald-50/70'
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <div
-                    className={`w-8 h-8 rounded-lg text-white flex items-center justify-center shrink-0 ${
-                      wifiShareStatus?.error && !wifiShareStatus?.running
-                        ? 'bg-amber-600'
-                        : 'bg-emerald-600'
-                    }`}
-                  >
-                    <Smartphone className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className={`text-sm font-semibold ${
-                        wifiShareStatus?.error && !wifiShareStatus?.running
-                          ? 'text-amber-950'
-                          : 'text-emerald-950'
-                      }`}
-                    >
-                      {wifiShareStatus?.running
-                        ? `Cet appareil est visible sur le Wi-Fi (${wifiShareStatus.deviceName})`
-                        : 'Partage Wi-Fi de cet appareil désactivé'}
-                    </p>
-                    <p
-                      className={`text-xs ${
-                        wifiShareStatus?.error && !wifiShareStatus?.running
-                          ? 'text-amber-900'
-                          : 'font-mono truncate text-emerald-800'
-                      }`}
-                    >
-                      {wifiShareStatus?.running && wifiShareStatus.url
-                        ? `${wifiShareStatus.url} · ${wifiShareStatus.sharedCount ?? 0} fichiers prêts à être vus / transférés`
-                        : wifiShareStatus?.running
-                        ? `Serveur actif sur le port ${wifiShareStatus.port} · activez le Wi-Fi pour obtenir une IP locale`
-                        : wifiShareStatus?.error
-                        ? wifiShareStatus.error
-                        : 'Activez le partage pour que vos autres appareils trouvent ce téléphone sur le Wi-Fi'}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={togglingWifiShare}
-                    onClick={async () => {
-                      setTogglingWifiShare(true);
-                      try {
-                        if (wifiShareStatus?.running) {
-                          const res = await stopWifiShareServer();
-                          setWifiShareStatus(res);
-                          notify('Partage Wi-Fi local arrêté.');
-                        } else {
-                          const res = await startWifiShareServer(8765);
-                          setWifiShareStatus(res);
-                          if (res.running) {
-                            notify('Cet appareil est maintenant visible sur votre Wi-Fi local.');
-                          } else {
-                            notify(
-                              res.error ||
-                                'Impossible de démarrer le partage Wi-Fi sur cet appareil.'
-                            );
-                          }
-                        }
-                      } finally {
-                        setTogglingWifiShare(false);
-                      }
-                    }}
-                    className={`h-9 px-3.5 rounded-xl text-xs font-semibold shrink-0 transition-colors disabled:opacity-60 ${
-                      wifiShareStatus?.running
-                        ? 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
-                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    }`}
-                  >
-                    {togglingWifiShare
-                      ? 'Activation...'
-                      : wifiShareStatus?.running
-                      ? 'Désactiver'
-                      : 'Rendre visible'}
-                  </button>
-                </div>
-              </div>
-            )}
-
             {/* Automatic Local Wi-Fi Discovery Panel */}
             <div className="p-4 rounded-2xl border border-sky-100 bg-sky-50/60 space-y-3">
               <div className="flex items-center justify-between gap-3">
@@ -2877,12 +2794,13 @@ export default function App() {
               {discoveredLanHosts.length > 0 ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   {discoveredLanHosts.map((item) => {
-                    const alreadySaved = networks.some(
+                    const savedMatch = networks.find(
                       (n) =>
                         n.host.toLowerCase() === item.host.toLowerCase() &&
                         n.port === item.port
                     );
-                    const tempConn: NetworkConnection = {
+                    const displayName = savedMatch?.name || item.name;
+                    const tempConn: NetworkConnection = savedMatch || {
                       id: `discovered-${item.id}`,
                       name: item.name,
                       protocol: item.protocol,
@@ -2900,7 +2818,7 @@ export default function App() {
                       >
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-slate-900 truncate">
-                            {item.name}
+                            {displayName}
                           </p>
                           <p className="text-xs font-mono text-slate-500 truncate">
                             {item.protocol} · {item.host}:{item.port} · {item.latencyMs} ms
@@ -2914,7 +2832,7 @@ export default function App() {
                           >
                             Parcourir
                           </button>
-                          {!alreadySaved && (
+                          {!savedMatch && (
                             <button
                               type="button"
                               onClick={async () => {
@@ -3094,6 +3012,7 @@ export default function App() {
       {activeLanBrowser && (
         <WifiLanBrowserModal
           connection={activeLanBrowser}
+          allMobileFiles={files}
           onClose={() => setActiveLanBrowser(null)}
           onUpdateConnection={async (updated) => {
             let finalConn = updated;
@@ -3124,6 +3043,23 @@ export default function App() {
             notify(`${name} importé via Wi-Fi dans Téléchargements.`);
             await handleOpenFile(saved);
           }}
+          onEditRemoteFile={handleEditRemoteFile}
+          onMobileFilesChanged={refreshData}
+          onRequestAllFilesAccess={async () => {
+            await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+          }}
+        />
+      )}
+
+      {updateModalOpen && (
+        <AppUpdateModal
+          initialCheckResult={updateCheckResult}
+          autoStart={updateModalAutoStart}
+          onUpdateStateChange={(res) => setUpdateCheckResult(res)}
+          onClose={() => {
+            setUpdateModalOpen(false);
+            setUpdateModalAutoStart(false);
+          }}
         />
       )}
 
@@ -3144,9 +3080,28 @@ export default function App() {
         <FilePreviewModal
           entry={activePreview.entry}
           bytes={activePreview.bytes}
-          onClose={() => setActivePreview(null)}
+          onClose={() => {
+            if (remoteEditSession?.syntheticId === activePreview.entry.id) {
+              setRemoteEditSession(null);
+            }
+            setActivePreview(null);
+          }}
           onDownload={downloadOrShareFile}
           onSaveText={async (id, newBytes) => {
+            if (remoteEditSession && id === remoteEditSession.syntheticId) {
+              await uploadWifiLanFile(
+                remoteEditSession.connection,
+                remoteEditSession.subPath,
+                remoteEditSession.itemName,
+                newBytes,
+                remoteEditSession.mimeType
+              );
+              setActivePreview((prev) =>
+                prev ? { ...prev, bytes: newBytes } : null
+              );
+              notify(`Modifications enregistrées sur ${remoteEditSession.connection.name}.`);
+              return;
+            }
             const updated = await updateFileBlob(id, newBytes);
             await refreshData();
             if (updated) {
@@ -3161,8 +3116,32 @@ export default function App() {
           entry={activePdf.entry}
           initialBytes={activePdf.bytes}
           savedSignatures={signatures}
-          onClose={() => setActivePdf(null)}
+          onClose={() => {
+            if (remoteEditSession?.syntheticId === activePdf.entry.id) {
+              setRemoteEditSession(null);
+            }
+            setActivePdf(null);
+          }}
           onOverwritePdf={async (id, updatedBytes) => {
+            if (remoteEditSession && id === remoteEditSession.syntheticId) {
+              await uploadWifiLanFile(
+                remoteEditSession.connection,
+                remoteEditSession.subPath,
+                remoteEditSession.itemName,
+                updatedBytes,
+                'application/pdf'
+              );
+              setActivePdf((prev) =>
+                prev
+                  ? {
+                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
+                      bytes: updatedBytes,
+                    }
+                  : null
+              );
+              notify(`PDF enregistré sur ${remoteEditSession.connection.name}.`);
+              return;
+            }
             const updated = await updateFileBlob(id, updatedBytes);
             await refreshData();
             if (updated) {
@@ -3199,7 +3178,15 @@ export default function App() {
           target={activeDoc.target}
           initialHtml={activeDoc.initialHtml}
           hasGoogleToken={Boolean(googleToken || getGoogleAccessToken())}
-          onClose={() => setActiveDoc(null)}
+          onClose={() => {
+            if (
+              activeDoc.target.source === 'local' &&
+              remoteEditSession?.syntheticId === activeDoc.target.fileId
+            ) {
+              setRemoteEditSession(null);
+            }
+            setActiveDoc(null);
+          }}
           onRequestGoogleSignIn={async () => {
             setActiveDoc(null);
             setActiveTab('local');
@@ -3212,6 +3199,17 @@ export default function App() {
             return false;
           }}
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {
+            if (fileId && remoteEditSession && fileId === remoteEditSession.syntheticId) {
+              await uploadWifiLanFile(
+                remoteEditSession.connection,
+                remoteEditSession.subPath,
+                name || remoteEditSession.itemName,
+                bytes,
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+              );
+              notify(`Document enregistré sur ${remoteEditSession.connection.name}.`);
+              return;
+            }
             if (fileId) {
               const updated = await updateFileBlob(fileId, bytes, name);
               await refreshData();

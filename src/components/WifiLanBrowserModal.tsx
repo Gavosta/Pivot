@@ -1,43 +1,71 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  CheckSquare,
+  ChevronRight,
   Download,
   FileArchive,
   FileSpreadsheet,
   FileText,
   Film,
   Folder,
+  FolderInput,
+  FolderPlus,
   Grid2x2,
   Image as ImageIcon,
   KeyRound,
   List,
+  MoreVertical,
   Music,
   Package,
   Pencil,
   Play,
   RefreshCw,
+  Search,
+  Smartphone,
+  Square,
+  Trash2,
   Upload,
   UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
-import type { FileKind, NetworkConnection } from '../types/files';
+import type { FileEntry, FileKind, NetworkConnection } from '../types/files';
 import {
   type LanRemoteItem,
   browseFtpShare,
   browseSmbShare,
   browseWifiLanShare,
-  downloadFtpShareBytes,
-  downloadSmbShareBytes,
-  fetchWifiLanFileBytes,
+  createRemoteFolder,
+  deleteRemoteItem,
+  downloadRemoteItemBytes,
   formatConnectionAddress,
+  moveRemoteItem,
+  renameRemoteItem,
   uploadWifiLanFile,
 } from '../services/lanWifiService';
-import { detectKindFromFilename, formatBytes } from '../services/fileStore';
+import {
+  type MoveDestination,
+  detectKindFromFilename,
+  formatBytes,
+  getFileBlob,
+  permanentlyDeleteMultipleFiles,
+  saveBytesToDestination,
+} from '../services/fileStore';
+import { MoveFilesModal } from './MoveFilesModal';
+
+export interface RemoteEditPayload {
+  connection: NetworkConnection;
+  subPath: string;
+  item: LanRemoteItem;
+  bytes: Uint8Array;
+  mimeType: string;
+}
 
 interface WifiLanBrowserModalProps {
   connection: NetworkConnection;
+  allMobileFiles: FileEntry[];
   onClose: () => void;
   onUpdateConnection?: (updated: NetworkConnection) => Promise<void>;
   onImportRemoteFile: (
@@ -45,6 +73,9 @@ interface WifiLanBrowserModalProps {
     bytes: Uint8Array,
     mimeType: string
   ) => Promise<void>;
+  onEditRemoteFile?: (payload: RemoteEditPayload) => Promise<void>;
+  onMobileFilesChanged?: () => Promise<void>;
+  onRequestAllFilesAccess?: () => Promise<void>;
 }
 
 type RemoteVisualCategory =
@@ -80,7 +111,10 @@ function classifyRemoteItem(item: LanRemoteItem): {
   }
   const lower = item.name.toLowerCase();
   const dot = lower.lastIndexOf('.');
-  const rawExt = dot > 0 && dot < lower.length - 1 ? lower.slice(dot + 1, dot + 6).toUpperCase() : 'FICHIER';
+  const rawExt =
+    dot > 0 && dot < lower.length - 1
+      ? lower.slice(dot + 1, dot + 6).toUpperCase()
+      : 'FICHIER';
   const baseKind = detectKindFromFilename(item.name);
 
   if (/\.(xlsx?|ods|csv)$/.test(lower)) {
@@ -97,6 +131,14 @@ function classifyRemoteItem(item: LanRemoteItem): {
   if (baseKind === 'archive') return { category: 'archive', extLabel: rawExt, baseKind };
   if (baseKind === 'apk') return { category: 'apk', extLabel: 'APK', baseKind };
   return { category: 'document', extLabel: rawExt, baseKind };
+}
+
+function isRemoteItemEditableInApp(item: LanRemoteItem): boolean {
+  if (item.isDirectory) return false;
+  const { category } = classifyRemoteItem(item);
+  if (category === 'pdf' || category === 'word') return true;
+  const lower = item.name.toLowerCase();
+  return /\.(txt|md|json|csv|log|xml|html?|ini|conf|yaml|yml)$/.test(lower);
 }
 
 function getRemoteItemKey(item: LanRemoteItem): string {
@@ -253,9 +295,7 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
             ))}
           </div>
         ) : (
-          <Folder
-            className={`${isGrid ? 'w-9 h-9' : 'w-5 h-5'} text-amber-500`}
-          />
+          <Folder className={`${isGrid ? 'w-9 h-9' : 'w-5 h-5'} text-amber-500`} />
         )}
         {isGrid && folderPeek && (
           <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-amber-600 text-white text-[9px] font-bold tabular-nums shadow-xs">
@@ -361,9 +401,13 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
 
 export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   connection,
+  allMobileFiles,
   onClose,
   onUpdateConnection,
   onImportRemoteFile,
+  onEditRemoteFile,
+  onMobileFilesChanged,
+  onRequestAllFilesAccess,
 }) => {
   const [activeConn, setActiveConn] = useState<NetworkConnection>(connection);
   const [subPath, setSubPath] = useState(
@@ -373,7 +417,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   );
   const [items, setItems] = useState<LanRemoteItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [uploading, setUploading] = useState(false);
+  const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [warningNote, setWarningNote] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -384,6 +428,42 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   // Rename connection state
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(connection.name);
+
+  // Selection & server operations state
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [actionSheetItem, setActionSheetItem] = useState<LanRemoteItem | null>(null);
+
+  // Create folder bar
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+
+  // Rename remote item bar
+  const [renamingItem, setRenamingItem] = useState<LanRemoteItem | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  // Delete confirmation modal
+  const [deleteConfirmItems, setDeleteConfirmItems] = useState<LanRemoteItem[] | null>(null);
+
+  // Transfer Server -> Mobile (using MoveFilesModal)
+  const [mobileTransferState, setMobileTransferState] = useState<{
+    items: LanRemoteItem[];
+    deleteFromServer: boolean;
+  } | null>(null);
+
+  // Move on same server modal
+  const [serverMoveState, setServerMoveState] = useState<{
+    items: LanRemoteItem[];
+    targetSubPath: string;
+    folders: LanRemoteItem[];
+    loadingFolders: boolean;
+  } | null>(null);
+
+  // Mobile -> Server file picker modal
+  const [mobilePickerOpen, setMobilePickerOpen] = useState(false);
+  const [mobilePickerQuery, setMobilePickerQuery] = useState('');
+  const [mobilePickerSelectedIds, setMobilePickerSelectedIds] = useState<Set<string>>(new Set());
+  const [mobilePickerMoveMode, setMobilePickerMoveMode] = useState(false);
 
   // Content previews inside network folders
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
@@ -445,11 +525,24 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     );
   }, [connection]);
 
+  useEffect(() => {
+    setSelectionMode(false);
+    setSelectedKeys(new Set());
+  }, [subPath, activeConn.id]);
+
   const supportsTransfer =
     activeConn.protocol === 'Wi-Fi (LAN)' ||
     activeConn.protocol === 'WebDAV' ||
     activeConn.protocol === 'FTP' ||
     activeConn.protocol === 'SMB';
+
+  const supportsFolderAndMove =
+    activeConn.protocol === 'SMB' ||
+    activeConn.protocol === 'FTP' ||
+    activeConn.protocol === 'WebDAV';
+
+  const canWriteIntoCurrentPath =
+    supportsTransfer && (activeConn.protocol !== 'SMB' || Boolean(subPath.trim()));
 
   const fetchDirectoryItems = useCallback(
     async (
@@ -531,35 +624,42 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   }, [activeConn, subPath, loadDirectory, supportsTransfer]);
 
-  // Background preview loader: populates live thumbnails for images AND 2x2 interior icons for folders
+  // Optimized background preview loader:
+  // - Only peeks subfolders automatically for local HTTP Wi-Fi Share (avoids opening 18 extra SMB/FTP connections)
+  // - Limits SMB/FTP image thumbnails so listing stays snappy
   useEffect(() => {
     if (loading || error || items.length === 0 || !supportsTransfer) return;
 
     const myGen = browseGenRef.current;
     let cancelled = false;
     const isCancelled = () => cancelled || browseGenRef.current !== myGen;
+    const isFastHttp = activeConn.protocol === 'Wi-Fi (LAN)';
+
+    const maxImageThumbSize = isFastHttp ? 6 * 1024 * 1024 : 1.5 * 1024 * 1024;
+    const maxImageThumbs = isFastHttp ? 20 : 6;
 
     const imageCandidates = items
       .filter((item) => {
         if (item.isDirectory) return false;
         const { category } = classifyRemoteItem(item);
         if (category !== 'image') return false;
-        if (item.size !== undefined && item.size > 6 * 1024 * 1024) return false;
+        if (item.size !== undefined && item.size > maxImageThumbSize) return false;
         const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
         return !thumbUrlsRef.current[key];
       })
-      .slice(0, 24);
+      .slice(0, maxImageThumbs);
 
-    const folderCandidates = items
-      .filter((item) => {
-        if (!item.isDirectory) return false;
-        const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-        return !folderPeeksRef.current[key];
-      })
-      .slice(0, 18);
+    const folderCandidates = isFastHttp
+      ? items
+          .filter((item) => {
+            if (!item.isDirectory) return false;
+            const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
+            return !folderPeeksRef.current[key];
+          })
+          .slice(0, 8)
+      : [];
 
     const runPreviews = async () => {
-      // 1. Peek subfolder contents sequentially (strict concurrency 1 so UI navigation stays snappy)
       for (const dirItem of folderCandidates) {
         if (isCancelled()) return;
         const key = `${activeConn.id}::${getRemoteItemKey(dirItem)}`;
@@ -594,24 +694,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         }
       }
 
-      // 2. Load real image previews (2 concurrent)
       let cursor = 0;
       const worker = async () => {
         while (cursor < imageCandidates.length && !isCancelled()) {
           const imgItem = imageCandidates[cursor++];
           const key = `${activeConn.id}::${getRemoteItemKey(imgItem)}`;
           try {
-            const { bytes, mimeType } =
-              activeConn.protocol === 'SMB' && imgItem.smbPath
-                ? await downloadSmbShareBytes(activeConn, imgItem.smbPath)
-                : activeConn.protocol === 'FTP' && imgItem.ftpPath
-                ? await downloadFtpShareBytes(activeConn, imgItem.ftpPath)
-                : await fetchWifiLanFileBytes(
-                    imgItem.url,
-                    activeConn.username,
-                    activeConn.password,
-                    activeConn.anonymous
-                  );
+            const { bytes, mimeType } = await downloadRemoteItemBytes(activeConn, imgItem);
             if (isCancelled() || bytes.byteLength === 0) return;
             const copy = new Uint8Array(bytes.byteLength);
             copy.set(bytes);
@@ -622,7 +711,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             objectUrlsRef.current.push(url);
             setThumbUrls((prev) => ({ ...prev, [key]: url }));
           } catch {
-            // Keep placeholder icon if remote image fails
+            // Keep placeholder icon
           }
         }
       };
@@ -632,10 +721,15 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       }
     };
 
-    void runPreviews();
+    const timer = window.setTimeout(() => {
+      if (!isCancelled()) {
+        void runPreviews();
+      }
+    }, 120);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [activeConn, error, fetchDirectoryItems, items, loading, subPath, supportsTransfer]);
 
@@ -701,7 +795,26 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
-  const handleItemClick = async (item: LanRemoteItem) => {
+  const toggleSelectRemoteItem = (item: LanRemoteItem) => {
+    if (item.isShare) return;
+    const key = getRemoteItemKey(item);
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectedItems = useMemo(
+    () => items.filter((item) => selectedKeys.has(getRemoteItemKey(item))),
+    [items, selectedKeys]
+  );
+
+  const handleOpenOrDownloadRemote = async (
+    item: LanRemoteItem,
+    preferEdit = false
+  ) => {
     if (item.isDirectory) {
       setSubPath(buildSubPathForDirectory(activeConn, subPath, item));
       return;
@@ -710,17 +823,18 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     setDownloadingName(item.name);
     setError(null);
     try {
-      const { bytes, mimeType } =
-        activeConn.protocol === 'SMB' && item.smbPath
-          ? await downloadSmbShareBytes(activeConn, item.smbPath)
-          : activeConn.protocol === 'FTP' && item.ftpPath
-          ? await downloadFtpShareBytes(activeConn, item.ftpPath)
-          : await fetchWifiLanFileBytes(
-              item.url,
-              activeConn.username,
-              activeConn.password,
-              activeConn.anonymous
-            );
+      const { bytes, mimeType } = await downloadRemoteItemBytes(activeConn, item);
+      if (onEditRemoteFile && (preferEdit || isRemoteItemEditableInApp(item))) {
+        await onEditRemoteFile({
+          connection: activeConn,
+          subPath,
+          item,
+          bytes,
+          mimeType,
+        });
+        onClose();
+        return;
+      }
       await onImportRemoteFile(item.name, bytes, mimeType);
       onClose();
     } catch (err) {
@@ -732,10 +846,22 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
+  const handleItemClick = async (item: LanRemoteItem) => {
+    if (selectionMode) {
+      if (item.isShare && item.isDirectory) {
+        setSubPath(buildSubPathForDirectory(activeConn, subPath, item));
+        return;
+      }
+      toggleSelectRemoteItem(item);
+      return;
+    }
+    await handleOpenOrDownloadRemote(item, false);
+  };
+
   const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files;
     if (!selected || selected.length === 0) return;
-    setUploading(true);
+    setBusyMessage('Envoi vers le serveur...');
     setError(null);
     setStatusNote(null);
     try {
@@ -752,16 +878,313 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         sent += 1;
       }
       setStatusNote(
-        `${sent} fichier${sent > 1 ? 's' : ''} envoyé${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
+        `${sent} fichier${sent > 1 ? 's' : ''} ajouté${sent > 1 ? 's' : ''} sur ${activeConn.name}.`
       );
       await loadDirectory(subPath);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Envoi réseau échoué.');
     } finally {
       e.target.value = '';
-      setUploading(false);
+      setBusyMessage(null);
     }
   };
+
+  const handleCreateFolderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newFolderName.trim();
+    if (!clean) return;
+    setBusyMessage(`Création du dossier « ${clean} »...`);
+    setError(null);
+    try {
+      await createRemoteFolder(activeConn, subPath, clean);
+      setNewFolderName('');
+      setCreatingFolder(false);
+      setStatusNote(`Dossier « ${clean} » créé sur le serveur.`);
+      await loadDirectory(subPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impossible de créer le dossier.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleConfirmRenameRemote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingItem) return;
+    const clean = renameDraft.trim();
+    if (!clean || clean === renamingItem.name) {
+      setRenamingItem(null);
+      return;
+    }
+    setBusyMessage(`Renommage en « ${clean} »...`);
+    setError(null);
+    try {
+      await renameRemoteItem(activeConn, renamingItem, clean);
+      setRenamingItem(null);
+      setStatusNote(`Renommé en « ${clean} ».`);
+      await loadDirectory(subPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Renommage impossible.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleExecuteDelete = async () => {
+    if (!deleteConfirmItems || deleteConfirmItems.length === 0) return;
+    const targets = deleteConfirmItems;
+    setDeleteConfirmItems(null);
+    setBusyMessage(
+      `Suppression de ${targets.length} élément${targets.length > 1 ? 's' : ''}...`
+    );
+    setError(null);
+    try {
+      let deletedCount = 0;
+      for (const item of targets) {
+        await deleteRemoteItem(activeConn, item);
+        deletedCount += 1;
+      }
+      setSelectionMode(false);
+      setSelectedKeys(new Set());
+      setStatusNote(
+        `${deletedCount} élément${deletedCount > 1 ? 's' : ''} effacé${deletedCount > 1 ? 's' : ''} du serveur.`
+      );
+      await loadDirectory(subPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Suppression impossible.');
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const handleConfirmTransferToMobile = async (destination: MoveDestination) => {
+    if (!mobileTransferState || mobileTransferState.items.length === 0) return;
+    const { items: targets, deleteFromServer } = mobileTransferState;
+    setMobileTransferState(null);
+    setBusyMessage(
+      `${deleteFromServer ? 'Déplacement' : 'Copie'} vers le mobile...`
+    );
+    setError(null);
+    try {
+      let transferredFiles = 0;
+
+      const transferFolderRecursive = async (
+        folderItem: LanRemoteItem,
+        folderPath: string,
+        dest: MoveDestination,
+        depth = 0
+      ) => {
+        if (depth > 3 || transferredFiles >= 40) return;
+        const res = await fetchDirectoryItems(activeConn, folderPath);
+        for (const child of res.items || []) {
+          if (transferredFiles >= 40) break;
+          if (child.isDirectory) {
+            const subChildPath = buildSubPathForDirectory(
+              activeConn,
+              folderPath,
+              child
+            );
+            await transferFolderRecursive(child, subChildPath, dest, depth + 1);
+          } else {
+            const { bytes, mimeType } = await downloadRemoteItemBytes(
+              activeConn,
+              child
+            );
+            const subDest: MoveDestination =
+              dest.kind === 'android-path'
+                ? {
+                    ...dest,
+                    dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${folderItem.name}`,
+                    folderName: folderItem.name,
+                  }
+                : dest;
+            await saveBytesToDestination({
+              name: child.name,
+              bytes,
+              mimeType,
+              destination: subDest,
+            });
+            transferredFiles += 1;
+          }
+        }
+      };
+
+      for (const target of targets) {
+        if (target.isDirectory) {
+          const dirPath = buildSubPathForDirectory(activeConn, subPath, target);
+          await transferFolderRecursive(target, dirPath, destination);
+        } else {
+          const { bytes, mimeType } = await downloadRemoteItemBytes(
+            activeConn,
+            target
+          );
+          await saveBytesToDestination({
+            name: target.name,
+            bytes,
+            mimeType,
+            destination,
+          });
+          transferredFiles += 1;
+        }
+        if (deleteFromServer && !target.isShare) {
+          await deleteRemoteItem(activeConn, target);
+        }
+      }
+
+      if (onMobileFilesChanged) {
+        await onMobileFilesChanged();
+      }
+      setSelectionMode(false);
+      setSelectedKeys(new Set());
+      if (deleteFromServer) {
+        await loadDirectory(subPath);
+      }
+      const destName =
+        destination.kind === 'android-path'
+          ? destination.folderName
+          : 'dossier Pivot';
+      setStatusNote(
+        `${transferredFiles} fichier${transferredFiles > 1 ? 's' : ''} ${
+          deleteFromServer ? 'déplacé' : 'enregistré'
+        }${transferredFiles > 1 ? 's' : ''} vers « ${destName} ».`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de transférer vers ce dossier du mobile.'
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const openServerMoveBrowser = async (targets: LanRemoteItem[]) => {
+    const startPath = subPath;
+    setServerMoveState({
+      items: targets,
+      targetSubPath: startPath,
+      folders: items.filter((i) => i.isDirectory),
+      loadingFolders: false,
+    });
+  };
+
+  const loadServerMoveFolders = async (nextPath: string) => {
+    setServerMoveState((prev) =>
+      prev ? { ...prev, targetSubPath: nextPath, loadingFolders: true } : null
+    );
+    try {
+      const res = await fetchDirectoryItems(activeConn, nextPath);
+      const dirs = (res.items || [])
+        .filter((i) => i.isDirectory)
+        .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+      setServerMoveState((prev) =>
+        prev ? { ...prev, folders: dirs, loadingFolders: false } : null
+      );
+    } catch (err) {
+      setServerMoveState(null);
+      setError(
+        err instanceof Error ? err.message : 'Impossible de parcourir ce dossier.'
+      );
+    }
+  };
+
+  const handleConfirmServerMove = async () => {
+    if (!serverMoveState) return;
+    const { items: targets, targetSubPath } = serverMoveState;
+    setServerMoveState(null);
+    setBusyMessage('Déplacement sur le serveur...');
+    setError(null);
+    try {
+      for (const item of targets) {
+        await moveRemoteItem(activeConn, item, targetSubPath);
+      }
+      setSelectionMode(false);
+      setSelectedKeys(new Set());
+      setStatusNote(
+        `${targets.length} élément${targets.length > 1 ? 's' : ''} déplacé${targets.length > 1 ? 's' : ''} sur le serveur.`
+      );
+      await loadDirectory(subPath);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Déplacement sur le serveur refusé.'
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const mobileSendCandidates = useMemo(() => {
+    const q = mobilePickerQuery.trim().toLowerCase();
+    return allMobileFiles
+      .filter((f) => !f.trashed && f.kind !== 'folder')
+      .filter((f) => (!q ? true : f.name.toLowerCase().includes(q)))
+      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .slice(0, 120);
+  }, [allMobileFiles, mobilePickerQuery]);
+
+  const handleSendSelectedMobileFiles = async () => {
+    const chosen = allMobileFiles.filter((f) => mobilePickerSelectedIds.has(f.id));
+    if (chosen.length === 0) return;
+    setMobilePickerOpen(false);
+    setBusyMessage(
+      `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} vers ${activeConn.name}...`
+    );
+    setError(null);
+    try {
+      let sent = 0;
+      const sentIds: string[] = [];
+      for (const entry of chosen) {
+        const bytes = await getFileBlob(entry.id);
+        if (!bytes) continue;
+        await uploadWifiLanFile(
+          activeConn,
+          subPath,
+          entry.name,
+          bytes,
+          entry.mimeType || 'application/octet-stream'
+        );
+        sent += 1;
+        sentIds.push(entry.id);
+      }
+      if (mobilePickerMoveMode && sentIds.length > 0) {
+        await permanentlyDeleteMultipleFiles(sentIds, { syncToDevice: true });
+        if (onMobileFilesChanged) {
+          await onMobileFilesChanged();
+        }
+      }
+      setMobilePickerSelectedIds(new Set());
+      setMobilePickerQuery('');
+      await loadDirectory(subPath);
+      setStatusNote(
+        `${sent} fichier${sent > 1 ? 's' : ''} ${
+          mobilePickerMoveMode ? 'déplacé' : 'ajouté'
+        }${sent > 1 ? 's' : ''} vers ${activeConn.name}.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Envoi depuis le mobile échoué.'
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const pseudoFileEntriesForMoveModal = useMemo<FileEntry[]>(() => {
+    if (!mobileTransferState) return [];
+    const now = Date.now();
+    return mobileTransferState.items.map((item, idx) => ({
+      id: `remote-${idx}-${item.name}`,
+      name: item.name,
+      parentId: null,
+      kind: item.isDirectory ? 'folder' : detectKindFromFilename(item.name),
+      size: item.size || 0,
+      mimeType: 'application/octet-stream',
+      createdAt: now,
+      modifiedAt: now,
+      trashed: false,
+    }));
+  }, [mobileTransferState]);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -772,16 +1195,14 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         onChange={handleUploadFiles}
         className="hidden"
       />
-      <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 gap-2">
+      <div className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] relative">
+        {/* Top Header */}
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-100 gap-2">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <Wifi className="w-5 h-5 text-sky-600 shrink-0" />
             <div className="min-w-0 flex-1">
               {editingName ? (
-                <form
-                  onSubmit={handleSaveRename}
-                  className="flex items-center gap-1.5"
-                >
+                <form onSubmit={handleSaveRename} className="flex items-center gap-1.5">
                   <input
                     type="text"
                     autoFocus
@@ -833,42 +1254,30 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               </p>
             </div>
           </div>
+
           <div className="flex items-center gap-1 shrink-0">
             {supportsTransfer && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setShowAuthBar((v) => !v)}
-                  title="Connexion anonyme ou identifiants"
-                  className={`h-9 px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                    showAuthBar
-                      ? 'bg-sky-50 border-sky-300 text-sky-800'
-                      : draftAnon
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                      : 'bg-slate-50 border-slate-200 text-slate-700'
-                  }`}
-                >
-                  {draftAnon ? (
-                    <UserCheck className="w-3.5 h-3.5" />
-                  ) : (
-                    <KeyRound className="w-3.5 h-3.5" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {draftAnon ? 'Anonyme' : 'Compte'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={uploading}
-                  onClick={() => uploadInputRef.current?.click()}
-                  className="h-9 px-3 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">
-                    {uploading ? 'Envoi...' : 'Envoyer'}
-                  </span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => setShowAuthBar((v) => !v)}
+                title="Connexion anonyme ou identifiants"
+                className={`h-9 px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  showAuthBar
+                    ? 'bg-sky-50 border-sky-300 text-sky-800'
+                    : draftAnon
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                {draftAnon ? (
+                  <UserCheck className="w-3.5 h-3.5" />
+                ) : (
+                  <KeyRound className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {draftAnon ? 'Anonyme' : 'Compte'}
+                </span>
+              </button>
             )}
             <button
               type="button"
@@ -882,7 +1291,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="min-w-[38px] min-h-[38px] -mr-2 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+              className="min-w-[38px] min-h-[38px] -mr-1.5 flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
             >
               <X className="w-5 h-5" />
             </button>
@@ -953,6 +1362,134 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           </form>
         )}
 
+        {/* Server Action Toolbar: Add / New Folder / Select / View */}
+        {supportsTransfer && (
+          <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center gap-2">
+            {canWriteIntoCurrentPath && (
+              <>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => setMobilePickerOpen(true)}
+                  className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  Ajouter du mobile
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => uploadInputRef.current?.click()}
+                  className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Fichier...
+                </button>
+              </>
+            )}
+
+            {supportsFolderAndMove && canWriteIntoCurrentPath && (
+              <button
+                type="button"
+                disabled={Boolean(busyMessage)}
+                onClick={() => {
+                  setCreatingFolder((v) => !v);
+                  setNewFolderName('');
+                }}
+                className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-amber-600" />
+                Dossier
+              </button>
+            )}
+
+            {items.some((i) => !i.isShare) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectionMode) {
+                    setSelectionMode(false);
+                    setSelectedKeys(new Set());
+                  } else {
+                    setSelectionMode(true);
+                  }
+                }}
+                className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 ml-auto ${
+                  selectionMode
+                    ? 'bg-slate-900 border-slate-900 text-white'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                {selectionMode ? 'Terminer' : 'Sélectionner'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Inline New Folder Bar */}
+        {creatingFolder && (
+          <form
+            onSubmit={handleCreateFolderSubmit}
+            className="px-4 py-2.5 bg-amber-50/60 border-b border-amber-200 flex items-center gap-2"
+          >
+            <input
+              type="text"
+              autoFocus
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="Nom du nouveau dossier sur le serveur"
+              className="flex-1 h-9 px-3 rounded-lg border border-amber-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={!newFolderName.trim() || Boolean(busyMessage)}
+              className="h-9 px-3 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold disabled:opacity-50"
+            >
+              Créer
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreatingFolder(false)}
+              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-600"
+            >
+              Annuler
+            </button>
+          </form>
+        )}
+
+        {/* Inline Rename Remote Item Bar */}
+        {renamingItem && (
+          <form
+            onSubmit={handleConfirmRenameRemote}
+            className="px-4 py-2.5 bg-sky-50 border-b border-sky-200 flex items-center gap-2"
+          >
+            <Pencil className="w-4 h-4 text-sky-600 shrink-0" />
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              placeholder="Nouveau nom"
+              className="flex-1 h-9 px-3 rounded-lg border border-sky-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+            <button
+              type="submit"
+              disabled={!renameDraft.trim() || Boolean(busyMessage)}
+              className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
+            >
+              Renommer
+            </button>
+            <button
+              type="button"
+              onClick={() => setRenamingItem(null)}
+              className="h-9 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-600"
+            >
+              Annuler
+            </button>
+          </form>
+        )}
+
         <div className="p-4 overflow-y-auto flex-1 space-y-3">
           {/* Navigation & View switcher row */}
           <div className="flex items-center justify-between gap-2">
@@ -1002,6 +1539,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               </button>
             </div>
           </div>
+
+          {busyMessage && (
+            <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 font-medium flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              {busyMessage}
+            </div>
+          )}
 
           {statusNote && (
             <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
@@ -1081,98 +1625,627 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             </div>
           ) : items.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">
-              Aucun fichier trouvé ici. Utilisez « Envoyer » pour transférer un fichier vers cet appareil.
+              {activeConn.protocol === 'SMB' && !subPath
+                ? 'Aucun partage détecté automatiquement.'
+                : 'Dossier vide. Utilisez « Ajouter du mobile » ou « Dossier » pour ajouter du contenu.'}
             </div>
           ) : browserViewMode === 'grid' ? (
-            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 pb-4">
               {items.map((item) => {
-                const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-                const peek = folderPeeks[key];
-                const thumbUrl = thumbUrls[key];
+                const itemKey = getRemoteItemKey(item);
+                const cacheKey = `${activeConn.id}::${itemKey}`;
+                const peek = folderPeeks[cacheKey];
+                const thumbUrl = thumbUrls[cacheKey];
                 const isDownloading = downloadingName === item.name;
+                const isSelected = selectedKeys.has(itemKey);
                 return (
-                  <button
+                  <div
                     key={`${item.url}-${item.name}`}
-                    type="button"
-                    disabled={isDownloading}
-                    onClick={() => handleItemClick(item)}
-                    className="group rounded-xl border border-slate-200/80 bg-white hover:border-sky-300 hover:shadow-sm p-2 text-left flex flex-col gap-1.5 transition-all"
+                    className={`group relative rounded-xl border bg-white transition-all flex flex-col overflow-hidden ${
+                      isSelected
+                        ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                        : 'border-slate-200/80 hover:border-sky-300 hover:shadow-sm'
+                    }`}
                   >
-                    <RemoteItemIcon
-                      item={item}
-                      variant="grid"
-                      thumbUrl={thumbUrl}
-                      folderPeek={peek}
-                    />
-                    <div className="min-w-0 px-0.5">
-                      <p className="text-xs font-medium text-slate-900 truncate">
-                        {item.name}
-                      </p>
-                      <p className="text-[10px] text-slate-500 truncate mt-0.5 tabular-nums">
-                        {isDownloading
-                          ? 'Transfert...'
-                          : item.isDirectory
-                          ? peek?.summaryText ||
-                            (item.isShare ? 'Partage réseau SMB' : 'Dossier')
-                          : item.size !== undefined
-                          ? formatBytes(item.size)
-                          : 'Fichier réseau'}
-                      </p>
-                    </div>
-                  </button>
+                    {selectionMode && !item.isShare && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectRemoteItem(item)}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </button>
+                    )}
+
+                    {!selectionMode && !item.isShare && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActionSheetItem(item);
+                        }}
+                        aria-label={`Actions pour ${item.name}`}
+                        className="absolute top-1.5 right-1.5 z-10 w-7 h-7 rounded-lg bg-white/90 hover:bg-white shadow-xs border border-slate-200/80 flex items-center justify-center text-slate-600"
+                      >
+                        <MoreVertical className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={isDownloading}
+                      onClick={() => void handleItemClick(item)}
+                      className="p-2 text-left flex flex-col gap-1.5 flex-1 min-w-0"
+                    >
+                      <RemoteItemIcon
+                        item={item}
+                        variant="grid"
+                        thumbUrl={thumbUrl}
+                        folderPeek={peek}
+                      />
+                      <div className="min-w-0 px-0.5">
+                        <p className="text-xs font-medium text-slate-900 truncate">
+                          {item.name}
+                        </p>
+                        <p className="text-[10px] text-slate-500 truncate mt-0.5 tabular-nums">
+                          {isDownloading
+                            ? 'Transfert...'
+                            : item.isDirectory
+                            ? peek?.summaryText ||
+                              (item.isShare ? 'Partage réseau SMB' : 'Dossier')
+                            : item.size !== undefined
+                            ? formatBytes(item.size)
+                            : 'Fichier réseau'}
+                        </p>
+                      </div>
+                    </button>
+                  </div>
                 );
               })}
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+            <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden mb-4">
               {items.map((item) => {
-                const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-                const peek = folderPeeks[key];
-                const thumbUrl = thumbUrls[key];
+                const itemKey = getRemoteItemKey(item);
+                const cacheKey = `${activeConn.id}::${itemKey}`;
+                const peek = folderPeeks[cacheKey];
+                const thumbUrl = thumbUrls[cacheKey];
+                const isSelected = selectedKeys.has(itemKey);
                 return (
-                  <button
+                  <div
                     key={`${item.url}-${item.name}`}
-                    type="button"
-                    disabled={downloadingName === item.name}
-                    onClick={() => handleItemClick(item)}
-                    className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                    className={`flex items-center justify-between gap-2 px-3 py-2.5 transition-colors ${
+                      isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                    }`}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    {selectionMode && !item.isShare && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectRemoteItem(item)}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className="w-8 h-8 flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-300" />
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={downloadingName === item.name}
+                      onClick={() => void handleItemClick(item)}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                    >
                       <RemoteItemIcon
                         item={item}
                         variant="list"
                         thumbUrl={thumbUrl}
                         folderPeek={peek}
                       />
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-slate-900 truncate">
                           {item.name}
                         </p>
-                        {item.isDirectory ? (
-                          <p className="text-xs text-slate-500 truncate">
-                            {peek?.summaryText ||
-                              (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')}
-                          </p>
-                        ) : item.size !== undefined ? (
-                          <p className="text-xs text-slate-500 tabular-nums">
-                            {formatBytes(item.size)}
-                          </p>
-                        ) : null}
+                        <p className="text-xs text-slate-500 truncate tabular-nums">
+                          {downloadingName === item.name
+                            ? 'Transfert...'
+                            : item.isDirectory
+                            ? peek?.summaryText ||
+                              (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')
+                            : item.size !== undefined
+                            ? formatBytes(item.size)
+                            : 'Fichier réseau'}
+                        </p>
                       </div>
-                    </div>
-                    {!item.isDirectory && (
-                      <span className="text-xs font-semibold text-sky-600 flex items-center gap-1 shrink-0">
-                        <Download className="w-3.5 h-3.5" />
-                        {downloadingName === item.name ? 'Transfert...' : 'Ouvrir'}
-                      </span>
+                    </button>
+
+                    {!selectionMode && !item.isShare && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!item.isDirectory && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMobileTransferState({
+                                items: [item],
+                                deleteFromServer: false,
+                              })
+                            }
+                            title="Enregistrer sur le mobile"
+                            aria-label="Enregistrer sur le mobile"
+                            className="w-8 h-8 rounded-lg text-sky-600 hover:bg-sky-50 flex items-center justify-center"
+                          >
+                            <Download className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActionSheetItem(item)}
+                          title="Actions"
+                          aria-label={`Actions pour ${item.name}`}
+                          className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
-                  </button>
+                  </div>
                 );
               })}
             </div>
           )}
         </div>
+
+        {/* Multi-selection Bottom Action Bar */}
+        {selectionMode && selectedItems.length > 0 && (
+          <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 border-t border-slate-800">
+            <span className="text-xs font-semibold tabular-nums">
+              {selectedItems.length} sélectionné{selectedItems.length > 1 ? 's' : ''}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setMobileTransferState({
+                    items: selectedItems,
+                    deleteFromServer: false,
+                  })
+                }
+                className="h-8 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium flex items-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Copier → Mobile
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setMobileTransferState({
+                    items: selectedItems,
+                    deleteFromServer: true,
+                  })
+                }
+                className="h-8 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold flex items-center gap-1"
+              >
+                <FolderInput className="w-3.5 h-3.5" />
+                Déplacer → Mobile
+              </button>
+              {supportsFolderAndMove && (
+                <button
+                  type="button"
+                  onClick={() => void openServerMoveBrowser(selectedItems)}
+                  className="h-8 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-semibold flex items-center gap-1"
+                >
+                  <Folder className="w-3.5 h-3.5" />
+                  Déplacer (Serveur)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmItems(selectedItems)}
+                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Effacer
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Per-Item Bottom Action Sheet */}
+        {actionSheetItem && (
+          <div
+            className="absolute inset-0 z-30 bg-slate-950/45 backdrop-blur-[1px] flex items-end justify-center"
+            onClick={() => setActionSheetItem(null)}
+          >
+            <div
+              className="w-full bg-white rounded-t-3xl shadow-2xl p-4 space-y-2 border-t border-slate-100"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                <p className="text-sm font-semibold text-slate-900 truncate pr-2">
+                  {actionSheetItem.name}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActionSheetItem(null)}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-1.5">
+                {!actionSheetItem.isDirectory && isRemoteItemEditableInApp(actionSheetItem) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = actionSheetItem;
+                      setActionSheetItem(null);
+                      void handleOpenOrDownloadRemote(target, true);
+                    }}
+                    className="w-full h-11 px-3.5 rounded-xl bg-sky-50 text-sky-800 hover:bg-sky-100 text-sm font-semibold flex items-center gap-2.5"
+                  >
+                    <Pencil className="w-4 h-4" />
+                    Modifier le document (enregistrer sur le serveur)
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionSheetItem;
+                    setActionSheetItem(null);
+                    setMobileTransferState({ items: [target], deleteFromServer: true });
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
+                >
+                  <FolderInput className="w-4 h-4 text-sky-600" />
+                  Déplacer vers un dossier du mobile
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionSheetItem;
+                    setActionSheetItem(null);
+                    setMobileTransferState({ items: [target], deleteFromServer: false });
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
+                >
+                  <Download className="w-4 h-4 text-emerald-600" />
+                  Copier vers un dossier du mobile
+                </button>
+
+                {supportsFolderAndMove && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = actionSheetItem;
+                      setActionSheetItem(null);
+                      void openServerMoveBrowser([target]);
+                    }}
+                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
+                  >
+                    <Folder className="w-4 h-4 text-amber-600" />
+                    Déplacer vers un autre dossier du serveur
+                  </button>
+                )}
+
+                {supportsFolderAndMove && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = actionSheetItem;
+                      setActionSheetItem(null);
+                      setRenamingItem(target);
+                      setRenameDraft(target.name);
+                    }}
+                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
+                  >
+                    <Pencil className="w-4 h-4 text-slate-600" />
+                    Renommer
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionSheetItem;
+                    setActionSheetItem(null);
+                    setDeleteConfirmItems([target]);
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 text-sm font-semibold flex items-center gap-2.5"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Effacer du serveur
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* In-App Delete Confirmation Overlay */}
+        {deleteConfirmItems && deleteConfirmItems.length > 0 && (
+          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl p-5 space-y-4">
+              <div className="space-y-1.5">
+                <h3 className="text-base font-semibold text-slate-900">
+                  Effacer sur {activeConn.name} ?
+                </h3>
+                <p className="text-xs text-slate-600">
+                  {deleteConfirmItems.length === 1
+                    ? `« ${deleteConfirmItems[0].name} » sera supprimé définitivement du serveur.`
+                    : `${deleteConfirmItems.length} éléments seront supprimés définitivement du serveur.`}
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirmItems(null)}
+                  className="flex-1 h-10 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExecuteDelete()}
+                  className="flex-1 h-10 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+                >
+                  Effacer
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Move to Another Folder on Server Overlay */}
+        {serverMoveState && (
+          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-slate-900 truncate">
+                    Déplacer sur {activeConn.name}
+                  </h3>
+                  <p className="text-xs font-mono text-slate-500 truncate">
+                    /{serverMoveState.targetSubPath || '(racine)'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setServerMoveState(null)}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 overflow-y-auto flex-1 space-y-2">
+                {serverMoveState.targetSubPath && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const parts = serverMoveState.targetSubPath.split('/').filter(Boolean);
+                      parts.pop();
+                      void loadServerMoveFolders(parts.join('/'));
+                    }}
+                    className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Dossier parent
+                  </button>
+                )}
+
+                {serverMoveState.loadingFolders ? (
+                  <p className="py-8 text-center text-xs text-slate-500">
+                    Chargement des dossiers...
+                  </p>
+                ) : serverMoveState.folders.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-slate-500">
+                    Aucun sous-dossier ici. Déplacez dans ce dossier.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {serverMoveState.folders
+                      .filter(
+                        (dir) =>
+                          !serverMoveState.items.some(
+                            (moving) =>
+                              getRemoteItemKey(moving) === getRemoteItemKey(dir)
+                          )
+                      )
+                      .map((dir) => (
+                        <button
+                          key={getRemoteItemKey(dir)}
+                          type="button"
+                          onClick={() =>
+                            void loadServerMoveFolders(
+                              buildSubPathForDirectory(
+                                activeConn,
+                                serverMoveState.targetSubPath,
+                                dir
+                              )
+                            )
+                          }
+                          className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-slate-50 text-left"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                            <span className="text-sm font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </span>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setServerMoveState(null)}
+                  className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmServerMove()}
+                  className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                >
+                  Déplacer ici
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Pick Existing Mobile Files to Add/Move to Server */}
+        {mobilePickerOpen && (
+          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Envoyer depuis le mobile vers {activeConn.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate">
+                    Sélectionnez un ou plusieurs fichiers du téléphone
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobilePickerOpen(false)}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="px-4 py-2.5 border-b border-slate-100 space-y-2 bg-slate-50/70">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={mobilePickerQuery}
+                    onChange={(e) => setMobilePickerQuery(e.target.value)}
+                    placeholder="Rechercher un fichier du mobile..."
+                    className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mobilePickerMoveMode}
+                    onChange={(e) => setMobilePickerMoveMode(e.target.checked)}
+                    className="w-4 h-4 accent-sky-600 rounded"
+                  />
+                  Déplacer (supprimer la copie du mobile après l&apos;envoi)
+                </label>
+              </div>
+
+              <div className="p-3 overflow-y-auto flex-1">
+                {mobileSendCandidates.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-slate-500">
+                    Aucun fichier trouvé sur le mobile.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {mobileSendCandidates.map((entry) => {
+                      const checked = mobilePickerSelectedIds.has(entry.id);
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          onClick={() => {
+                            setMobilePickerSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(entry.id)) next.delete(entry.id);
+                              else next.add(entry.id);
+                              return next;
+                            });
+                          }}
+                          className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors ${
+                            checked ? 'bg-sky-50' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {checked ? (
+                              <CheckSquare className="w-4 h-4 text-sky-600 shrink-0" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-300 shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                                {entry.name}
+                              </p>
+                              <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                                {formatBytes(entry.size)}
+                                {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobilePickerOpen(false);
+                    uploadInputRef.current?.click();
+                  }}
+                  className="h-10 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Explorateur système...
+                </button>
+                <button
+                  type="button"
+                  disabled={mobilePickerSelectedIds.size === 0}
+                  onClick={() => void handleSendSelectedMobileFiles()}
+                  className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold disabled:opacity-50"
+                >
+                  {mobilePickerMoveMode ? 'Déplacer' : 'Envoyer'} (
+                  {mobilePickerSelectedIds.size})
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Choose Destination Folder on Mobile (Server -> Mobile Copy or Move) */}
+      {mobileTransferState && (
+        <MoveFilesModal
+          itemsToMove={pseudoFileEntriesForMoveModal}
+          allFiles={allMobileFiles}
+          onClose={() => setMobileTransferState(null)}
+          onConfirmMove={handleConfirmTransferToMobile}
+          onRequestAllFilesAccess={onRequestAllFilesAccess}
+          onFolderCreated={onMobileFilesChanged}
+          confirmVerb={
+            mobileTransferState.deleteFromServer ? 'Déplacer' : 'Enregistrer'
+          }
+          customSubtitle={
+            mobileTransferState.deleteFromServer
+              ? 'Déplace vers le mobile puis supprime la copie du serveur'
+              : 'Enregistre directement dans le dossier choisi du mobile'
+          }
+        />
+      )}
     </div>
   );
 };

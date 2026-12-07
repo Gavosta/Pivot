@@ -113,9 +113,14 @@ export async function getNativeStorageStatus(): Promise<DeviceStorageStatusResul
   }
 }
 
+let cachedApps: InstalledAppEntry[] = [];
+let lastAppsFetchAt = 0;
+const APPS_CACHE_TTL_MS = 90_000;
+
 export async function syncAndroidDevice(options: {
   requestPermission?: boolean;
   openAllFilesSettings?: boolean;
+  forceAppsRefresh?: boolean;
 } = {}): Promise<MobileSyncSummary> {
   if (!Capacitor.isNativePlatform()) {
     const webResult = await syncLinkedWebFolders();
@@ -147,16 +152,29 @@ export async function syncAndroidDevice(options: {
     });
   }
 
+  const nowTs = Date.now();
+  const shouldFetchApps =
+    Boolean(options.forceAppsRefresh) ||
+    cachedApps.length === 0 ||
+    nowTs - lastAppsFetchAt > APPS_CACHE_TTL_MS;
+
   const [scanRes, appsRes] = await Promise.all([
     PivotDeviceSync.scanDeviceFiles().catch(() => ({
       files: [] as ScannedDeviceFile[],
       total: 0,
       allFilesAccess: status.allFilesAccess,
     })),
-    PivotDeviceSync.listInstalledApps().catch(() => ({
-      apps: [] as InstalledAppEntry[],
-    })),
+    shouldFetchApps
+      ? PivotDeviceSync.listInstalledApps().catch(() => ({
+          apps: cachedApps,
+        }))
+      : Promise.resolve({ apps: cachedApps }),
   ]);
+
+  if (shouldFetchApps && appsRes.apps && appsRes.apps.length > 0) {
+    cachedApps = appsRes.apps;
+    lastAppsFetchAt = Date.now();
+  }
 
   const now = Date.now();
   const mappedEntries: FileEntry[] = (scanRes.files || []).map((item) => ({
@@ -387,12 +405,24 @@ export async function subscribeToDeviceChanges(
   onChange: () => void
 ): Promise<() => void> {
   let listenerHandle: { remove: () => Promise<void> } | null = null;
+  let debounceTimer: number | null = null;
+
+  const triggerDebounced = () => {
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+    }
+    debounceTimer = window.setTimeout(() => {
+      debounceTimer = null;
+      onChange();
+    }, 1200);
+  };
+
   if (Capacitor.isNativePlatform()) {
     try {
       listenerHandle = await PivotDeviceSync.addListener(
         'deviceFilesChanged',
         () => {
-          onChange();
+          triggerDebounced();
         }
       );
     } catch {
@@ -402,7 +432,7 @@ export async function subscribeToDeviceChanges(
 
   const handleResumeLike = () => {
     if (document.visibilityState === 'visible') {
-      onChange();
+      triggerDebounced();
     }
   };
   window.addEventListener('pageshow', handleResumeLike);
@@ -411,9 +441,12 @@ export async function subscribeToDeviceChanges(
     if (document.visibilityState === 'visible') {
       onChange();
     }
-  }, 4000);
+  }, 45_000);
 
   return () => {
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+    }
     window.clearInterval(intervalId);
     window.removeEventListener('pageshow', handleResumeLike);
     listenerHandle?.remove().catch(() => {});

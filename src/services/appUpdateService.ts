@@ -7,6 +7,9 @@ const GITHUB_REPO = 'Gavosta/Pivot';
 const OTA_TAG_KEY = 'pivot_ota_installed_tag';
 const OTA_BUILD_KEY = 'pivot_ota_installed_build_id';
 const OTA_BUNDLE_DIR = 'ota-bundles';
+const CHECK_CACHE_TTL_MS = 3 * 60 * 1000;
+
+let cachedUpdateCheck: { at: number; result: UpdateCheckResult } | null = null;
 
 interface WebViewCompat {
   setServerBasePath(options: { path: string }): Promise<void>;
@@ -44,6 +47,8 @@ export interface UpdateCheckResult {
   releaseHtmlUrl?: string;
   otaAsset?: RemoteReleaseAsset;
   apkAsset?: RemoteReleaseAsset;
+  winInstallerAsset?: RemoteReleaseAsset;
+  winPortableAsset?: RemoteReleaseAsset;
   webRemoteBuildId?: string;
   statusMessage: string;
 }
@@ -115,10 +120,12 @@ function base64ToUint8(base64: string): Uint8Array {
   return out;
 }
 
-async function fetchJsonCrossPlatform<T>(url: string): Promise<T> {
+async function fetchJsonCrossPlatform<T>(url: string, timeoutMs = 8000): Promise<T> {
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
+      connectTimeout: timeoutMs,
+      readTimeout: timeoutMs,
       headers: {
         Accept: 'application/vnd.github+json',
         'Cache-Control': 'no-cache',
@@ -130,11 +137,22 @@ async function fetchJsonCrossPlatform<T>(url: string): Promise<T> {
     return (typeof res.data === 'string' ? JSON.parse(res.data) : res.data) as T;
   }
 
-  const res = await fetch(url, { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? window.setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(url, {
+      cache: 'no-store',
+      signal: ctrl?.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
   }
-  return (await res.json()) as T;
 }
 
 interface WebVersionManifest {
@@ -144,7 +162,17 @@ interface WebVersionManifest {
   releaseTag?: string;
 }
 
-export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
+export async function checkForAppUpdate(options?: {
+  force?: boolean;
+}): Promise<UpdateCheckResult> {
+  if (
+    !options?.force &&
+    cachedUpdateCheck &&
+    Date.now() - cachedUpdateCheck.at < CHECK_CACHE_TTL_MS
+  ) {
+    return cachedUpdateCheck.result;
+  }
+
   const current = getCurrentAppInfo();
   const checkedAt = Date.now();
 
@@ -178,7 +206,8 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
 
   try {
     githubRelease = await fetchJsonCrossPlatform(
-      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`
+      `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
+      8000
     );
   } catch {
     // GitHub API may be unreachable offline
@@ -196,6 +225,16 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   const apkAsset = assets.find(
     (a) => a.name.endsWith('.apk') && !a.name.includes('unsigned')
   );
+  const winInstallerAsset = assets.find(
+    (a) =>
+      a.name.toLowerCase().endsWith('.exe') &&
+      (a.name.toLowerCase().includes('setup') || !a.name.toLowerCase().includes('portable'))
+  );
+  const winPortableAsset = assets.find(
+    (a) =>
+      a.name.toLowerCase().endsWith('.exe') &&
+      a.name.toLowerCase().includes('portable')
+  );
 
   // 1. Native Android OTA check
   if (current.isNative) {
@@ -205,7 +244,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     );
 
     if (newer && otaAsset) {
-      return {
+      const out: UpdateCheckResult = {
         checkedAt,
         current,
         hasUpdate: true,
@@ -217,12 +256,16 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
         releaseHtmlUrl: githubRelease?.html_url,
         otaAsset,
         apkAsset,
+        winInstallerAsset,
+        winPortableAsset,
         statusMessage: `Nouvelle mise à jour prête (${latestTag}) — installation directe sans retélécharger l’APK.`,
       };
+      cachedUpdateCheck = { at: Date.now(), result: out };
+      return out;
     }
 
     if (newer && apkAsset) {
-      return {
+      const out: UpdateCheckResult = {
         checkedAt,
         current,
         hasUpdate: true,
@@ -233,11 +276,15 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
         publishedAt: githubRelease?.published_at,
         releaseHtmlUrl: githubRelease?.html_url,
         apkAsset,
+        winInstallerAsset,
+        winPortableAsset,
         statusMessage: `Nouvelle version ${latestTag} disponible sur GitHub Releases.`,
       };
+      cachedUpdateCheck = { at: Date.now(), result: out };
+      return out;
     }
 
-    return {
+    const out: UpdateCheckResult = {
       checkedAt,
       current,
       hasUpdate: false,
@@ -249,8 +296,12 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       releaseHtmlUrl: githubRelease?.html_url,
       otaAsset,
       apkAsset,
+      winInstallerAsset,
+      winPortableAsset,
       statusMessage: 'Votre application Android est déjà à jour.',
     };
+    cachedUpdateCheck = { at: Date.now(), result: out };
+    return out;
   }
 
   // 2. Web / PWA live version check
@@ -267,7 +318,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   );
 
   if (webHasNewBuild || ghHasNewerTag) {
-    return {
+    const out: UpdateCheckResult = {
       checkedAt,
       current,
       hasUpdate: true,
@@ -281,12 +332,16 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       releaseHtmlUrl: githubRelease?.html_url,
       otaAsset,
       apkAsset,
+      winInstallerAsset,
+      winPortableAsset,
       webRemoteBuildId: webManifest?.buildId,
       statusMessage: 'Une nouvelle version de l’application est prête à être appliquée en 1 clic.',
     };
+    cachedUpdateCheck = { at: Date.now(), result: out };
+    return out;
   }
 
-  return {
+  const out: UpdateCheckResult = {
     checkedAt,
     current,
     hasUpdate: false,
@@ -300,9 +355,13 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     releaseHtmlUrl: githubRelease?.html_url,
     otaAsset,
     apkAsset,
+    winInstallerAsset,
+    winPortableAsset,
     webRemoteBuildId: webManifest?.buildId,
     statusMessage: 'L’application est à jour.',
   };
+  cachedUpdateCheck = { at: Date.now(), result: out };
+  return out;
 }
 
 async function clearBrowserCachesAndWorkers(): Promise<void> {
@@ -398,23 +457,27 @@ export async function applyOneClickAppUpdate(
     }
 
     const bundleRoot = `${OTA_BUNDLE_DIR}/${targetTag}`;
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      await Filesystem.writeFile({
-        path: `${bundleRoot}/${entry.path}`,
-        data: uint8ToBase64(entry.bytes),
-        directory: Directory.Data,
-        recursive: true,
-      });
+    const WRITE_CHUNK = 8;
+    for (let i = 0; i < entries.length; i += WRITE_CHUNK) {
+      const slice = entries.slice(i, i + WRITE_CHUNK);
+      await Promise.all(
+        slice.map((entry) =>
+          Filesystem.writeFile({
+            path: `${bundleRoot}/${entry.path}`,
+            data: uint8ToBase64(entry.bytes),
+            directory: Directory.Data,
+            recursive: true,
+          })
+        )
+      );
 
-      if (i % 5 === 0 || i === entries.length - 1) {
-        const pct = 50 + Math.round(((i + 1) / entries.length) * 40);
-        onProgress?.({
-          stage: 'applying',
-          percent: pct,
-          message: `Installation des fichiers (${i + 1}/${entries.length})...`,
-        });
-      }
+      const doneCount = Math.min(entries.length, i + slice.length);
+      const pct = 50 + Math.round((doneCount / entries.length) * 40);
+      onProgress?.({
+        stage: 'applying',
+        percent: pct,
+        message: `Installation des fichiers (${doneCount}/${entries.length})...`,
+      });
     }
 
     const uriRes = await Filesystem.getUri({
@@ -452,6 +515,27 @@ export async function applyOneClickAppUpdate(
 
     await CapacitorWebView.setServerBasePath({ path: localFsPath });
     await CapacitorWebView.persistServerBasePath();
+
+    // Clean up stale previous OTA bundle directories to reclaim mobile storage
+    try {
+      const existingDirs = await Filesystem.readdir({
+        path: OTA_BUNDLE_DIR,
+        directory: Directory.Data,
+      });
+      await Promise.all(
+        existingDirs.files
+          .filter((f) => f.type === 'directory' && f.name !== targetTag)
+          .map((f) =>
+            Filesystem.rmdir({
+              path: `${OTA_BUNDLE_DIR}/${f.name}`,
+              directory: Directory.Data,
+              recursive: true,
+            }).catch(() => {})
+          )
+      );
+    } catch {
+      // Ignore cleanup errors
+    }
 
     onProgress?.({
       stage: 'done',

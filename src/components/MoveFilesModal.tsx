@@ -36,6 +36,9 @@ interface MoveFilesModalProps {
   onConfirmMove: (destination: MoveDestination) => Promise<void>;
   onRequestAllFilesAccess?: () => Promise<void>;
   onFolderCreated?: () => Promise<void>;
+  customTitle?: string;
+  customSubtitle?: string;
+  confirmVerb?: string;
 }
 
 export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
@@ -45,6 +48,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   onConfirmMove,
   onRequestAllFilesAccess,
   onFolderCreated,
+  customTitle,
+  customSubtitle,
+  confirmVerb = 'Déplacer',
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot'>(
@@ -216,9 +222,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   };
 
   const summaryLabel =
-    itemsToMove.length === 1
-      ? `Déplacer « ${itemsToMove[0].name} »`
-      : `Déplacer ${itemsToMove.length} éléments`;
+    customTitle ||
+    (itemsToMove.length === 1
+      ? `${confirmVerb} « ${itemsToMove[0].name} »`
+      : `${confirmVerb} ${itemsToMove.length} éléments`);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -234,7 +241,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 {summaryLabel}
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                Choisissez le dossier de destination sur le mobile
+                {customSubtitle || 'Choisissez le dossier de destination sur le mobile'}
               </p>
             </div>
           </div>
@@ -517,8 +524,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             <Check className="w-4 h-4" />
             <span className="truncate">
               {submitting
-                ? 'Déplacement...'
-                : `Déplacer vers « ${
+                ? 'Transfert en cours...'
+                : `${confirmVerb} vers « ${
                     browseTab === 'mobile' && isNative
                       ? currentAndroidFolderName
                       : currentPivotTitle

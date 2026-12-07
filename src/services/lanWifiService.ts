@@ -1,5 +1,6 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { NetworkConnection } from '../types/files';
+import { base64ToUint8, uint8ToBase64 } from './fileStore';
 import {
   PivotDeviceSync,
   type WifiShareStatusResult,
@@ -1027,12 +1028,10 @@ export async function downloadFtpShareBytes(
       anonymous: isAnon,
       path: remotePath,
     });
-    const bin = atob(res.dataBase64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return { bytes: out, mimeType: 'application/octet-stream' };
+    return {
+      bytes: base64ToUint8(res.dataBase64),
+      mimeType: 'application/octet-stream',
+    };
   } catch (err) {
     throw new Error(formatLanConnectionErrorMessage(err, connection.host));
   }
@@ -1095,12 +1094,10 @@ export async function downloadSmbShareBytes(
       anonymous: isAnon,
       path: remotePath,
     });
-    const bin = atob(res.dataBase64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return { bytes: out, mimeType: 'application/octet-stream' };
+    return {
+      bytes: base64ToUint8(res.dataBase64),
+      mimeType: 'application/octet-stream',
+    };
   } catch (err) {
     throw new Error(formatLanConnectionErrorMessage(err, connection.host));
   }
@@ -1129,12 +1126,10 @@ export async function fetchWifiLanFileBytes(
     const mimeType =
       headers['content-type'] || headers['Content-Type'] || 'application/octet-stream';
     if (typeof res.data === 'string') {
-      const bin = atob(res.data.replace(/^data:[^;]+;base64,/, ''));
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) {
-        out[i] = bin.charCodeAt(i);
-      }
-      return { bytes: out, mimeType };
+      return {
+        bytes: base64ToUint8(res.data.replace(/^data:[^;]+;base64,/, '')),
+        mimeType,
+      };
     }
     return {
       bytes: new Uint8Array(res.data as ArrayBuffer),
@@ -1153,6 +1148,24 @@ export async function fetchWifiLanFileBytes(
   };
 }
 
+export async function downloadRemoteItemBytes(
+  connection: NetworkConnection,
+  item: LanRemoteItem
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  if (connection.protocol === 'SMB' && item.smbPath) {
+    return downloadSmbShareBytes(connection, item.smbPath);
+  }
+  if (connection.protocol === 'FTP' && item.ftpPath) {
+    return downloadFtpShareBytes(connection, item.ftpPath);
+  }
+  return fetchWifiLanFileBytes(
+    item.url,
+    connection.username,
+    connection.password,
+    connection.anonymous
+  );
+}
+
 export async function uploadWifiLanFile(
   connection: NetworkConnection,
   subPath: string,
@@ -1169,10 +1182,6 @@ export async function uploadWifiLanFile(
       throw new Error('Ouvrez d’abord un dossier ou partage SMB avant d’envoyer un fichier.');
     }
     const isAnon = isAnonymousConnection(connection);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      bin += String.fromCharCode(bytes[i]);
-    }
     await PivotDeviceSync.uploadSmbFile({
       host: connection.host,
       port: connection.port || 445,
@@ -1180,7 +1189,7 @@ export async function uploadWifiLanFile(
       password: isAnon ? '' : connection.password || '',
       anonymous: isAnon,
       path: `/${cleanSub}/${fileName}`,
-      dataBase64: btoa(bin),
+      dataBase64: uint8ToBase64(bytes),
     });
     return;
   }
@@ -1191,10 +1200,6 @@ export async function uploadWifiLanFile(
     }
     const isAnon = isAnonymousConnection(connection);
     const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      bin += String.fromCharCode(bytes[i]);
-    }
     await PivotDeviceSync.uploadFtpFile({
       host: connection.host,
       port: connection.port || 21,
@@ -1202,7 +1207,7 @@ export async function uploadWifiLanFile(
       password: isAnon ? '' : connection.password || '',
       anonymous: isAnon,
       path: `${prefix}/${fileName}`,
-      dataBase64: btoa(bin),
+      dataBase64: uint8ToBase64(bytes),
     });
     return;
   }
@@ -1221,19 +1226,31 @@ export async function uploadWifiLanFile(
     : `${baseUrl}/upload?name=${encodeURIComponent(fileName)}`;
 
   if (Capacitor.isNativePlatform()) {
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      bin += String.fromCharCode(bytes[i]);
+    if (isWebDav) {
+      const res = await PivotDeviceSync.webdavRequest({
+        url: targetUrl,
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType,
+          ...authHeaders,
+        },
+        bodyBase64: uint8ToBase64(bytes),
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Envoi WebDAV refusé (HTTP ${res.status}).`);
+      }
+      return;
     }
+
     const res = await CapacitorHttp.request({
       url: targetUrl,
-      method: isWebDav ? 'PUT' : 'POST',
+      method: 'POST',
       headers: {
         'Content-Type': mimeType,
         'X-File-Name': encodeURIComponent(fileName),
         ...authHeaders,
       },
-      data: btoa(bin),
+      data: uint8ToBase64(bytes),
       responseType: 'text',
     });
     if (res.status < 200 || res.status >= 300) {
@@ -1254,4 +1271,369 @@ export async function uploadWifiLanFile(
   if (!res.ok) {
     throw new Error(`Envoi Wi-Fi refusé (HTTP ${res.status}).`);
   }
+}
+
+export async function createRemoteFolder(
+  connection: NetworkConnection,
+  subPath: string,
+  folderName: string
+): Promise<void> {
+  const cleanName = folderName.trim().replace(/[/\\]/g, '_');
+  if (!cleanName) {
+    throw new Error('Nom de dossier requis.');
+  }
+
+  if (connection.protocol === 'SMB') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La création de dossier SMB nécessite l’application Android Pivot.');
+    }
+    const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+    if (!cleanSub) {
+      throw new Error('Ouvrez d’abord un partage SMB avant de créer un dossier.');
+    }
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.createSmbFolder({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: `/${cleanSub}/${cleanName}`,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'FTP') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La création de dossier FTP nécessite l’application Android Pivot.');
+    }
+    const isAnon = isAnonymousConnection(connection);
+    const prefix = subPath ? `/${subPath.replace(/^\/+|\/+$/g, '')}` : '';
+    await PivotDeviceSync.createFtpFolder({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: `${prefix}/${cleanName}`,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'WebDAV') {
+    const baseUrl = normalizeLanUrl(connection.host, connection.port);
+    const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+    const targetUrl = `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(cleanName)}/`;
+    const authHeaders = buildBasicAuthHeaders(
+      connection.username,
+      connection.password,
+      connection.anonymous
+    );
+    if (Capacitor.isNativePlatform()) {
+      const res = await PivotDeviceSync.webdavRequest({
+        url: targetUrl,
+        method: 'MKCOL',
+        headers: authHeaders,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Création de dossier WebDAV refusée (HTTP ${res.status}).`);
+      }
+      return;
+    }
+    const res = await fetch(targetUrl, {
+      method: 'MKCOL',
+      headers: authHeaders,
+    });
+    if (!res.ok) {
+      throw new Error(`Création de dossier WebDAV refusée (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `La création de dossier n'est pas prise en charge par le serveur ${connection.protocol}.`
+  );
+}
+
+export async function deleteRemoteItem(
+  connection: NetworkConnection,
+  item: LanRemoteItem
+): Promise<void> {
+  if (item.isShare) {
+    throw new Error('Impossible de supprimer la racine d’un partage réseau.');
+  }
+
+  if (connection.protocol === 'SMB') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La suppression SMB nécessite l’application Android Pivot.');
+    }
+    if (!item.smbPath) throw new Error('Chemin SMB introuvable.');
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.deleteSmbPath({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: item.smbPath,
+      isDirectory: item.isDirectory,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'FTP') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La suppression FTP nécessite l’application Android Pivot.');
+    }
+    if (!item.ftpPath) throw new Error('Chemin FTP introuvable.');
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.deleteFtpPath({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: item.ftpPath,
+      isDirectory: item.isDirectory,
+    });
+    return;
+  }
+
+  const authHeaders = buildBasicAuthHeaders(
+    connection.username,
+    connection.password,
+    connection.anonymous
+  );
+
+  if (Capacitor.isNativePlatform()) {
+    if (connection.protocol === 'WebDAV') {
+      const res = await PivotDeviceSync.webdavRequest({
+        url: item.url,
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Suppression refusée (HTTP ${res.status}).`);
+      }
+      return;
+    }
+
+    const res = await CapacitorHttp.request({
+      url: item.url,
+      method: 'DELETE',
+      headers: authHeaders,
+      responseType: 'text',
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Suppression Wi-Fi refusée (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
+  const res = await fetch(item.url, {
+    method: 'DELETE',
+    headers: authHeaders,
+  });
+  if (!res.ok) {
+    throw new Error(`Suppression réseau refusée (HTTP ${res.status}).`);
+  }
+}
+
+export async function renameRemoteItem(
+  connection: NetworkConnection,
+  item: LanRemoteItem,
+  newName: string
+): Promise<void> {
+  const cleanName = newName.trim().replace(/[/\\]/g, '_');
+  if (!cleanName || cleanName === item.name) return;
+  if (item.isShare) {
+    throw new Error('Impossible de renommer un partage réseau racine.');
+  }
+
+  if (connection.protocol === 'SMB') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le renommage SMB nécessite l’application Android Pivot.');
+    }
+    const fromPath = item.smbPath || '';
+    const parent = fromPath.replace(/\/[^/]+$/, '');
+    const toPath = `${parent}/${cleanName}`;
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.renameSmbPath({
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      fromPath,
+      toPath,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'FTP') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le renommage FTP nécessite l’application Android Pivot.');
+    }
+    const fromPath = item.ftpPath || '';
+    const lastSlash = fromPath.lastIndexOf('/');
+    const parent = lastSlash > 0 ? fromPath.slice(0, lastSlash) : '';
+    const toPath = `${parent}/${cleanName}`;
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.renameFtpPath({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      fromPath,
+      toPath,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'WebDAV') {
+    const authHeaders = buildBasicAuthHeaders(
+      connection.username,
+      connection.password,
+      connection.anonymous
+    );
+    const urlObj = new URL(item.url);
+    const trimmedPath = urlObj.pathname.replace(/\/+$/, '');
+    const parentPath = trimmedPath.replace(/\/[^/]+$/, '');
+    const destUrl = `${urlObj.origin}${parentPath}/${encodeURIComponent(cleanName)}${
+      item.isDirectory ? '/' : ''
+    }`;
+    const headers = {
+      ...authHeaders,
+      Destination: destUrl,
+      Overwrite: 'T',
+    };
+    if (Capacitor.isNativePlatform()) {
+      const res = await PivotDeviceSync.webdavRequest({
+        url: item.url,
+        method: 'MOVE',
+        headers,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Renommage WebDAV refusé (HTTP ${res.status}).`);
+      }
+      return;
+    }
+    const res = await fetch(item.url, {
+      method: 'MOVE',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`Renommage WebDAV refusé (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `Le renommage direct n'est pas pris en charge sur ${connection.protocol}.`
+  );
+}
+
+export async function moveRemoteItem(
+  connection: NetworkConnection,
+  item: LanRemoteItem,
+  targetSubPath: string
+): Promise<void> {
+  if (item.isShare) {
+    throw new Error('Impossible de déplacer la racine d’un partage réseau.');
+  }
+  const cleanTarget = targetSubPath.replace(/^\/+|\/+$/g, '');
+
+  if (connection.protocol === 'SMB') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le déplacement SMB nécessite l’application Android Pivot.');
+    }
+    if (!cleanTarget) {
+      throw new Error('Choisissez un partage ou dossier SMB de destination.');
+    }
+    const fromPath = item.smbPath || '';
+    const toPath = `/${cleanTarget}/${item.name}`;
+    const fromShare = fromPath.replace(/^\/+/, '').split('/')[0] || '';
+    const toShare = cleanTarget.split('/')[0] || '';
+    if (fromShare.toLowerCase() === toShare.toLowerCase()) {
+      const isAnon = isAnonymousConnection(connection);
+      await PivotDeviceSync.renameSmbPath({
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        fromPath,
+        toPath,
+      });
+      return;
+    }
+
+    if (item.isDirectory) {
+      throw new Error('Le déplacement d’un dossier doit rester dans le même partage SMB.');
+    }
+    const { bytes, mimeType } = await downloadSmbShareBytes(connection, fromPath);
+    await uploadWifiLanFile(connection, cleanTarget, item.name, bytes, mimeType);
+    await deleteRemoteItem(connection, item);
+    return;
+  }
+
+  if (connection.protocol === 'FTP') {
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le déplacement FTP nécessite l’application Android Pivot.');
+    }
+    const fromPath = item.ftpPath || '';
+    const toPath = `${cleanTarget ? `/${cleanTarget}` : ''}/${item.name}`;
+    const isAnon = isAnonymousConnection(connection);
+    await PivotDeviceSync.renameFtpPath({
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username,
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      fromPath,
+      toPath,
+    });
+    return;
+  }
+
+  if (connection.protocol === 'WebDAV') {
+    const baseUrl = normalizeLanUrl(connection.host, connection.port);
+    const destUrl = `${baseUrl}/${cleanTarget ? `${cleanTarget}/` : ''}${encodeURIComponent(
+      item.name
+    )}${item.isDirectory ? '/' : ''}`;
+    const authHeaders = buildBasicAuthHeaders(
+      connection.username,
+      connection.password,
+      connection.anonymous
+    );
+    const headers = {
+      ...authHeaders,
+      Destination: destUrl,
+      Overwrite: 'T',
+    };
+    if (Capacitor.isNativePlatform()) {
+      const res = await PivotDeviceSync.webdavRequest({
+        url: item.url,
+        method: 'MOVE',
+        headers,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Déplacement WebDAV refusé (HTTP ${res.status}).`);
+      }
+      return;
+    }
+    const res = await fetch(item.url, {
+      method: 'MOVE',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`Déplacement WebDAV refusé (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `Le déplacement entre dossiers du serveur n'est pas pris en charge sur ${connection.protocol}.`
+  );
 }

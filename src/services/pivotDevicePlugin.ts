@@ -183,6 +183,32 @@ export interface PivotDeviceSyncPlugin {
     path: string;
     dataBase64: string;
   }): Promise<{ uploaded: boolean }>;
+  createFtpFolder(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path: string;
+  }): Promise<{ created: boolean }>;
+  deleteFtpPath(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path: string;
+    isDirectory?: boolean;
+  }): Promise<{ deleted: boolean }>;
+  renameFtpPath(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    fromPath: string;
+    toPath: string;
+  }): Promise<{ renamed: boolean }>;
   browseSmb(options: {
     host: string;
     port?: number;
@@ -218,6 +244,32 @@ export interface PivotDeviceSyncPlugin {
     path: string;
     dataBase64: string;
   }): Promise<{ uploaded: boolean }>;
+  createSmbFolder(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path: string;
+  }): Promise<{ created: boolean }>;
+  deleteSmbPath(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    path: string;
+    isDirectory?: boolean;
+  }): Promise<{ deleted: boolean }>;
+  renameSmbPath(options: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    anonymous?: boolean;
+    fromPath: string;
+    toPath: string;
+  }): Promise<{ renamed: boolean }>;
   webdavRequest(options: {
     url: string;
     method: string;
