@@ -513,6 +513,12 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               />
             </label>
 
+            {protocol === 'SMB' && anonymous && (
+              <p className="text-[11px] text-slate-500 px-1 -mt-1.5">
+                Windows 10/11 : si un identifiant est réclamé malgré tout, désactivez « Partage protégé par mot de passe » dans les paramètres de partage avancés du PC.
+              </p>
+            )}
+
             {!anonymous && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>

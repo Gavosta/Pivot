@@ -1027,15 +1027,44 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   : 'Partage local détecté'}
               </p>
               <p>{error}</p>
+              {activeConn.protocol === 'SMB' && showAuthBar && (
+                <div className="p-3 rounded-lg bg-white/80 border border-amber-200/80 text-xs text-slate-700 space-y-1.5">
+                  <p className="font-semibold text-slate-900">
+                    Aucun mot de passe créé sur cet appareil ?
+                  </p>
+                  <p>
+                    Par défaut, Windows 10/11 bloque l&apos;accès réseau sans mot de passe même si aucun code n&apos;a été configuré :
+                  </p>
+                  <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-600">
+                    <li>
+                      <span className="font-medium text-slate-800">Option sans mot de passe (Windows) :</span>{' '}
+                      Paramètres → Réseau et Internet → Paramètres réseau avancés → Paramètres de partage avancés → Tous les réseaux → Désactivez{' '}
+                      <span className="font-medium text-slate-800">« Partage protégé par mot de passe »</span>, puis autorisez « Tout le monde » dans Propriétés du dossier → Partage.
+                    </li>
+                    <li>
+                      <span className="font-medium text-slate-800">Option avec session :</span>{' '}
+                      Saisissez le nom d&apos;utilisateur et le mot de passe du compte Windows/Mac (pas le code PIN Windows).
+                    </li>
+                  </ul>
+                </div>
+              )}
               {supportsTransfer && (
                 <div className="flex flex-wrap gap-2 pt-1">
-                  {!draftAnon && (
+                  {(!draftAnon || activeConn.protocol === 'SMB') && (
                     <button
                       type="button"
-                      onClick={handleToggleAnonymousQuick}
+                      onClick={() => {
+                        if (draftAnon) {
+                          void loadDirectory(subPath);
+                        } else {
+                          void handleToggleAnonymousQuick();
+                        }
+                      }}
                       className="h-8 px-3 rounded-lg bg-white border border-amber-300 text-amber-950 text-xs font-semibold hover:bg-amber-100"
                     >
-                      Essayer en mode anonyme
+                      {draftAnon
+                        ? 'Réessayer sans mot de passe'
+                        : 'Essayer en mode anonyme'}
                     </button>
                   )}
                   <button

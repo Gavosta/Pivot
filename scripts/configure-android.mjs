@@ -149,7 +149,14 @@ if (fs.existsSync(buildGradlePath)) {
       `dependencies {
     implementation 'com.hierynomus:smbj:0.14.0'
     implementation 'com.rapid7.client:dcerpc:0.12.13'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.79'
     implementation 'org.slf4j:slf4j-nop:1.7.36'`
+    );
+  } else if (!gradle.includes('org.bouncycastle:bcprov-jdk18on')) {
+    gradle = gradle.replace(
+      /dependencies\s*\{/,
+      `dependencies {
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.79'`
     );
   }
 
@@ -290,9 +297,12 @@ import com.hierynomus.mssmb2.SMB2CreateDisposition;
 import com.hierynomus.mssmb2.SMB2CreateOptions;
 import com.hierynomus.mssmb2.SMB2Dialect;
 import com.hierynomus.mssmb2.SMB2ShareAccess;
+import com.hierynomus.mssmb2.SMBApiException;
+import com.hierynomus.security.bc.BCSecurityProvider;
 import com.hierynomus.smbj.SMBClient;
 import com.hierynomus.smbj.SmbConfig;
 import com.hierynomus.smbj.auth.AuthenticationContext;
+import com.hierynomus.smbj.common.SMBRuntimeException;
 import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
 import com.hierynomus.smbj.share.DiskShare;
@@ -3718,30 +3728,60 @@ public class PivotDeviceSyncPlugin extends Plugin {
     // Native SMB2/SMB3 Client (via SMBJ + Rapid7 DCE-RPC)
     // =========================================================================
 
+    private SmbConfig buildSmbConfig(int soTimeoutSec, int dialectMode, SocketFactory socketFactory) {
+        SmbConfig.Builder builder = SmbConfig.builder()
+            .withTimeout(10, TimeUnit.SECONDS)
+            .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
+            .withSecurityProvider(new BCSecurityProvider())
+            .withSigningRequired(false)
+            .withEncryptData(false)
+            .withDfsEnabled(false);
+
+        if (dialectMode == 1) {
+            // Pure SMB2 fallback for routers/devices with incomplete SMB3 implementation
+            builder.withMultiProtocolNegotiate(false)
+                .withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        } else if (dialectMode == 2) {
+            // Legacy SMB1->SMB2 multi-protocol negotiate fallback
+            builder.withMultiProtocolNegotiate(true)
+                .withDialects(
+                    SMB2Dialect.SMB_3_1_1,
+                    SMB2Dialect.SMB_3_0_2,
+                    SMB2Dialect.SMB_3_0,
+                    SMB2Dialect.SMB_2_1,
+                    SMB2Dialect.SMB_2_0_2
+                );
+        } else {
+            // Mode 0 (default): Pure SMB2/SMB3 negotiate (compatible with Windows 11/Samba where SMB1 is disabled)
+            builder.withMultiProtocolNegotiate(false)
+                .withDialects(
+                    SMB2Dialect.SMB_3_1_1,
+                    SMB2Dialect.SMB_3_0_2,
+                    SMB2Dialect.SMB_3_0,
+                    SMB2Dialect.SMB_2_1,
+                    SMB2Dialect.SMB_2_0_2
+                );
+        }
+
+        if (socketFactory != null) {
+            builder.withSocketFactory(socketFactory);
+        }
+        return builder.build();
+    }
+
     private Connection openSmbConnectionWithConfig(
         SMBClient[] outClient,
         String host,
         int port,
         int soTimeoutSec,
         Network wifiNet,
-        boolean smb2Only
+        int dialectMode
     ) throws Exception {
         int targetPort = port > 0 ? port : 445;
         if (wifiNet != null && isPrivateLanIpv4(host)) {
             SMBClient wifiClient = null;
             try {
-                SmbConfig.Builder wifiBuilder = SmbConfig.builder()
-                    .withTimeout(10, TimeUnit.SECONDS)
-                    .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
-                    .withSigningRequired(false)
-                    .withEncryptData(false)
-                    .withDfsEnabled(false)
-                    .withMultiProtocolNegotiate(!smb2Only)
-                    .withSocketFactory(wifiNet.getSocketFactory());
-                if (smb2Only) {
-                    wifiBuilder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
-                }
-                wifiClient = new SMBClient(wifiBuilder.build());
+                wifiClient = new SMBClient(buildSmbConfig(soTimeoutSec, dialectMode, wifiNet.getSocketFactory()));
                 Connection conn = wifiClient.connect(host, targetPort);
                 outClient[0] = wifiClient;
                 return conn;
@@ -3751,17 +3791,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
             }
         }
-        SmbConfig.Builder defaultBuilder = SmbConfig.builder()
-            .withTimeout(10, TimeUnit.SECONDS)
-            .withSoTimeout(soTimeoutSec, TimeUnit.SECONDS)
-            .withSigningRequired(false)
-            .withEncryptData(false)
-            .withDfsEnabled(false)
-            .withMultiProtocolNegotiate(!smb2Only);
-        if (smb2Only) {
-            defaultBuilder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
-        }
-        SMBClient defaultClient = new SMBClient(defaultBuilder.build());
+        SMBClient defaultClient = new SMBClient(buildSmbConfig(soTimeoutSec, dialectMode, null));
         try {
             Connection conn = defaultClient.connect(host, targetPort);
             outClient[0] = defaultClient;
@@ -3772,16 +3802,101 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
-    private boolean isTransportOrReachabilityException(Exception ex) {
-        if (ex == null) return false;
-        if (ex instanceof SocketTimeoutException || ex instanceof java.net.ConnectException) return true;
-        String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase(Locale.ROOT) : "";
-        return msg.contains("failed to connect")
-            || msg.contains("timed out")
-            || msg.contains("ehostunreach")
-            || msg.contains("enetunreach")
-            || msg.contains("econnrefused")
-            || msg.contains("connection refused");
+    private boolean isTransportOrReachabilityException(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof SocketTimeoutException || cur instanceof java.net.ConnectException) return true;
+            String msg = cur.getMessage() != null ? cur.getMessage().toLowerCase(Locale.ROOT) : "";
+            if (msg.contains("failed to connect")
+                || msg.contains("timed out")
+                || msg.contains("ehostunreach")
+                || msg.contains("enetunreach")
+                || msg.contains("econnrefused")
+                || msg.contains("connection refused")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private boolean isSmbAuthRejection(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof SMBApiException) {
+                String m = cur.getMessage() != null ? cur.getMessage().toUpperCase(Locale.ROOT) : "";
+                if (m.contains("STATUS_LOGON_FAILURE")
+                    || m.contains("STATUS_ACCESS_DENIED")
+                    || m.contains("STATUS_ACCOUNT_DISABLED")
+                    || m.contains("STATUS_WRONG_PASSWORD")
+                    || m.contains("STATUS_NO_SUCH_USER")
+                    || m.contains("STATUS_ACCOUNT_RESTRICTION")
+                    || m.contains("STATUS_PASSWORD_EXPIRED")
+                    || m.contains("STATUS_LOGON_TYPE_NOT_GRANTED")
+                    || m.contains("STATUS_ACCOUNT_LOCKED_OUT")
+                    || m.contains("0XC000006D")
+                    || m.contains("0XC0000022")
+                    || m.contains("0XC0000072")
+                    || m.contains("0XC000006A")
+                    || m.contains("0XC0000064")) {
+                    return true;
+                }
+            }
+            String m = cur.getMessage() != null ? cur.getMessage().toUpperCase(Locale.ROOT) : "";
+            if (m.contains("STATUS_LOGON_FAILURE")
+                || m.contains("STATUS_ACCESS_DENIED")
+                || m.contains("STATUS_ACCOUNT_DISABLED")
+                || m.contains("STATUS_WRONG_PASSWORD")
+                || m.contains("STATUS_NO_SUCH_USER")
+                || m.contains("STATUS_ACCOUNT_RESTRICTION")
+                || m.contains("LOGON_FAILURE")) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private String extractRootDetail(Throwable ex) {
+        if (ex == null) return "";
+        Throwable cur = ex;
+        String best = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+        while (cur != null) {
+            if (cur.getMessage() != null && !cur.getMessage().trim().isEmpty()) {
+                best = cur.getMessage().trim();
+            }
+            cur = cur.getCause();
+        }
+        return best;
+    }
+
+    private boolean isPasswordlessUserFlag(String user, boolean anonymous) {
+        String cleanUser = user == null ? "" : user.trim();
+        String lowerUser = cleanUser.toLowerCase(Locale.ROOT);
+        return anonymous
+            || cleanUser.isEmpty()
+            || lowerUser.equals("invité")
+            || lowerUser.equals("invite")
+            || lowerUser.equals("anonymous")
+            || lowerUser.equals("guest")
+            || lowerUser.equals("tout le monde")
+            || lowerUser.equals("everyone");
+    }
+
+    private AuthenticationContext[] buildPasswordlessContexts() {
+        return new AuthenticationContext[] {
+            AuthenticationContext.guest(),
+            new AuthenticationContext("Guest", new char[0], ""),
+            AuthenticationContext.anonymous(),
+            new AuthenticationContext("", new char[0], ""),
+            new AuthenticationContext("Guest", new char[0], "WORKGROUP"),
+            new AuthenticationContext("guest", new char[0], ""),
+            new AuthenticationContext("Invité", new char[0], ""),
+            new AuthenticationContext("anonymous", new char[0], ""),
+            new AuthenticationContext("nobody", new char[0], ""),
+            new AuthenticationContext("Everyone", new char[0], ""),
+            new AuthenticationContext("Tout le monde", new char[0], "")
+        };
     }
 
     private Session openAndAuthenticateSmb(
@@ -3797,15 +3912,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
     ) throws Exception {
         String cleanUser = user == null ? "" : user.trim();
         String cleanPass = pass == null ? "" : pass;
-        String lowerUser = cleanUser.toLowerCase(Locale.ROOT);
-        boolean useAnon = anonymous
-            || cleanUser.isEmpty()
-            || lowerUser.equals("invité")
-            || lowerUser.equals("invite")
-            || lowerUser.equals("anonymous")
-            || lowerUser.equals("guest")
-            || lowerUser.equals("tout le monde")
-            || lowerUser.equals("everyone");
+        boolean useAnon = isPasswordlessUserFlag(cleanUser, anonymous);
 
         if (!useAnon) {
             String domain = "";
@@ -3821,42 +3928,61 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     domain = cleanUser.substring(at + 1);
                 }
             }
-            SMBClient[] tmpClient = new SMBClient[1];
-            Connection conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, false);
-            try {
-                Session s = conn.authenticate(new AuthenticationContext(account, cleanPass.toCharArray(), domain));
-                outClient[0] = tmpClient[0];
-                outConn[0] = conn;
-                return s;
-            } catch (Exception ex) {
-                try { conn.close(); } catch (Exception ignored) {}
-                try { if (tmpClient[0] != null) tmpClient[0].close(); } catch (Exception ignored) {}
-                // If user supplied a username with empty password and that failed, try passwordless guest/anonymous before giving up
-                if (!cleanPass.isEmpty()) {
-                    throw new Exception("AUTH_REQUIRED: Identifiant ou mot de passe SMB refusé (" + ex.getMessage() + ").");
+            Exception credEx = null;
+            for (int dialectMode : new int[] { 0, 1, 2 }) {
+                SMBClient[] tmpClient = new SMBClient[1];
+                Connection conn = null;
+                try {
+                    conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, dialectMode);
+                    Session s = conn.authenticate(new AuthenticationContext(account, cleanPass.toCharArray(), domain));
+                    outClient[0] = tmpClient[0];
+                    outConn[0] = conn;
+                    return s;
+                } catch (Exception ex) {
+                    if (conn != null) {
+                        try { conn.close(); } catch (Exception ignored) {}
+                    }
+                    if (tmpClient[0] != null) {
+                        try { tmpClient[0].close(); } catch (Exception ignored) {}
+                    }
+                    if (isTransportOrReachabilityException(ex)) {
+                        throw ex;
+                    }
+                    credEx = ex;
+                    if (isSmbAuthRejection(ex)) {
+                        break;
+                    }
                 }
+            }
+            // If user supplied a username with empty password and that failed, try passwordless guest/anonymous before giving up
+            if (!cleanPass.isEmpty()) {
+                String detail = extractRootDetail(credEx);
+                if (isSmbAuthRejection(credEx)) {
+                    throw new Exception("AUTH_REQUIRED: Identifiant ou mot de passe SMB refusé (" + detail + ").");
+                }
+                throw new Exception("Connexion SMB impossible vers " + host + (detail.isEmpty() ? "." : " (" + detail + ")."));
             }
         }
 
         // Passwordless / Guest / Anonymous: try each context on a BRAND-NEW Connection so a failed NTLM state never taints the next attempt.
-        AuthenticationContext[] contexts = new AuthenticationContext[] {
+        AuthenticationContext[] fullContexts = buildPasswordlessContexts();
+        AuthenticationContext[] fallbackContexts = new AuthenticationContext[] {
             AuthenticationContext.guest(),
             AuthenticationContext.anonymous(),
-            new AuthenticationContext("Guest", new char[0], "WORKGROUP"),
-            new AuthenticationContext("Invité", new char[0], ""),
-            new AuthenticationContext("anonymous", new char[0], ""),
-            new AuthenticationContext("nobody", new char[0], ""),
-            new AuthenticationContext("Everyone", new char[0], "")
+            new AuthenticationContext("", new char[0], ""),
+            new AuthenticationContext("Guest", new char[0], "WORKGROUP")
         };
 
         Exception lastAuthEx = null;
-        boolean[] dialectModes = new boolean[] { false, true };
-        for (boolean smb2Only : dialectModes) {
-            for (AuthenticationContext ctx : contexts) {
+        boolean sawAuthRejection = false;
+        int[] dialectModes = new int[] { 0, 1, 2 };
+        for (int dialectMode : dialectModes) {
+            AuthenticationContext[] list = (dialectMode == 0 || !sawAuthRejection) ? fullContexts : fallbackContexts;
+            for (AuthenticationContext ctx : list) {
                 SMBClient[] tmpClient = new SMBClient[1];
                 Connection conn = null;
                 try {
-                    conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, smb2Only);
+                    conn = openSmbConnectionWithConfig(tmpClient, host, port, soTimeoutSec, wifiNet, dialectMode);
                     Session session = conn.authenticate(ctx);
                     outClient[0] = tmpClient[0];
                     outConn[0] = conn;
@@ -3871,17 +3997,68 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     if (isTransportOrReachabilityException(ex)) {
                         throw ex;
                     }
+                    if (isSmbAuthRejection(ex)) {
+                        sawAuthRejection = true;
+                    }
                     lastAuthEx = ex;
                 }
             }
         }
 
-        String detail = lastAuthEx != null && lastAuthEx.getMessage() != null ? lastAuthEx.getMessage() : "";
+        String detail = extractRootDetail(lastAuthEx);
+        if (sawAuthRejection) {
+            throw new Exception(
+                "AUTH_REQUIRED: " + host + " exige une identification SMB même sans mot de passe créé"
+                    + (detail.isEmpty() ? "" : " (" + detail + ")")
+                    + ". Sur Windows 10/11, ouvrez Paramètres réseau avancés → Paramètres de partage avancés → Tous les réseaux → Désactivez « Partage protégé par mot de passe » (et vérifiez « Tout le monde » dans Propriétés du dossier → Partage), ou connectez-vous avec votre compte Windows (mot de passe, pas code PIN)."
+            );
+        }
         throw new Exception(
-            "AUTH_REQUIRED: " + host + " a refusé la connexion sans mot de passe"
-                + (detail.isEmpty() ? "" : " (" + detail + ")")
-                + ". Sur Windows 10/11, vérifiez dans les propriétés du dossier partagé → Partage → Autorisations que « Tout le monde » a l'accès en lecture, ou saisissez un compte Windows."
+            "Échec de négociation SMB avec " + host + (detail.isEmpty() ? "." : " (" + detail + ").")
         );
+    }
+
+    private List<String> listSmbShareNames(Session session) {
+        List<String> shareNames = new ArrayList<>();
+        try {
+            RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
+            ServerService serverService = new ServerService(transport);
+            try {
+                List<NetShareInfo1> shares1 = serverService.getShares1();
+                for (NetShareInfo1 sh : shares1) {
+                    String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
+                    if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
+                        shareNames.add(sName);
+                    }
+                }
+            } catch (Exception lvl1Ex) {
+                List<NetShareInfo0> shares0 = serverService.getShares0();
+                for (NetShareInfo0 sh : shares0) {
+                    String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
+                    if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
+                        shareNames.add(sName);
+                    }
+                }
+            }
+        } catch (Exception rpcEx) {
+            // Fallback: probe standard share names (FR + EN) if IPC$ enumeration is restricted in Guest/Anonymous mode
+            String[] commonShares = new String[] {
+                "Public", "Users", "Utilisateurs", "Shared", "Share", "Partage",
+                "Documents", "Downloads", "Téléchargements", "Telechargements",
+                "Pictures", "Images", "Photos", "Desktop", "Bureau", "Media",
+                "Videos", "Vidéos", "Movies", "Films", "Music", "Musique",
+                "Data", "Files", "Fichiers", "Freebox", "Disque dur", "NAS", "Disk", "USB", "SharedDocs"
+            };
+            for (String cand : commonShares) {
+                try (Share testShare = session.connectShare(cand)) {
+                    if (testShare instanceof DiskShare && !shareNames.contains(cand)) {
+                        shareNames.add(cand);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return shareNames;
     }
 
     private String formatLanConnectionError(Exception ex, String host, int port, String contextLabel) {
@@ -3940,41 +4117,35 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 JSArray items = new JSArray();
                 if (cleanPath.isEmpty()) {
-                    List<String> shareNames = new ArrayList<>();
-                    try {
-                        RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
-                        ServerService serverService = new ServerService(transport);
-                        try {
-                            List<NetShareInfo1> shares1 = serverService.getShares1();
-                            for (NetShareInfo1 sh : shares1) {
-                                String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
-                                if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
-                                    shareNames.add(sName);
-                                }
-                            }
-                        } catch (Exception lvl1Ex) {
-                            List<NetShareInfo0> shares0 = serverService.getShares0();
-                            for (NetShareInfo0 sh : shares0) {
-                                String sName = sh.getNetName() != null ? sh.getNetName().toString() : "";
-                                if (!sName.isEmpty() && !sName.endsWith("$") && !shareNames.contains(sName)) {
-                                    shareNames.add(sName);
-                                }
-                            }
-                        }
-                    } catch (Exception rpcEx) {
-                        // Fallback: probe standard share names (FR + EN) if IPC$ enumeration is restricted in Guest mode
-                        String[] commonShares = new String[] {
-                            "Public", "Users", "Utilisateurs", "Shared", "Share", "Partage",
-                            "Documents", "Downloads", "Téléchargements", "Telechargements",
-                            "Pictures", "Images", "Desktop", "Bureau", "Media",
-                            "Videos", "Vidéos", "Movies", "Music", "Musique", "Data", "Files", "Fichiers"
+                    List<String> shareNames = listSmbShareNames(session);
+                    // On Windows/Samba, Guest vs Anonymous can authenticate yet see 0 shares on IPC$; retry the alternate passwordless identity if empty
+                    if (shareNames.isEmpty() && isPasswordlessUserFlag(user, anonymous)) {
+                        AuthenticationContext[] altContexts = new AuthenticationContext[] {
+                            AuthenticationContext.anonymous(),
+                            new AuthenticationContext("", new char[0], ""),
+                            new AuthenticationContext("Guest", new char[0], "WORKGROUP")
                         };
-                        for (String cand : commonShares) {
-                            try (Share testShare = session.connectShare(cand)) {
-                                if (testShare instanceof DiskShare) {
-                                    shareNames.add(cand);
+                        for (AuthenticationContext altCtx : altContexts) {
+                            SMBClient[] altClient = new SMBClient[1];
+                            Connection altConn = null;
+                            try {
+                                altConn = openSmbConnectionWithConfig(altClient, host, port, 10, wifiNet, 0);
+                                Session altSession = altConn.authenticate(altCtx);
+                                List<String> altShares = listSmbShareNames(altSession);
+                                if (!altShares.isEmpty()) {
+                                    shareNames = altShares;
+                                    try { altConn.close(); } catch (Exception ignored) {}
+                                    try { if (altClient[0] != null) altClient[0].close(); } catch (Exception ignored) {}
+                                    break;
                                 }
                             } catch (Exception ignored) {
+                            } finally {
+                                if (altConn != null) {
+                                    try { altConn.close(); } catch (Exception ignored) {}
+                                }
+                                if (altClient[0] != null) {
+                                    try { altClient[0].close(); } catch (Exception ignored) {}
+                                }
                             }
                         }
                     }
@@ -4021,6 +4192,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         obj.put("size", size);
                         items.put(obj);
                     }
+                } catch (SMBApiException shareEx) {
+                    if (isSmbAuthRejection(shareEx)) {
+                        throw new Exception(
+                            "AUTH_REQUIRED: Accès refusé au partage « " + shareName + " » (" + extractRootDetail(shareEx) + "). Vérifiez que « Tout le monde » a l'autorisation Lecture dans Propriétés du dossier → Partage → Partage avancé → Autorisations (et désactivez « Partage protégé par mot de passe » sous Windows)."
+                        );
+                    }
+                    throw shareEx;
                 }
 
                 JSObject res = new JSObject();
