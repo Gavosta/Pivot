@@ -1899,11 +1899,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 return;
             }
 
-            if (sharedFileIndex.isEmpty()) {
-                refreshSharedFileIndex();
-            }
-
             if (reqPath.startsWith("/file/")) {
+                if (sharedFileIndex.isEmpty()) {
+                    refreshSharedFileIndex();
+                }
                 String encodedId = reqPath.substring(6);
                 String id = URLDecoder.decode(encodedId, "UTF-8");
                 JSObject meta = sharedFileIndex.get(id);

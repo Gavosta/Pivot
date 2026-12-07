@@ -118,6 +118,7 @@ import {
   type DiscoveredLanHost,
   type LanScanProgress,
   getWifiStatus,
+  isElectronDesktop,
   probeLanEndpoint,
   scanLocalWifiNetwork,
   startWifiShareServer,
@@ -404,7 +405,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (isNativeAndroidDevice()) {
+    if (isNativeAndroidDevice() || isElectronDesktop()) {
       void startWifiShareServer(8765).catch(() => {});
     }
 
@@ -563,7 +564,7 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
-      if (isNativeAndroidDevice()) {
+      if (isNativeAndroidDevice() || isElectronDesktop()) {
         void startWifiShareServer(8765).catch(() => {});
       }
       runLocalWifiScan();

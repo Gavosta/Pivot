@@ -44,10 +44,19 @@ export interface LanScanProgress {
 
 export function isElectronDesktop(): boolean {
   if (typeof window === 'undefined') return false;
-  return Boolean(
+  if (
     (window as unknown as { pivotDesktop?: { isElectron?: boolean } }).pivotDesktop
       ?.isElectron
-  );
+  ) {
+    return true;
+  }
+  if (
+    typeof navigator !== 'undefined' &&
+    /\bElectron\//i.test(navigator.userAgent || '')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface DesktopProxyResponse {
@@ -776,12 +785,43 @@ export async function scanLocalWifiNetwork(options: {
       onFound?.(item);
     };
 
+    const parseNdjsonLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      try {
+        const evt = JSON.parse(line) as
+          | { type: 'host'; host: DiscoveredLanHost }
+          | {
+              type: 'progress' | 'done';
+              scanned: number;
+              total: number;
+              localIp: string | null;
+              subnet: string | null;
+            };
+        if (evt.type === 'host') {
+          pushDesktopHost(evt.host);
+        } else {
+          desktopIp = evt.localIp || desktopIp;
+          desktopSubnet = evt.subnet || desktopSubnet;
+          onProgress?.({
+            scanned: evt.scanned,
+            total: evt.total || 254,
+            localIp: desktopIp,
+            subnet: desktopSubnet,
+            mixedContentRestricted: false,
+          });
+        }
+      } catch {
+        // Ignore partial JSON line
+      }
+    };
+
     try {
       const res = await fetch('/__pivot_desktop/discover-lan', {
         signal,
         cache: 'no-store',
       });
-      if (res.ok && res.body) {
+      if (res.ok && res.body && typeof res.body.getReader === 'function') {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -791,38 +831,21 @@ export async function scanLocalWifiNetwork(options: {
           buffer += decoder.decode(value, { stream: true });
           let nlIdx = buffer.indexOf('\n');
           while (nlIdx >= 0) {
-            const line = buffer.slice(0, nlIdx).trim();
+            parseNdjsonLine(buffer.slice(0, nlIdx));
             buffer = buffer.slice(nlIdx + 1);
-            if (line) {
-              try {
-                const evt = JSON.parse(line) as
-                  | { type: 'host'; host: DiscoveredLanHost }
-                  | {
-                      type: 'progress' | 'done';
-                      scanned: number;
-                      total: number;
-                      localIp: string | null;
-                      subnet: string | null;
-                    };
-                if (evt.type === 'host') {
-                  pushDesktopHost(evt.host);
-                } else {
-                  desktopIp = evt.localIp || desktopIp;
-                  desktopSubnet = evt.subnet || desktopSubnet;
-                  onProgress?.({
-                    scanned: evt.scanned,
-                    total: evt.total || 254,
-                    localIp: desktopIp,
-                    subnet: desktopSubnet,
-                    mixedContentRestricted: false,
-                  });
-                }
-              } catch {
-                // Ignore partial JSON line
-              }
-            }
             nlIdx = buffer.indexOf('\n');
           }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const tailLine of buffer.split('\n')) {
+            parseNdjsonLine(tailLine);
+          }
+        }
+      } else if (res.ok) {
+        const text = await res.text();
+        for (const line of text.split('\n')) {
+          parseNdjsonLine(line);
         }
       }
     } catch {
