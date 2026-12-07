@@ -2078,6 +2078,318 @@ async function listDesktopDirectory(targetPath) {
   };
 }
 
+function streamFileWithRange(req, res, targetPath, mimeType, extraHeaders = {}) {
+  const stat = fs.statSync(targetPath);
+  const totalSize = stat.size;
+  const baseHeaders = {
+    ...extraHeaders,
+    'Content-Type': mimeType || 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+    'Cache-Control': 'no-store',
+  };
+  const rangeHeader = String(req.headers.range || '');
+  if (rangeHeader.startsWith('bytes=') && totalSize > 0) {
+    const spec = rangeHeader.slice(6).trim();
+    const dash = spec.indexOf('-');
+    let start = 0;
+    let end = totalSize - 1;
+    if (dash >= 0) {
+      const sPart = spec.slice(0, dash).trim();
+      const ePart = spec.slice(dash + 1).trim();
+      if (sPart) start = Number.parseInt(sPart, 10) || 0;
+      if (ePart) end = Number.parseInt(ePart, 10) || totalSize - 1;
+    }
+    if (start < 0) start = 0;
+    if (end >= totalSize) end = totalSize - 1;
+    if (start > end) start = 0;
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      ...baseHeaders,
+      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+      'Content-Length': String(chunkSize),
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(targetPath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    ...baseHeaders,
+    'Content-Length': String(totalSize),
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(targetPath).pipe(res);
+}
+
+function pipeStreamToFile(readable, destPath) {
+  return new Promise((resolve, reject) => {
+    let written = 0;
+    const ws = fs.createWriteStream(destPath);
+    readable.on('data', (chunk) => {
+      written += chunk.length;
+    });
+    readable.on('error', (err) => {
+      ws.destroy();
+      reject(err);
+    });
+    ws.on('error', reject);
+    ws.on('finish', () => resolve(written));
+    readable.pipe(ws);
+  });
+}
+
+function openDesktopHttpStream(targetUrl, method, headers = {}, hop = 0) {
+  return new Promise((resolve, reject) => {
+    if (hop > 5) {
+      reject(new Error('Trop de redirections HTTP'));
+      return;
+    }
+    const parsed = new URL(targetUrl);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const cleanHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v != null && k.toLowerCase() !== 'host') {
+        cleanHeaders[k] = v;
+      }
+    }
+    const req = mod.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: String(method || 'GET').toUpperCase(),
+        headers: cleanHeaders,
+        timeout: 180000,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const status = res.statusCode || 200;
+        if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          openDesktopHttpStream(nextUrl, method, headers, hop + 1).then(resolve, reject);
+          return;
+        }
+        if (status >= 400) {
+          res.resume();
+          reject(new Error(`Erreur serveur distant HTTP ${status}`));
+          return;
+        }
+        resolve(res);
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function createNodeFtpStreamConnection({ host, port = 21, username = 'anonymous', password = '', anonymous = false }) {
+  const socket = net.createConnection({ host, port: port || 21 });
+  socket.setTimeout(180000);
+  let buf = '';
+  const lineQueue = [];
+  let waiter = null;
+
+  socket.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() || '';
+    for (const l of lines) {
+      if (waiter) {
+        const fn = waiter;
+        waiter = null;
+        fn(l);
+      } else {
+        lineQueue.push(l);
+      }
+    }
+  });
+
+  const nextLine = () =>
+    lineQueue.length > 0
+      ? Promise.resolve(lineQueue.shift())
+      : new Promise((resolve, reject) => {
+          waiter = resolve;
+          socket.once('error', reject);
+          socket.once('close', () => reject(new Error('Connexion FTP fermée')));
+        });
+
+  const readResp = async () => {
+    let first = await nextLine();
+    if (/^\d{3}-/.test(first)) {
+      const code = first.slice(0, 3);
+      while (true) {
+        const next = await nextLine();
+        if (next.startsWith(`${code} `)) {
+          first = next;
+          break;
+        }
+      }
+    }
+    return first;
+  };
+
+  const cmd = async (line) => {
+    socket.write(`${line}\r\n`);
+    return readResp();
+  };
+
+  await new Promise((resolve, reject) => {
+    socket.once('connect', resolve);
+    socket.once('error', reject);
+  });
+  await readResp();
+  const effectiveUser = anonymous || !username ? 'anonymous' : username;
+  const effectivePass = anonymous ? 'anonymous@pivot' : password || '';
+  const rUser = await cmd(`USER ${effectiveUser}`);
+  if (rUser.startsWith('331')) {
+    const rPass = await cmd(`PASS ${effectivePass}`);
+    if (rPass.startsWith('5')) throw new Error(`Authentification FTP refusée : ${rPass}`);
+  } else if (rUser.startsWith('5')) {
+    throw new Error(`Utilisateur FTP refusé : ${rUser}`);
+  }
+  await cmd('TYPE I');
+  await cmd('OPTS UTF8 ON').catch(() => '');
+
+  const openPassive = async () => {
+    const pasv = await cmd('PASV');
+    const m = pasv.match(/\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)/);
+    if (!m) throw new Error(`Réponse PASV FTP invalide : ${pasv}`);
+    const dataHost = `${m[1]}.${m[2]}.${m[3]}.${m[4]}`;
+    const dataPort = Number.parseInt(m[5], 10) * 256 + Number.parseInt(m[6], 10);
+    const dataSock = net.createConnection({ host: dataHost, port: dataPort });
+    await new Promise((resolve, reject) => {
+      dataSock.once('connect', resolve);
+      dataSock.once('error', reject);
+    });
+    return dataSock;
+  };
+
+  return { socket, cmd, readResp, openPassive };
+}
+
+async function handleDesktopRemoteTransfer(payload) {
+  const { source, dest } = payload || {};
+  if (!source || !dest) {
+    throw new Error('Source et destination requises.');
+  }
+
+  let ftpSrc = null;
+  let ftpDst = null;
+  try {
+    let sourceStream = null;
+    let knownSize = -1;
+    const srcProto = String(source.protocol || '').toLowerCase();
+
+    if (srcProto === 'desktop-fs') {
+      const abs = normalizeDesktopPath(source.path);
+      knownSize = fs.statSync(abs).size;
+      sourceStream = fs.createReadStream(abs);
+    } else if (srcProto === 'smb') {
+      const unc = resolveUncPath(source.host, source.path);
+      knownSize = fs.statSync(unc).size;
+      sourceStream = fs.createReadStream(unc);
+    } else if (srcProto === 'ftp') {
+      ftpSrc = await createNodeFtpStreamConnection(source);
+      const sizeResp = await ftpSrc.cmd(`SIZE ${source.path}`).catch(() => '');
+      if (sizeResp.startsWith('213 ')) {
+        knownSize = Number.parseInt(sizeResp.slice(4).trim(), 10) || -1;
+      }
+      const dataSock = await ftpSrc.openPassive();
+      const retrResp = await ftpSrc.cmd(`RETR ${source.path}`);
+      if (retrResp.startsWith('5')) throw new Error(`Lecture FTP refusée : ${retrResp}`);
+      sourceStream = dataSock;
+    } else {
+      const res = await openDesktopHttpStream(source.url, 'GET', source.headers || {});
+      const cl = Number.parseInt(String(res.headers['content-length'] || ''), 10);
+      if (Number.isFinite(cl) && cl >= 0) knownSize = cl;
+      sourceStream = res;
+    }
+
+    const dstProto = String(dest.protocol || '').toLowerCase();
+    if (dstProto === 'desktop-fs') {
+      const abs = normalizeDesktopPath(dest.path);
+      await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+      const written = await pipeStreamToFile(sourceStream, abs);
+      return { transferred: true, bytes: written };
+    }
+    if (dstProto === 'smb') {
+      const unc = resolveUncPath(dest.host, dest.path);
+      await fs.promises.mkdir(path.dirname(unc), { recursive: true });
+      const written = await pipeStreamToFile(sourceStream, unc);
+      return { transferred: true, bytes: written };
+    }
+    if (dstProto === 'ftp') {
+      ftpDst = await createNodeFtpStreamConnection(dest);
+      const parts = String(dest.path || '').split('/').filter(Boolean);
+      parts.pop();
+      let acc = '';
+      for (const seg of parts) {
+        acc += `/${seg}`;
+        await ftpDst.cmd(`MKD ${acc}`).catch(() => '');
+      }
+      const dataSock = await ftpDst.openPassive();
+      const storResp = await ftpDst.cmd(`STOR ${dest.path}`);
+      if (storResp.startsWith('5')) throw new Error(`Envoi FTP refusé : ${storResp}`);
+      const written = await new Promise((resolve, reject) => {
+        let total = 0;
+        sourceStream.on('data', (c) => { total += c.length; });
+        sourceStream.on('error', reject);
+        dataSock.on('error', reject);
+        dataSock.on('finish', () => resolve(total));
+        sourceStream.pipe(dataSock);
+      });
+      await ftpDst.readResp().catch(() => '');
+      return { transferred: true, bytes: written };
+    }
+
+    // HTTP / WebDAV / Wi-Fi LAN streaming PUT/POST
+    const parsed = new URL(dest.url);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const outHeaders = { ...(dest.headers || {}) };
+    if (knownSize >= 0) {
+      outHeaders['Content-Length'] = String(knownSize);
+    }
+    const written = await new Promise((resolve, reject) => {
+      let total = 0;
+      const req = mod.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: `${parsed.pathname}${parsed.search}`,
+          method: String(dest.method || (dstProto === 'webdav' ? 'PUT' : 'POST')).toUpperCase(),
+          headers: outHeaders,
+          timeout: 180000,
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          res.resume();
+          if ((res.statusCode || 200) >= 400) {
+            reject(new Error(`Erreur serveur distant HTTP ${res.statusCode}`));
+          } else {
+            resolve(total);
+          }
+        }
+      );
+      req.on('error', reject);
+      sourceStream.on('data', (c) => { total += c.length; });
+      sourceStream.on('error', reject);
+      sourceStream.pipe(req);
+    });
+    return { transferred: true, bytes: written };
+  } finally {
+    if (ftpSrc && ftpSrc.socket) try { ftpSrc.socket.destroy(); } catch {}
+    if (ftpDst && ftpDst.socket) try { ftpDst.socket.destroy(); } catch {}
+  }
+}
+
 function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
   return new Promise((resolve) => {
     let activePort = port;
@@ -2085,8 +2397,9 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
       const hostnameLabel = `Pivot (${os.hostname()})`;
       const corsHeaders = {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-File-Name',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-File-Name, Range',
+        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
         Server: 'Pivot-WiFi-Share/1.0',
         'X-Pivot-Device': hostnameLabel,
         'Cache-Control': 'no-store',
@@ -2114,16 +2427,16 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
             rawName = decodeURIComponent(reqPath.slice(reqPath.lastIndexOf('/') + 1));
           }
           const safeName = path.basename(rawName || `transfert-${Date.now()}.bin`);
-          const bytes = await readRequestBody(req, 64 * 1024 * 1024);
           const downloadsDir = path.join(os.homedir(), 'Downloads');
           const destDir = fs.existsSync(downloadsDir) ? downloadsDir : os.homedir();
-          fs.writeFileSync(path.join(destDir, safeName), bytes);
+          const destPath = path.join(destDir, safeName);
+          const written = await pipeStreamToFile(req, destPath);
           refreshWindowsSharedIndex();
           res.writeHead(200, {
             ...corsHeaders,
             'Content-Type': 'application/json; charset=utf-8',
           });
-          res.end(JSON.stringify({ saved: true, name: safeName, size: bytes.length }));
+          res.end(JSON.stringify({ saved: true, name: safeName, size: written }));
           return;
         }
 
@@ -2172,12 +2485,7 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
             res.end(JSON.stringify({ deleted: true }));
             return;
           }
-          res.writeHead(200, {
-            ...corsHeaders,
-            'Content-Type': meta.mimeType || 'application/octet-stream',
-            'Content-Length': String(fs.statSync(meta.fullPath).size),
-          });
-          fs.createReadStream(meta.fullPath).pipe(res);
+          streamFileWithRange(req, res, meta.fullPath, meta.mimeType || 'application/octet-stream', corsHeaders);
           return;
         }
 
@@ -2341,19 +2649,39 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       res.end('Not Found');
       return true;
     }
-    const stat = fs.statSync(targetPath);
     const ext = path.extname(targetPath).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Content-Length': String(stat.size),
-      'Cache-Control': 'no-store',
-    });
-    fs.createReadStream(targetPath).pipe(res);
+    streamFileWithRange(req, res, targetPath, MIME_TYPES[ext] || 'application/octet-stream');
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/fs/write-raw' && (req.method === 'POST' || req.method === 'PUT')) {
+    const rawPath = reqUrl.searchParams.get('path') || '';
+    if (!rawPath) {
+      sendJson(res, 400, { error: 'Chemin fichier requis.' });
+      return true;
+    }
+    const targetPath = normalizeDesktopPath(rawPath);
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    const written = await pipeStreamToFile(req, targetPath);
+    sendJson(res, 200, { saved: true, size: written });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/remote-transfer' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await handleDesktopRemoteTransfer(payload);
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur transfert serveur à serveur',
+      });
+    }
     return true;
   }
 
   if (pathname === '/__pivot_desktop/fs/write' && req.method === 'POST') {
-    const payload = await getJsonBody(128 * 1024 * 1024);
+    const payload = await getJsonBody(512 * 1024 * 1024);
     const targetPath = payload.path;
     if (!targetPath) {
       sendJson(res, 400, { error: 'Chemin fichier requis.' });

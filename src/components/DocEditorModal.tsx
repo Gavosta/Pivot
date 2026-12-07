@@ -14,6 +14,7 @@ import {
   List,
   ListOrdered,
   Save,
+  Trash2,
   Underline,
 } from 'lucide-react';
 import { htmlToDocxBytes } from '../services/docEngine';
@@ -46,6 +47,7 @@ interface DocEditorModalProps {
   onUploadToGoogleDrive: (title: string, docxBytes: Uint8Array) => Promise<void>;
   onExportDocx: (name: string, bytes: Uint8Array) => Promise<void>;
   onRequestGoogleSignIn: () => Promise<boolean>;
+  onDelete?: () => Promise<void> | void;
 }
 
 export const DocEditorModal: React.FC<DocEditorModalProps> = ({
@@ -58,12 +60,15 @@ export const DocEditorModal: React.FC<DocEditorModalProps> = ({
   onUploadToGoogleDrive,
   onExportDocx,
   onRequestGoogleSignIn,
+  onDelete,
 }) => {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const [docTitle, setDocTitle] = useState(target.name);
   const [wordCount, setWordCount] = useState(0);
   const [charCount, setCharCount] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [deletingDoc, setDeletingDoc] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [confirmGoogleDialog, setConfirmGoogleDialog] = useState<{
     title: string;
@@ -181,7 +186,7 @@ export const DocEditorModal: React.FC<DocEditorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-100 flex flex-col">
+    <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
       {/* Top Document Bar */}
       <div className="bg-white border-b border-slate-200 px-3 sm:px-5 pt-safe">
         <div className="h-14 flex items-center justify-between gap-2">
@@ -233,6 +238,20 @@ export const DocEditorModal: React.FC<DocEditorModalProps> = ({
               <CloudUpload className="w-4 h-4" />
               <span>{target.source === 'google-doc' ? 'Sauver Google' : 'Google Drive'}</span>
             </button>
+
+            {onDelete && (
+              <button
+                type="button"
+                disabled={saving || deletingDoc}
+                onClick={() => setConfirmDeleteOpen(true)}
+                aria-label="Supprimer le document"
+                title="Supprimer"
+                className="min-w-[40px] h-10 px-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 hover:bg-rose-100 flex items-center gap-1.5 text-xs font-semibold transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span className="hidden sm:inline">Supprimer</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -422,6 +441,46 @@ export const DocEditorModal: React.FC<DocEditorModalProps> = ({
                 className="flex-1 h-11 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700"
               >
                 {confirmGoogleDialog.actionLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteOpen && onDelete && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white rounded-2xl shadow-2xl p-5 space-y-4">
+            <h3 className="text-base font-semibold text-slate-900">
+              Supprimer ce document ?
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Voulez-vous vraiment supprimer « {docTitle} » ?
+            </p>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={deletingDoc}
+                onClick={() => setConfirmDeleteOpen(false)}
+                className="flex-1 h-10 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={deletingDoc}
+                onClick={async () => {
+                  setDeletingDoc(true);
+                  try {
+                    await onDelete();
+                    setConfirmDeleteOpen(false);
+                    onClose();
+                  } finally {
+                    setDeletingDoc(false);
+                  }
+                }}
+                className="flex-1 h-10 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-60"
+              >
+                {deletingDoc ? 'Suppression...' : 'Supprimer'}
               </button>
             </div>
           </div>

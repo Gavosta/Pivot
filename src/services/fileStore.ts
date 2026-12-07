@@ -158,25 +158,40 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
   if (
     lower.endsWith('.docx') ||
     lower.endsWith('.doc') ||
+    lower.endsWith('.rtf') ||
+    lower.endsWith('.odt') ||
     mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
     mimeType === 'application/msword'
   ) {
     return 'word';
   }
-  if (lower.endsWith('.apk') || mimeType === 'application/vnd.android.package-archive') return 'apk';
   if (
-    /\.(png|jpe?g|webp|gif|svg|bmp|heic)$/.test(lower) ||
+    lower.endsWith('.apk') ||
+    lower.endsWith('.xapk') ||
+    lower.endsWith('.aab') ||
+    mimeType === 'application/vnd.android.package-archive'
+  ) {
+    return 'apk';
+  }
+  if (
+    /\.(png|jpe?g|webp|gif|svg|bmp|heic|heif|avif|raw|dng|ico|tiff?)$/.test(lower) ||
     mimeType.startsWith('image/')
   ) {
     return 'image';
   }
-  if (/\.(mp3|wav|ogg|m4a|flac|aac)$/.test(lower) || mimeType.startsWith('audio/')) {
+  if (
+    /\.(mp3|wav|ogg|opus|m4a|flac|aac|wma|aiff|midi?|amr)$/.test(lower) ||
+    mimeType.startsWith('audio/')
+  ) {
     return 'audio';
   }
-  if (/\.(mp4|mkv|webm|mov|avi|3gp|m4v)$/.test(lower) || mimeType.startsWith('video/')) {
+  if (
+    /\.(mp4|mkv|webm|mov|avi|3gp|m4v|ts|m2ts|vob|wmv|flv|mpeg|mpg)$/.test(lower) ||
+    mimeType.startsWith('video/')
+  ) {
     return 'video';
   }
-  if (/\.(zip|rar|7z|tar|gz)$/.test(lower)) return 'archive';
+  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|dmg|cab|zst)$/.test(lower)) return 'archive';
   return 'document';
 }
 

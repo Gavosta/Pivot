@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
+  ArrowRightLeft,
   Check,
   CheckSquare,
   ChevronRight,
+  Cloud,
   Download,
   FileArchive,
   FileSpreadsheet,
@@ -23,6 +26,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Server,
   Smartphone,
   Square,
   Trash2,
@@ -31,7 +35,12 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import type { FileEntry, FileKind, NetworkConnection } from '../types/files';
+import type {
+  CloudAccount,
+  FileEntry,
+  FileKind,
+  NetworkConnection,
+} from '../types/files';
 import {
   type LanRemoteItem,
   browseFtpShare,
@@ -40,16 +49,23 @@ import {
   createRemoteFolder,
   deleteRemoteItem,
   downloadRemoteItemBytes,
+  downloadRemoteToMobileFolder,
   formatConnectionAddress,
+  getRemoteDirectStreamUrl,
   moveRemoteItem,
   renameRemoteItem,
+  transferBetweenServers,
+  transferDeviceEntryToServer,
   uploadWifiLanFile,
 } from '../services/lanWifiService';
+import {
+  getCloudProviderMeta,
+  listCloudFolder,
+} from '../services/cloudStorageService';
 import {
   type MoveDestination,
   detectKindFromFilename,
   formatBytes,
-  getFileBlob,
   permanentlyDeleteMultipleFiles,
   saveBytesToDestination,
 } from '../services/fileStore';
@@ -63,9 +79,21 @@ export interface RemoteEditPayload {
   mimeType: string;
 }
 
+export interface RemotePreviewPayload {
+  connection: NetworkConnection;
+  subPath: string;
+  item: LanRemoteItem;
+  previewUrl?: string;
+  bytes?: Uint8Array;
+  mimeType: string;
+}
+
 interface WifiLanBrowserModalProps {
   connection: NetworkConnection;
   allMobileFiles: FileEntry[];
+  allConnections?: NetworkConnection[];
+  cloudAccounts?: CloudAccount[];
+  onCloudAccountUpdated?: (updated: CloudAccount) => void;
   onClose: () => void;
   onUpdateConnection?: (updated: NetworkConnection) => Promise<void>;
   onImportRemoteFile: (
@@ -74,6 +102,7 @@ interface WifiLanBrowserModalProps {
     mimeType: string
   ) => Promise<void>;
   onEditRemoteFile?: (payload: RemoteEditPayload) => Promise<void>;
+  onPreviewRemoteFile?: (payload: RemotePreviewPayload) => Promise<void>;
   onMobileFilesChanged?: () => Promise<void>;
   onRequestAllFilesAccess?: () => Promise<void>;
 }
@@ -402,10 +431,14 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
 export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   connection,
   allMobileFiles,
+  allConnections = [],
+  cloudAccounts = [],
+  onCloudAccountUpdated,
   onClose,
   onUpdateConnection,
   onImportRemoteFile,
   onEditRemoteFile,
+  onPreviewRemoteFile,
   onMobileFilesChanged,
   onRequestAllFilesAccess,
 }) => {
@@ -458,6 +491,22 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     folders: LanRemoteItem[];
     loadingFolders: boolean;
   } | null>(null);
+
+  // Transfer Server -> Other Server / Cloud modal
+  const [serverTransferState, setServerTransferState] = useState<{
+    items: LanRemoteItem[];
+    deleteFromServer: boolean;
+  } | null>(null);
+  const [transferTarget, setTransferTarget] = useState<
+    | { kind: 'lan'; conn: NetworkConnection }
+    | { kind: 'cloud'; account: CloudAccount }
+    | null
+  >(null);
+  const [transferTargetPath, setTransferTargetPath] = useState('');
+  const [transferTargetFolders, setTransferTargetFolders] = useState<
+    Array<{ name: string; path: string }>
+  >([]);
+  const [loadingTransferTargetFolders, setLoadingTransferTargetFolders] = useState(false);
 
   // Mobile -> Server file picker modal
   const [mobilePickerOpen, setMobilePickerOpen] = useState(false);
@@ -820,6 +869,31 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       return;
     }
 
+    const { category } = classifyRemoteItem(item);
+    const directUrl = getRemoteDirectStreamUrl(activeConn, item);
+    if (
+      !preferEdit &&
+      directUrl &&
+      onPreviewRemoteFile &&
+      (category === 'image' || category === 'video' || category === 'audio')
+    ) {
+      const extKind = detectKindFromFilename(item.name);
+      const mimeType =
+        extKind === 'image'
+          ? 'image/jpeg'
+          : extKind === 'video'
+          ? 'video/mp4'
+          : 'audio/mpeg';
+      await onPreviewRemoteFile({
+        connection: activeConn,
+        subPath,
+        item,
+        previewUrl: directUrl,
+        mimeType,
+      });
+      return;
+    }
+
     setDownloadingName(item.name);
     setError(null);
     try {
@@ -832,14 +906,23 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           bytes,
           mimeType,
         });
-        onClose();
+        return;
+      }
+      if (onPreviewRemoteFile) {
+        await onPreviewRemoteFile({
+          connection: activeConn,
+          subPath,
+          item,
+          bytes,
+          mimeType,
+        });
         return;
       }
       await onImportRemoteFile(item.name, bytes, mimeType);
       onClose();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : 'Erreur lors du transfert Wi-Fi.'
+        err instanceof Error ? err.message : 'Erreur lors de la lecture à distance.'
       );
     } finally {
       setDownloadingName(null);
@@ -968,43 +1051,62 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     try {
       let transferredFiles = 0;
 
+      const transferSingleRemoteFile = async (
+        remoteFile: LanRemoteItem,
+        dest: MoveDestination,
+        relSubDir = ''
+      ) => {
+        setBusyMessage(
+          `${deleteFromServer ? 'Déplacement' : 'Copie'} (${transferredFiles}) · ${remoteFile.name}`
+        );
+        const finalDest: MoveDestination =
+          dest.kind === 'android-path' && relSubDir
+            ? {
+                ...dest,
+                dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${relSubDir}`,
+                folderName: relSubDir.split('/').pop() || dest.folderName,
+              }
+            : dest;
+
+        if (Capacitor.isNativePlatform() && finalDest.kind === 'android-path') {
+          await downloadRemoteToMobileFolder({
+            connection: activeConn,
+            item: remoteFile,
+            targetDirPath: finalDest.dirPath,
+          });
+        } else {
+          const { bytes, mimeType } = await downloadRemoteItemBytes(
+            activeConn,
+            remoteFile
+          );
+          await saveBytesToDestination({
+            name: remoteFile.name,
+            bytes,
+            mimeType,
+            destination: finalDest,
+          });
+        }
+        transferredFiles += 1;
+      };
+
       const transferFolderRecursive = async (
         folderItem: LanRemoteItem,
         folderPath: string,
         dest: MoveDestination,
-        depth = 0
+        relParent = ''
       ) => {
-        if (depth > 3 || transferredFiles >= 40) return;
+        const nextRel = relParent ? `${relParent}/${folderItem.name}` : folderItem.name;
         const res = await fetchDirectoryItems(activeConn, folderPath);
         for (const child of res.items || []) {
-          if (transferredFiles >= 40) break;
           if (child.isDirectory) {
             const subChildPath = buildSubPathForDirectory(
               activeConn,
               folderPath,
               child
             );
-            await transferFolderRecursive(child, subChildPath, dest, depth + 1);
+            await transferFolderRecursive(child, subChildPath, dest, nextRel);
           } else {
-            const { bytes, mimeType } = await downloadRemoteItemBytes(
-              activeConn,
-              child
-            );
-            const subDest: MoveDestination =
-              dest.kind === 'android-path'
-                ? {
-                    ...dest,
-                    dirPath: `${dest.dirPath.replace(/\/+$/, '')}/${folderItem.name}`,
-                    folderName: folderItem.name,
-                  }
-                : dest;
-            await saveBytesToDestination({
-              name: child.name,
-              bytes,
-              mimeType,
-              destination: subDest,
-            });
-            transferredFiles += 1;
+            await transferSingleRemoteFile(child, dest, nextRel);
           }
         }
       };
@@ -1014,17 +1116,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           const dirPath = buildSubPathForDirectory(activeConn, subPath, target);
           await transferFolderRecursive(target, dirPath, destination);
         } else {
-          const { bytes, mimeType } = await downloadRemoteItemBytes(
-            activeConn,
-            target
-          );
-          await saveBytesToDestination({
-            name: target.name,
-            bytes,
-            mimeType,
-            destination,
-          });
-          transferredFiles += 1;
+          await transferSingleRemoteFile(target, destination);
         }
         if (deleteFromServer && !target.isShare) {
           await deleteRemoteItem(activeConn, target);
@@ -1114,13 +1206,102 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   };
 
+  const loadTransferDestinationFolders = async (
+    dest: { kind: 'lan'; conn: NetworkConnection } | { kind: 'cloud'; account: CloudAccount },
+    targetPath: string
+  ) => {
+    setTransferTarget(dest);
+    setTransferTargetPath(targetPath);
+    setLoadingTransferTargetFolders(true);
+    try {
+      if (dest.kind === 'lan') {
+        const res = await fetchDirectoryItems(dest.conn, targetPath);
+        setTransferTargetFolders(
+          (res.items || [])
+            .filter((i) => i.isDirectory)
+            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+            .map((i) => ({
+              name: i.name,
+              path: buildSubPathForDirectory(dest.conn, targetPath, i),
+            }))
+        );
+      } else {
+        const list = await listCloudFolder(
+          dest.account,
+          targetPath,
+          onCloudAccountUpdated
+        );
+        setTransferTargetFolders(
+          list
+            .filter((i) => i.isDirectory)
+            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+            .map((i) => ({ name: i.name, path: i.path }))
+        );
+      }
+    } catch {
+      setTransferTargetFolders([]);
+    } finally {
+      setLoadingTransferTargetFolders(false);
+    }
+  };
+
+  const handleConfirmServerToServerTransfer = async () => {
+    if (!serverTransferState || !transferTarget) return;
+    const { items: targets, deleteFromServer } = serverTransferState;
+    const dest = transferTarget;
+    const destPath = transferTargetPath;
+    setServerTransferState(null);
+    setTransferTarget(null);
+    setError(null);
+    setStatusNote(null);
+    setBusyMessage('Transfert serveur à serveur en cours...');
+    try {
+      const result = await transferBetweenServers({
+        source: {
+          kind: 'lan',
+          connection: activeConn,
+          items: targets,
+        },
+        destination:
+          dest.kind === 'lan'
+            ? { kind: 'lan', connection: dest.conn, subPath: destPath }
+            : {
+                kind: 'cloud',
+                account: dest.account,
+                folderPathOrId: destPath,
+                onAccountRefreshed: onCloudAccountUpdated,
+              },
+        deleteSource: deleteFromServer,
+        onProgress: ({ transferredFiles, currentName }) => {
+          setBusyMessage(`Transfert (${transferredFiles} fichier(s)) · ${currentName}`);
+        },
+      });
+      setSelectionMode(false);
+      setSelectedKeys(new Set());
+      if (deleteFromServer) {
+        await loadDirectory(subPath);
+      }
+      const destName = dest.kind === 'lan' ? dest.conn.name : dest.account.name;
+      setStatusNote(
+        `${result.transferredFiles} fichier${result.transferredFiles > 1 ? 's' : ''} ${
+          deleteFromServer ? 'déplacé' : 'transféré'
+        }${result.transferredFiles > 1 ? 's' : ''} vers ${destName}.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Transfert serveur à serveur échoué.'
+      );
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
   const mobileSendCandidates = useMemo(() => {
     const q = mobilePickerQuery.trim().toLowerCase();
     return allMobileFiles
       .filter((f) => !f.trashed && f.kind !== 'folder')
       .filter((f) => (!q ? true : f.name.toLowerCase().includes(q)))
-      .sort((a, b) => b.modifiedAt - a.modifiedAt)
-      .slice(0, 120);
+      .sort((a, b) => b.modifiedAt - a.modifiedAt);
   }, [allMobileFiles, mobilePickerQuery]);
 
   const handleSendSelectedMobileFiles = async () => {
@@ -1135,15 +1316,14 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       let sent = 0;
       const sentIds: string[] = [];
       for (const entry of chosen) {
-        const bytes = await getFileBlob(entry.id);
-        if (!bytes) continue;
-        await uploadWifiLanFile(
-          activeConn,
-          subPath,
-          entry.name,
-          bytes,
-          entry.mimeType || 'application/octet-stream'
+        setBusyMessage(
+          `${mobilePickerMoveMode ? 'Déplacement' : 'Envoi'} (${sent}/${chosen.length}) · ${entry.name}`
         );
+        await transferDeviceEntryToServer({
+          entry,
+          connection: activeConn,
+          subPath,
+        });
         sent += 1;
         sentIds.push(entry.id);
       }
@@ -1187,7 +1367,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   }, [mobileTransferState]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div className="fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <input
         ref={uploadInputRef}
         type="file"
@@ -1848,6 +2028,21 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               )}
               <button
                 type="button"
+                onClick={() => {
+                  setServerTransferState({
+                    items: selectedItems,
+                    deleteFromServer: false,
+                  });
+                  setTransferTarget(null);
+                  setTransferTargetPath('');
+                }}
+                className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                Vers autre serveur
+              </button>
+              <button
+                type="button"
                 onClick={() => setDeleteConfirmItems(selectedItems)}
                 className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold flex items-center gap-1"
               >
@@ -1953,6 +2148,21 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                     Renommer
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionSheetItem;
+                    setActionSheetItem(null);
+                    setServerTransferState({ items: [target], deleteFromServer: false });
+                    setTransferTarget(null);
+                    setTransferTargetPath('');
+                  }}
+                  className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
+                >
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                  Transférer vers un autre serveur / Cloud
+                </button>
 
                 <button
                   type="button"
@@ -2142,15 +2352,35 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                     className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
                   />
                 </div>
-                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={mobilePickerMoveMode}
-                    onChange={(e) => setMobilePickerMoveMode(e.target.checked)}
-                    className="w-4 h-4 accent-sky-600 rounded"
-                  />
-                  Déplacer (supprimer la copie du mobile après l&apos;envoi)
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mobilePickerMoveMode}
+                      onChange={(e) => setMobilePickerMoveMode(e.target.checked)}
+                      className="w-4 h-4 accent-sky-600 rounded"
+                    />
+                    Déplacer (supprimer du mobile après l&apos;envoi)
+                  </label>
+                  {mobileSendCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allIds = mobileSendCandidates.map((c) => c.id);
+                        if (mobilePickerSelectedIds.size >= allIds.length) {
+                          setMobilePickerSelectedIds(new Set());
+                        } else {
+                          setMobilePickerSelectedIds(new Set(allIds));
+                        }
+                      }}
+                      className="text-xs font-semibold text-sky-700 hover:text-sky-800"
+                    >
+                      {mobilePickerSelectedIds.size >= mobileSendCandidates.length
+                        ? 'Tout désélectionner'
+                        : `Tout sélectionner (${mobileSendCandidates.length})`}
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="p-3 overflow-y-auto flex-1">
@@ -2222,6 +2452,228 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   {mobilePickerSelectedIds.size})
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Server-to-Server / Server-to-Cloud Transfer Destination Overlay */}
+        {serverTransferState && (
+          <div className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+              <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-100">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-slate-900 truncate">
+                    {transferTarget
+                      ? `Destination : ${
+                          transferTarget.kind === 'lan'
+                            ? transferTarget.conn.name
+                            : transferTarget.account.name
+                        }`
+                      : `Transférer ${serverTransferState.items.length} élément${
+                          serverTransferState.items.length > 1 ? 's' : ''
+                        }`}
+                  </h3>
+                  <p className="text-xs text-slate-500 truncate">
+                    {transferTarget
+                      ? `Dossier : /${transferTargetPath || '(racine)'}`
+                      : 'Transfert direct serveur à serveur sans limite'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setServerTransferState(null);
+                    setTransferTarget(null);
+                  }}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 overflow-y-auto flex-1 space-y-2.5">
+                {!transferTarget ? (
+                  <>
+                    {allConnections.filter((c) => c.id !== activeConn.id).length === 0 &&
+                    cloudAccounts.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-slate-500">
+                        Ajoutez un autre appareil réseau (SMB / FTP / Wi-Fi / WebDAV) ou un compte Cloud dans l’onglet Réseau pour transférer entre serveurs.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {allConnections
+                          .filter((c) => c.id !== activeConn.id)
+                          .map((conn) => (
+                            <button
+                              key={conn.id}
+                              type="button"
+                              onClick={() =>
+                                void loadTransferDestinationFolders(
+                                  { kind: 'lan', conn },
+                                  conn.protocol === 'SMB' && conn.shareName
+                                    ? conn.shareName.replace(/^\/+|\/+$/g, '')
+                                    : ''
+                                )
+                              }
+                              className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                                  {conn.protocol === 'Wi-Fi (LAN)' ? (
+                                    <Wifi className="w-4 h-4" />
+                                  ) : (
+                                    <Server className="w-4 h-4" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                    {conn.name}
+                                  </p>
+                                  <p className="text-[11px] font-mono text-slate-500 truncate">
+                                    {conn.protocol} · {conn.host}:{conn.port}
+                                  </p>
+                                </div>
+                              </div>
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            </button>
+                          ))}
+
+                        {cloudAccounts.map((acc) => {
+                          const accMeta = getCloudProviderMeta(acc.provider);
+                          return (
+                            <button
+                              key={acc.id}
+                              type="button"
+                              onClick={() =>
+                                void loadTransferDestinationFolders(
+                                  { kind: 'cloud', account: acc },
+                                  ''
+                                )
+                              }
+                              className="w-full p-3 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 flex items-center justify-between gap-2.5 text-left"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div
+                                  className="w-8 h-8 rounded-lg text-white flex items-center justify-center shrink-0"
+                                  style={{ backgroundColor: accMeta.color }}
+                                >
+                                  <Cloud className="w-4 h-4" />
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                    {acc.name}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {accMeta.label}
+                                  </p>
+                                </div>
+                              </div>
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setTransferTarget(null)}
+                        className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium"
+                      >
+                        ← Changer de serveur
+                      </button>
+                      {transferTargetPath && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parts = transferTargetPath.split('/').filter(Boolean);
+                            parts.pop();
+                            void loadTransferDestinationFolders(
+                              transferTarget,
+                              parts.join('/')
+                            );
+                          }}
+                          className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium"
+                        >
+                          Dossier parent
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer p-2 rounded-lg bg-slate-50">
+                      <input
+                        type="checkbox"
+                        checked={serverTransferState.deleteFromServer}
+                        onChange={(e) =>
+                          setServerTransferState((prev) =>
+                            prev ? { ...prev, deleteFromServer: e.target.checked } : null
+                          )
+                        }
+                        className="w-4 h-4 accent-sky-600 rounded"
+                      />
+                      Déplacer (supprimer de {activeConn.name} après transfert)
+                    </label>
+
+                    {loadingTransferTargetFolders ? (
+                      <p className="py-8 text-center text-xs text-slate-500">
+                        Lecture des dossiers...
+                      </p>
+                    ) : transferTargetFolders.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-slate-500">
+                        Aucun sous-dossier ici. Transférez directement dans ce dossier.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                        {transferTargetFolders.map((dir) => (
+                          <button
+                            key={dir.path}
+                            type="button"
+                            onClick={() =>
+                              void loadTransferDestinationFolders(transferTarget, dir.path)
+                            }
+                            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-slate-50 text-left"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                              <span className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                                {dir.name}
+                              </span>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {transferTarget && (
+                <div className="px-4 py-3 border-t border-slate-100 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setServerTransferState(null);
+                      setTransferTarget(null);
+                    }}
+                    className="h-10 px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmServerToServerTransfer()}
+                    className="flex-1 h-10 px-4 rounded-xl bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                  >
+                    {serverTransferState.deleteFromServer
+                      ? 'Déplacer ici'
+                      : 'Transférer ici'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

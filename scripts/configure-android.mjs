@@ -258,8 +258,10 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -710,16 +712,71 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
         String m = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".pdf") || m.equals("application/pdf")) return "pdf";
-        if (lower.endsWith(".docx") || lower.endsWith(".doc")
+        if (lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".rtf") || lower.endsWith(".odt")
             || m.contains("wordprocessingml") || m.equals("application/msword")) return "word";
-        if (lower.endsWith(".apk") || m.equals("application/vnd.android.package-archive")) return "apk";
-        if (m.startsWith("image/") || lower.matches(".*\\\\.(png|jpe?g|webp|gif|bmp|heic|svg)$")) return "image";
-        if (m.startsWith("video/") || lower.matches(".*\\\\.(mp4|mkv|webm|mov|avi|3gp|m4v)$")) return "video";
-        if (m.startsWith("audio/") || lower.matches(".*\\\\.(mp3|wav|ogg|m4a|flac|aac)$")) return "audio";
-        if (lower.matches(".*\\\\.(zip|rar|7z|tar|gz)$")) return "archive";
-        if (lower.matches(".*\\\\.(txt|md|csv|json|xml|rtf|odt|ods|odp|xls|xlsx|ppt|pptx|log)$")
-            || m.startsWith("text/")) return "document";
-        return null;
+        if (lower.endsWith(".apk") || lower.endsWith(".xapk") || lower.endsWith(".aab")
+            || m.equals("application/vnd.android.package-archive")) return "apk";
+        if (m.startsWith("image/") || lower.matches(".*\\\\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|svg|raw|dng|ico|tiff?)$")) return "image";
+        if (m.startsWith("video/") || lower.matches(".*\\\\.(mp4|mkv|webm|mov|avi|3gp|m4v|ts|m2ts|vob|wmv|flv|mpeg|mpg)$")) return "video";
+        if (m.startsWith("audio/") || lower.matches(".*\\\\.(mp3|wav|ogg|opus|m4a|flac|aac|wma|aiff|midi?|amr)$")) return "audio";
+        if (lower.matches(".*\\\\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|dmg|cab|zst)$")) return "archive";
+        return "document";
+    }
+
+    private List<File> collectAllStorageRoots() {
+        List<File> roots = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        File primary = Environment.getExternalStorageDirectory();
+        if (primary != null && primary.exists() && primary.isDirectory()) {
+            try {
+                String p = primary.getCanonicalPath();
+                seen.add(p);
+                roots.add(primary);
+            } catch (Exception ignored) {
+                seen.add(primary.getAbsolutePath());
+                roots.add(primary);
+            }
+        }
+        try {
+            File[] extDirs = getContext().getExternalFilesDirs(null);
+            if (extDirs != null) {
+                for (File d : extDirs) {
+                    if (d == null) continue;
+                    String abs = d.getAbsolutePath();
+                    int idx = abs.indexOf("/Android/");
+                    if (idx > 0) {
+                        File volRoot = new File(abs.substring(0, idx));
+                        if (volRoot.exists() && volRoot.isDirectory()) {
+                            String canon = volRoot.getCanonicalPath();
+                            if (!seen.contains(canon)) {
+                                seen.add(canon);
+                                roots.add(volRoot);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            File storageDir = new File("/storage");
+            File[] entries = storageDir.listFiles();
+            if (entries != null) {
+                for (File f : entries) {
+                    if (f == null || !f.isDirectory()) continue;
+                    String n = f.getName();
+                    if ("self".equals(n) || "emulated".equals(n)) continue;
+                    if (!f.canRead()) continue;
+                    String canon = f.getCanonicalPath();
+                    if (!seen.contains(canon)) {
+                        seen.add(canon);
+                        roots.add(f);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return roots;
     }
 
     private void queryMediaStore(
@@ -768,11 +825,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if ((name == null || name.isEmpty()) && path != null) {
                     name = new File(path).getName();
                 }
-                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                if (name == null || name.isEmpty()) continue;
 
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
                 String kind = forcedKind != null ? forcedKind : detectKind(name, mime);
-                if (kind == null) continue;
+                if (kind == null) kind = "document";
 
                 long id = idCol >= 0 ? cursor.getLong(idCol) : 0L;
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
@@ -797,9 +854,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 String dedupKey = (path != null && !path.isEmpty())
                     ? path
                     : (itemUri != null ? itemUri.toString() : (collection.toString() + "/" + name + ":" + size));
-                String softKey = "meta:" + parentFolder.toLowerCase(Locale.ROOT) + "/" + name.toLowerCase(Locale.ROOT) + ":" + size;
-                if (seenKeys.contains(dedupKey) || seenKeys.contains(softKey)) continue;
+                if (seenKeys.contains(dedupKey)) continue;
                 seenKeys.add(dedupKey);
+                String softKey = "meta:" + parentFolder.toLowerCase(Locale.ROOT) + "/" + name.toLowerCase(Locale.ROOT) + ":" + size;
                 seenKeys.add(softKey);
 
                 JSObject obj = new JSObject();
@@ -820,20 +877,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private void walkDirectory(File dir, JSArray out, Set<String> seenKeys, int depth, int limit) {
-        if (dir == null || !dir.exists() || !dir.isDirectory() || depth > 5 || out.length() >= limit) return;
+        if (dir == null || !dir.exists() || !dir.isDirectory() || depth > 18 || out.length() >= limit) return;
         File[] children = dir.listFiles();
         if (children == null) return;
         for (File child : children) {
             if (out.length() >= limit) break;
             String fname = child.getName();
-            if (fname.startsWith(".")) continue;
+            if (fname == null || fname.equals(".") || fname.equals("..")) continue;
             if (child.isDirectory()) {
-                if (fname.equals("Android") && depth == 1) continue;
+                if (fname.equals(".thumbnails")) continue;
+                String absLower = child.getAbsolutePath().toLowerCase(Locale.ROOT);
+                if (absLower.endsWith("/android/data") || absLower.endsWith("/android/obb")) {
+                    // Android 11+ blocks /Android/data & /Android/obb without SAF, skip silently if unreadable
+                    File[] testList = child.listFiles();
+                    if (testList == null || testList.length == 0) continue;
+                }
                 walkDirectory(child, out, seenKeys, depth + 1, limit);
             } else if (child.isFile()) {
                 String path = child.getAbsolutePath();
                 String kind = detectKind(fname, "");
-                if (kind == null) continue;
                 long size = child.length();
                 String parentName = dir.getName();
                 String softKey = "meta:" + parentName.toLowerCase(Locale.ROOT) + "/" + fname.toLowerCase(Locale.ROOT) + ":" + size;
@@ -875,7 +937,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         int depth,
         int limit
     ) {
-        if (depth > 5 || out.length() >= limit || parentDocumentId == null) return;
+        if (depth > 18 || out.length() >= limit || parentDocumentId == null) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId);
         String[] projection = new String[] {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -896,17 +958,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 String docId = idCol >= 0 ? cursor.getString(idCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
-                if (docId == null || name == null || name.isEmpty() || name.startsWith(".")) continue;
+                if (docId == null || name == null || name.isEmpty()) continue;
 
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    if (name.equals("Android") && depth == 0) continue;
                     walkSafTree(resolver, treeUri, docId, name, out, seenKeys, depth + 1, limit);
                     continue;
                 }
 
                 String kind = detectKind(name, mime);
-                if (kind == null) continue;
-
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
                 long modifiedAt = modCol >= 0 ? cursor.getLong(modCol) : System.currentTimeMillis();
                 Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
@@ -939,15 +998,15 @@ public class PivotDeviceSyncPlugin extends Plugin {
             JSArray files = new JSArray();
             Set<String> seenKeys = new HashSet<>();
 
-            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 2500);
-            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 600);
-            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 800);
+            queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 6000);
+            queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 4000);
+            queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 4000);
             if (Build.VERSION.SDK_INT >= 29) {
-                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 800);
+                queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 5000);
             }
-            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 1200);
+            queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 8000);
 
-            int safLimit = files.length() + 1000;
+            int safLimit = files.length() + 6000;
             try {
                 ContentResolver resolver = getContext().getContentResolver();
                 List<UriPermission> persisted = resolver.getPersistedUriPermissions();
@@ -962,13 +1021,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
             } catch (Exception ignored) {
             }
 
-            File root = Environment.getExternalStorageDirectory();
-            if (root != null && root.exists()) {
-                int walkLimit = files.length() + 1000;
-                String[] dirs = new String[] { "DCIM", "Pictures", "Download", "Documents", "Movies", "Music" };
-                for (String sub : dirs) {
-                    walkDirectory(new File(root, sub), files, seenKeys, 1, walkLimit);
-                }
+            List<File> roots = collectAllStorageRoots();
+            int walkLimit = 25000;
+            for (File volRoot : roots) {
+                if (files.length() >= walkLimit) break;
+                walkDirectory(volRoot, files, seenKeys, 0, walkLimit);
             }
 
             JSObject res = new JSObject();
@@ -1093,16 +1150,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     return;
                 }
                 ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                byte[] chunk = new byte[16384];
+                byte[] chunk = new byte[65536];
                 int n;
                 long total = 0;
                 while ((n = is.read(chunk)) != -1) {
                     total += n;
-                    if (total > 40L * 1024L * 1024L) {
-                        is.close();
-                        call.reject("Fichier trop volumineux pour lecture en mémoire (> 40 Mo).");
-                        return;
-                    }
                     buffer.write(chunk, 0, n);
                 }
                 is.close();
@@ -1285,6 +1337,281 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getDeviceStorageRoots(PluginCall call) {
+        new Thread(() -> {
+            try {
+                JSArray rootsArr = new JSArray();
+                List<File> volumes = collectAllStorageRoots();
+                File primary = Environment.getExternalStorageDirectory();
+                String primaryPath = primary != null ? primary.getAbsolutePath() : "";
+                int idx = 0;
+                for (File vol : volumes) {
+                    long totalBytes = 0;
+                    long freeBytes = 0;
+                    try {
+                        StatFs stat = new StatFs(vol.getAbsolutePath());
+                        totalBytes = stat.getTotalBytes();
+                        freeBytes = stat.getAvailableBytes();
+                    } catch (Exception ignored) {
+                    }
+                    boolean isPrimary = vol.getAbsolutePath().equals(primaryPath);
+                    JSObject row = new JSObject();
+                    row.put("id", "vol-" + idx++);
+                    row.put("label", isPrimary ? "Stockage interne" : ("Carte / Volume " + vol.getName()));
+                    row.put("path", vol.getAbsolutePath());
+                    row.put("kind", isPrimary ? "internal" : "external");
+                    row.put("totalBytes", totalBytes);
+                    row.put("freeBytes", freeBytes);
+                    rootsArr.put(row);
+                }
+
+                JSArray safArr = new JSArray();
+                try {
+                    List<UriPermission> persisted = getContext().getContentResolver().getPersistedUriPermissions();
+                    for (UriPermission perm : persisted) {
+                        if (!perm.isReadPermission()) continue;
+                        Uri treeUri = perm.getUri();
+                        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                        JSObject s = new JSObject();
+                        s.put("uri", treeUri.toString());
+                        s.put("documentId", rootDocId);
+                        s.put("label", extractFolderNameFromTreeId(rootDocId));
+                        safArr.put(s);
+                    }
+                } catch (Exception ignored) {
+                }
+
+                boolean allFilesAccess = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+                JSObject res = new JSObject();
+                res.put("roots", rootsArr);
+                res.put("safTrees", safArr);
+                res.put("allFilesAccess", allFilesAccess);
+                res.put("persistedTrees", getPersistedSafTreesCount());
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Impossible de lister les volumes du mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void listDeviceDirectoryContents(PluginCall call) {
+        String requestedPath = call.getString("dirPath", "");
+        String safTreeUriStr = call.getString("safTreeUri", "");
+        String safDocId = call.getString("documentId", "");
+        new Thread(() -> {
+            try {
+                boolean allFilesAccess = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+
+                if (safTreeUriStr != null && !safTreeUriStr.trim().isEmpty()) {
+                    Uri treeUri = Uri.parse(safTreeUriStr);
+                    String targetDocId = (safDocId != null && !safDocId.isEmpty())
+                        ? safDocId
+                        : DocumentsContract.getTreeDocumentId(treeUri);
+                    Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, targetDocId);
+                    String[] projection = new String[] {
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_SIZE,
+                        DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                    };
+                    JSArray dirArr = new JSArray();
+                    JSArray fileArr = new JSArray();
+                    try (Cursor cursor = getContext().getContentResolver().query(childrenUri, projection, null, null, null)) {
+                        if (cursor != null) {
+                            int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                            int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                            int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                            int sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+                            int modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                            while (cursor.moveToNext()) {
+                                String docId = idCol >= 0 ? cursor.getString(idCol) : null;
+                                String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                                String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                                if (docId == null || name == null || name.isEmpty()) continue;
+                                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                                    JSObject dObj = new JSObject();
+                                    dObj.put("name", name);
+                                    dObj.put("path", "");
+                                    dObj.put("uri", docUri.toString());
+                                    dObj.put("safTreeUri", safTreeUriStr);
+                                    dObj.put("documentId", docId);
+                                    dObj.put("childDirCount", 0);
+                                    dObj.put("fileCount", 0);
+                                    dirArr.put(dObj);
+                                } else {
+                                    long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
+                                    long modifiedAt = modCol >= 0 ? cursor.getLong(modCol) : System.currentTimeMillis();
+                                    JSObject fObj = new JSObject();
+                                    fObj.put("id", "device-" + docUri.toString().hashCode() + "-" + name);
+                                    fObj.put("name", name);
+                                    fObj.put("path", "");
+                                    fObj.put("uri", docUri.toString());
+                                    fObj.put("kind", detectKind(name, mime));
+                                    fObj.put("size", size);
+                                    fObj.put("mimeType", (mime != null && !mime.isEmpty()) ? mime : guessMimeType(name));
+                                    fObj.put("modifiedAt", modifiedAt > 0 ? modifiedAt : System.currentTimeMillis());
+                                    fObj.put("parentFolder", extractFolderNameFromTreeId(targetDocId));
+                                    fileArr.put(fObj);
+                                }
+                            }
+                        }
+                    }
+                    JSObject res = new JSObject();
+                    res.put("rootPath", safTreeUriStr);
+                    res.put("currentPath", targetDocId);
+                    res.put("parentPath", "");
+                    res.put("allFilesAccess", allFilesAccess);
+                    res.put("directories", dirArr);
+                    res.put("files", fileArr);
+                    call.resolve(res);
+                    return;
+                }
+
+                File primaryRoot = Environment.getExternalStorageDirectory();
+                String primaryPath = primaryRoot.getAbsolutePath();
+                File targetDir = (requestedPath == null || requestedPath.trim().isEmpty())
+                    ? primaryRoot
+                    : new File(requestedPath);
+
+                if (!targetDir.exists() || !targetDir.isDirectory()) {
+                    targetDir = primaryRoot;
+                }
+
+                String currentPath = targetDir.getAbsolutePath();
+                String parentPath = "";
+                File p = targetDir.getParentFile();
+                if (p != null && p.exists() && p.canRead() && !currentPath.equals("/")) {
+                    parentPath = p.getAbsolutePath();
+                }
+
+                File[] children = targetDir.listFiles();
+                List<File> dirs = new ArrayList<>();
+                List<File> fileList = new ArrayList<>();
+                if (children != null) {
+                    for (File child : children) {
+                        String name = child.getName();
+                        if (name == null || name.equals(".") || name.equals("..")) continue;
+                        if (child.isDirectory()) {
+                            dirs.add(child);
+                        } else if (child.isFile()) {
+                            fileList.add(child);
+                        }
+                    }
+                }
+                Collections.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                Collections.sort(fileList, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+                JSArray dirArr = new JSArray();
+                for (File d : dirs) {
+                    int childDirCount = 0;
+                    int fileCount = 0;
+                    File[] sub = d.listFiles();
+                    if (sub != null) {
+                        for (File s : sub) {
+                            String sn = s.getName();
+                            if (sn == null || sn.equals(".") || sn.equals("..")) continue;
+                            if (s.isDirectory()) childDirCount++;
+                            else fileCount++;
+                        }
+                    }
+                    JSObject item = new JSObject();
+                    item.put("name", d.getName());
+                    item.put("path", d.getAbsolutePath());
+                    item.put("childDirCount", childDirCount);
+                    item.put("fileCount", fileCount);
+                    dirArr.put(item);
+                }
+
+                JSArray fileArr = new JSArray();
+                String parentFolderName = targetDir.getName();
+                for (File f : fileList) {
+                    String fPath = f.getAbsolutePath();
+                    String fname = f.getName();
+                    JSObject item = new JSObject();
+                    item.put("id", "device-" + fPath.hashCode() + "-" + fname);
+                    item.put("name", fname);
+                    item.put("path", fPath);
+                    item.put("uri", Uri.fromFile(f).toString());
+                    item.put("kind", detectKind(fname, ""));
+                    item.put("size", f.length());
+                    item.put("mimeType", guessMimeType(fname));
+                    item.put("modifiedAt", f.lastModified());
+                    item.put("parentFolder", parentFolderName);
+                    fileArr.put(item);
+                }
+
+                JSObject res = new JSObject();
+                res.put("rootPath", primaryPath);
+                res.put("currentPath", currentPath);
+                res.put("parentPath", parentPath);
+                res.put("allFilesAccess", allFilesAccess);
+                res.put("directories", dirArr);
+                res.put("files", fileArr);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Impossible de lire ce dossier du mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void renameDeviceFile(PluginCall call) {
+        String path = call.getString("path");
+        String uriStr = call.getString("uri");
+        String newNameRaw = call.getString("newName");
+        if (newNameRaw == null || newNameRaw.trim().isEmpty()) {
+            call.reject("Nouveau nom requis.");
+            return;
+        }
+        String newName = newNameRaw.replace("/", "_").replace("\\\\", "_").trim();
+        new Thread(() -> {
+            try {
+                boolean renamed = false;
+                String newPath = "";
+                String newUri = "";
+                if (path != null && !path.isEmpty()) {
+                    File src = new File(path);
+                    if (src.exists() && src.getParentFile() != null) {
+                        File dst = new File(src.getParentFile(), newName);
+                        renamed = src.renameTo(dst);
+                        if (renamed) {
+                            newPath = dst.getAbsolutePath();
+                            newUri = Uri.fromFile(dst).toString();
+                            MediaScannerConnection.scanFile(
+                                getContext(),
+                                new String[] { src.getAbsolutePath(), dst.getAbsolutePath() },
+                                null,
+                                null
+                            );
+                        }
+                    }
+                }
+                if (!renamed && uriStr != null && uriStr.startsWith("content://")) {
+                    Uri parsed = Uri.parse(uriStr);
+                    if (DocumentsContract.isDocumentUri(getContext(), parsed)) {
+                        Uri resUri = DocumentsContract.renameDocument(getContext().getContentResolver(), parsed, newName);
+                        if (resUri != null) {
+                            renamed = true;
+                            newUri = resUri.toString();
+                        }
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("renamed", renamed);
+                res.put("newPath", newPath);
+                res.put("newUri", newUri);
+                res.put("needsAllFilesAccess", !renamed && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager());
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Impossible de renommer sur le mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
     public void listDeviceDirectories(PluginCall call) {
         String requestedPath = call.getString("parentPath", "");
         new Thread(() -> {
@@ -1300,19 +1627,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
 
                 String currentPath = targetDir.getAbsolutePath();
-                if (!currentPath.startsWith(rootPath)) {
-                    targetDir = root;
-                    currentPath = rootPath;
-                }
-
                 String parentPath = "";
-                if (!currentPath.equals(rootPath)) {
-                    File p = targetDir.getParentFile();
-                    if (p != null && p.getAbsolutePath().startsWith(rootPath)) {
-                        parentPath = p.getAbsolutePath();
-                    } else {
-                        parentPath = rootPath;
-                    }
+                File p = targetDir.getParentFile();
+                if (p != null && p.exists() && p.canRead() && !currentPath.equals("/")) {
+                    parentPath = p.getAbsolutePath();
                 }
 
                 File[] children = targetDir.listFiles();
@@ -1321,12 +1639,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     for (File child : children) {
                         if (!child.isDirectory()) continue;
                         String name = child.getName();
-                        if (name == null || name.startsWith(".")) continue;
-                        String abs = child.getAbsolutePath();
-                        if (abs.equals(rootPath + "/Android/data")
-                            || abs.equals(rootPath + "/Android/obb")) {
-                            continue;
-                        }
+                        if (name == null || name.equals(".") || name.equals("..")) continue;
                         dirs.add(child);
                     }
                 }
@@ -1340,7 +1653,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     if (sub != null) {
                         for (File s : sub) {
                             String sn = s.getName();
-                            if (sn == null || sn.startsWith(".")) continue;
+                            if (sn == null || sn.equals(".") || sn.equals("..")) continue;
                             if (s.isDirectory()) childDirCount++;
                             else fileCount++;
                         }
@@ -1738,17 +2051,17 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private void refreshSharedFileIndex() {
         JSArray files = new JSArray();
         Set<String> seenKeys = new HashSet<>();
-        queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 600);
-        queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 300);
-        queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 300);
+        queryMediaStore(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", files, seenKeys, 3000);
+        queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", files, seenKeys, files.length() + 2000);
+        queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio", files, seenKeys, files.length() + 2000);
         if (Build.VERSION.SDK_INT >= 29) {
-            queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 400);
+            queryMediaStore(MediaStore.Downloads.EXTERNAL_CONTENT_URI, null, files, seenKeys, files.length() + 3000);
         }
-        queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 500);
+        queryMediaStore(MediaStore.Files.getContentUri("external"), null, files, seenKeys, files.length() + 4000);
         try {
             ContentResolver resolver = getContext().getContentResolver();
             List<UriPermission> persisted = resolver.getPersistedUriPermissions();
-            int safMax = files.length() + 400;
+            int safMax = files.length() + 3000;
             for (UriPermission perm : persisted) {
                 if (files.length() >= safMax) break;
                 if (!perm.isReadPermission()) continue;
@@ -1758,13 +2071,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
         } catch (Exception ignored) {
         }
-        File root = Environment.getExternalStorageDirectory();
-        if (root != null && root.exists()) {
-            int dirMax = files.length() + 400;
-            String[] dirs = new String[] { "Documents", "Download", "DCIM", "Pictures", "Movies", "Music" };
-            for (String sub : dirs) {
-                walkDirectory(new File(root, sub), files, seenKeys, 1, dirMax);
-            }
+        int dirMax = 15000;
+        for (File volRoot : collectAllStorageRoots()) {
+            if (files.length() >= dirMax) break;
+            walkDirectory(volRoot, files, seenKeys, 0, dirMax);
         }
         sharedFileIndex.clear();
         for (int i = 0; i < files.length(); i++) {
@@ -1783,21 +2093,25 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String headers = "HTTP/1.1 " + status + " " + statusText + "\\r\\n"
             + "Content-Type: " + contentType + "\\r\\n"
             + "Content-Length: " + body.length + "\\r\\n"
+            + "Accept-Ranges: bytes\\r\\n"
             + "Access-Control-Allow-Origin: *\\r\\n"
-            + "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\\r\\n"
-            + "Access-Control-Allow-Headers: Content-Type, X-File-Name\\r\\n"
+            + "Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\\r\\n"
+            + "Access-Control-Allow-Headers: Content-Type, X-File-Name, Range\\r\\n"
+            + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\\r\\n"
             + "Server: Pivot-WiFi-Share/1.0\\r\\n"
             + "X-Pivot-Device: " + getDeviceDisplayLabel() + "\\r\\n"
             + "Connection: close\\r\\n\\r\\n";
         out.write(headers.getBytes(StandardCharsets.UTF_8));
-        out.write(body);
+        if (body.length > 0) {
+            out.write(body);
+        }
         out.flush();
     }
 
     private void handleWifiShareClient(Socket client) {
         try {
-            client.setSoTimeout(15000);
-            BufferedInputStream bis = new BufferedInputStream(client.getInputStream());
+            client.setSoTimeout(120000);
+            BufferedInputStream bis = new BufferedInputStream(client.getInputStream(), 65536);
             OutputStream out = client.getOutputStream();
 
             ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
@@ -1830,8 +2144,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 return;
             }
 
-            long contentLength = 0;
+            long contentLength = -1;
             String acceptHeader = "";
+            String rangeHeader = null;
             String xFileName = null;
             for (int i = 1; i < lines.length; i++) {
                 int idx = lines[i].indexOf(':');
@@ -1842,6 +2157,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     try { contentLength = Long.parseLong(v); } catch (Exception ignored) {}
                 } else if (k.equals("accept")) {
                     acceptHeader = v.toLowerCase(Locale.ROOT);
+                } else if (k.equals("range")) {
+                    rangeHeader = v.toLowerCase(Locale.ROOT);
                 } else if (k.equals("x-file-name")) {
                     xFileName = URLDecoder.decode(v, "UTF-8");
                 }
@@ -1856,11 +2173,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
 
             if (method.equals("POST") || method.equals("PUT")) {
-                if (contentLength > 60L * 1024L * 1024L) {
-                    writeHttpResponse(out, 413, "Payload Too Large", "text/plain", "Max 60 MB".getBytes(StandardCharsets.UTF_8));
-                    client.close();
-                    return;
-                }
                 String fileName = xFileName;
                 if ((fileName == null || fileName.isEmpty()) && !queryStr.isEmpty()) {
                     for (String param : queryStr.split("&")) {
@@ -1877,23 +2189,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
                 fileName = new File(fileName).getName();
 
-                ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream();
-                byte[] chunk = new byte[16384];
-                long remaining = contentLength;
-                while (remaining > 0) {
-                    int toRead = (int) Math.min(chunk.length, remaining);
-                    int n = bis.read(chunk, 0, toRead);
-                    if (n == -1) break;
-                    bodyBuf.write(chunk, 0, n);
-                    remaining -= n;
-                }
-                byte[] receivedBytes = bodyBuf.toByteArray();
-                saveReceivedWifiBytes(fileName, receivedBytes);
+                long savedBytes = saveReceivedWifiStream(fileName, bis, contentLength);
                 scheduleDeviceChangeNotification();
                 JSObject ok = new JSObject();
                 ok.put("saved", true);
                 ok.put("name", fileName);
-                ok.put("size", receivedBytes.length);
+                ok.put("size", savedBytes);
                 writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", ok.toString().getBytes(StandardCharsets.UTF_8));
                 client.close();
                 return;
@@ -1950,30 +2251,95 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
 
                 String mime = meta.optString("mimeType", "application/octet-stream");
-                InputStream fis = null;
-                if (uriStr != null && uriStr.startsWith("content://")) {
-                    try { fis = getContext().getContentResolver().openInputStream(Uri.parse(uriStr)); } catch (Exception ignored) {}
+                long totalSize = meta.optLong("size", -1L);
+                File localFile = (path != null && !path.isEmpty()) ? new File(path) : null;
+                boolean canRandomRead = localFile != null && localFile.exists() && localFile.canRead();
+                if (canRandomRead) {
+                    totalSize = localFile.length();
                 }
-                if (fis == null && path != null && !path.isEmpty()) {
-                    File f = new File(path);
-                    if (f.exists() && f.canRead()) fis = new FileInputStream(f);
+
+                if (canRandomRead && rangeHeader != null && rangeHeader.startsWith("bytes=") && totalSize > 0) {
+                    String rangeSpec = rangeHeader.substring(6).trim();
+                    int dash = rangeSpec.indexOf('-');
+                    long start = 0;
+                    long end = totalSize - 1;
+                    if (dash >= 0) {
+                        String sPart = rangeSpec.substring(0, dash).trim();
+                        String ePart = rangeSpec.substring(dash + 1).trim();
+                        try {
+                            if (!sPart.isEmpty()) start = Long.parseLong(sPart);
+                            if (!ePart.isEmpty()) end = Long.parseLong(ePart);
+                        } catch (Exception ignored) {}
+                    }
+                    if (start < 0) start = 0;
+                    if (end >= totalSize) end = totalSize - 1;
+                    if (start > end) start = 0;
+                    long partLen = (end - start) + 1;
+                    String respHeaders = "HTTP/1.1 206 Partial Content\\r\\n"
+                        + "Content-Type: " + mime + "\\r\\n"
+                        + "Content-Length: " + partLen + "\\r\\n"
+                        + "Content-Range: bytes " + start + "-" + end + "/" + totalSize + "\\r\\n"
+                        + "Accept-Ranges: bytes\\r\\n"
+                        + "Access-Control-Allow-Origin: *\\r\\n"
+                        + "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\\r\\n"
+                        + "Server: Pivot-WiFi-Share/1.0\\r\\n"
+                        + "Connection: close\\r\\n\\r\\n";
+                    out.write(respHeaders.getBytes(StandardCharsets.UTF_8));
+                    if (!method.equals("HEAD")) {
+                        try (RandomAccessFile raf = new RandomAccessFile(localFile, "r")) {
+                            raf.seek(start);
+                            byte[] chunk = new byte[65536];
+                            long rem = partLen;
+                            while (rem > 0) {
+                                int toRead = (int) Math.min(chunk.length, rem);
+                                int n = raf.read(chunk, 0, toRead);
+                                if (n == -1) break;
+                                out.write(chunk, 0, n);
+                                rem -= n;
+                            }
+                        }
+                    }
+                    out.flush();
+                    client.close();
+                    return;
+                }
+
+                InputStream fis = null;
+                if (canRandomRead) {
+                    fis = new FileInputStream(localFile);
+                } else if (uriStr != null && uriStr.startsWith("content://")) {
+                    try { fis = getContext().getContentResolver().openInputStream(Uri.parse(uriStr)); } catch (Exception ignored) {}
                 }
                 if (fis == null) {
                     writeHttpResponse(out, 404, "Not Found", "text/plain", "Unreadable".getBytes(StandardCharsets.UTF_8));
                     client.close();
                     return;
                 }
-                ByteArrayOutputStream fbuf = new ByteArrayOutputStream();
-                byte[] chunk = new byte[16384];
-                int n;
-                long total = 0;
-                while ((n = fis.read(chunk)) != -1) {
-                    total += n;
-                    if (total > 50L * 1024L * 1024L) break;
-                    fbuf.write(chunk, 0, n);
+
+                StringBuilder hdr = new StringBuilder();
+                hdr.append("HTTP/1.1 200 OK\\r\\n");
+                hdr.append("Content-Type: ").append(mime).append("\\r\\n");
+                if (totalSize >= 0) {
+                    hdr.append("Content-Length: ").append(totalSize).append("\\r\\n");
+                }
+                hdr.append("Accept-Ranges: bytes\\r\\n");
+                hdr.append("Access-Control-Allow-Origin: *\\r\\n");
+                hdr.append("Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS\\r\\n");
+                hdr.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\\r\\n");
+                hdr.append("Server: Pivot-WiFi-Share/1.0\\r\\n");
+                hdr.append("X-Pivot-Device: ").append(getDeviceDisplayLabel()).append("\\r\\n");
+                hdr.append("Connection: close\\r\\n\\r\\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.UTF_8));
+
+                if (!method.equals("HEAD")) {
+                    byte[] chunk = new byte[65536];
+                    int n;
+                    while ((n = fis.read(chunk)) != -1) {
+                        out.write(chunk, 0, n);
+                    }
                 }
                 fis.close();
-                writeHttpResponse(out, 200, "OK", mime, fbuf.toByteArray());
+                out.flush();
                 client.close();
                 return;
             }
@@ -2028,7 +2394,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         (cat.equals("photos") && kind.equals("image")) ||
                         (cat.equals("videos") && kind.equals("video")) ||
                         (cat.equals("audio") && kind.equals("audio")) ||
-                        (cat.equals("documents") && (kind.equals("pdf") || kind.equals("word") || kind.equals("document") || kind.equals("archive")));
+                        (cat.equals("documents") && (kind.equals("pdf") || kind.equals("word") || kind.equals("document") || kind.equals("archive") || kind.equals("apk")));
                     if (!match) continue;
                     String id = item.optString("id", "");
                     String name = item.optString("name", "fichier");
@@ -2059,7 +2425,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
-    private void saveReceivedWifiBytes(String fileName, byte[] bytes) throws Exception {
+    private long saveReceivedWifiStream(String fileName, InputStream in, long contentLength) throws Exception {
+        byte[] chunk = new byte[65536];
+        long written = 0;
         if (Build.VERSION.SDK_INT >= 29) {
             ContentResolver resolver = getContext().getContentResolver();
             ContentValues values = new ContentValues();
@@ -2069,18 +2437,35 @@ public class PivotDeviceSyncPlugin extends Plugin {
             Uri inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (inserted != null) {
                 try (OutputStream os = resolver.openOutputStream(inserted)) {
-                    if (os != null) os.write(bytes);
+                    if (os != null) {
+                        while (contentLength < 0 || written < contentLength) {
+                            int toRead = contentLength < 0 ? chunk.length : (int) Math.min(chunk.length, contentLength - written);
+                            int n = in.read(chunk, 0, toRead);
+                            if (n == -1) break;
+                            os.write(chunk, 0, n);
+                            written += n;
+                        }
+                        os.flush();
+                    }
                 }
-                return;
+                return written;
             }
         }
         File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pivot");
         if (!dir.exists()) dir.mkdirs();
-        File target = new File(dir, fileName);
+        File target = resolveUniqueDestFile(dir, fileName);
         try (FileOutputStream fos = new FileOutputStream(target)) {
-            fos.write(bytes);
+            while (contentLength < 0 || written < contentLength) {
+                int toRead = contentLength < 0 ? chunk.length : (int) Math.min(chunk.length, contentLength - written);
+                int n = in.read(chunk, 0, toRead);
+                if (n == -1) break;
+                fos.write(chunk, 0, n);
+                written += n;
+            }
+            fos.flush();
         }
         MediaScannerConnection.scanFile(getContext(), new String[] { target.getAbsolutePath() }, null, null);
+        return written;
     }
 
     private void stopWifiShareInternal() {
@@ -4481,15 +4866,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     );
                          InputStream is = smbFile.getInputStream()) {
                         ByteArrayOutputStream buf = new ByteArrayOutputStream();
-                        byte[] chunk = new byte[16384];
+                        byte[] chunk = new byte[65536];
                         int n;
-                        long total = 0;
                         while ((n = is.read(chunk)) != -1) {
-                            total += n;
-                            if (total > 50L * 1024L * 1024L) {
-                                call.reject("Fichier SMB trop volumineux (> 50 Mo).");
-                                return;
-                            }
                             buf.write(chunk, 0, n);
                         }
                         byte[] data = buf.toByteArray();
@@ -4803,6 +5182,379 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if (clientHolder[0] != null) {
                     try { clientHolder[0].close(); } catch (Exception ignored) {}
                 }
+            }
+        }).start();
+    }
+
+    // =========================================================================
+    // Native Streaming File Transfers (Zero Size Limit, Direct Java Pipes)
+    // =========================================================================
+
+    private void ensureSmbDirectories(DiskShare diskShare, String relFile) throws Exception {
+        int lastSlash = relFile.lastIndexOf('\\\\');
+        if (lastSlash <= 0) return;
+        String dirPart = relFile.substring(0, lastSlash);
+        String[] segments = dirPart.split("\\\\\\\\");
+        StringBuilder acc = new StringBuilder();
+        for (String seg : segments) {
+            if (seg == null || seg.isEmpty()) continue;
+            if (acc.length() > 0) acc.append("\\\\");
+            acc.append(seg);
+            String cur = acc.toString();
+            if (!diskShare.folderExists(cur)) {
+                diskShare.mkdir(cur);
+            }
+        }
+    }
+
+    private void ensureFtpDirectories(BufferedReader reader, OutputStream ctrlOut, String fullFilePath) {
+        int lastSlash = fullFilePath.lastIndexOf('/');
+        if (lastSlash <= 0) return;
+        String dirPart = fullFilePath.substring(0, lastSlash);
+        String[] segments = dirPart.split("/");
+        StringBuilder acc = new StringBuilder();
+        for (String seg : segments) {
+            if (seg == null || seg.isEmpty()) continue;
+            acc.append("/").append(seg);
+            try {
+                ctrlOut.write(("MKD " + acc.toString() + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                ctrlOut.flush();
+                readFtpResponse(reader);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private long copyStreamChunks(InputStream in, OutputStream out) throws Exception {
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+            total += n;
+        }
+        out.flush();
+        return total;
+    }
+
+    private HttpURLConnection openHttpStreamingConnection(String rawUrl, String method, JSObject headersObj, Network wifiNet) throws Exception {
+        URL url = new URL(rawUrl);
+        HttpURLConnection conn = (wifiNet != null && isPrivateLanIpv4(url.getHost()))
+            ? (HttpURLConnection) wifiNet.openConnection(url)
+            : (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(20000);
+        conn.setReadTimeout(180000);
+        conn.setInstanceFollowRedirects(true);
+        conn.setUseCaches(false);
+        if (headersObj != null) {
+            Iterator<String> keys = headersObj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = headersObj.optString(k, null);
+                if (v != null && !k.equalsIgnoreCase("content-length") && !k.equalsIgnoreCase("host")) {
+                    conn.setRequestProperty(k, v);
+                }
+            }
+        }
+        return conn;
+    }
+
+    private long streamToRemoteTarget(JSObject dst, InputStream sourceIn, long knownSize) throws Exception {
+        String protocol = dst.optString("protocol", "wifi-lan").toLowerCase(Locale.ROOT);
+        Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+
+        if (protocol.equals("smb")) {
+            String host = dst.optString("host", "").trim();
+            int port = dst.optInt("port", 445);
+            String user = dst.optString("username", "");
+            String pass = dst.optString("password", "");
+            boolean anonymous = dst.optBoolean("anonymous", false);
+            String rawPath = dst.optString("path", "").replaceAll("^/+|/+$", "");
+            String[] parts = rawPath.split("/", 2);
+            if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+                throw new Exception("Chemin SMB de destination invalide.");
+            }
+            String shareName = parts[0];
+            String relFile = parts[1].replace('/', '\\\\');
+            SMBClient[] clientHolder = new SMBClient[1];
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(clientHolder, connHolder, host, port, 120, wifiNet, user, pass, anonymous);
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) throw new Exception("Partage SMB invalide.");
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    ensureSmbDirectories(diskShare, relFile);
+                    try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
+                        relFile,
+                        EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        null
+                    ); OutputStream os = smbFile.getOutputStream()) {
+                        return copyStreamChunks(sourceIn, os);
+                    }
+                }
+            } finally {
+                if (connHolder[0] != null) try { connHolder[0].close(); } catch (Exception ignored) {}
+                if (clientHolder[0] != null) try { clientHolder[0].close(); } catch (Exception ignored) {}
+            }
+        }
+
+        if (protocol.equals("ftp")) {
+            String host = dst.optString("host", "").trim();
+            int port = dst.optInt("port", 21);
+            String user = dst.optString("username", "anonymous");
+            String pass = dst.optString("password", "");
+            boolean anonymous = dst.optBoolean("anonymous", false);
+            String path = dst.optString("path", "");
+            Socket ctrl = null;
+            try {
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
+                ensureFtpDirectories(rArr[0], oArr[0], path);
+                InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
+                long written;
+                try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 10000, wifiNet, true)) {
+                    dataSock.setSoTimeout(180000);
+                    oArr[0].write(("STOR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String resp = readFtpResponse(rArr[0]);
+                    if (resp.startsWith("5")) throw new Exception("Envoi FTP refusé : " + resp);
+                    written = copyStreamChunks(sourceIn, dataSock.getOutputStream());
+                }
+                readFtpResponse(rArr[0]);
+                return written;
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }
+
+        // Default HTTP / Wi-Fi LAN / WebDAV
+        String url = dst.optString("url", "");
+        String method = dst.optString("method", protocol.equals("webdav") ? "PUT" : "POST").toUpperCase(Locale.ROOT);
+        JSObject headersObj = dst.getJSObject("headers");
+        HttpURLConnection conn = openHttpStreamingConnection(url, method, headersObj, wifiNet);
+        conn.setDoOutput(true);
+        if (knownSize >= 0) {
+            conn.setFixedLengthStreamingMode(knownSize);
+        } else {
+            conn.setChunkedStreamingMode(65536);
+        }
+        long written;
+        try (OutputStream os = conn.getOutputStream()) {
+            written = copyStreamChunks(sourceIn, os);
+        }
+        int status = conn.getResponseCode();
+        conn.disconnect();
+        if (status >= 400) {
+            throw new Exception("Erreur serveur distant HTTP " + status);
+        }
+        return written;
+    }
+
+    @PluginMethod
+    public void transferDeviceToRemote(PluginCall call) {
+        String sourcePath = call.getString("sourcePath", "");
+        String sourceUri = call.getString("sourceUri", "");
+        JSObject dst = call.getObject("dest");
+        if (dst == null) {
+            call.reject("Destination distante requise.");
+            return;
+        }
+        new Thread(() -> {
+            InputStream is = null;
+            long knownSize = -1L;
+            try {
+                if (sourceUri != null && sourceUri.startsWith("content://")) {
+                    Uri u = Uri.parse(sourceUri);
+                    is = getContext().getContentResolver().openInputStream(u);
+                    try (Cursor c = getContext().getContentResolver().query(u, new String[] { android.provider.OpenableColumns.SIZE }, null, null, null)) {
+                        if (c != null && c.moveToFirst()) {
+                            int idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                            if (idx >= 0) knownSize = c.getLong(idx);
+                        }
+                    } catch (Exception ignored) {}
+                }
+                if (is == null && sourcePath != null && !sourcePath.isEmpty()) {
+                    File f = new File(sourcePath);
+                    if (f.exists() && f.canRead()) {
+                        knownSize = f.length();
+                        is = new FileInputStream(f);
+                    }
+                }
+                if (is == null) {
+                    call.reject("Fichier mobile introuvable ou illisible.");
+                    return;
+                }
+                long bytesSent = streamToRemoteTarget(dst, is, knownSize);
+                JSObject res = new JSObject();
+                res.put("transferred", true);
+                res.put("bytes", bytesSent);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur transfert mobile vers serveur : " + ex.getMessage());
+            } finally {
+                if (is != null) try { is.close(); } catch (Exception ignored) {}
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void transferRemoteToDevice(PluginCall call) {
+        JSObject src = call.getObject("source");
+        String targetDirPath = call.getString("targetDirPath", "");
+        String fileName = call.getString("fileName", "fichier");
+        if (src == null) {
+            call.reject("Source distante requise.");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File destDir = (targetDirPath == null || targetDirPath.trim().isEmpty())
+                    ? new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pivot")
+                    : new File(targetDirPath);
+                if (!destDir.exists()) destDir.mkdirs();
+                File destFile = resolveUniqueDestFile(destDir, fileName);
+
+                long bytesWritten = streamFromRemoteSource(src, (is, knownSize) -> {
+                    try (FileOutputStream fos = new FileOutputStream(destFile)) {
+                        return copyStreamChunks(is, fos);
+                    }
+                });
+                MediaScannerConnection.scanFile(getContext(), new String[] { destFile.getAbsolutePath() }, null, null);
+                JSObject res = new JSObject();
+                res.put("transferred", true);
+                res.put("path", destFile.getAbsolutePath());
+                res.put("uri", Uri.fromFile(destFile).toString());
+                res.put("bytes", bytesWritten);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur transfert serveur vers mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    private interface RemoteStreamConsumer {
+        long accept(InputStream in, long knownSize) throws Exception;
+    }
+
+    private long streamFromRemoteSource(JSObject src, RemoteStreamConsumer consumer) throws Exception {
+        String protocol = src.optString("protocol", "wifi-lan").toLowerCase(Locale.ROOT);
+        Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
+
+        if (protocol.equals("smb")) {
+            String host = src.optString("host", "").trim();
+            int port = src.optInt("port", 445);
+            String user = src.optString("username", "");
+            String pass = src.optString("password", "");
+            boolean anonymous = src.optBoolean("anonymous", false);
+            String rawPath = src.optString("path", "").replaceAll("^/+|/+$", "");
+            String[] parts = rawPath.split("/", 2);
+            if (host.isEmpty() || parts.length < 2 || parts[1].isEmpty()) {
+                throw new Exception("Chemin SMB source invalide.");
+            }
+            String shareName = parts[0];
+            String relFile = parts[1].replace('/', '\\\\');
+            SMBClient[] clientHolder = new SMBClient[1];
+            Connection[] connHolder = new Connection[1];
+            try {
+                Session session = openAndAuthenticateSmb(clientHolder, connHolder, host, port, 120, wifiNet, user, pass, anonymous);
+                try (Share rawShare = session.connectShare(shareName)) {
+                    if (!(rawShare instanceof DiskShare)) throw new Exception("Partage SMB invalide.");
+                    DiskShare diskShare = (DiskShare) rawShare;
+                    long knownSize = -1L;
+                    try {
+                        knownSize = diskShare.getFileInformation(relFile).getStandardInformation().getEndOfFile();
+                    } catch (Exception ignored) {}
+                    try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
+                        relFile,
+                        EnumSet.of(AccessMask.GENERIC_READ),
+                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        EnumSet.of(SMB2CreateOptions.FILE_SEQUENTIAL_ONLY)
+                    ); InputStream is = smbFile.getInputStream()) {
+                        return consumer.accept(is, knownSize);
+                    }
+                }
+            } finally {
+                if (connHolder[0] != null) try { connHolder[0].close(); } catch (Exception ignored) {}
+                if (clientHolder[0] != null) try { clientHolder[0].close(); } catch (Exception ignored) {}
+            }
+        }
+
+        if (protocol.equals("ftp")) {
+            String host = src.optString("host", "").trim();
+            int port = src.optInt("port", 21);
+            String user = src.optString("username", "anonymous");
+            String pass = src.optString("password", "");
+            boolean anonymous = src.optBoolean("anonymous", false);
+            String path = src.optString("path", "");
+            Socket ctrl = null;
+            try {
+                BufferedReader[] rArr = new BufferedReader[1];
+                OutputStream[] oArr = new OutputStream[1];
+                ctrl = connectAndLoginFtp(host, port, user, pass, anonymous, wifiNet, rArr, oArr);
+                long knownSize = -1L;
+                try {
+                    oArr[0].write(("SIZE " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String sResp = readFtpResponse(rArr[0]);
+                    if (sResp.startsWith("213 ")) {
+                        knownSize = Long.parseLong(sResp.substring(4).trim());
+                    }
+                } catch (Exception ignored) {}
+                InetSocketAddress dataAddr = openFtpPassiveSocket(rArr[0], oArr[0]);
+                try (Socket dataSock = connectLanSocket(dataAddr.getHostString(), dataAddr.getPort(), 10000, wifiNet, true)) {
+                    dataSock.setSoTimeout(180000);
+                    oArr[0].write(("RETR " + path + "\\r\\n").getBytes(StandardCharsets.UTF_8));
+                    oArr[0].flush();
+                    String resp = readFtpResponse(rArr[0]);
+                    if (resp.startsWith("5")) throw new Exception("Lecture FTP refusée : " + resp);
+                    return consumer.accept(dataSock.getInputStream(), knownSize);
+                }
+            } finally {
+                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+            }
+        }
+
+        // HTTP / Wi-Fi LAN / WebDAV / Cloud signed GET URL
+        String url = src.optString("url", "");
+        JSObject headersObj = src.getJSObject("headers");
+        HttpURLConnection conn = openHttpStreamingConnection(url, "GET", headersObj, wifiNet);
+        int status = conn.getResponseCode();
+        if (status >= 400) {
+            conn.disconnect();
+            throw new Exception("Erreur lecture source HTTP " + status);
+        }
+        long knownSize = conn.getContentLengthLong();
+        try (InputStream is = conn.getInputStream()) {
+            return consumer.accept(is, knownSize);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    @PluginMethod
+    public void transferRemoteToRemote(PluginCall call) {
+        JSObject src = call.getObject("source");
+        JSObject dst = call.getObject("dest");
+        if (src == null || dst == null) {
+            call.reject("Source et destination requises.");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                long bytes = streamFromRemoteSource(src, (in, knownSize) -> streamToRemoteTarget(dst, in, knownSize));
+                JSObject res = new JSObject();
+                res.put("transferred", true);
+                res.put("bytes", bytes);
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Erreur transfert serveur à serveur : " + ex.getMessage());
             }
         }).start();
     }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowRightLeft,
   ArrowUpDown,
   CheckSquare,
   Clock,
@@ -35,6 +36,8 @@ import {
   Wifi,
 } from 'lucide-react';
 import type {
+  CloudAccount,
+  CloudProviderId,
   DesktopDriveInfo,
   DesktopFsItem,
   DeviceStorageStats,
@@ -75,8 +78,12 @@ import {
 } from './services/fileStore';
 import {
   createDesktopFolder,
+  createMobileFolder,
   deleteDesktopPath,
+  deleteMobilePath,
+  getDesktopFileStreamUrl,
   getLinkedWebFolders,
+  getMobileStorageRoots,
   getNativeStorageStatus,
   getRealStorageStats,
   isNativeAndroidDevice,
@@ -85,15 +92,25 @@ import {
   linkAndroidSafFolder,
   listDesktopDirectory,
   listDesktopDrives,
+  listMobileDirectoryContents,
+  type MobileFolderListing,
   readDesktopFileBytes,
+  readMobileFileBytes,
   renameDesktopPath,
+  renameMobilePath,
   subscribeToDeviceChanges,
   syncAndroidDevice,
   syncLinkedWebFolders,
   uninstallAndroidApp,
   unlinkWebFolder,
   writeDesktopFileBytes,
+  writeMobileFileBytes,
 } from './services/deviceSyncService';
+import type {
+  DeviceStorageRoot,
+  SafTreeRoot,
+  ScannedDeviceFile,
+} from './services/pivotDevicePlugin';
 import { createBlankDocumentPdf } from './services/pdfTemplates';
 import { htmlToDocxBytes, parseWordDocumentToHtml } from './services/docEngine';
 import {
@@ -109,6 +126,12 @@ import {
   setGoogleSession,
   uploadDocxToGoogleDrive,
 } from './services/googleWorkspace';
+import {
+  deleteCloudAccount,
+  getCloudProviderMeta,
+  listCloudAccounts,
+  saveCloudAccount,
+} from './services/cloudStorageService';
 import { CxHeroHeader } from './components/CxHeroHeader';
 import { CleanerModal } from './components/CleanerModal';
 import { PdfEditorModal } from './components/PdfEditorModal';
@@ -118,8 +141,14 @@ import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import {
   type RemoteEditPayload,
+  type RemotePreviewPayload,
   WifiLanBrowserModal,
 } from './components/WifiLanBrowserModal';
+import { CloudConnectModal } from './components/CloudConnectModal';
+import {
+  CloudBrowserModal,
+  type CloudPreviewPayload,
+} from './components/CloudBrowserModal';
 import { MoveFilesModal } from './components/MoveFilesModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import { AppUpdateModal } from './components/AppUpdateModal';
@@ -129,13 +158,16 @@ import {
 } from './services/appUpdateService';
 import {
   type DiscoveredLanHost,
+  type LanRemoteItem,
   type LanScanProgress,
+  deleteRemoteItem,
   getWifiStatus,
   isElectronDesktop,
   probeDesktopBridgeAvailability,
   probeLanEndpoint,
   scanLocalWifiNetwork,
   startWifiShareServer,
+  transferDeviceEntryToServer,
   uploadWifiLanFile,
 } from './services/lanWifiService';
 
@@ -143,6 +175,7 @@ type BrowseView =
   | { kind: 'home' }
   | { kind: 'folder'; folderId: string; title: string }
   | { kind: 'desktop_drive'; rootPath: string; title: string }
+  | { kind: 'mobile_folder'; title: string }
   | {
       kind: 'category';
       category:
@@ -196,7 +229,18 @@ export default function App() {
     subPath: string;
     itemName: string;
     mimeType: string;
+    item?: LanRemoteItem;
   } | null>(null);
+  const [cloudAccounts, setCloudAccounts] = useState<CloudAccount[]>(() =>
+    listCloudAccounts()
+  );
+  const [cloudConnectOpen, setCloudConnectOpen] = useState(false);
+  const [cloudConnectProvider, setCloudConnectProvider] =
+    useState<CloudProviderId>('google-drive');
+  const [cloudReconnectAccount, setCloudReconnectAccount] =
+    useState<CloudAccount | null>(null);
+  const [activeCloudBrowser, setActiveCloudBrowser] =
+    useState<CloudAccount | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -256,12 +300,39 @@ export default function App() {
   const [activePreview, setActivePreview] = useState<{
     entry: FileEntry;
     bytes: Uint8Array;
+    previewUrl?: string;
   } | null>(null);
 
   const [holdPreview, setHoldPreview] = useState<{
     entry: FileEntry;
     bytes: Uint8Array;
   } | null>(null);
+
+  // Mobile full folder browser (BIBLIOTHÈQUE -> Dossiers du mobile)
+  const [mobileRoots, setMobileRoots] = useState<{
+    roots: DeviceStorageRoot[];
+    safTrees: SafTreeRoot[];
+    allFilesAccess: boolean;
+  }>({ roots: [], safTrees: [], allFilesAccess: false });
+  const [mobileFolderState, setMobileFolderState] = useState<{
+    rootLabel: string;
+    safTreeUri?: string;
+    documentId?: string;
+    listing: MobileFolderListing;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [mobileFolderEditSession, setMobileFolderEditSession] = useState<{
+    syntheticId: string;
+    path?: string;
+    uri?: string;
+    name: string;
+    mimeType: string;
+    dirPath: string;
+    safTreeUri?: string;
+    documentId?: string;
+  } | null>(null);
+  const [mobileSendTarget, setMobileSendTarget] = useState<FileEntry | null>(null);
 
   // Desktop (Windows/Electron) hard drives & real filesystem browser state
   const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
@@ -290,6 +361,7 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const desktopFileInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   const lastFilesDigestRef = useRef('');
   const lastSigsDigestRef = useRef('');
@@ -355,7 +427,7 @@ export default function App() {
       setNetworks(allNets);
     }
 
-    const [stats, drivesList, webRoots] = await Promise.all([
+    const [stats, drivesList, webRoots, mRoots] = await Promise.all([
       getRealStorageStats(allFiles),
       isElectronDesktop()
         ? listDesktopDrives().catch(() => [] as DesktopDriveInfo[])
@@ -363,12 +435,32 @@ export default function App() {
       !isElectronDesktop() && !isNativeAndroidDevice()
         ? getLinkedWebFolders().catch(() => [] as SyncRootRecord[])
         : Promise.resolve([] as SyncRootRecord[]),
+      isNativeAndroidDevice()
+        ? getMobileStorageRoots().catch(() => ({
+            roots: [] as DeviceStorageRoot[],
+            safTrees: [] as SafTreeRoot[],
+            allFilesAccess: false,
+            persistedTrees: 0,
+          }))
+        : Promise.resolve({
+            roots: [] as DeviceStorageRoot[],
+            safTrees: [] as SafTreeRoot[],
+            allFilesAccess: false,
+            persistedTrees: 0,
+          }),
     ]);
     if (isElectronDesktop()) {
       setDesktopDrives(drivesList);
     } else if (!isNativeAndroidDevice()) {
       setLinkedWebFolders(webRoots);
+    } else {
+      setMobileRoots({
+        roots: mRoots.roots,
+        safTrees: mRoots.safTrees,
+        allFilesAccess: mRoots.allFilesAccess,
+      });
     }
+    setCloudAccounts(listCloudAccounts());
     const statsDigest = `${stats.source}:${stats.totalBytes}:${stats.freeBytes}`;
     if (statsDigest !== lastStatsDigestRef.current) {
       lastStatsDigestRef.current = statsDigest;
@@ -1213,7 +1305,6 @@ export default function App() {
         return;
       }
       try {
-        const bytes = await readDesktopFileBytes(item.path);
         const kind = detectKindFromFilename(item.name, item.mimeType);
         const syntheticId = `desktop-fs::${item.path}`;
         const nowTs = Date.now();
@@ -1222,7 +1313,7 @@ export default function App() {
           name: item.name,
           parentId: ROOT_IDS.DOCUMENTS,
           kind,
-          size: bytes.byteLength,
+          size: item.size,
           mimeType: item.mimeType || 'application/octet-stream',
           createdAt: item.modifiedAt || nowTs,
           modifiedAt: item.modifiedAt || nowTs,
@@ -1235,6 +1326,15 @@ export default function App() {
           mimeType: item.mimeType || 'application/octet-stream',
           dirPath: desktopDriveState.currentPath,
         });
+        if (kind === 'image' || kind === 'video' || kind === 'audio') {
+          setActivePreview({
+            entry: syntheticEntry,
+            bytes: new Uint8Array(0),
+            previewUrl: getDesktopFileStreamUrl(item.path),
+          });
+          return;
+        }
+        const bytes = await readDesktopFileBytes(item.path);
         if (kind === 'pdf') {
           setActivePdf({ entry: syntheticEntry, bytes });
         } else if (kind === 'word') {
@@ -1420,6 +1520,243 @@ export default function App() {
     [desktopDriveState, notify, openDesktopDrivePath, refreshData]
   );
 
+  const openMobileFolderPath = useCallback(
+    async (options: {
+      dirPath?: string;
+      safTreeUri?: string;
+      documentId?: string;
+      rootLabel: string;
+    }) => {
+      setBrowseView({
+        kind: 'mobile_folder',
+        title: options.rootLabel,
+      });
+      setMobileFolderState((prev) => ({
+        rootLabel: options.rootLabel,
+        safTreeUri: options.safTreeUri,
+        documentId: options.documentId,
+        listing: prev?.listing || {
+          rootPath: options.dirPath || '',
+          currentPath: options.dirPath || '',
+          parentPath: '',
+          allFilesAccess: mobileRoots.allFilesAccess,
+          directories: [],
+          files: [],
+        },
+        loading: true,
+        error: null,
+      }));
+      try {
+        const listing = await listMobileDirectoryContents({
+          dirPath: options.dirPath,
+          safTreeUri: options.safTreeUri,
+          documentId: options.documentId,
+        });
+        setMobileFolderState({
+          rootLabel: options.rootLabel,
+          safTreeUri: options.safTreeUri,
+          documentId: options.documentId,
+          listing,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        setMobileFolderState((prev) => ({
+          rootLabel: options.rootLabel,
+          safTreeUri: options.safTreeUri,
+          documentId: options.documentId,
+          listing: prev?.listing || {
+            rootPath: '',
+            currentPath: options.dirPath || '',
+            parentPath: '',
+            allFilesAccess: false,
+            directories: [],
+            files: [],
+          },
+          loading: false,
+          error: err instanceof Error ? err.message : 'Dossier inaccessible.',
+        }));
+      }
+    },
+    [mobileRoots.allFilesAccess]
+  );
+
+  const handleOpenMobileFolderFile = useCallback(
+    async (f: ScannedDeviceFile) => {
+      if (!mobileFolderState) return;
+      try {
+        const kind = detectKindFromFilename(f.name, f.mimeType);
+        const syntheticId = `mobile-fs::${f.path || f.uri}`;
+        const nowTs = Date.now();
+        const syntheticEntry: FileEntry = {
+          id: syntheticId,
+          name: f.name,
+          parentId: ROOT_IDS.DOCUMENTS,
+          kind,
+          size: f.size,
+          mimeType: f.mimeType || 'application/octet-stream',
+          createdAt: f.modifiedAt || nowTs,
+          modifiedAt: f.modifiedAt || nowTs,
+          trashed: false,
+          devicePath: f.path,
+          deviceUri: f.uri,
+          parentFolderName: f.parentFolder,
+        };
+        setMobileFolderEditSession({
+          syntheticId,
+          path: f.path,
+          uri: f.uri,
+          name: f.name,
+          mimeType: f.mimeType || 'application/octet-stream',
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+        });
+        const nativeUrl = getNativeMediaUrl(syntheticEntry);
+        if (
+          nativeUrl &&
+          (kind === 'image' || kind === 'video' || kind === 'audio')
+        ) {
+          setActivePreview({
+            entry: syntheticEntry,
+            bytes: new Uint8Array(0),
+            previewUrl: nativeUrl,
+          });
+          return;
+        }
+        const bytes = await readMobileFileBytes({ path: f.path, uri: f.uri });
+        if (kind === 'pdf') {
+          setActivePdf({ entry: syntheticEntry, bytes });
+        } else if (kind === 'word') {
+          const html = await parseWordDocumentToHtml(bytes, f.name);
+          setActiveDoc({
+            target: {
+              source: 'local',
+              fileId: syntheticId,
+              name: f.name,
+              parentId: ROOT_IDS.DOCUMENTS,
+            },
+            initialHtml: html,
+          });
+        } else {
+          setActivePreview({ entry: syntheticEntry, bytes });
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Impossible d’ouvrir ce fichier.');
+      }
+    },
+    [mobileFolderState, notify]
+  );
+
+  const handleMobileFolderImportChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const selected = e.target.files;
+      if (!selected || selected.length === 0 || !mobileFolderState) return;
+      let count = 0;
+      try {
+        for (const file of Array.from(selected)) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          await writeMobileFileBytes({
+            dirPath: mobileFolderState.listing.currentPath,
+            name: file.name,
+            bytes: buf,
+          });
+          count += 1;
+        }
+        await openMobileFolderPath({
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+          rootLabel: mobileFolderState.rootLabel,
+        });
+        notify(`${count} fichier${count > 1 ? 's' : ''} enregistré${count > 1 ? 's' : ''}.`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Erreur d’écriture sur le mobile.');
+      } finally {
+        e.target.value = '';
+      }
+    },
+    [mobileFolderState, notify, openMobileFolderPath]
+  );
+
+  const handleCreateMobileSubFolder = useCallback(() => {
+    if (!mobileFolderState) return;
+    setPromptInput('Nouveau dossier');
+    setPromptDialog({
+      title: 'Nouveau dossier sur le mobile',
+      placeholder: 'Nom du dossier',
+      initialValue: 'Nouveau dossier',
+      confirmLabel: 'Créer',
+      onConfirm: async (val) => {
+        const clean = val.trim();
+        if (!clean || !mobileFolderState) return;
+        await createMobileFolder(mobileFolderState.listing.currentPath, clean);
+        await openMobileFolderPath({
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+          rootLabel: mobileFolderState.rootLabel,
+        });
+        notify('Dossier créé sur le mobile.');
+      },
+    });
+  }, [mobileFolderState, notify, openMobileFolderPath]);
+
+  const handleRenameMobileFolderItem = useCallback(
+    (item: { name: string; path?: string; uri?: string }) => {
+      if (!mobileFolderState) return;
+      setPromptInput(item.name);
+      setPromptDialog({
+        title: 'Renommer sur le mobile',
+        placeholder: 'Nouveau nom',
+        initialValue: item.name,
+        confirmLabel: 'Renommer',
+        onConfirm: async (val) => {
+          const clean = val.trim();
+          if (!clean || !mobileFolderState || clean === item.name) return;
+          await renameMobilePath({
+            path: item.path,
+            uri: item.uri,
+            newName: clean,
+          });
+          await openMobileFolderPath({
+            dirPath: mobileFolderState.listing.currentPath,
+            safTreeUri: mobileFolderState.safTreeUri,
+            documentId: mobileFolderState.documentId,
+            rootLabel: mobileFolderState.rootLabel,
+          });
+          notify('Élément renommé.');
+        },
+      });
+    },
+    [mobileFolderState, notify, openMobileFolderPath]
+  );
+
+  const handleDeleteMobileFolderItem = useCallback(
+    async (item: { name: string; path?: string; uri?: string }) => {
+      if (!mobileFolderState) return;
+      try {
+        const res = await deleteMobilePath({ path: item.path, uri: item.uri });
+        if (res.needsAllFilesAccess) {
+          notify('Autorisez la gestion de tous les fichiers pour supprimer.');
+          void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+          return;
+        }
+        await openMobileFolderPath({
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+          rootLabel: mobileFolderState.rootLabel,
+        });
+        await refreshData();
+        notify(`« ${item.name} » supprimé.`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Suppression impossible.');
+      }
+    },
+    [mobileFolderState, notify, openMobileFolderPath, refreshData, runDeviceSync]
+  );
+
   const handleEditRemoteFile = useCallback(
     async (payload: RemoteEditPayload) => {
       const syntheticId = `remote-edit::${Date.now()}::${payload.item.name}`;
@@ -1442,6 +1779,7 @@ export default function App() {
         subPath: payload.subPath,
         itemName: payload.item.name,
         mimeType: payload.mimeType || 'application/octet-stream',
+        item: payload.item,
       });
       if (kind === 'pdf') {
         setActivePdf({ entry: syntheticEntry, bytes: payload.bytes });
@@ -1453,6 +1791,91 @@ export default function App() {
             fileId: syntheticId,
             name: payload.item.name,
             parentId: ROOT_IDS.DOWNLOADS,
+          },
+          initialHtml: html,
+        });
+      } else {
+        setActivePreview({ entry: syntheticEntry, bytes: payload.bytes });
+      }
+    },
+    []
+  );
+
+  const handlePreviewRemoteFile = useCallback(
+    async (payload: RemotePreviewPayload) => {
+      const syntheticId = `remote-view::${Date.now()}::${payload.item.name}`;
+      const kind = detectKindFromFilename(payload.item.name, payload.mimeType);
+      const nowTs = Date.now();
+      const rawBytes = payload.bytes || new Uint8Array(0);
+      const syntheticEntry: FileEntry = {
+        id: syntheticId,
+        name: payload.item.name,
+        parentId: ROOT_IDS.DOWNLOADS,
+        kind,
+        size: payload.item.size ?? rawBytes.byteLength,
+        mimeType: payload.mimeType || 'application/octet-stream',
+        createdAt: nowTs,
+        modifiedAt: nowTs,
+        trashed: false,
+      };
+      setRemoteEditSession({
+        syntheticId,
+        connection: payload.connection,
+        subPath: payload.subPath,
+        itemName: payload.item.name,
+        mimeType: payload.mimeType || 'application/octet-stream',
+        item: payload.item,
+      });
+      if (kind === 'pdf' && rawBytes.byteLength > 0) {
+        setActivePdf({ entry: syntheticEntry, bytes: rawBytes });
+      } else if (kind === 'word' && rawBytes.byteLength > 0) {
+        const html = await parseWordDocumentToHtml(rawBytes, payload.item.name);
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: syntheticId,
+            name: payload.item.name,
+            parentId: ROOT_IDS.DOWNLOADS,
+          },
+          initialHtml: html,
+        });
+      } else {
+        setActivePreview({
+          entry: syntheticEntry,
+          bytes: rawBytes,
+          previewUrl: payload.previewUrl,
+        });
+      }
+    },
+    []
+  );
+
+  const handlePreviewCloudFile = useCallback(
+    async (payload: CloudPreviewPayload) => {
+      const syntheticId = `cloud-view::${Date.now()}::${payload.fileName}`;
+      const kind = detectKindFromFilename(payload.fileName, payload.mimeType);
+      const nowTs = Date.now();
+      const syntheticEntry: FileEntry = {
+        id: syntheticId,
+        name: payload.fileName,
+        parentId: ROOT_IDS.DOWNLOADS,
+        kind,
+        size: payload.bytes.byteLength,
+        mimeType: payload.mimeType || 'application/octet-stream',
+        createdAt: nowTs,
+        modifiedAt: nowTs,
+        trashed: false,
+      };
+      if (kind === 'pdf') {
+        setActivePdf({ entry: syntheticEntry, bytes: payload.bytes });
+      } else if (kind === 'word') {
+        const html = await parseWordDocumentToHtml(payload.bytes, payload.fileName);
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: syntheticId,
+            name: payload.fileName,
+            parentId: ROOT_IDS.DOCUMENTS,
           },
           initialHtml: html,
         });
@@ -1673,6 +2096,8 @@ export default function App() {
     browseView.category === 'google_docs';
   const isDesktopDriveView =
     !searchQuery.trim() && browseView.kind === 'desktop_drive' && Boolean(desktopDriveState);
+  const isMobileFolderView =
+    !searchQuery.trim() && browseView.kind === 'mobile_folder' && Boolean(mobileFolderState);
 
   const sortedDesktopItems = useMemo(() => {
     if (!desktopDriveState) return [];
@@ -1703,6 +2128,13 @@ export default function App() {
         type="file"
         multiple
         onChange={handleDesktopImportChange}
+        className="hidden"
+      />
+      <input
+        ref={mobileFolderInputRef}
+        type="file"
+        multiple
+        onChange={handleMobileFolderImportChange}
         className="hidden"
       />
 
@@ -2224,6 +2656,455 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void handleDeleteDesktopItem(item)}
+                          aria-label="Supprimer"
+                          className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        ) : isMobileFolderView && mobileFolderState ? (
+          /* MOBILE UNRESTRICTED FOLDER BROWSER (ALL FOLDERS WITHOUT EXCEPTION) */
+          <section className="space-y-4">
+            <div className="space-y-3 pb-3 border-b border-slate-200/80">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (
+                        mobileFolderState.listing.parentPath &&
+                        mobileFolderState.listing.parentPath !==
+                          mobileFolderState.listing.currentPath
+                      ) {
+                        void openMobileFolderPath({
+                          dirPath: mobileFolderState.listing.parentPath,
+                          rootLabel: mobileFolderState.rootLabel,
+                        });
+                      } else {
+                        setBrowseView({ kind: 'home' });
+                      }
+                    }}
+                    aria-label="Retour"
+                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
+                        {mobileFolderState.rootLabel}
+                      </h2>
+                      <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
+                        {mobileFolderState.listing.directories.length} dossier
+                        {mobileFolderState.listing.directories.length > 1 ? 's' : ''} ·{' '}
+                        {mobileFolderState.listing.files.length} fichier
+                        {mobileFolderState.listing.files.length > 1 ? 's' : ''}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-slate-500 truncate mt-0.5">
+                      {mobileFolderState.listing.currentPath || '/storage/emulated/0'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center p-1 bg-slate-200/70 rounded-xl shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    aria-label="Vue icônes"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'grid'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Icônes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('list')}
+                    aria-label="Vue liste"
+                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                      viewMode === 'list'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Liste</span>
+                  </button>
+                </div>
+              </div>
+
+              {mobileRoots.roots.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  {mobileRoots.roots.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() =>
+                        void openMobileFolderPath({
+                          dirPath: r.path,
+                          rootLabel: r.label,
+                        })
+                      }
+                      className={`h-8 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 ${
+                        mobileFolderState.listing.currentPath.startsWith(r.path)
+                          ? 'bg-sky-600 border-sky-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                {!mobileFolderState.safTreeUri && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => mobileFolderInputRef.current?.click()}
+                      className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Importer ici
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateMobileSubFolder}
+                      className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      Dossier
+                    </button>
+                  </>
+                )}
+                {!mobileFolderState.listing.allFilesAccess && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runDeviceSync({
+                        requestPermission: true,
+                        openAllFilesSettings: true,
+                      })
+                    }
+                    className="h-9 px-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Autoriser tous les fichiers Android
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const summary = await linkAndroidSafFolder();
+                    await refreshData();
+                    notify(summary.message);
+                  }}
+                  className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-800 hover:bg-sky-50 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Ouvrir Android/data (SAF)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openMobileFolderPath({
+                      dirPath: mobileFolderState.listing.currentPath,
+                      safTreeUri: mobileFolderState.safTreeUri,
+                      documentId: mobileFolderState.documentId,
+                      rootLabel: mobileFolderState.rootLabel,
+                    })
+                  }
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${mobileFolderState.loading ? 'animate-spin' : ''}`}
+                  />
+                  Actualiser
+                </button>
+              </div>
+            </div>
+
+            {mobileFolderState.loading ? (
+              <div className="py-16 text-center text-sm text-slate-500">
+                Lecture des dossiers du mobile...
+              </div>
+            ) : mobileFolderState.error ? (
+              <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-rose-700 space-y-2">
+                <p className="font-semibold">Dossier protégé par Android</p>
+                <p className="text-xs">{mobileFolderState.error}</p>
+              </div>
+            ) : mobileFolderState.listing.directories.length === 0 &&
+              mobileFolderState.listing.files.length === 0 ? (
+              <div className="py-14 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
+                <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
+              </div>
+            ) : viewMode === 'list' ? (
+              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                {mobileFolderState.listing.directories.map((dir) => {
+                  const dirEntry: FileEntry = {
+                    id: `mobile-dir::${dir.path || dir.documentId}`,
+                    name: dir.name,
+                    parentId: null,
+                    kind: 'folder',
+                    size: 0,
+                    mimeType: 'inode/directory',
+                    createdAt: Date.now(),
+                    modifiedAt: Date.now(),
+                    trashed: false,
+                  };
+                  return (
+                    <div
+                      key={dir.path || dir.documentId || dir.name}
+                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openMobileFolderPath({
+                            dirPath: dir.safTreeUri ? undefined : dir.path,
+                            safTreeUri: dir.safTreeUri,
+                            documentId: dir.documentId,
+                            rootLabel: mobileFolderState.rootLabel,
+                          })
+                        }
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                      >
+                        <FileThumbnail entry={dirEntry} variant="compact" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {dir.name}
+                          </p>
+                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                            {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} ·{' '}
+                            {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
+                          </p>
+                        </div>
+                      </button>
+                      {!dir.safTreeUri && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRenameMobileFolderItem({
+                                name: dir.name,
+                                path: dir.path,
+                                uri: dir.uri,
+                              })
+                            }
+                            aria-label="Renommer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleDeleteMobileFolderItem({
+                                name: dir.name,
+                                path: dir.path,
+                                uri: dir.uri,
+                              })
+                            }
+                            aria-label="Supprimer"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {mobileFolderState.listing.files.map((file) => {
+                  const fileEntry: FileEntry = {
+                    id: `mobile-fs::${file.path || file.uri}`,
+                    name: file.name,
+                    parentId: ROOT_IDS.DOCUMENTS,
+                    kind: detectKindFromFilename(file.name, file.mimeType),
+                    size: file.size,
+                    mimeType: file.mimeType,
+                    createdAt: file.modifiedAt,
+                    modifiedAt: file.modifiedAt,
+                    trashed: false,
+                    devicePath: file.path,
+                    deviceUri: file.uri,
+                    parentFolderName: file.parentFolder,
+                  };
+                  return (
+                    <div
+                      key={file.id}
+                      className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-50/80 min-h-[52px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenMobileFolderFile(file)}
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                      >
+                        <FileThumbnail entry={fileEntry} variant="compact" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {file.name}
+                          </p>
+                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                            {formatBytes(file.size)} · {formatDateRelative(file.modifiedAt)}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {networks.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setMobileSendTarget(fileEntry)}
+                            aria-label="Envoyer vers un serveur"
+                            title="Envoyer vers un serveur"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
+                          >
+                            <ArrowRightLeft className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleRenameMobileFolderItem({
+                              name: file.name,
+                              path: file.path,
+                              uri: file.uri,
+                            })
+                          }
+                          aria-label="Renommer"
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteMobileFolderItem({
+                              name: file.name,
+                              path: file.path,
+                              uri: file.uri,
+                            })
+                          }
+                          aria-label="Supprimer"
+                          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                {mobileFolderState.listing.directories.map((dir) => {
+                  const dirEntry: FileEntry = {
+                    id: `mobile-dir::${dir.path || dir.documentId}`,
+                    name: dir.name,
+                    parentId: null,
+                    kind: 'folder',
+                    size: 0,
+                    mimeType: 'inode/directory',
+                    createdAt: Date.now(),
+                    modifiedAt: Date.now(),
+                    trashed: false,
+                  };
+                  return (
+                    <div
+                      key={dir.path || dir.documentId || dir.name}
+                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openMobileFolderPath({
+                            dirPath: dir.safTreeUri ? undefined : dir.path,
+                            safTreeUri: dir.safTreeUri,
+                            documentId: dir.documentId,
+                            rootLabel: mobileFolderState.rootLabel,
+                          })
+                        }
+                        className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
+                      >
+                        <FileThumbnail entry={dirEntry} variant="tile" />
+                        <div className="min-w-0 px-0.5">
+                          <p className="text-xs font-medium text-slate-900 truncate">
+                            {dir.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                            {dir.childDirCount + dir.fileCount} élément
+                            {dir.childDirCount + dir.fileCount > 1 ? 's' : ''}
+                          </p>
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })}
+                {mobileFolderState.listing.files.map((file) => {
+                  const fileEntry: FileEntry = {
+                    id: `mobile-fs::${file.path || file.uri}`,
+                    name: file.name,
+                    parentId: ROOT_IDS.DOCUMENTS,
+                    kind: detectKindFromFilename(file.name, file.mimeType),
+                    size: file.size,
+                    mimeType: file.mimeType,
+                    createdAt: file.modifiedAt,
+                    modifiedAt: file.modifiedAt,
+                    trashed: false,
+                    devicePath: file.path,
+                    deviceUri: file.uri,
+                    parentFolderName: file.parentFolder,
+                  };
+                  return (
+                    <div
+                      key={file.id}
+                      className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all flex flex-col overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenMobileFolderFile(file)}
+                        className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
+                      >
+                        <FileThumbnail entry={fileEntry} variant="tile" />
+                        <div className="min-w-0 px-0.5">
+                          <p className="text-xs font-medium text-slate-900 truncate">
+                            {file.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                            {formatBytes(file.size)}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                        {networks.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setMobileSendTarget(fileEntry)}
+                            aria-label="Envoyer vers un serveur"
+                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
+                          >
+                            <ArrowRightLeft className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteMobileFolderItem({
+                              name: file.name,
+                              path: file.path,
+                              uri: file.uri,
+                            })
+                          }
                           aria-label="Supprimer"
                           className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                         >
@@ -3397,6 +4278,167 @@ export default function App() {
         ) : activeTab === 'library' ? (
           /* BIBLIOTHÈQUE TAB */
           <section className="pt-1 space-y-5">
+            {/* Direct Unrestricted Mobile Folders Section */}
+            <div className="p-4 rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/80 to-white space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                    <FolderOpen className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 truncate">
+                      Dossiers du mobile (accès complet)
+                    </h2>
+                    <p className="text-xs text-slate-600 truncate">
+                      Tous les dossiers et sous-dossiers de l’appareil sans exception
+                    </p>
+                  </div>
+                </div>
+                {isNativeAndroidDevice() && !mobileRoots.allFilesAccess && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runDeviceSync({
+                        requestPermission: true,
+                        openAllFilesSettings: true,
+                      })
+                    }
+                    className="h-8 px-3 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
+                  >
+                    Autoriser tout
+                  </button>
+                )}
+              </div>
+
+              {isNativeAndroidDevice() ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                  {(mobileRoots.roots.length > 0
+                    ? mobileRoots.roots
+                    : [
+                        {
+                          id: 'primary',
+                          label: 'Stockage interne (Tous les dossiers)',
+                          path: '/storage/emulated/0',
+                          kind: 'internal' as const,
+                          totalBytes: 0,
+                          freeBytes: 0,
+                        },
+                      ]
+                  ).map((root) => (
+                    <button
+                      key={root.id}
+                      type="button"
+                      onClick={() =>
+                        void openMobileFolderPath({
+                          dirPath: root.path,
+                          rootLabel: root.label,
+                        })
+                      }
+                      className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
+                    >
+                      <Smartphone className="w-5 h-5 text-amber-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                          {root.label}
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-500 truncate">
+                          {root.path}
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+
+                  {mobileRoots.safTrees.map((tree) => (
+                    <button
+                      key={tree.uri}
+                      type="button"
+                      onClick={() =>
+                        void openMobileFolderPath({
+                          safTreeUri: tree.uri,
+                          documentId: tree.documentId,
+                          rootLabel: tree.label,
+                        })
+                      }
+                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 hover:shadow-xs p-3 text-left flex items-center gap-2.5 transition-all"
+                    >
+                      <FolderOpen className="w-5 h-5 text-sky-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                          {tree.label}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          Dossier SAF autorisé
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const summary = await linkAndroidSafFolder();
+                      await refreshData();
+                      notify(summary.message);
+                    }}
+                    className="rounded-xl bg-amber-50/70 border border-dashed border-amber-300 hover:bg-amber-100/60 p-3 text-left flex items-center gap-2.5 transition-all"
+                  >
+                    <Plus className="w-5 h-5 text-amber-700 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-amber-950 truncate">
+                        Ajouter un dossier système
+                      </p>
+                      <p className="text-[11px] text-amber-800/80 truncate">
+                        Android/data, carte SD ou OTG
+                      </p>
+                    </div>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBrowseView({
+                        kind: 'folder',
+                        folderId: ROOT_IDS.PRIMARY,
+                        title: 'Stockage principal',
+                      })
+                    }
+                    className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 p-3 text-left flex items-center gap-2.5"
+                  >
+                    <Smartphone className="w-5 h-5 text-amber-600 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                        Stockage principal &amp; sous-dossiers
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        Ouvrez sur mobile Android pour accéder à 100 % des dossiers système
+                      </p>
+                    </div>
+                  </button>
+                  {isElectronDesktop() && desktopDrives[0] && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openDesktopDrivePath(desktopDrives[0], desktopDrives[0].rootPath)
+                      }
+                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 p-3 text-left flex items-center gap-2.5"
+                    >
+                      <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                          Disques PC ({desktopDrives.length})
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          Accès complet aux dossiers Windows
+                        </p>
+                      </div>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <button
                 type="button"
@@ -3943,6 +4985,82 @@ export default function App() {
                 );
               })}
             </div>
+            {/* Cloud Accounts (Serveur <-> Cloud Transfers) */}
+            <div className="p-4 rounded-2xl border border-indigo-100 bg-indigo-50/50 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Services Cloud ({cloudAccounts.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Google Drive, OneDrive, Dropbox, Nextcloud, WebDAV — lecture directe et transferts Serveur ↔ Cloud.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCloudReconnectAccount(null);
+                    setCloudConnectProvider('google-drive');
+                    setCloudConnectOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Ajouter un Cloud
+                </button>
+              </div>
+              {cloudAccounts.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {cloudAccounts.map((acc) => {
+                    const meta = getCloudProviderMeta(acc.provider);
+                    return (
+                      <div
+                        key={acc.id}
+                        className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2.5"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0"
+                            style={{ backgroundColor: meta.color }}
+                          >
+                            <Cloud className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 truncate">
+                              {acc.name}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate">
+                              {meta.label}
+                              {acc.email ? ` · ${acc.email}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveCloudBrowser(acc)}
+                            className="h-9 px-3 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold"
+                          >
+                            Parcourir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = deleteCloudAccount(acc.id);
+                              setCloudAccounts(next);
+                            }}
+                            aria-label="Supprimer le compte Cloud"
+                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
           </section>
         )}
@@ -3995,6 +5113,12 @@ export default function App() {
         <WifiLanBrowserModal
           connection={activeLanBrowser}
           allMobileFiles={files}
+          allConnections={networks}
+          cloudAccounts={cloudAccounts}
+          onCloudAccountUpdated={(updated) => {
+            const next = saveCloudAccount(updated);
+            setCloudAccounts(next);
+          }}
           onClose={() => setActiveLanBrowser(null)}
           onUpdateConnection={async (updated) => {
             let finalConn = updated;
@@ -4026,11 +5150,115 @@ export default function App() {
             await handleOpenFile(saved);
           }}
           onEditRemoteFile={handleEditRemoteFile}
+          onPreviewRemoteFile={handlePreviewRemoteFile}
           onMobileFilesChanged={refreshData}
           onRequestAllFilesAccess={async () => {
             await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
           }}
         />
+      )}
+
+      {cloudConnectOpen && (
+        <CloudConnectModal
+          initialProvider={cloudConnectProvider}
+          reconnectAccount={cloudReconnectAccount}
+          existingGoogleToken={googleToken}
+          existingGoogleEmail={googleUser?.email || null}
+          onClose={() => {
+            setCloudConnectOpen(false);
+            setCloudReconnectAccount(null);
+          }}
+          onSaveAccount={(acc) => {
+            const next = saveCloudAccount(acc);
+            setCloudAccounts(next);
+            setCloudConnectOpen(false);
+            setCloudReconnectAccount(null);
+            setActiveCloudBrowser(acc);
+            notify(`${acc.name} connecté.`);
+          }}
+        />
+      )}
+
+      {activeCloudBrowser && (
+        <CloudBrowserModal
+          account={activeCloudBrowser}
+          allConnections={networks}
+          allCloudAccounts={cloudAccounts}
+          onClose={() => setActiveCloudBrowser(null)}
+          onAccountUpdated={(updated) => {
+            const next = saveCloudAccount(updated);
+            setCloudAccounts(next);
+            setActiveCloudBrowser(updated);
+          }}
+          onRequestReconnect={(acc) => {
+            setCloudReconnectAccount(acc);
+            setCloudConnectProvider(acc.provider);
+            setCloudConnectOpen(true);
+          }}
+          onImportRemoteFile={async (name, bytes, mimeType) => {
+            await saveNewFile({
+              name,
+              parentId: ROOT_IDS.DOWNLOADS,
+              mimeType,
+              data: bytes,
+            });
+            await refreshData();
+            notify(`${name} enregistré dans Téléchargements.`);
+          }}
+          onPreviewCloudFile={handlePreviewCloudFile}
+        />
+      )}
+
+      {mobileSendTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-900 truncate">
+              Envoyer « {mobileSendTarget.name} » vers un serveur
+            </h3>
+            <div className="space-y-2 max-h-[55vh] overflow-y-auto">
+              {networks.map((conn) => (
+                <button
+                  key={conn.id}
+                  type="button"
+                  onClick={async () => {
+                    const target = mobileSendTarget;
+                    setMobileSendTarget(null);
+                    try {
+                      notify(`Envoi de « ${target.name} » vers ${conn.name}...`);
+                      await transferDeviceEntryToServer({
+                        entry: target,
+                        connection: conn,
+                        subPath: conn.shareName || '',
+                      });
+                      notify(`« ${target.name} » envoyé vers ${conn.name}.`);
+                    } catch (err) {
+                      notify(
+                        err instanceof Error ? err.message : 'Envoi vers le serveur échoué.'
+                      );
+                    }
+                  }}
+                  className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                      {conn.name}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-500 truncate">
+                      {conn.protocol} · {conn.host}:{conn.port}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileSendTarget(null)}
+              className="w-full h-10 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Annuler
+            </button>
+          </div>
+        </div>
       )}
 
       {updateModalOpen && (
@@ -4062,6 +5290,7 @@ export default function App() {
         <FilePreviewModal
           entry={activePreview.entry}
           bytes={activePreview.bytes}
+          previewUrl={activePreview.previewUrl}
           onClose={() => {
             if (remoteEditSession?.syntheticId === activePreview.entry.id) {
               setRemoteEditSession(null);
@@ -4069,9 +5298,50 @@ export default function App() {
             if (desktopEditSession?.syntheticId === activePreview.entry.id) {
               setDesktopEditSession(null);
             }
+            if (mobileFolderEditSession?.syntheticId === activePreview.entry.id) {
+              setMobileFolderEditSession(null);
+            }
             setActivePreview(null);
           }}
           onDownload={downloadOrShareFile}
+          onDelete={
+            activePreview.entry.id.startsWith('cloud-view::')
+              ? undefined
+              : async () => {
+                  const id = activePreview.entry.id;
+                  if (remoteEditSession?.syntheticId === id && remoteEditSession.item) {
+                    await deleteRemoteItem(
+                      remoteEditSession.connection,
+                      remoteEditSession.item
+                    );
+                    notify(`« ${activePreview.entry.name} » supprimé du serveur.`);
+                    return;
+                  }
+                  if (desktopEditSession?.syntheticId === id) {
+                    await deleteDesktopPath(desktopEditSession.filePath, false);
+                    if (
+                      desktopDriveState &&
+                      desktopDriveState.currentPath === desktopEditSession.dirPath
+                    ) {
+                      void openDesktopDrivePath(
+                        desktopDriveState.drive,
+                        desktopDriveState.currentPath
+                      );
+                    }
+                    notify(`« ${activePreview.entry.name} » supprimé.`);
+                    return;
+                  }
+                  if (mobileFolderEditSession?.syntheticId === id) {
+                    await handleDeleteMobileFolderItem({
+                      name: mobileFolderEditSession.name,
+                      path: mobileFolderEditSession.path,
+                      uri: mobileFolderEditSession.uri,
+                    });
+                    return;
+                  }
+                  await handleDirectDelete([id]);
+                }
+          }
           onSaveText={async (id, newBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, newBytes);
@@ -4082,6 +5352,26 @@ export default function App() {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
               notify(`Modifications enregistrées sur ${desktopEditSession.name}.`);
+              return;
+            }
+            if (mobileFolderEditSession && id === mobileFolderEditSession.syntheticId) {
+              await writeMobileFileBytes({
+                dirPath: mobileFolderEditSession.dirPath,
+                name: mobileFolderEditSession.name,
+                bytes: newBytes,
+              });
+              setActivePreview((prev) =>
+                prev ? { ...prev, bytes: newBytes } : null
+              );
+              if (mobileFolderState) {
+                void openMobileFolderPath({
+                  dirPath: mobileFolderState.listing.currentPath,
+                  safTreeUri: mobileFolderState.safTreeUri,
+                  documentId: mobileFolderState.documentId,
+                  rootLabel: mobileFolderState.rootLabel,
+                });
+              }
+              notify(`Modifications enregistrées sur ${mobileFolderEditSession.name}.`);
               return;
             }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
@@ -4119,8 +5409,49 @@ export default function App() {
             if (desktopEditSession?.syntheticId === activePdf.entry.id) {
               setDesktopEditSession(null);
             }
+            if (mobileFolderEditSession?.syntheticId === activePdf.entry.id) {
+              setMobileFolderEditSession(null);
+            }
             setActivePdf(null);
           }}
+          onDelete={
+            activePdf.entry.id.startsWith('cloud-view::')
+              ? undefined
+              : async () => {
+                  const id = activePdf.entry.id;
+                  if (remoteEditSession?.syntheticId === id && remoteEditSession.item) {
+                    await deleteRemoteItem(
+                      remoteEditSession.connection,
+                      remoteEditSession.item
+                    );
+                    notify(`« ${activePdf.entry.name} » supprimé du serveur.`);
+                    return;
+                  }
+                  if (desktopEditSession?.syntheticId === id) {
+                    await deleteDesktopPath(desktopEditSession.filePath, false);
+                    if (
+                      desktopDriveState &&
+                      desktopDriveState.currentPath === desktopEditSession.dirPath
+                    ) {
+                      void openDesktopDrivePath(
+                        desktopDriveState.drive,
+                        desktopDriveState.currentPath
+                      );
+                    }
+                    notify(`« ${activePdf.entry.name} » supprimé.`);
+                    return;
+                  }
+                  if (mobileFolderEditSession?.syntheticId === id) {
+                    await handleDeleteMobileFolderItem({
+                      name: mobileFolderEditSession.name,
+                      path: mobileFolderEditSession.path,
+                      uri: mobileFolderEditSession.uri,
+                    });
+                    return;
+                  }
+                  await handleDirectDelete([id]);
+                }
+          }
           onOverwritePdf={async (id, updatedBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, updatedBytes);
@@ -4136,6 +5467,31 @@ export default function App() {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
               notify(`PDF enregistré sur le disque.`);
+              return;
+            }
+            if (mobileFolderEditSession && id === mobileFolderEditSession.syntheticId) {
+              await writeMobileFileBytes({
+                dirPath: mobileFolderEditSession.dirPath,
+                name: mobileFolderEditSession.name,
+                bytes: updatedBytes,
+              });
+              setActivePdf((prev) =>
+                prev
+                  ? {
+                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
+                      bytes: updatedBytes,
+                    }
+                  : null
+              );
+              if (mobileFolderState) {
+                void openMobileFolderPath({
+                  dirPath: mobileFolderState.listing.currentPath,
+                  safTreeUri: mobileFolderState.safTreeUri,
+                  documentId: mobileFolderState.documentId,
+                  rootLabel: mobileFolderState.rootLabel,
+                });
+              }
+              notify(`PDF enregistré sur le mobile.`);
               return;
             }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
@@ -4206,8 +5562,55 @@ export default function App() {
             ) {
               setDesktopEditSession(null);
             }
+            if (
+              activeDoc.target.source === 'local' &&
+              mobileFolderEditSession?.syntheticId === activeDoc.target.fileId
+            ) {
+              setMobileFolderEditSession(null);
+            }
             setActiveDoc(null);
           }}
+          onDelete={
+            activeDoc.target.source !== 'local' ||
+            activeDoc.target.fileId.startsWith('cloud-view::')
+              ? undefined
+              : async () => {
+                  const id =
+                    activeDoc.target.source === 'local' ? activeDoc.target.fileId : '';
+                  if (!id) return;
+                  if (remoteEditSession?.syntheticId === id && remoteEditSession.item) {
+                    await deleteRemoteItem(
+                      remoteEditSession.connection,
+                      remoteEditSession.item
+                    );
+                    notify(`« ${activeDoc.target.name} » supprimé du serveur.`);
+                    return;
+                  }
+                  if (desktopEditSession?.syntheticId === id) {
+                    await deleteDesktopPath(desktopEditSession.filePath, false);
+                    if (
+                      desktopDriveState &&
+                      desktopDriveState.currentPath === desktopEditSession.dirPath
+                    ) {
+                      void openDesktopDrivePath(
+                        desktopDriveState.drive,
+                        desktopDriveState.currentPath
+                      );
+                    }
+                    notify(`« ${activeDoc.target.name} » supprimé.`);
+                    return;
+                  }
+                  if (mobileFolderEditSession?.syntheticId === id) {
+                    await handleDeleteMobileFolderItem({
+                      name: mobileFolderEditSession.name,
+                      path: mobileFolderEditSession.path,
+                      uri: mobileFolderEditSession.uri,
+                    });
+                    return;
+                  }
+                  await handleDirectDelete([id]);
+                }
+          }
           onRequestGoogleSignIn={async () => {
             setActiveDoc(null);
             setActiveTab('local');
@@ -4226,6 +5629,23 @@ export default function App() {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
               notify(`Document enregistré sur le disque.`);
+              return;
+            }
+            if (fileId && mobileFolderEditSession && fileId === mobileFolderEditSession.syntheticId) {
+              await writeMobileFileBytes({
+                dirPath: mobileFolderEditSession.dirPath,
+                name: name || mobileFolderEditSession.name,
+                bytes,
+              });
+              if (mobileFolderState) {
+                void openMobileFolderPath({
+                  dirPath: mobileFolderState.listing.currentPath,
+                  safTreeUri: mobileFolderState.safTreeUri,
+                  documentId: mobileFolderState.documentId,
+                  rootLabel: mobileFolderState.rootLabel,
+                });
+              }
+              notify(`Document enregistré sur le mobile.`);
               return;
             }
             if (fileId && remoteEditSession && fileId === remoteEditSession.syntheticId) {

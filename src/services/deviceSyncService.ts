@@ -22,8 +22,11 @@ import {
   probeDesktopBridgeAvailability,
 } from './lanWifiService';
 import {
+  type DeviceDirectoryItem,
+  type DeviceStorageRoot,
   type DeviceStorageStatusResult,
   PivotDeviceSync,
+  type SafTreeRoot,
   type ScannedDeviceFile,
 } from './pivotDevicePlugin';
 
@@ -524,9 +527,13 @@ export async function listDesktopDirectory(dirPath: string): Promise<{
   };
 }
 
-export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array> {
+export function getDesktopFileStreamUrl(filePath: string): string {
   const qs = new URLSearchParams({ path: filePath });
-  const res = await fetch(`/__pivot_desktop/fs/read?${qs.toString()}`, {
+  return `/__pivot_desktop/fs/read?${qs.toString()}`;
+}
+
+export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array> {
+  const res = await fetch(getDesktopFileStreamUrl(filePath), {
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -537,15 +544,15 @@ export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array
 
 export async function writeDesktopFileBytes(
   filePath: string,
-  bytes: Uint8Array
+  bytes: Uint8Array | Blob
 ): Promise<void> {
-  const res = await fetch('/__pivot_desktop/fs/write', {
+  const qs = new URLSearchParams({ path: filePath });
+  const body =
+    bytes instanceof Blob ? bytes : new Blob([new Uint8Array(bytes)]);
+  const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      path: filePath,
-      dataBase64: uint8ToBase64(bytes),
-    }),
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
   });
   const json = (await res.json()) as { saved?: boolean; error?: string };
   if (!res.ok || json.error) {
@@ -593,4 +600,96 @@ export async function deleteDesktopPath(
   if (!res.ok || json.error) {
     throw new Error(json.error || 'Impossible de supprimer cet élément.');
   }
+}
+
+export interface MobileFolderListing {
+  rootPath: string;
+  currentPath: string;
+  parentPath: string;
+  allFilesAccess: boolean;
+  directories: DeviceDirectoryItem[];
+  files: ScannedDeviceFile[];
+}
+
+export async function getMobileStorageRoots(): Promise<{
+  roots: DeviceStorageRoot[];
+  safTrees: SafTreeRoot[];
+  allFilesAccess: boolean;
+  persistedTrees: number;
+}> {
+  if (!Capacitor.isNativePlatform()) {
+    return { roots: [], safTrees: [], allFilesAccess: false, persistedTrees: 0 };
+  }
+  return PivotDeviceSync.getDeviceStorageRoots();
+}
+
+export async function listMobileDirectoryContents(options?: {
+  dirPath?: string;
+  safTreeUri?: string;
+  documentId?: string;
+}): Promise<MobileFolderListing> {
+  if (!Capacitor.isNativePlatform()) {
+    return {
+      rootPath: '',
+      currentPath: '',
+      parentPath: '',
+      allFilesAccess: false,
+      directories: [],
+      files: [],
+    };
+  }
+  return PivotDeviceSync.listDeviceDirectoryContents(options);
+}
+
+export async function renameMobilePath(options: {
+  path?: string;
+  uri?: string;
+  newName: string;
+}) {
+  if (!Capacitor.isNativePlatform()) {
+    return { renamed: false };
+  }
+  return PivotDeviceSync.renameDeviceFile(options);
+}
+
+export async function deleteMobilePath(options: {
+  path?: string;
+  uri?: string;
+}) {
+  if (!Capacitor.isNativePlatform()) {
+    return { deleted: false };
+  }
+  return PivotDeviceSync.deleteDeviceFile(options);
+}
+
+export async function readMobileFileBytes(options: {
+  path?: string;
+  uri?: string;
+}): Promise<Uint8Array> {
+  const res = await PivotDeviceSync.readDeviceFile(options);
+  const bin = atob(res.dataBase64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+export async function createMobileFolder(parentPath: string, name: string) {
+  return PivotDeviceSync.createDeviceDirectory({ parentPath, name });
+}
+
+export async function writeMobileFileBytes(params: {
+  dirPath: string;
+  name: string;
+  bytes: Uint8Array;
+}): Promise<{ path: string; uri: string; size: number; modifiedAt: number }> {
+  const cleanDir = params.dirPath.replace(/\/+$/, '');
+  const fullPath = cleanDir ? `${cleanDir}/${params.name}` : undefined;
+  return PivotDeviceSync.writeDeviceFile({
+    path: fullPath,
+    folder: cleanDir || 'Documents/Pivot',
+    name: params.name,
+    dataBase64: uint8ToBase64(params.bytes),
+  });
 }

@@ -55,8 +55,39 @@ export interface WifiShareStatusResult {
 export interface DeviceDirectoryItem {
   name: string;
   path: string;
+  uri?: string;
+  safTreeUri?: string;
+  documentId?: string;
   childDirCount: number;
   fileCount: number;
+}
+
+export interface DeviceStorageRoot {
+  id: string;
+  label: string;
+  path: string;
+  kind: 'internal' | 'external';
+  totalBytes: number;
+  freeBytes: number;
+}
+
+export interface SafTreeRoot {
+  uri: string;
+  documentId: string;
+  label: string;
+}
+
+export interface RemoteTransferEndpoint {
+  protocol: 'wifi-lan' | 'webdav' | 'ftp' | 'smb' | 'http';
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  anonymous?: boolean;
+  path?: string;
 }
 
 export interface PivotDeviceSyncPlugin {
@@ -98,6 +129,34 @@ export interface PivotDeviceSyncPlugin {
     path?: string;
     uri?: string;
   }): Promise<{ deleted: boolean; needsAllFilesAccess?: boolean }>;
+  renameDeviceFile(options: {
+    path?: string;
+    uri?: string;
+    newName: string;
+  }): Promise<{
+    renamed: boolean;
+    newPath?: string;
+    newUri?: string;
+    needsAllFilesAccess?: boolean;
+  }>;
+  getDeviceStorageRoots(): Promise<{
+    roots: DeviceStorageRoot[];
+    safTrees: SafTreeRoot[];
+    allFilesAccess: boolean;
+    persistedTrees: number;
+  }>;
+  listDeviceDirectoryContents(options?: {
+    dirPath?: string;
+    safTreeUri?: string;
+    documentId?: string;
+  }): Promise<{
+    rootPath: string;
+    currentPath: string;
+    parentPath: string;
+    allFilesAccess: boolean;
+    directories: DeviceDirectoryItem[];
+    files: ScannedDeviceFile[];
+  }>;
   listDeviceDirectories(options?: {
     parentPath?: string;
   }): Promise<{
@@ -129,6 +188,20 @@ export interface PivotDeviceSyncPlugin {
     modifiedAt?: number;
     needsAllFilesAccess?: boolean;
   }>;
+  transferDeviceToRemote(options: {
+    sourcePath?: string;
+    sourceUri?: string;
+    dest: RemoteTransferEndpoint;
+  }): Promise<{ transferred: boolean; bytes: number }>;
+  transferRemoteToDevice(options: {
+    source: RemoteTransferEndpoint;
+    targetDirPath: string;
+    fileName: string;
+  }): Promise<{ transferred: boolean; path: string; uri: string; bytes: number }>;
+  transferRemoteToRemote(options: {
+    source: RemoteTransferEndpoint;
+    dest: RemoteTransferEndpoint;
+  }): Promise<{ transferred: boolean; bytes: number }>;
   startWifiShareServer(options?: { port?: number }): Promise<WifiShareStatusResult>;
   stopWifiShareServer(): Promise<WifiShareStatusResult>;
   getWifiShareStatus(): Promise<WifiShareStatusResult>;

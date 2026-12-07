@@ -1,8 +1,21 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import type { NetworkConnection } from '../types/files';
-import { base64ToUint8, uint8ToBase64 } from './fileStore';
+import type {
+  CloudAccount,
+  CloudRemoteItem,
+  FileEntry,
+  NetworkConnection,
+} from '../types/files';
+import {
+  createCloudFolder,
+  deleteCloudRemoteItem,
+  downloadCloudFileBytes,
+  listCloudFolder,
+  uploadCloudFile,
+} from './cloudStorageService';
+import { base64ToUint8, getFileBlob, uint8ToBase64 } from './fileStore';
 import {
   PivotDeviceSync,
+  type RemoteTransferEndpoint,
   type WifiShareStatusResult,
 } from './pivotDevicePlugin';
 
@@ -2166,4 +2179,433 @@ export async function moveRemoteItem(
   throw new Error(
     `Le déplacement entre dossiers du serveur n'est pas pris en charge sur ${connection.protocol}.`
   );
+}
+
+export function getRemoteDirectStreamUrl(
+  connection: NetworkConnection,
+  item: LanRemoteItem
+): string | null {
+  if (item.isDirectory) return null;
+  if (connection.protocol === 'Wi-Fi (LAN)') {
+    return item.url;
+  }
+  return null;
+}
+
+export function buildServerTransferEndpoint(
+  connection: NetworkConnection,
+  options: {
+    item?: LanRemoteItem;
+    subPath?: string;
+    fileName?: string;
+    mode: 'read' | 'write';
+  }
+): RemoteTransferEndpoint {
+  const isAnon = isAnonymousConnection(connection);
+  if (connection.protocol === 'SMB') {
+    const cleanSub = (options.subPath || '').replace(/^\/+|\/+$/g, '');
+    const targetPath =
+      options.mode === 'read' && options.item?.smbPath
+        ? options.item.smbPath
+        : `/${cleanSub}/${options.fileName || options.item?.name || 'fichier'}`;
+    return {
+      protocol: 'smb',
+      host: connection.host,
+      port: connection.port || 445,
+      username: isAnon ? '' : connection.username || '',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: targetPath,
+    };
+  }
+
+  if (connection.protocol === 'FTP') {
+    const cleanSub = (options.subPath || '').replace(/^\/+|\/+$/g, '');
+    const prefix = cleanSub ? `/${cleanSub}` : '';
+    const targetPath =
+      options.mode === 'read' && options.item?.ftpPath
+        ? options.item.ftpPath
+        : `${prefix}/${options.fileName || options.item?.name || 'fichier'}`;
+    return {
+      protocol: 'ftp',
+      host: connection.host,
+      port: connection.port || 21,
+      username: isAnon ? 'anonymous' : connection.username || 'anonymous',
+      password: isAnon ? '' : connection.password || '',
+      anonymous: isAnon,
+      path: targetPath,
+    };
+  }
+
+  const baseUrl = normalizeLanUrl(connection.host, connection.port);
+  const authHeaders = buildBasicAuthHeaders(
+    connection.username,
+    connection.password,
+    connection.anonymous
+  );
+  const isWebDav = connection.protocol === 'WebDAV';
+  const cleanSub = (options.subPath || '').replace(/^\/+|\/+$/g, '');
+  const fName = options.fileName || options.item?.name || 'fichier';
+
+  if (options.mode === 'read') {
+    return {
+      protocol: isWebDav ? 'webdav' : 'wifi-lan',
+      url: options.item?.url || `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(fName)}`,
+      method: 'GET',
+      headers: authHeaders,
+    };
+  }
+
+  const writeUrl = isWebDav
+    ? `${baseUrl}/${cleanSub ? `${cleanSub}/` : ''}${encodeURIComponent(fName)}`
+    : `${baseUrl}/upload?name=${encodeURIComponent(fName)}`;
+
+  return {
+    protocol: isWebDav ? 'webdav' : 'wifi-lan',
+    url: writeUrl,
+    method: isWebDav ? 'PUT' : 'POST',
+    headers: {
+      ...authHeaders,
+      ...(isWebDav ? {} : { 'X-File-Name': encodeURIComponent(fName) }),
+    },
+  };
+}
+
+export async function transferDeviceEntryToServer(params: {
+  entry: FileEntry;
+  connection: NetworkConnection;
+  subPath: string;
+}): Promise<void> {
+  const { entry, connection, subPath } = params;
+  if (
+    Capacitor.isNativePlatform() &&
+    (entry.devicePath || entry.deviceUri) &&
+    entry.kind !== 'folder'
+  ) {
+    const dest = buildServerTransferEndpoint(connection, {
+      subPath,
+      fileName: entry.name,
+      mode: 'write',
+    });
+    await PivotDeviceSync.transferDeviceToRemote({
+      sourcePath: entry.devicePath,
+      sourceUri: entry.deviceUri,
+      dest,
+    });
+    return;
+  }
+
+  const bytes = await getFileBlob(entry.id);
+  if (!bytes) {
+    throw new Error(`Contenu introuvable pour ${entry.name}`);
+  }
+  await uploadWifiLanFile(
+    connection,
+    subPath,
+    entry.name,
+    bytes,
+    entry.mimeType || 'application/octet-stream'
+  );
+}
+
+export async function downloadRemoteToMobileFolder(params: {
+  connection: NetworkConnection;
+  item: LanRemoteItem;
+  targetDirPath: string;
+}): Promise<{ path: string; uri: string; bytes: number }> {
+  const source = buildServerTransferEndpoint(params.connection, {
+    item: params.item,
+    mode: 'read',
+  });
+  return PivotDeviceSync.transferRemoteToDevice({
+    source,
+    targetDirPath: params.targetDirPath,
+    fileName: params.item.name,
+  });
+}
+
+export type ServerTransferSource =
+  | {
+      kind: 'lan';
+      connection: NetworkConnection;
+      items: LanRemoteItem[];
+    }
+  | {
+      kind: 'cloud';
+      account: CloudAccount;
+      items: CloudRemoteItem[];
+      onAccountRefreshed?: (updated: CloudAccount) => void;
+    };
+
+export type ServerTransferDestination =
+  | {
+      kind: 'lan';
+      connection: NetworkConnection;
+      subPath: string;
+    }
+  | {
+      kind: 'cloud';
+      account: CloudAccount;
+      folderPathOrId: string;
+      onAccountRefreshed?: (updated: CloudAccount) => void;
+    };
+
+async function listLanChildrenForItem(
+  connection: NetworkConnection,
+  dirItem: LanRemoteItem
+): Promise<LanRemoteItem[]> {
+  if (connection.protocol === 'SMB') {
+    const cleanSub = (dirItem.smbPath || '').replace(/^\/+|\/+$/g, '');
+    const res = await browseSmbShare(connection, cleanSub);
+    return res.items;
+  }
+  if (connection.protocol === 'FTP') {
+    const cleanSub = (dirItem.ftpPath || '').replace(/^\/+|\/+$/g, '');
+    return browseFtpShare(connection, cleanSub);
+  }
+  const baseUrl = normalizeLanUrl(connection.host, connection.port);
+  let rel = '';
+  if (dirItem.url.startsWith(baseUrl)) {
+    rel = decodeURIComponent(dirItem.url.slice(baseUrl.length)).replace(/^\/+|\/+$/g, '');
+  }
+  return browseWifiLanShare(
+    connection.host,
+    connection.port,
+    rel,
+    connection.username,
+    connection.password,
+    connection.anonymous
+  );
+}
+
+async function ensureLanFolderPath(
+  connection: NetworkConnection,
+  parentSubPath: string,
+  folderName: string
+): Promise<string> {
+  const cleanParent = parentSubPath.replace(/^\/+|\/+$/g, '');
+  const nextPath = cleanParent ? `${cleanParent}/${folderName}` : folderName;
+  if (
+    connection.protocol === 'SMB' ||
+    connection.protocol === 'FTP' ||
+    connection.protocol === 'WebDAV'
+  ) {
+    await createRemoteFolder(connection, cleanParent, folderName).catch(() => {});
+    return nextPath;
+  }
+  return cleanParent;
+}
+
+async function ensureCloudFolderPathOrId(
+  account: CloudAccount,
+  parentFolderPathOrId: string,
+  folderName: string,
+  onAccountRefreshed?: (updated: CloudAccount) => void
+): Promise<string> {
+  await createCloudFolder(account, parentFolderPathOrId, folderName, onAccountRefreshed).catch(
+    () => {}
+  );
+  if (account.provider === 'google-drive' || account.provider === 'onedrive') {
+    const children = await listCloudFolder(
+      account,
+      parentFolderPathOrId,
+      onAccountRefreshed
+    );
+    const match = children.find(
+      (c) => c.isDirectory && c.name.toLowerCase() === folderName.toLowerCase()
+    );
+    if (match) return match.path;
+  }
+  const cleanParent = parentFolderPathOrId.replace(/^\/+|\/+$/g, '');
+  return cleanParent ? `${cleanParent}/${folderName}` : folderName;
+}
+
+export async function transferBetweenServers(params: {
+  source: ServerTransferSource;
+  destination: ServerTransferDestination;
+  deleteSource?: boolean;
+  onProgress?: (info: {
+    transferredFiles: number;
+    currentName: string;
+  }) => void;
+}): Promise<{ transferredFiles: number; totalBytes: number }> {
+  const { source, destination, deleteSource = false, onProgress } = params;
+  let transferredFiles = 0;
+  let totalBytes = 0;
+
+  const transferSingleFile = async (
+    srcItem: LanRemoteItem | CloudRemoteItem,
+    destTarget: string
+  ) => {
+    onProgress?.({ transferredFiles, currentName: srcItem.name });
+
+    if (source.kind === 'lan' && destination.kind === 'lan') {
+      const srcEndpoint = buildServerTransferEndpoint(source.connection, {
+        item: srcItem as LanRemoteItem,
+        mode: 'read',
+      });
+      const dstEndpoint = buildServerTransferEndpoint(destination.connection, {
+        subPath: destTarget,
+        fileName: srcItem.name,
+        mode: 'write',
+      });
+
+      if (Capacitor.isNativePlatform()) {
+        const res = await PivotDeviceSync.transferRemoteToRemote({
+          source: srcEndpoint,
+          dest: dstEndpoint,
+        });
+        transferredFiles += 1;
+        totalBytes += res.bytes || srcItem.size || 0;
+        onProgress?.({ transferredFiles, currentName: srcItem.name });
+        return;
+      }
+
+      if (isElectronDesktop()) {
+        const resp = await fetch('/__pivot_desktop/remote-transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source: srcEndpoint, dest: dstEndpoint }),
+        });
+        const json = (await resp.json()) as {
+          transferred?: boolean;
+          bytes?: number;
+          error?: string;
+        };
+        if (!resp.ok || json.error) {
+          throw new Error(json.error || 'Échec du transfert serveur à serveur.');
+        }
+        transferredFiles += 1;
+        totalBytes += json.bytes || srcItem.size || 0;
+        onProgress?.({ transferredFiles, currentName: srcItem.name });
+        return;
+      }
+
+      const { bytes, mimeType } = await downloadRemoteItemBytes(
+        source.connection,
+        srcItem as LanRemoteItem
+      );
+      await uploadWifiLanFile(
+        destination.connection,
+        destTarget,
+        srcItem.name,
+        bytes,
+        mimeType
+      );
+      transferredFiles += 1;
+      totalBytes += bytes.byteLength;
+      onProgress?.({ transferredFiles, currentName: srcItem.name });
+      return;
+    }
+
+    if (source.kind === 'lan' && destination.kind === 'cloud') {
+      const { bytes, mimeType } = await downloadRemoteItemBytes(
+        source.connection,
+        srcItem as LanRemoteItem
+      );
+      await uploadCloudFile(
+        destination.account,
+        destTarget,
+        srcItem.name,
+        bytes,
+        mimeType,
+        destination.onAccountRefreshed
+      );
+      transferredFiles += 1;
+      totalBytes += bytes.byteLength;
+      onProgress?.({ transferredFiles, currentName: srcItem.name });
+      return;
+    }
+
+    if (source.kind === 'cloud' && destination.kind === 'lan') {
+      const { bytes, mimeType, fileName } = await downloadCloudFileBytes(
+        source.account,
+        srcItem as CloudRemoteItem,
+        source.onAccountRefreshed
+      );
+      await uploadWifiLanFile(
+        destination.connection,
+        destTarget,
+        fileName,
+        bytes,
+        mimeType
+      );
+      transferredFiles += 1;
+      totalBytes += bytes.byteLength;
+      onProgress?.({ transferredFiles, currentName: fileName });
+      return;
+    }
+
+    if (source.kind === 'cloud' && destination.kind === 'cloud') {
+      const { bytes, mimeType, fileName } = await downloadCloudFileBytes(
+        source.account,
+        srcItem as CloudRemoteItem,
+        source.onAccountRefreshed
+      );
+      await uploadCloudFile(
+        destination.account,
+        destTarget,
+        fileName,
+        bytes,
+        mimeType,
+        destination.onAccountRefreshed
+      );
+      transferredFiles += 1;
+      totalBytes += bytes.byteLength;
+      onProgress?.({ transferredFiles, currentName: fileName });
+    }
+  };
+
+  const transferNodeRecursive = async (
+    item: LanRemoteItem | CloudRemoteItem,
+    destTarget: string
+  ) => {
+    if (item.isDirectory) {
+      const nextDest =
+        destination.kind === 'lan'
+          ? await ensureLanFolderPath(destination.connection, destTarget, item.name)
+          : await ensureCloudFolderPathOrId(
+              destination.account,
+              destTarget,
+              item.name,
+              destination.onAccountRefreshed
+            );
+
+      const children =
+        source.kind === 'lan'
+          ? await listLanChildrenForItem(source.connection, item as LanRemoteItem)
+          : await listCloudFolder(
+              source.account,
+              (item as CloudRemoteItem).path,
+              source.onAccountRefreshed
+            );
+
+      for (const child of children) {
+        await transferNodeRecursive(child, nextDest);
+      }
+      return;
+    }
+
+    await transferSingleFile(item, destTarget);
+  };
+
+  const initialDest =
+    destination.kind === 'lan' ? destination.subPath : destination.folderPathOrId;
+
+  for (const rootItem of source.items) {
+    await transferNodeRecursive(rootItem, initialDest);
+    if (deleteSource) {
+      if (source.kind === 'lan') {
+        await deleteRemoteItem(source.connection, rootItem as LanRemoteItem);
+      } else {
+        await deleteCloudRemoteItem(
+          source.account,
+          rootItem as CloudRemoteItem,
+          source.onAccountRefreshed
+        );
+      }
+    }
+  }
+
+  return { transferredFiles, totalBytes };
 }
