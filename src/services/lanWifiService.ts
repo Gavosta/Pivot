@@ -2348,6 +2348,13 @@ export function getRemoteDirectStreamUrl(
   if (connection.protocol === 'Wi-Fi (LAN)') {
     return item.url;
   }
+  if (connection.protocol === 'SMB' && item.smbPath && isElectronDesktop()) {
+    const qs = new URLSearchParams({
+      host: connection.host,
+      path: item.smbPath,
+    });
+    return `/__pivot_desktop/smb/read?${qs.toString()}`;
+  }
   return null;
 }
 

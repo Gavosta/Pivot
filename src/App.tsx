@@ -68,6 +68,7 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  isCrucialDeviceOrSystemFile,
   joinDesktopFsPath,
   type MoveDestination,
   listAllFiles,
@@ -3159,7 +3160,10 @@ export default function App() {
       if (f.parentId === ROOT_IDS.DOWNLOADS) stats.downloadsCount += 1;
 
       if (f.kind === 'folder') continue;
-      stats.recentCount += 1;
+      if (!isCrucialDeviceOrSystemFile(f)) {
+        stats.recentCount += 1;
+        previewCandidates.push(f);
+      }
 
       if (f.kind === 'image') {
         stats.imagesCount += 1;
@@ -3176,8 +3180,6 @@ export default function App() {
       } else if (f.kind === 'apk') {
         stats.appsCount += 1;
       }
-
-      previewCandidates.push(f);
     }
 
     previewCandidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
@@ -3256,7 +3258,12 @@ export default function App() {
         list = files.filter((f) => !f.trashed && f.kind === 'apk');
       } else if (cat === 'recent') {
         list = files
-          .filter((f) => !f.trashed && f.kind !== 'folder')
+          .filter(
+            (f) =>
+              !f.trashed &&
+              f.kind !== 'folder' &&
+              !isCrucialDeviceOrSystemFile(f)
+          )
           .sort((a, b) => b.modifiedAt - a.modifiedAt)
           .slice(0, 20);
       }

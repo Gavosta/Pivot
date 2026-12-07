@@ -71,7 +71,14 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
       );
       observer.observe(el);
       return () => observer.disconnect();
-    }, [entry.id, entry.modifiedAt, entry.kind]);
+    }, [
+      entry.id,
+      entry.modifiedAt,
+      entry.kind,
+      entry.devicePath,
+      entry.deviceUri,
+      entry.size,
+    ]);
 
     useEffect(() => {
       if (!isVisible || !PREVIEWABLE_KINDS.has(entry.kind)) return;
@@ -92,6 +99,14 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
     const isTile = variant === 'tile';
     const isMiniTile = variant === 'mini-tile';
     const isCardTile = isTile || isMiniTile;
+
+    const extBadge = (() => {
+      const dot = entry.name.lastIndexOf('.');
+      if (dot > 0 && dot < entry.name.length - 1) {
+        return entry.name.slice(dot + 1, dot + 5).toUpperCase();
+      }
+      return '';
+    })();
 
     // Photo & PDF Page 1 real image preview
     if (thumb?.kind === 'image-url' && thumb.url) {
@@ -131,6 +146,15 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
                 />
               </div>
             </div>
+            {isCardTile && extBadge && (
+              <span
+                className={`absolute bottom-1 right-1 font-bold uppercase tracking-wider bg-slate-950/80 text-white rounded ${
+                  isMiniTile ? 'text-[7px] px-1' : 'text-[8px] px-1 py-0.5'
+                }`}
+              >
+                {extBadge}
+              </span>
+            )}
           </div>
         );
       }
@@ -155,7 +179,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
               entry.kind === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
             }`}
           />
-          {entry.kind === 'pdf' && (
+          {entry.kind === 'pdf' ? (
             <span
               className={`absolute bottom-1 right-1 font-bold uppercase tracking-wider bg-rose-600/95 text-white rounded shadow-xs ${
                 isMiniTile
@@ -167,6 +191,17 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             >
               PDF
             </span>
+          ) : (
+            isCardTile &&
+            extBadge && (
+              <span
+                className={`absolute bottom-1 right-1 font-bold uppercase tracking-wider bg-slate-900/70 text-white rounded ${
+                  isMiniTile ? 'text-[7px] px-1' : 'text-[8px] px-1 py-0.5'
+                }`}
+              >
+                {extBadge}
+              </span>
+            )
           )}
         </div>
       );
@@ -175,6 +210,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
     // Word (.doc / .docx) & Text document miniature sheet preview
     if (thumb?.kind === 'doc-snippet') {
       const isWord = entry.kind === 'word';
+      const badgeLabel = thumb.formatBadge || (isWord ? 'DOC' : extBadge || 'TXT');
       if (isCardTile) {
         return (
           <div
@@ -219,7 +255,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
                   isWord ? 'bg-blue-600' : 'bg-slate-600'
                 }`}
               >
-                {isWord ? 'DOC' : 'TXT'}
+                {badgeLabel}
               </span>
             </div>
           </div>
@@ -250,7 +286,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
               isWord ? 'bg-blue-600' : 'bg-slate-500'
             }`}
           >
-            {isWord ? 'DOC' : 'TXT'}
+            {badgeLabel.slice(0, 3)}
           </span>
         </div>
       );
@@ -258,11 +294,24 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
 
     // Fallback / Non-previewable icons (folders, audio, apk, archives, or while loading)
     const boxClass = isMiniTile
-      ? 'w-full h-14 sm:h-16 rounded-lg flex items-center justify-center'
+      ? 'relative w-full h-14 sm:h-16 rounded-lg flex flex-col items-center justify-center gap-0.5'
       : isTile
-      ? 'w-full h-20 sm:h-24 rounded-lg flex items-center justify-center'
-      : 'w-9 h-9 rounded-lg flex items-center justify-center shrink-0';
+      ? 'relative w-full h-20 sm:h-24 rounded-lg flex flex-col items-center justify-center gap-1'
+      : 'relative w-9 h-9 rounded-lg flex items-center justify-center shrink-0';
     const iconClass = isMiniTile ? 'w-5 h-5' : isTile ? 'w-7 h-7' : 'w-4 h-4';
+
+    const renderBadge = (bgClass: string, label: string) =>
+      label ? (
+        <span
+          className={`${
+            isCardTile
+              ? 'text-[8px] px-1.5 py-0.2 font-bold uppercase rounded text-white'
+              : 'absolute -bottom-0.5 -right-0.5 text-[6px] px-0.5 font-bold uppercase rounded text-white'
+          } ${bgClass}`}
+        >
+          {isCardTile ? label : label.slice(0, 3)}
+        </span>
+      ) : null;
 
     switch (entry.kind) {
       case 'folder':
@@ -281,6 +330,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-gradient-to-br from-rose-50 to-rose-100/60 text-rose-600 ring-1 ring-inset ring-rose-200/60`}
           >
             <FileText className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-rose-600', 'PDF')}
           </div>
         );
       case 'word':
@@ -290,6 +340,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-gradient-to-br from-blue-50 to-indigo-50/70 text-blue-700 ring-1 ring-inset ring-blue-200/60`}
           >
             <FileText className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-blue-600', extBadge || 'DOC')}
           </div>
         );
       case 'image':
@@ -299,6 +350,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-gradient-to-br from-violet-50 to-purple-50 text-violet-600 ring-1 ring-inset ring-violet-200/60`}
           >
             <ImageIcon className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-violet-600', extBadge || 'IMG')}
           </div>
         );
       case 'audio':
@@ -324,7 +376,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
                   isMiniTile ? 'text-[7px]' : 'text-[9px]'
                 } font-semibold uppercase tracking-wider text-teal-100`}
               >
-                Audio
+                {extBadge || 'Audio'}
               </span>
             </div>
           );
@@ -344,6 +396,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-gradient-to-br from-red-50 to-rose-50 text-red-600 ring-1 ring-inset ring-red-200/60`}
           >
             <FileVideo className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-rose-600', extBadge || 'VID')}
           </div>
         );
       case 'apk':
@@ -353,6 +406,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-gradient-to-br from-lime-50 to-emerald-50 text-lime-700 ring-1 ring-inset ring-lime-200/70`}
           >
             <Package className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-lime-600', 'APK')}
           </div>
         );
       case 'archive':
@@ -362,6 +416,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-200/80`}
           >
             <FileArchive className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-amber-600', extBadge || 'ZIP')}
           </div>
         );
       default:
@@ -371,6 +426,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             className={`${boxClass} bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/60`}
           >
             <FileText className={iconClass} strokeWidth={1.75} />
+            {renderBadge('bg-slate-600', extBadge)}
           </div>
         );
     }

@@ -34,6 +34,7 @@ import {
 } from '../services/pivotDevicePlugin';
 import { detectKindFromFilename, formatBytes } from '../services/fileStore';
 import { isElectronDesktop } from '../services/lanWifiService';
+import { FileThumbnail } from './FileThumbnail';
 
 interface DeviceSourcePickerModalProps {
   targetLabel: string;
@@ -668,11 +669,25 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                             toggleDesktopItem(item);
                           }
                         }}
-                        className="flex-1 flex items-center gap-2 min-w-0 text-left"
+                        className="flex-1 flex items-center gap-2.5 min-w-0 text-left"
                       >
-                        {item.isDirectory && (
-                          <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                        )}
+                        <FileThumbnail
+                          entry={{
+                            id: `desktop-fs::${item.path}`,
+                            name: item.name,
+                            parentId: null,
+                            kind: item.isDirectory
+                              ? 'folder'
+                              : detectKindFromFilename(item.name, item.mimeType),
+                            size: item.size,
+                            mimeType: item.mimeType,
+                            createdAt: item.modifiedAt,
+                            modifiedAt: item.modifiedAt,
+                            trashed: false,
+                            devicePath: item.path,
+                          }}
+                          variant="compact"
+                        />
                         <div className="min-w-0">
                           <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
                             {item.name}
@@ -790,6 +805,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                         ) : (
                           <Square className="w-4 h-4 text-slate-300 shrink-0" />
                         )}
+                        <FileThumbnail entry={fileEntry} variant="compact" />
                         <div className="min-w-0">
                           <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
                             {fileEntry.name}
@@ -834,19 +850,15 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                       ) : (
                         <Square className="w-4 h-4 text-slate-300 shrink-0" />
                       )}
-                      <div className="min-w-0 flex items-center gap-2">
-                        {entry.kind === 'folder' && (
-                          <Folder className="w-4 h-4 text-amber-500 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
-                            {entry.name}
-                          </p>
-                          <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                            {entry.kind === 'folder' ? 'Dossier' : formatBytes(entry.size)}
-                            {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
-                          </p>
-                        </div>
+                      <FileThumbnail entry={entry} variant="compact" />
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-medium text-slate-900 truncate">
+                          {entry.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                          {entry.kind === 'folder' ? 'Dossier' : formatBytes(entry.size)}
+                          {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
+                        </p>
                       </div>
                     </div>
                   </button>

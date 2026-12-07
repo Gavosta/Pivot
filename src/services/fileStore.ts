@@ -500,7 +500,11 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
 }
 
 export function getNativeMediaUrl(entry: FileEntry): string | null {
-  if (entry.source === 'desktop-device' && entry.devicePath && !Capacitor.isNativePlatform()) {
+  if (
+    (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+    entry.devicePath &&
+    !Capacitor.isNativePlatform()
+  ) {
     const qs = new URLSearchParams({ path: entry.devicePath });
     return `/__pivot_desktop/fs/read?${qs.toString()}`;
   }
@@ -515,6 +519,215 @@ export function getNativeMediaUrl(entry: FileEntry): string | null {
     return Capacitor.convertFileSrc(entry.deviceUri);
   }
   return null;
+}
+
+const CRUCIAL_EXACT_FILENAMES = new Set([
+  'desktop.ini',
+  'thumbs.db',
+  'ehthumbs.db',
+  'ehthumbs_vista.db',
+  'iconcache.db',
+  'thumbcache.db',
+  'hiberfil.sys',
+  'pagefile.sys',
+  'swapfile.sys',
+  'dumpstack.log',
+  'dumpstack.log.tmp',
+  'bootmgr',
+  'bootnxt',
+  'boot.ini',
+  'ntldr',
+  'ntuser.dat',
+  'ntuser.dat.log',
+  'usrclass.dat',
+  'bootstat.dat',
+  '.nomedia',
+  '.ds_store',
+  '.localized',
+  '.gitignore',
+  '.gitattributes',
+  '.env',
+  '.bashrc',
+  '.zshrc',
+  '.profile',
+  'pivot-user-backup.json',
+  'pivot-user-backup.json.bak',
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+]);
+
+const CRUCIAL_FILENAME_PREFIXES = [
+  '.',
+  '~$',
+  'ntuser.dat',
+  'usrclass.dat',
+  'thumbcache_',
+  'iconcache_',
+];
+
+const CRUCIAL_SYSTEM_EXTENSIONS = new Set([
+  '.sys',
+  '.dll',
+  '.drv',
+  '.ocx',
+  '.cpl',
+  '.scr',
+  '.mui',
+  '.cat',
+  '.inf',
+  '.reg',
+  '.vxd',
+  '.386',
+  '.efi',
+  '.rom',
+  '.bios',
+  '.exe',
+  '.msi',
+  '.msix',
+  '.msp',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.wsf',
+  '.com',
+  '.lnk',
+  '.url',
+  '.pif',
+  '.scf',
+  '.dat',
+  '.db',
+  '.db-wal',
+  '.db-shm',
+  '.db-journal',
+  '.sqlite',
+  '.sqlite3',
+  '.mdb',
+  '.idx',
+  '.pak',
+  '.asar',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.plist',
+  '.manifest',
+  '.policy',
+  '.props',
+  '.targets',
+  '.lock',
+  '.tmp',
+  '.temp',
+  '.bak',
+  '.old',
+  '.dmp',
+  '.mdmp',
+  '.hdmp',
+  '.wer',
+  '.etl',
+  '.evtx',
+  '.log',
+  '.dex',
+  '.odex',
+  '.vdex',
+  '.art',
+  '.so',
+  '.obb',
+]);
+
+const CRUCIAL_PATH_SEGMENTS = [
+  '/windows/',
+  '/program files/',
+  '/program files (x86)/',
+  '/programdata/',
+  '/appdata/',
+  '/$recycle.bin/',
+  '/system volume information/',
+  '/recovery/',
+  '/perflogs/',
+  '/boot/',
+  '/efi/',
+  '/msocache/',
+  '/winsxs/',
+  '/system32/',
+  '/syswow64/',
+  '/.pivot-user-data/',
+  '/pivot-desktop/',
+  '/android/data/',
+  '/android/obb/',
+  '/android/media/',
+  '/data/data/',
+  '/data/user/',
+  '/lost.dir/',
+  '/.thumbnails/',
+  '/.trash/',
+  '/.trashed/',
+  '/cache/',
+  '/code_cache/',
+  '/shared_prefs/',
+  '/databases/',
+  '/app_webview/',
+  '/ota-bundles/',
+  '/node_modules/',
+  '/.git/',
+  '/.svn/',
+  '/.venv/',
+  '/__pycache__/',
+  '/.gradle/',
+  '/.android/',
+];
+
+export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
+  if (entry.isSystem || entry.isCache) return true;
+
+  const lowerName = (entry.name || '').trim().toLowerCase();
+  if (!lowerName) return true;
+
+  if (CRUCIAL_EXACT_FILENAMES.has(lowerName)) return true;
+  if (CRUCIAL_FILENAME_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {
+    return true;
+  }
+
+  const dotIdx = lowerName.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < lowerName.length - 1) {
+    const ext = lowerName.slice(dotIdx);
+    if (CRUCIAL_SYSTEM_EXTENSIONS.has(ext)) {
+      return true;
+    }
+  }
+
+  const normalizedPath = `/${(entry.devicePath || entry.relativePath || '')
+    .toLowerCase()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')}`;
+  if (normalizedPath.length > 1) {
+    if (CRUCIAL_PATH_SEGMENTS.some((seg) => normalizedPath.includes(seg))) {
+      return true;
+    }
+  }
+
+  const parentLower = (entry.parentFolderName || '').trim().toLowerCase();
+  if (
+    parentLower === 'appdata' ||
+    parentLower === 'system32' ||
+    parentLower === 'syswow64' ||
+    parentLower === 'windows' ||
+    parentLower === 'program files' ||
+    parentLower === 'program files (x86)' ||
+    parentLower === 'programdata' ||
+    parentLower === '.thumbnails' ||
+    parentLower === 'obb' ||
+    parentLower === 'cache' ||
+    parentLower === 'code_cache' ||
+    parentLower === 'lost.dir' ||
+    parentLower === '$recycle.bin' ||
+    parentLower === 'node_modules' ||
+    parentLower === '.git'
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function resolveAndroidSubfolder(parentId: string, kind: FileKind): string {

@@ -1,8 +1,14 @@
+import { Capacitor } from '@capacitor/core';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { FileEntry } from '../types/files';
-import { getFileBlob, getNativeMediaUrl } from './fileStore';
+import type { FileEntry, FileKind } from '../types/files';
+import {
+  base64ToUint8,
+  getFileBlob,
+  getNativeMediaUrl,
+} from './fileStore';
 import { parseWordDocumentToHtml } from './docEngine';
+import { PivotDeviceSync } from './pivotDevicePlugin';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -11,12 +17,15 @@ export interface ThumbnailData {
   url?: string;
   title?: string;
   lines?: string[];
+  formatBadge?: string;
 }
 
-const MAX_CACHE_ENTRIES = 160;
+const MAX_CACHE_ENTRIES = 450;
+const MAX_REMOTE_CACHE_ENTRIES = 450;
 const MAX_CONCURRENT_HEAVY = 3;
 
 const cache = new Map<string, ThumbnailData>();
+const remoteCache = new Map<string, ThumbnailData>();
 const inflight = new Map<string, Promise<ThumbnailData | null>>();
 
 let activeHeavyTasks = 0;
@@ -43,20 +52,15 @@ function runWithSemaphore<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function getCacheKey(entry: FileEntry): string {
-  return `${entry.id}:${entry.modifiedAt}`;
+  return `${entry.id}:${entry.modifiedAt}:${entry.size || 0}`;
 }
 
-function setCachedThumbnail(key: string, value: ThumbnailData): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  }
-  cache.set(key, value);
-
-  while (cache.size > MAX_CACHE_ENTRIES) {
-    const oldestKey = cache.keys().next().value;
+function evictOverflow(map: Map<string, ThumbnailData>, maxSize: number): void {
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
     if (!oldestKey) break;
-    const evicted = cache.get(oldestKey);
-    cache.delete(oldestKey);
+    const evicted = map.get(oldestKey);
+    map.delete(oldestKey);
     if (evicted?.url && evicted.url.startsWith('blob:')) {
       try {
         URL.revokeObjectURL(evicted.url);
@@ -67,17 +71,184 @@ function setCachedThumbnail(key: string, value: ThumbnailData): void {
   }
 }
 
+function setCachedThumbnail(key: string, value: ThumbnailData): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+  evictOverflow(cache, MAX_CACHE_ENTRIES);
+}
+
 export function getCachedThumbnailSync(entry: FileEntry): ThumbnailData | null {
   const key = getCacheKey(entry);
   const hit = cache.get(key);
   if (!hit) return null;
-  // Refresh LRU recency
   cache.delete(key);
   cache.set(key, hit);
   return hit;
 }
 
-async function generatePdfThumbnail(bytes: Uint8Array): Promise<ThumbnailData | null> {
+export function getCachedRemoteThumbnailSync(key: string): ThumbnailData | null {
+  const hit = remoteCache.get(key);
+  if (!hit) return null;
+  remoteCache.delete(key);
+  remoteCache.set(key, hit);
+  return hit;
+}
+
+export function setCachedRemoteThumbnail(key: string, value: ThumbnailData): void {
+  if (remoteCache.has(key)) {
+    remoteCache.delete(key);
+  }
+  remoteCache.set(key, value);
+  evictOverflow(remoteCache, MAX_REMOTE_CACHE_ENTRIES);
+}
+
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  'txt',
+  'md',
+  'markdown',
+  'csv',
+  'tsv',
+  'json',
+  'xml',
+  'html',
+  'htm',
+  'css',
+  'scss',
+  'js',
+  'mjs',
+  'cjs',
+  'ts',
+  'tsx',
+  'jsx',
+  'py',
+  'java',
+  'c',
+  'cpp',
+  'h',
+  'hpp',
+  'cs',
+  'go',
+  'rs',
+  'php',
+  'rb',
+  'sh',
+  'bat',
+  'cmd',
+  'ps1',
+  'ini',
+  'conf',
+  'cfg',
+  'yaml',
+  'yml',
+  'toml',
+  'log',
+  'srt',
+  'vtt',
+  'sql',
+  'env',
+  'rtf',
+  'tex',
+]);
+
+export function getFileExtensionLower(name: string): string {
+  const clean = (name || '').trim().toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  if (dot <= 0 || dot >= clean.length - 1) return '';
+  return clean.slice(dot + 1);
+}
+
+export function isReadableTextFilename(name: string): boolean {
+  const ext = getFileExtensionLower(name);
+  return TEXT_PREVIEW_EXTENSIONS.has(ext);
+}
+
+async function generateImageThumbnailFromBytes(
+  bytes: Uint8Array,
+  mimeType: string,
+  filename: string
+): Promise<ThumbnailData | null> {
+  const ext = getFileExtensionLower(filename);
+  const resolvedMime =
+    mimeType && mimeType.startsWith('image/')
+      ? mimeType
+      : ext === 'png'
+      ? 'image/png'
+      : ext === 'webp'
+      ? 'image/webp'
+      : ext === 'gif'
+      ? 'image/gif'
+      : ext === 'svg'
+      ? 'image/svg+xml'
+      : 'image/jpeg';
+
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: resolvedMime });
+  const rawUrl = URL.createObjectURL(blob);
+
+  // Keep animated GIFs, SVGs, or already small images directly as blob URL
+  if (
+    resolvedMime === 'image/gif' ||
+    resolvedMime === 'image/svg+xml' ||
+    bytes.byteLength <= 180_000
+  ) {
+    return { kind: 'image-url', url: rawUrl };
+  }
+
+  // Downscale larger photos so scrolling folders of hundreds of images uses minimal RAM
+  return new Promise<ThumbnailData | null>((resolve) => {
+    const img = new Image();
+    const timer = window.setTimeout(() => {
+      resolve({ kind: 'image-url', url: rawUrl });
+    }, 3500);
+
+    img.onload = () => {
+      window.clearTimeout(timer);
+      try {
+        const maxSide = 360;
+        const w = img.naturalWidth || 300;
+        const h = img.naturalHeight || 300;
+        if (w <= maxSide && h <= maxSide) {
+          resolve({ kind: 'image-url', url: rawUrl });
+          return;
+        }
+        const scale = Math.min(maxSide / w, maxSide / h);
+        const targetW = Math.max(48, Math.round(w * scale));
+        const targetH = Math.max(48, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ kind: 'image-url', url: rawUrl });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const compressedUrl = canvas.toDataURL('image/jpeg', 0.8);
+        canvas.width = 0;
+        canvas.height = 0;
+        URL.revokeObjectURL(rawUrl);
+        resolve({ kind: 'image-url', url: compressedUrl });
+      } catch {
+        resolve({ kind: 'image-url', url: rawUrl });
+      }
+    };
+
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      URL.revokeObjectURL(rawUrl);
+      resolve(null);
+    };
+
+    img.src = rawUrl;
+  });
+}
+
+export async function generatePdfThumbnail(
+  bytes: Uint8Array
+): Promise<ThumbnailData | null> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const loadingTask = pdfjsLib.getDocument({ data: copy });
@@ -110,7 +281,7 @@ async function generatePdfThumbnail(bytes: Uint8Array): Promise<ThumbnailData | 
   }
 }
 
-async function generateVideoThumbnailFromUrl(
+export async function generateVideoThumbnailFromUrl(
   videoUrl: string,
   revokeOnDone: boolean
 ): Promise<ThumbnailData | null> {
@@ -133,12 +304,12 @@ async function generateVideoThumbnailFromUrl(
       resolve(result);
     };
 
-    const timeout = setTimeout(() => cleanup(null), 3500);
+    const timeout = setTimeout(() => cleanup(null), 4500);
 
     video.onloadedmetadata = () => {
       const seekTime =
         Number.isFinite(video.duration) && video.duration > 0.4
-          ? Math.min(1, video.duration * 0.25)
+          ? Math.min(1, video.duration * 0.2)
           : 0.05;
       try {
         video.currentTime = seekTime;
@@ -183,7 +354,7 @@ async function generateVideoThumbnailFromUrl(
   });
 }
 
-async function generateVideoThumbnail(
+export async function generateVideoThumbnail(
   bytes: Uint8Array,
   mimeType: string
 ): Promise<ThumbnailData | null> {
@@ -194,7 +365,7 @@ async function generateVideoThumbnail(
   return generateVideoThumbnailFromUrl(objectUrl, true);
 }
 
-async function generateWordSnippet(
+export async function generateWordSnippet(
   bytes: Uint8Array,
   filename: string
 ): Promise<ThumbnailData | null> {
@@ -210,21 +381,50 @@ async function generateWordSnippet(
 
     return {
       kind: 'doc-snippet',
-      title: h1 || filename.replace(/\.(docx?|txt)$/i, ''),
+      title: h1 || filename.replace(/\.(docx?|odt|rtf)$/i, ''),
       lines: blocks.length > 0 ? blocks : ['Document Word prêt à éditer'],
+      formatBadge: getFileExtensionLower(filename).toUpperCase() || 'DOC',
     };
   } catch {
     return null;
   }
 }
 
-function generateTextSnippet(
+export function generateTextSnippet(
   bytes: Uint8Array,
   filename: string
 ): ThumbnailData | null {
   try {
-    const raw = new TextDecoder().decode(bytes.subarray(0, 1200));
-    const lines = raw
+    const sample = bytes.subarray(0, Math.min(bytes.byteLength, 2048));
+    if (sample.byteLength === 0) {
+      return {
+        kind: 'doc-snippet',
+        title: filename,
+        lines: ['Fichier vide'],
+        formatBadge: getFileExtensionLower(filename).toUpperCase() || 'TXT',
+      };
+    }
+
+    const isKnownText = isReadableTextFilename(filename);
+    if (!isKnownText) {
+      // Guard against binary files misclassified as generic 'document'
+      let suspicious = 0;
+      const checkLen = Math.min(sample.byteLength, 512);
+      for (let i = 0; i < checkLen; i += 1) {
+        const b = sample[i];
+        if (b === 0) return null;
+        if (b < 9 || (b > 13 && b < 32)) suspicious += 1;
+      }
+      if (suspicious / checkLen > 0.12) {
+        return null;
+      }
+    }
+
+    const raw = new TextDecoder('utf-8', { fatal: false }).decode(sample);
+    const cleaned = raw.replace(/\uFFFD/g, '').trim();
+    if (!cleaned && !isKnownText) return null;
+
+    const lines = cleaned
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean)
@@ -232,11 +432,121 @@ function generateTextSnippet(
     return {
       kind: 'doc-snippet',
       title: filename,
-      lines: lines.length > 0 ? lines : ['Fichier texte'],
+      lines: lines.length > 0 ? lines : ['Document texte'],
+      formatBadge: getFileExtensionLower(filename).toUpperCase().slice(0, 4) || 'TXT',
     };
   } catch {
     return null;
   }
+}
+
+export async function generateThumbnailFromBytes(params: {
+  name: string;
+  kind: FileKind;
+  mimeType: string;
+  bytes: Uint8Array;
+}): Promise<ThumbnailData | null> {
+  const { name, kind, mimeType, bytes } = params;
+  if (!bytes || bytes.byteLength === 0) return null;
+
+  if (kind === 'image') {
+    return generateImageThumbnailFromBytes(bytes, mimeType, name);
+  }
+  if (kind === 'pdf') {
+    return runWithSemaphore(() => generatePdfThumbnail(bytes));
+  }
+  if (kind === 'video') {
+    return runWithSemaphore(() => generateVideoThumbnail(bytes, mimeType));
+  }
+  if (kind === 'word') {
+    return runWithSemaphore(() => generateWordSnippet(bytes, name));
+  }
+  if (kind === 'document') {
+    return generateTextSnippet(bytes, name);
+  }
+  return null;
+}
+
+async function fetchUrlBytes(
+  url: string,
+  rangeEndBytes?: number
+): Promise<Uint8Array | null> {
+  try {
+    const headers: Record<string, string> = {};
+    if (rangeEndBytes !== undefined) {
+      headers.Range = `bytes=0-${rangeEndBytes}`;
+    }
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    if (!res.ok) return null;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return rangeEndBytes !== undefined && buf.byteLength > rangeEndBytes + 1
+      ? buf.subarray(0, rangeEndBytes + 1)
+      : buf;
+  } catch {
+    return null;
+  }
+}
+
+async function readPreviewBytesForEntry(
+  entry: FileEntry,
+  nativeUrl: string | null
+): Promise<Uint8Array | null> {
+  const isDesktopFs =
+    entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::');
+  const isMobileFs =
+    entry.source === 'android-device' || entry.id.startsWith('mobile-fs::');
+
+  const maxBytesForKind =
+    entry.kind === 'pdf'
+      ? 25 * 1024 * 1024
+      : entry.kind === 'word'
+      ? 12 * 1024 * 1024
+      : entry.kind === 'video'
+      ? 35 * 1024 * 1024
+      : entry.kind === 'image'
+      ? 25 * 1024 * 1024
+      : 4 * 1024 * 1024;
+
+  // For document snippets on desktop or native mobile, a tiny 8KB range read avoids loading huge files
+  if (entry.kind === 'document') {
+    if (!isReadableTextFilename(entry.name) && entry.size > 512 * 1024) {
+      return null;
+    }
+    if (nativeUrl) {
+      const ranged = await fetchUrlBytes(nativeUrl, 8191);
+      if (ranged && ranged.byteLength > 0) return ranged;
+    }
+  }
+
+  if (entry.size > 0 && entry.size > maxBytesForKind) {
+    return null;
+  }
+
+  if (isDesktopFs && nativeUrl) {
+    return fetchUrlBytes(nativeUrl);
+  }
+
+  if (isMobileFs) {
+    if (nativeUrl) {
+      const fromUrl = await fetchUrlBytes(nativeUrl);
+      if (fromUrl && fromUrl.byteLength > 0) return fromUrl;
+    }
+    if (Capacitor.isNativePlatform() && (entry.devicePath || entry.deviceUri)) {
+      try {
+        const res = await PivotDeviceSync.readDeviceFile({
+          path: entry.devicePath,
+          uri: entry.deviceUri,
+        });
+        if (res?.dataBase64) {
+          return base64ToUint8(res.dataBase64);
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return getFileBlob(entry.id);
 }
 
 export async function getOrCreateThumbnail(
@@ -276,32 +586,15 @@ export async function getOrCreateThumbnail(
       }
     }
 
-    const bytes = await getFileBlob(entry.id);
+    const bytes = await readPreviewBytesForEntry(entry, nativeUrl);
     if (!bytes || bytes.byteLength === 0) return null;
 
-    let result: ThumbnailData | null = null;
-
-    if (entry.kind === 'image') {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy.buffer], {
-        type: entry.mimeType || 'image/png',
-      });
-      const url = URL.createObjectURL(blob);
-      result = { kind: 'image-url', url };
-    } else if (entry.kind === 'pdf') {
-      result = await runWithSemaphore(() => generatePdfThumbnail(bytes));
-    } else if (entry.kind === 'video') {
-      result = await runWithSemaphore(() =>
-        generateVideoThumbnail(bytes, entry.mimeType)
-      );
-    } else if (entry.kind === 'word') {
-      result = await runWithSemaphore(() =>
-        generateWordSnippet(bytes, entry.name)
-      );
-    } else if (entry.kind === 'document') {
-      result = generateTextSnippet(bytes, entry.name);
-    }
+    const result = await generateThumbnailFromBytes({
+      name: entry.name,
+      kind: entry.kind,
+      mimeType: entry.mimeType,
+      bytes,
+    });
 
     if (result) {
       setCachedThumbnail(key, result);

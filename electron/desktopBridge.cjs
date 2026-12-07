@@ -5739,6 +5739,30 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     return true;
   }
 
+  if (pathname === '/__pivot_desktop/smb/read' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const host = reqUrl.searchParams.get('host') || '';
+    const smbPath = reqUrl.searchParams.get('path') || '';
+    if (!host || !smbPath) {
+      res.writeHead(400);
+      res.end('Host and path required');
+      return true;
+    }
+    try {
+      const uncFile = resolveUncPath(host, smbPath);
+      if (!fs.existsSync(uncFile)) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return true;
+      }
+      const ext = path.extname(uncFile).toLowerCase();
+      streamFileWithRange(req, res, uncFile, MIME_TYPES[ext] || 'application/octet-stream');
+    } catch {
+      res.writeHead(404);
+      res.end('Not Found');
+    }
+    return true;
+  }
+
   if (pathname === '/__pivot_desktop/smb' && req.method === 'POST') {
     const payload = await getJsonBody();
     try {

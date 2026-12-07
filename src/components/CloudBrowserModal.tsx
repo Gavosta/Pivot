@@ -5,10 +5,19 @@ import {
   Cloud,
   Copy,
   Download,
+  FileArchive,
+  FileSpreadsheet,
   FileText,
+  Film,
   Folder,
   FolderInput,
   FolderPlus,
+  Grid2x2,
+  Image as ImageIcon,
+  List,
+  Music,
+  Package,
+  Play,
   RefreshCw,
   Square,
   Trash2,
@@ -21,6 +30,7 @@ import type {
   CloudRemoteItem,
   DesktopFsItem,
   FileEntry,
+  FileKind,
   NetworkConnection,
 } from '../types/files';
 import {
@@ -54,6 +64,14 @@ import {
 } from '../services/deviceSyncService';
 import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import { startBackgroundTransfer } from '../services/transferManager';
+import {
+  generateThumbnailFromBytes,
+  generateVideoThumbnailFromUrl,
+  getCachedRemoteThumbnailSync,
+  isReadableTextFilename,
+  setCachedRemoteThumbnail,
+  type ThumbnailData,
+} from '../services/thumbnailService';
 import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
 
@@ -84,6 +102,349 @@ interface CloudBrowserModalProps {
   onPreviewCloudFile?: (payload: CloudPreviewPayload) => Promise<void>;
 }
 
+type CloudVisualCategory =
+  | 'folder'
+  | 'image'
+  | 'pdf'
+  | 'word'
+  | 'sheet'
+  | 'ppt'
+  | 'video'
+  | 'audio'
+  | 'archive'
+  | 'apk'
+  | 'document';
+
+function classifyCloudItem(item: CloudRemoteItem): {
+  category: CloudVisualCategory;
+  extLabel: string;
+  baseKind: FileKind;
+} {
+  if (item.isDirectory) {
+    return { category: 'folder', extLabel: 'DOSSIER', baseKind: 'folder' };
+  }
+  if (item.mimeType === 'application/vnd.google-apps.document') {
+    return { category: 'word', extLabel: 'GDOC', baseKind: 'word' };
+  }
+  if (item.mimeType === 'application/vnd.google-apps.spreadsheet') {
+    return { category: 'pdf', extLabel: 'GSHEET', baseKind: 'pdf' };
+  }
+  if (item.mimeType === 'application/vnd.google-apps.presentation') {
+    return { category: 'pdf', extLabel: 'GSLIDE', baseKind: 'pdf' };
+  }
+
+  const lower = item.name.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  const rawExt =
+    dot > 0 && dot < lower.length - 1
+      ? lower.slice(dot + 1, dot + 6).toUpperCase()
+      : 'FICHIER';
+  const baseKind = detectKindFromFilename(item.name, item.mimeType);
+
+  if (/\.(xlsx?|ods|csv)$/.test(lower)) {
+    return { category: 'sheet', extLabel: rawExt, baseKind: 'document' };
+  }
+  if (/\.(pptx?|odp)$/.test(lower)) {
+    return { category: 'ppt', extLabel: rawExt, baseKind: 'document' };
+  }
+  if (baseKind === 'image') return { category: 'image', extLabel: rawExt, baseKind };
+  if (baseKind === 'pdf') return { category: 'pdf', extLabel: 'PDF', baseKind };
+  if (baseKind === 'word') return { category: 'word', extLabel: rawExt, baseKind };
+  if (baseKind === 'video') return { category: 'video', extLabel: rawExt, baseKind };
+  if (baseKind === 'audio') return { category: 'audio', extLabel: rawExt, baseKind };
+  if (baseKind === 'archive') return { category: 'archive', extLabel: rawExt, baseKind };
+  if (baseKind === 'apk') return { category: 'apk', extLabel: 'APK', baseKind };
+  return { category: 'document', extLabel: rawExt, baseKind };
+}
+
+const CLOUD_PREVIEWABLE_CATS = new Set<CloudVisualCategory>([
+  'image',
+  'video',
+  'pdf',
+  'word',
+  'document',
+  'sheet',
+]);
+
+const CloudItemIcon: React.FC<{
+  item: CloudRemoteItem;
+  variant: 'list' | 'grid';
+  thumb?: ThumbnailData | null;
+  onRequestPreview?: (item: CloudRemoteItem) => void;
+}> = ({ item, variant, thumb, onRequestPreview }) => {
+  const { category, extLabel } = classifyCloudItem(item);
+  const isGrid = variant === 'grid';
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const requestedRef = useRef(false);
+
+  const canPreview =
+    !item.isDirectory &&
+    CLOUD_PREVIEWABLE_CATS.has(category) &&
+    (category !== 'sheet' || /\.csv$/i.test(item.name));
+
+  useEffect(() => {
+    requestedRef.current = false;
+  }, [item.id, item.name, item.size, item.modifiedTime]);
+
+  useEffect(() => {
+    if (!canPreview || thumb || !onRequestPreview || requestedRef.current) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      requestedRef.current = true;
+      onRequestPreview(item);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            if (!requestedRef.current) {
+              requestedRef.current = true;
+              onRequestPreview(item);
+            }
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: '280px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [canPreview, item, onRequestPreview, thumb]);
+
+  if (category === 'folder') {
+    return (
+      <div
+        ref={containerRef}
+        className={`relative rounded-xl bg-amber-50 border border-amber-200/80 flex items-center justify-center shrink-0 ${
+          isGrid ? 'w-full aspect-square p-2' : 'w-10 h-10'
+        }`}
+      >
+        <Folder className={`${isGrid ? 'w-9 h-9' : 'w-5 h-5'} text-amber-500`} />
+      </div>
+    );
+  }
+
+  if (thumb?.kind === 'image-url' && thumb.url) {
+    if (category === 'video') {
+      return (
+        <div
+          ref={containerRef}
+          className={`relative rounded-xl overflow-hidden bg-slate-900 border border-slate-200/80 shrink-0 ${
+            isGrid ? 'w-full aspect-square' : 'w-10 h-10'
+          }`}
+        >
+          <img
+            src={thumb.url}
+            alt={item.name}
+            loading="lazy"
+            decoding="async"
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
+            <div
+              className={`rounded-full bg-white/95 text-slate-900 flex items-center justify-center shadow-sm ${
+                isGrid ? 'w-8 h-8' : 'w-4 h-4'
+              }`}
+            >
+              <Play
+                className={`${
+                  isGrid ? 'w-3.5 h-3.5 ml-0.5' : 'w-2 h-2 ml-0.5'
+                } fill-slate-900`}
+              />
+            </div>
+          </div>
+          {isGrid && (
+            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-950/80 text-white text-[8px] font-bold">
+              {extLabel}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        className={`relative rounded-xl overflow-hidden bg-slate-100 border border-slate-200/80 shrink-0 ${
+          isGrid ? 'w-full aspect-square' : 'w-10 h-10'
+        }`}
+      >
+        <img
+          src={thumb.url}
+          alt={item.name}
+          loading="lazy"
+          decoding="async"
+          className={`w-full h-full ${
+            category === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
+          }`}
+        />
+        {category === 'pdf' ? (
+          <span
+            className={`absolute bottom-1 right-1 rounded font-bold uppercase tracking-wider bg-rose-600/95 text-white shadow-xs ${
+              isGrid ? 'px-1 py-0.5 text-[8px]' : 'px-0.5 text-[6.5px]'
+            }`}
+          >
+            PDF
+          </span>
+        ) : (
+          isGrid && (
+            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-900/70 text-white text-[8px] font-bold">
+              {extLabel}
+            </span>
+          )
+        )}
+      </div>
+    );
+  }
+
+  if (thumb?.kind === 'doc-snippet') {
+    const isWord = category === 'word';
+    const badgeLabel = thumb.formatBadge || (isWord ? 'DOC' : extLabel);
+    if (isGrid) {
+      return (
+        <div
+          ref={containerRef}
+          className="relative w-full aspect-square rounded-xl bg-white border border-slate-200/90 overflow-hidden p-2 flex flex-col justify-between text-left"
+        >
+          <div
+            className={`absolute top-0 left-0 right-0 h-1 ${
+              isWord ? 'bg-blue-600' : 'bg-sky-500'
+            }`}
+          />
+          <div className="pt-0.5 space-y-1 overflow-hidden">
+            {thumb.title && (
+              <p className="text-[10px] font-semibold text-slate-900 truncate">
+                {thumb.title}
+              </p>
+            )}
+            <div className="space-y-0.5">
+              {(thumb.lines || []).slice(0, 3).map((line, idx) => (
+                <p
+                  key={idx}
+                  className="text-[8.5px] leading-snug text-slate-600 line-clamp-1"
+                >
+                  {line}
+                </p>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center justify-end pt-0.5">
+            <span
+              className={`px-1 py-0.5 text-[8px] font-bold uppercase rounded text-white ${
+                isWord ? 'bg-blue-600' : 'bg-slate-600'
+              }`}
+            >
+              {badgeLabel}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        className="relative w-10 h-10 rounded-xl bg-white border border-slate-200/90 overflow-hidden p-1 flex flex-col justify-between shrink-0"
+      >
+        <div
+          className={`absolute top-0 left-0 right-0 h-0.5 ${
+            isWord ? 'bg-blue-600' : 'bg-sky-500'
+          }`}
+        />
+        <div className="pt-0.5 space-y-0.5 overflow-hidden">
+          <p className="text-[5.5px] font-bold text-slate-800 truncate leading-tight">
+            {thumb.title}
+          </p>
+          <p className="text-[5px] text-slate-500 line-clamp-1 leading-tight">
+            {(thumb.lines || []).join(' ')}
+          </p>
+        </div>
+        <span
+          className={`self-end text-[6px] font-bold uppercase px-1 rounded text-white ${
+            isWord ? 'bg-blue-600' : 'bg-slate-500'
+          }`}
+        >
+          {badgeLabel.slice(0, 3)}
+        </span>
+      </div>
+    );
+  }
+
+  const palette: Record<
+    Exclude<CloudVisualCategory, 'folder'>,
+    { bg: string; badge: string; iconColor: string }
+  > = {
+    image: { bg: 'bg-purple-50 border-purple-200/80', badge: 'bg-purple-600', iconColor: 'text-purple-600' },
+    pdf: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-600', iconColor: 'text-rose-600' },
+    word: { bg: 'bg-blue-50 border-blue-200/80', badge: 'bg-blue-600', iconColor: 'text-blue-600' },
+    sheet: { bg: 'bg-emerald-50 border-emerald-200/80', badge: 'bg-emerald-600', iconColor: 'text-emerald-600' },
+    ppt: { bg: 'bg-orange-50 border-orange-200/80', badge: 'bg-orange-600', iconColor: 'text-orange-600' },
+    video: { bg: 'bg-rose-50 border-rose-200/80', badge: 'bg-rose-700', iconColor: 'text-rose-600' },
+    audio: { bg: 'bg-teal-50 border-teal-200/80', badge: 'bg-teal-600', iconColor: 'text-teal-600' },
+    archive: { bg: 'bg-amber-50 border-amber-200/80', badge: 'bg-amber-600', iconColor: 'text-amber-600' },
+    apk: { bg: 'bg-lime-50 border-lime-200/80', badge: 'bg-lime-600', iconColor: 'text-lime-700' },
+    document: { bg: 'bg-slate-50 border-slate-200/80', badge: 'bg-slate-600', iconColor: 'text-slate-600' },
+  };
+
+  const style = palette[category];
+  const iconSize = isGrid ? 'w-7 h-7' : 'w-4 h-4';
+
+  const renderGlyph = () => {
+    switch (category) {
+      case 'image':
+        return <ImageIcon className={`${iconSize} ${style.iconColor}`} />;
+      case 'sheet':
+        return <FileSpreadsheet className={`${iconSize} ${style.iconColor}`} />;
+      case 'video':
+        return (
+          <div className="relative flex items-center justify-center">
+            <Film className={`${iconSize} ${style.iconColor}`} />
+            {isGrid && (
+              <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xs">
+                <Play className="w-2.5 h-2.5 fill-current" />
+              </span>
+            )}
+          </div>
+        );
+      case 'audio':
+        return <Music className={`${iconSize} ${style.iconColor}`} />;
+      case 'archive':
+        return <FileArchive className={`${iconSize} ${style.iconColor}`} />;
+      case 'apk':
+        return <Package className={`${iconSize} ${style.iconColor}`} />;
+      default:
+        return <FileText className={`${iconSize} ${style.iconColor}`} />;
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={`relative rounded-xl border flex flex-col items-center justify-center shrink-0 ${
+        style.bg
+      } ${isGrid ? 'w-full aspect-square gap-1.5 p-2' : 'w-10 h-10'}`}
+    >
+      {renderGlyph()}
+      {isGrid ? (
+        <span
+          className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-white uppercase tracking-wide ${style.badge}`}
+        >
+          {extLabel}
+        </span>
+      ) : (
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 px-1 rounded text-[7px] font-bold text-white uppercase ${style.badge}`}
+        >
+          {extLabel.slice(0, 3)}
+        </span>
+      )}
+    </div>
+  );
+};
+
 export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   account,
   allConnections = [],
@@ -112,6 +473,13 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const [newFolderName, setNewFolderName] = useState('');
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [thumbs, setThumbs] = useState<Record<string, ThumbnailData>>({});
+  const thumbsRef = useRef<Record<string, ThumbnailData>>({});
+  const previewQueueRef = useRef<CloudRemoteItem[]>([]);
+  const previewSeenKeysRef = useRef<Set<string>>(new Set());
+  const previewWorkersActiveRef = useRef(0);
+  const browseGenRef = useRef(0);
 
   // Unified Cloud -> Mobile / Pivot / Server / Cloud transfer modal state
   const [transferRequest, setTransferRequest] = useState<{
@@ -121,6 +489,10 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    thumbsRef.current = thumbs;
+  }, [thumbs]);
 
   useEffect(() => {
     setLiveAccount(account);
@@ -139,6 +511,7 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
 
   const loadFolder = useCallback(
     async (folderId: string) => {
+      browseGenRef.current += 1;
       setLoading(true);
       setError(null);
       try {
@@ -160,6 +533,149 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
     setSelectedIds(new Set());
     loadFolder(currentFolderId);
   }, [currentFolderId, loadFolder]);
+
+  const getCloudPreviewCacheKey = useCallback(
+    (acc: CloudAccount, item: CloudRemoteItem) =>
+      `cloud::${acc.id}::${item.id || item.path || item.name}::${item.size || 0}::${item.modifiedTime || ''}`,
+    []
+  );
+
+  const pumpPreviewQueue = useCallback(() => {
+    const MAX_WORKERS = 3;
+    while (
+      previewWorkersActiveRef.current < MAX_WORKERS &&
+      previewQueueRef.current.length > 0
+    ) {
+      const nextItem = previewQueueRef.current.shift();
+      if (!nextItem) break;
+      const genSnapshot = browseGenRef.current;
+      const accountSnapshot = liveAccount;
+      const cacheKey = getCloudPreviewCacheKey(accountSnapshot, nextItem);
+
+      previewWorkersActiveRef.current += 1;
+      void (async () => {
+        try {
+          if (browseGenRef.current !== genSnapshot) return;
+          const cached = getCachedRemoteThumbnailSync(cacheKey);
+          if (cached) {
+            setThumbs((prev) => ({ ...prev, [cacheKey]: cached }));
+            return;
+          }
+
+          const { category, baseKind } = classifyCloudItem(nextItem);
+          const effectiveKind: FileKind =
+            category === 'sheet' && /\.csv$/i.test(nextItem.name)
+              ? 'document'
+              : baseKind;
+
+          if (effectiveKind === 'video' && nextItem.downloadUrl) {
+            const vidThumb = await generateVideoThumbnailFromUrl(nextItem.downloadUrl, false);
+            if (vidThumb) {
+              setCachedRemoteThumbnail(cacheKey, vidThumb);
+              if (browseGenRef.current === genSnapshot) {
+                setThumbs((prev) => ({ ...prev, [cacheKey]: vidThumb }));
+              }
+              return;
+            }
+          }
+
+          const maxBytes =
+            effectiveKind === 'video'
+              ? 30 * 1024 * 1024
+              : effectiveKind === 'image'
+              ? 20 * 1024 * 1024
+              : effectiveKind === 'pdf'
+              ? 20 * 1024 * 1024
+              : effectiveKind === 'word'
+              ? 10 * 1024 * 1024
+              : 2 * 1024 * 1024;
+
+          if (nextItem.size !== undefined && nextItem.size > maxBytes) {
+            return;
+          }
+          if (
+            effectiveKind === 'document' &&
+            !isReadableTextFilename(nextItem.name) &&
+            (nextItem.size === undefined || nextItem.size > 512 * 1024)
+          ) {
+            return;
+          }
+
+          const { bytes, mimeType, fileName } = await downloadCloudFileBytes(
+            accountSnapshot,
+            nextItem,
+            handleAccountRefreshed
+          );
+          if (browseGenRef.current !== genSnapshot || bytes.byteLength === 0) return;
+
+          const resolvedKind = detectKindFromFilename(fileName, mimeType);
+          const generated = await generateThumbnailFromBytes({
+            name: fileName,
+            kind: resolvedKind === 'folder' ? effectiveKind : resolvedKind,
+            mimeType: mimeType || 'application/octet-stream',
+            bytes,
+          });
+          if (generated) {
+            setCachedRemoteThumbnail(cacheKey, generated);
+            if (browseGenRef.current === genSnapshot) {
+              setThumbs((prev) => ({ ...prev, [cacheKey]: generated }));
+            }
+          }
+        } catch {
+          // Keep styled badge fallback
+        } finally {
+          previewWorkersActiveRef.current = Math.max(
+            0,
+            previewWorkersActiveRef.current - 1
+          );
+          if (browseGenRef.current === genSnapshot && previewQueueRef.current.length > 0) {
+            pumpPreviewQueue();
+          }
+        }
+      })();
+    }
+  }, [getCloudPreviewCacheKey, handleAccountRefreshed, liveAccount]);
+
+  const requestItemPreview = useCallback(
+    (item: CloudRemoteItem) => {
+      if (item.isDirectory) return;
+      const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
+      if (thumbsRef.current[cacheKey]) return;
+
+      const cached = getCachedRemoteThumbnailSync(cacheKey);
+      if (cached) {
+        setThumbs((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: cached }));
+        return;
+      }
+
+      if (previewSeenKeysRef.current.has(cacheKey)) return;
+      previewSeenKeysRef.current.add(cacheKey);
+      previewQueueRef.current.push(item);
+      pumpPreviewQueue();
+    },
+    [getCloudPreviewCacheKey, liveAccount, pumpPreviewQueue]
+  );
+
+  useEffect(() => {
+    previewQueueRef.current = [];
+    previewSeenKeysRef.current = new Set();
+
+    if (loading || error || items.length === 0) return;
+    const hydrated: Record<string, ThumbnailData> = {};
+    let hasHydrated = false;
+    for (const item of items) {
+      if (item.isDirectory) continue;
+      const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
+      const cached = getCachedRemoteThumbnailSync(cacheKey);
+      if (cached) {
+        hydrated[cacheKey] = cached;
+        hasHydrated = true;
+      }
+    }
+    if (hasHydrated) {
+      setThumbs((prev) => ({ ...prev, ...hydrated }));
+    }
+  }, [error, getCloudPreviewCacheKey, items, liveAccount, loading]);
 
   const selectedCloudItems = useMemo(
     () => items.filter((it) => selectedIds.has(it.id)),
@@ -962,6 +1478,32 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
             </div>
             {items.length > 0 && (
               <div className="flex items-center gap-1.5 ml-auto">
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('list')}
+                    aria-label="Vue liste"
+                    className={`h-7 px-2 rounded-md flex items-center gap-1 text-xs font-medium ${
+                      viewMode === 'list'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    aria-label="Vue grille"
+                    className={`h-7 px-2 rounded-md flex items-center gap-1 text-xs font-medium ${
+                      viewMode === 'grid'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -1039,10 +1581,68 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
             <div className="py-12 text-center text-sm text-slate-500">
               Ce dossier Cloud est vide. Utilisez « Envoyer » pour y transférer un fichier.
             </div>
+          ) : viewMode === 'grid' ? (
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+              {items.map((item) => {
+                const isSelected = selectedIds.has(item.id);
+                const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
+                const thumb = thumbs[cacheKey];
+                return (
+                  <div
+                    key={item.id}
+                    className={`relative rounded-xl border p-2 transition-colors flex flex-col gap-1.5 ${
+                      isSelected
+                        ? 'bg-sky-50/80 border-sky-400'
+                        : 'bg-white border-slate-200/80 hover:bg-slate-50'
+                    }`}
+                  >
+                    {selectionMode && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectCloudItem(item.id)}
+                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                        className="absolute top-2 left-2 z-10 w-6 h-6 rounded-lg bg-white/95 shadow-xs border border-slate-200 flex items-center justify-center text-sky-600"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-slate-400" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === item.id}
+                      onClick={() => handleOpenItem(item)}
+                      className="text-left space-y-1.5 min-w-0"
+                    >
+                      <CloudItemIcon
+                        item={item}
+                        variant="grid"
+                        thumb={thumb}
+                        onRequestPreview={requestItemPreview}
+                      />
+                      <p className="text-xs font-medium text-slate-900 truncate">
+                        {item.name}
+                      </p>
+                      <p className="text-[10px] text-slate-500 tabular-nums truncate">
+                        {item.isDirectory
+                          ? 'Dossier'
+                          : item.size !== undefined
+                          ? formatBytes(item.size)
+                          : 'Fichier'}
+                      </p>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
               {items.map((item) => {
                 const isSelected = selectedIds.has(item.id);
+                const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
+                const thumb = thumbs[cacheKey];
                 return (
                   <div
                     key={item.id}
@@ -1070,11 +1670,12 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                       onClick={() => handleOpenItem(item)}
                       className="flex-1 flex items-center gap-3 min-w-0 text-left"
                     >
-                      {item.isDirectory ? (
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                      ) : (
-                        <FileText className="w-5 h-5 text-sky-600 shrink-0" />
-                      )}
+                      <CloudItemIcon
+                        item={item}
+                        variant="list"
+                        thumb={thumb}
+                        onRequestPreview={requestItemPreview}
+                      />
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-slate-900 truncate">
                           {item.name}

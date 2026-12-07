@@ -84,6 +84,14 @@ import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import { startBackgroundTransfer } from '../services/transferManager';
 import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
+import {
+  generateThumbnailFromBytes,
+  generateVideoThumbnailFromUrl,
+  getCachedRemoteThumbnailSync,
+  isReadableTextFilename,
+  setCachedRemoteThumbnail,
+  type ThumbnailData,
+} from '../services/thumbnailService';
 
 export interface RemoteEditPayload {
   connection: NetworkConnection;
@@ -306,23 +314,74 @@ const MiniCellIcon: React.FC<{ cat: RemoteVisualCategory }> = ({ cat }) => {
 interface RemoteItemIconProps {
   item: LanRemoteItem;
   variant: 'list' | 'grid';
-  thumbUrl?: string;
+  thumb?: ThumbnailData | null;
   folderPeek?: FolderPeekSummary;
+  onRequestPreview?: (item: LanRemoteItem) => void;
 }
+
+const REMOTE_PREVIEWABLE_CATS = new Set<RemoteVisualCategory>([
+  'image',
+  'video',
+  'pdf',
+  'word',
+  'document',
+  'sheet',
+]);
 
 const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
   item,
   variant,
-  thumbUrl,
+  thumb,
   folderPeek,
+  onRequestPreview,
 }) => {
   const { category, extLabel } = classifyRemoteItem(item);
   const isGrid = variant === 'grid';
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const requestedRef = useRef(false);
+
+  const canPreview =
+    !item.isDirectory &&
+    REMOTE_PREVIEWABLE_CATS.has(category) &&
+    (category !== 'sheet' || /\.csv$/i.test(item.name));
+
+  useEffect(() => {
+    requestedRef.current = false;
+  }, [item.url, item.name, item.size]);
+
+  useEffect(() => {
+    if (!canPreview || thumb || !onRequestPreview || requestedRef.current) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      requestedRef.current = true;
+      onRequestPreview(item);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            if (!requestedRef.current) {
+              requestedRef.current = true;
+              onRequestPreview(item);
+            }
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: '320px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [canPreview, item, onRequestPreview, thumb]);
 
   if (category === 'folder') {
     const samples = folderPeek?.sampleKinds.slice(0, 4) || [];
     return (
       <div
+        ref={containerRef}
         className={`relative rounded-xl bg-amber-50 border border-amber-200/80 flex flex-col items-center justify-center shrink-0 overflow-hidden ${
           isGrid ? 'w-full aspect-square p-2' : 'w-10 h-10 p-1'
         }`}
@@ -349,24 +408,148 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
     );
   }
 
-  if (category === 'image' && thumbUrl) {
+  if (thumb?.kind === 'image-url' && thumb.url) {
+    if (category === 'video') {
+      return (
+        <div
+          ref={containerRef}
+          className={`relative rounded-xl overflow-hidden bg-slate-900 border border-slate-200/80 shrink-0 ${
+            isGrid ? 'w-full aspect-square' : 'w-10 h-10'
+          }`}
+        >
+          <img
+            src={thumb.url}
+            alt={item.name}
+            loading="lazy"
+            decoding="async"
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
+            <div
+              className={`rounded-full bg-white/95 text-slate-900 flex items-center justify-center shadow-sm ${
+                isGrid ? 'w-8 h-8' : 'w-4 h-4'
+              }`}
+            >
+              <Play
+                className={`${
+                  isGrid ? 'w-3.5 h-3.5 ml-0.5' : 'w-2 h-2 ml-0.5'
+                } fill-slate-900`}
+              />
+            </div>
+          </div>
+          {isGrid && (
+            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-950/80 text-white text-[8px] font-bold">
+              {extLabel}
+            </span>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div
+        ref={containerRef}
         className={`relative rounded-xl overflow-hidden bg-slate-100 border border-slate-200/80 shrink-0 ${
           isGrid ? 'w-full aspect-square' : 'w-10 h-10'
         }`}
       >
         <img
-          src={thumbUrl}
+          src={thumb.url}
           alt={item.name}
           loading="lazy"
-          className="w-full h-full object-cover"
+          decoding="async"
+          className={`w-full h-full ${
+            category === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
+          }`}
         />
-        {isGrid && (
-          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-900/70 text-white text-[8px] font-bold">
-            {extLabel}
+        {category === 'pdf' ? (
+          <span
+            className={`absolute bottom-1 right-1 rounded font-bold uppercase tracking-wider bg-rose-600/95 text-white shadow-xs ${
+              isGrid ? 'px-1 py-0.5 text-[8px]' : 'px-0.5 text-[6.5px]'
+            }`}
+          >
+            PDF
           </span>
+        ) : (
+          isGrid && (
+            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-900/70 text-white text-[8px] font-bold">
+              {extLabel}
+            </span>
+          )
         )}
+      </div>
+    );
+  }
+
+  if (thumb?.kind === 'doc-snippet') {
+    const isWord = category === 'word';
+    const badgeLabel = thumb.formatBadge || (isWord ? 'DOC' : extLabel);
+    if (isGrid) {
+      return (
+        <div
+          ref={containerRef}
+          className="relative w-full aspect-square rounded-xl bg-white border border-slate-200/90 overflow-hidden p-2 flex flex-col justify-between text-left"
+        >
+          <div
+            className={`absolute top-0 left-0 right-0 h-1 ${
+              isWord ? 'bg-blue-600' : 'bg-sky-500'
+            }`}
+          />
+          <div className="pt-0.5 space-y-1 overflow-hidden">
+            {thumb.title && (
+              <p className="text-[10px] font-semibold text-slate-900 truncate">
+                {thumb.title}
+              </p>
+            )}
+            <div className="space-y-0.5">
+              {(thumb.lines || []).slice(0, 3).map((line, idx) => (
+                <p
+                  key={idx}
+                  className="text-[8.5px] leading-snug text-slate-600 line-clamp-1"
+                >
+                  {line}
+                </p>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center justify-end pt-0.5">
+            <span
+              className={`px-1 py-0.5 text-[8px] font-bold uppercase rounded text-white ${
+                isWord ? 'bg-blue-600' : 'bg-slate-600'
+              }`}
+            >
+              {badgeLabel}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        className="relative w-10 h-10 rounded-xl bg-white border border-slate-200/90 overflow-hidden p-1 flex flex-col justify-between shrink-0"
+      >
+        <div
+          className={`absolute top-0 left-0 right-0 h-0.5 ${
+            isWord ? 'bg-blue-600' : 'bg-sky-500'
+          }`}
+        />
+        <div className="pt-0.5 space-y-0.5 overflow-hidden">
+          <p className="text-[5.5px] font-bold text-slate-800 truncate leading-tight">
+            {thumb.title}
+          </p>
+          <p className="text-[5px] text-slate-500 line-clamp-1 leading-tight">
+            {(thumb.lines || []).join(' ')}
+          </p>
+        </div>
+        <span
+          className={`self-end text-[6px] font-bold uppercase px-1 rounded text-white ${
+            isWord ? 'bg-blue-600' : 'bg-slate-500'
+          }`}
+        >
+          {badgeLabel.slice(0, 3)}
+        </span>
       </div>
     );
   }
@@ -420,6 +603,7 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
 
   return (
     <div
+      ref={containerRef}
       className={`relative rounded-xl border flex flex-col items-center justify-center shrink-0 ${
         style.bg
       } ${isGrid ? 'w-full aspect-square gap-1.5 p-2' : 'w-10 h-10'}`}
@@ -525,30 +709,23 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   // Mobile / PC -> Server file & folder picker modal
   const [mobilePickerOpen, setMobilePickerOpen] = useState(false);
 
-  // Content previews inside network folders
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  // Content previews inside network folders (lazy viewport-driven for all previewable types)
+  const [thumbs, setThumbs] = useState<Record<string, ThumbnailData>>({});
   const [folderPeeks, setFolderPeeks] = useState<Record<string, FolderPeekSummary>>({});
-  const objectUrlsRef = useRef<string[]>([]);
-  const thumbUrlsRef = useRef<Record<string, string>>({});
+  const thumbsRef = useRef<Record<string, ThumbnailData>>({});
   const folderPeeksRef = useRef<Record<string, FolderPeekSummary>>({});
+  const previewQueueRef = useRef<LanRemoteItem[]>([]);
+  const previewSeenKeysRef = useRef<Set<string>>(new Set());
+  const previewWorkersActiveRef = useRef(0);
   const browseGenRef = useRef(0);
 
   useEffect(() => {
-    thumbUrlsRef.current = thumbUrls;
-  }, [thumbUrls]);
+    thumbsRef.current = thumbs;
+  }, [thumbs]);
 
   useEffect(() => {
     folderPeeksRef.current = folderPeeks;
   }, [folderPeeks]);
-
-  useEffect(() => {
-    return () => {
-      for (const u of objectUrlsRef.current) {
-        URL.revokeObjectURL(u);
-      }
-      objectUrlsRef.current = [];
-    };
-  }, []);
 
   const isPasswordlessConn = (conn: NetworkConnection) =>
     typeof conn.anonymous === 'boolean'
@@ -684,30 +861,160 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }
   }, [activeConn, subPath, loadDirectory, supportsTransfer]);
 
-  // Optimized background preview loader:
-  // - Only peeks subfolders automatically for local HTTP Wi-Fi Share (avoids opening 18 extra SMB/FTP connections)
-  // - Limits SMB/FTP image thumbnails so listing stays snappy
+  const getPreviewCacheKey = useCallback(
+    (conn: NetworkConnection, item: LanRemoteItem) =>
+      `${conn.id}::${getRemoteItemKey(item)}::${item.size || 0}`,
+    []
+  );
+
+  const pumpPreviewQueue = useCallback(() => {
+    const MAX_WORKERS = 3;
+    while (
+      previewWorkersActiveRef.current < MAX_WORKERS &&
+      previewQueueRef.current.length > 0
+    ) {
+      const nextItem = previewQueueRef.current.shift();
+      if (!nextItem) break;
+      const genSnapshot = browseGenRef.current;
+      const connSnapshot = activeConn;
+      const cacheKey = getPreviewCacheKey(connSnapshot, nextItem);
+
+      previewWorkersActiveRef.current += 1;
+      void (async () => {
+        try {
+          if (browseGenRef.current !== genSnapshot) return;
+          const cached = getCachedRemoteThumbnailSync(cacheKey);
+          if (cached) {
+            setThumbs((prev) => ({ ...prev, [cacheKey]: cached }));
+            return;
+          }
+
+          const { category, baseKind } = classifyRemoteItem(nextItem);
+          const effectiveKind: FileKind =
+            category === 'sheet' && /\.csv$/i.test(nextItem.name)
+              ? 'document'
+              : baseKind;
+
+          const directStreamUrl = getRemoteDirectStreamUrl(connSnapshot, nextItem);
+
+          if (effectiveKind === 'image' && connSnapshot.protocol === 'Wi-Fi (LAN)' && directStreamUrl) {
+            const directThumb: ThumbnailData = { kind: 'image-url', url: directStreamUrl };
+            setCachedRemoteThumbnail(cacheKey, directThumb);
+            if (browseGenRef.current === genSnapshot) {
+              setThumbs((prev) => ({ ...prev, [cacheKey]: directThumb }));
+            }
+            return;
+          }
+
+          if (effectiveKind === 'video' && directStreamUrl) {
+            const vidThumb = await generateVideoThumbnailFromUrl(directStreamUrl, false);
+            if (vidThumb) {
+              setCachedRemoteThumbnail(cacheKey, vidThumb);
+              if (browseGenRef.current === genSnapshot) {
+                setThumbs((prev) => ({ ...prev, [cacheKey]: vidThumb }));
+              }
+              return;
+            }
+          }
+
+          const maxBytes =
+            effectiveKind === 'video'
+              ? 45 * 1024 * 1024
+              : effectiveKind === 'image'
+              ? 30 * 1024 * 1024
+              : effectiveKind === 'pdf'
+              ? 25 * 1024 * 1024
+              : effectiveKind === 'word'
+              ? 12 * 1024 * 1024
+              : 4 * 1024 * 1024;
+
+          if (nextItem.size !== undefined && nextItem.size > maxBytes) {
+            return;
+          }
+          if (
+            effectiveKind === 'document' &&
+            !isReadableTextFilename(nextItem.name) &&
+            (nextItem.size === undefined || nextItem.size > 512 * 1024)
+          ) {
+            return;
+          }
+
+          const { bytes, mimeType } = await downloadRemoteItemBytes(connSnapshot, nextItem);
+          if (browseGenRef.current !== genSnapshot || bytes.byteLength === 0) return;
+
+          const generated = await generateThumbnailFromBytes({
+            name: nextItem.name,
+            kind: effectiveKind,
+            mimeType: mimeType || 'application/octet-stream',
+            bytes,
+          });
+          if (generated) {
+            setCachedRemoteThumbnail(cacheKey, generated);
+            if (browseGenRef.current === genSnapshot) {
+              setThumbs((prev) => ({ ...prev, [cacheKey]: generated }));
+            }
+          }
+        } catch {
+          // Keep clean category icon fallback
+        } finally {
+          previewWorkersActiveRef.current = Math.max(
+            0,
+            previewWorkersActiveRef.current - 1
+          );
+          if (browseGenRef.current === genSnapshot && previewQueueRef.current.length > 0) {
+            pumpPreviewQueue();
+          }
+        }
+      })();
+    }
+  }, [activeConn, getPreviewCacheKey]);
+
+  const requestItemPreview = useCallback(
+    (item: LanRemoteItem) => {
+      if (item.isDirectory || !supportsTransfer) return;
+      const cacheKey = getPreviewCacheKey(activeConn, item);
+      if (thumbsRef.current[cacheKey]) return;
+
+      const cached = getCachedRemoteThumbnailSync(cacheKey);
+      if (cached) {
+        setThumbs((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: cached }));
+        return;
+      }
+
+      if (previewSeenKeysRef.current.has(cacheKey)) return;
+      previewSeenKeysRef.current.add(cacheKey);
+      previewQueueRef.current.push(item);
+      pumpPreviewQueue();
+    },
+    [activeConn, getPreviewCacheKey, pumpPreviewQueue, supportsTransfer]
+  );
+
+  // Reset queue & hydrate any cached thumbnails whenever directory items change
   useEffect(() => {
+    previewQueueRef.current = [];
+    previewSeenKeysRef.current = new Set();
+
     if (loading || error || items.length === 0 || !supportsTransfer) return;
+
+    const hydrated: Record<string, ThumbnailData> = {};
+    let hasHydrated = false;
+    for (const item of items) {
+      if (item.isDirectory) continue;
+      const cacheKey = getPreviewCacheKey(activeConn, item);
+      const cached = getCachedRemoteThumbnailSync(cacheKey);
+      if (cached) {
+        hydrated[cacheKey] = cached;
+        hasHydrated = true;
+      }
+    }
+    if (hasHydrated) {
+      setThumbs((prev) => ({ ...prev, ...hydrated }));
+    }
 
     const myGen = browseGenRef.current;
     let cancelled = false;
     const isCancelled = () => cancelled || browseGenRef.current !== myGen;
     const isFastHttp = activeConn.protocol === 'Wi-Fi (LAN)';
-
-    const maxImageThumbSize = isFastHttp ? 6 * 1024 * 1024 : 1.5 * 1024 * 1024;
-    const maxImageThumbs = isFastHttp ? 20 : 6;
-
-    const imageCandidates = items
-      .filter((item) => {
-        if (item.isDirectory) return false;
-        const { category } = classifyRemoteItem(item);
-        if (category !== 'image') return false;
-        if (item.size !== undefined && item.size > maxImageThumbSize) return false;
-        const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
-        return !thumbUrlsRef.current[key];
-      })
-      .slice(0, maxImageThumbs);
 
     const folderCandidates = isFastHttp
       ? items
@@ -716,10 +1023,12 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             const key = `${activeConn.id}::${getRemoteItemKey(item)}`;
             return !folderPeeksRef.current[key];
           })
-          .slice(0, 8)
+          .slice(0, 12)
       : [];
 
-    const runPreviews = async () => {
+    if (folderCandidates.length === 0) return;
+
+    const timer = window.setTimeout(async () => {
       for (const dirItem of folderCandidates) {
         if (isCancelled()) return;
         const key = `${activeConn.id}::${getRemoteItemKey(dirItem)}`;
@@ -753,45 +1062,22 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           // Ignore unreadable folders cleanly
         }
       }
-
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < imageCandidates.length && !isCancelled()) {
-          const imgItem = imageCandidates[cursor++];
-          const key = `${activeConn.id}::${getRemoteItemKey(imgItem)}`;
-          try {
-            const { bytes, mimeType } = await downloadRemoteItemBytes(activeConn, imgItem);
-            if (isCancelled() || bytes.byteLength === 0) return;
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            const blob = new Blob([copy.buffer], {
-              type: mimeType || 'image/jpeg',
-            });
-            const url = URL.createObjectURL(blob);
-            objectUrlsRef.current.push(url);
-            setThumbUrls((prev) => ({ ...prev, [key]: url }));
-          } catch {
-            // Keep placeholder icon
-          }
-        }
-      };
-
-      if (imageCandidates.length > 0 && !isCancelled()) {
-        await Promise.all([worker(), worker()]);
-      }
-    };
-
-    const timer = window.setTimeout(() => {
-      if (!isCancelled()) {
-        void runPreviews();
-      }
-    }, 120);
+    }, 100);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeConn, error, fetchDirectoryItems, items, loading, subPath, supportsTransfer]);
+  }, [
+    activeConn,
+    error,
+    fetchDirectoryItems,
+    getPreviewCacheKey,
+    items,
+    loading,
+    subPath,
+    supportsTransfer,
+  ]);
 
   const handleSaveRename = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2209,9 +2495,10 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 pb-4">
               {items.map((item) => {
                 const itemKey = getRemoteItemKey(item);
-                const cacheKey = `${activeConn.id}::${itemKey}`;
-                const peek = folderPeeks[cacheKey];
-                const thumbUrl = thumbUrls[cacheKey];
+                const peekKey = `${activeConn.id}::${itemKey}`;
+                const previewKey = getPreviewCacheKey(activeConn, item);
+                const peek = folderPeeks[peekKey];
+                const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isDownloading = downloadingName === item.name;
                 const isSelected = selectedKeys.has(itemKey);
                 return (
@@ -2261,8 +2548,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                       <RemoteItemIcon
                         item={item}
                         variant="grid"
-                        thumbUrl={thumbUrl}
+                        thumb={thumb}
                         folderPeek={peek}
+                        onRequestPreview={requestItemPreview}
                       />
                       <div className="min-w-0 px-0.5">
                         <p className="text-xs font-medium text-slate-900 truncate">
@@ -2288,9 +2576,10 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden mb-4">
               {items.map((item) => {
                 const itemKey = getRemoteItemKey(item);
-                const cacheKey = `${activeConn.id}::${itemKey}`;
-                const peek = folderPeeks[cacheKey];
-                const thumbUrl = thumbUrls[cacheKey];
+                const peekKey = `${activeConn.id}::${itemKey}`;
+                const previewKey = getPreviewCacheKey(activeConn, item);
+                const peek = folderPeeks[peekKey];
+                const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isSelected = selectedKeys.has(itemKey);
                 return (
                   <div
@@ -2323,8 +2612,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                       <RemoteItemIcon
                         item={item}
                         variant="list"
-                        thumbUrl={thumbUrl}
+                        thumb={thumb}
                         folderPeek={peek}
+                        onRequestPreview={requestItemPreview}
                       />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-slate-900 truncate">
