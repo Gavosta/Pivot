@@ -137,11 +137,11 @@ export async function syncAndroidDevice(options: {
   }
 
   let status = await PivotDeviceSync.getStorageStatus();
-  if (options.requestPermission && !(status.hasAllMedia ?? status.granted)) {
-    status = await PivotDeviceSync.requestStorageAccess({
-      openAllFilesSettings: Boolean(options.openAllFilesSettings),
-    });
-  } else if (!status.granted) {
+  if (
+    (options.openAllFilesSettings && !status.allFilesAccess) ||
+    (options.requestPermission && !(status.hasAllMedia ?? status.granted)) ||
+    !status.granted
+  ) {
     status = await PivotDeviceSync.requestStorageAccess({
       openAllFilesSettings: Boolean(options.openAllFilesSettings),
     });

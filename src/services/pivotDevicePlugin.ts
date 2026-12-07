@@ -102,6 +102,7 @@ export interface PivotDeviceSyncPlugin {
     localIp: string | null;
     subnet: string | null;
     devices: NativeDiscoveredDevice[];
+    permissionDenied?: boolean;
   }>;
   probeTcpPort(options: {
     host: string;

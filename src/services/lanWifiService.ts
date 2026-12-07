@@ -38,6 +38,7 @@ export interface LanScanProgress {
   localIp: string | null;
   subnet: string | null;
   mixedContentRestricted: boolean;
+  permissionDenied?: boolean;
 }
 
 export function isLanHttpMixedContentRestricted(): boolean {
@@ -432,11 +433,12 @@ export async function scanLocalWifiNetwork(options: {
   localIp: string | null;
   subnet: string | null;
   mixedContentRestricted: boolean;
+  permissionDenied?: boolean;
 }> {
   const { savedConnections = [], signal, onProgress, onFound } = options;
   const mixedContentRestricted = isLanHttpMixedContentRestricted();
 
-  // Native Android: real mDNS (NsdManager) + ARP + fast multi-threaded TCP scan across the Wi-Fi /24
+  // Native Android: UDP discovery (SSDP/UPnP + NetBIOS + raw mDNS + WS-Discovery) + Wi-Fi-bound TCP scan
   if (Capacitor.isNativePlatform()) {
     onProgress?.({
       scanned: 1,
@@ -450,6 +452,7 @@ export async function scanLocalWifiNetwork(options: {
     const foundKeys = new Set<string>();
     let nativeIp: string | null = null;
     let nativeSubnet: string | null = null;
+    let permissionDenied = false;
     let progressHandle: { remove: () => Promise<void> } | null = null;
     let hostHandle: { remove: () => Promise<void> } | null = null;
 
@@ -505,12 +508,14 @@ export async function scanLocalWifiNetwork(options: {
       });
 
       const nativeRes = await PivotDeviceSync.discoverLanDevices({ timeoutMs: 14500 });
+      permissionDenied = Boolean(nativeRes.permissionDenied);
       if (signal?.aborted) {
         return {
           hosts: found,
           localIp: nativeRes.localIp,
           subnet: nativeRes.subnet,
           mixedContentRestricted: false,
+          permissionDenied,
         };
       }
       nativeIp = nativeRes.localIp || nativeIp;
@@ -595,6 +600,7 @@ export async function scanLocalWifiNetwork(options: {
       localIp: nativeIp,
       subnet: nativeSubnet,
       mixedContentRestricted: false,
+      permissionDenied,
     });
 
     return {
@@ -602,6 +608,7 @@ export async function scanLocalWifiNetwork(options: {
       localIp: nativeIp,
       subnet: nativeSubnet,
       mixedContentRestricted: false,
+      permissionDenied,
     };
   }
 

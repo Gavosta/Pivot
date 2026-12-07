@@ -14,7 +14,6 @@ import {
   FolderOpen,
   FolderPlus,
   Grid2x2,
-  HardDrive,
   Image as ImageIcon,
   KeyRound,
   List,
@@ -67,6 +66,7 @@ import {
   updateFileBlob,
 } from './services/fileStore';
 import {
+  getNativeStorageStatus,
   getRealStorageStats,
   isNativeAndroidDevice,
   launchAndroidApp,
@@ -177,6 +177,7 @@ export default function App() {
   const [showSystemApps, setShowSystemApps] = useState(false);
   const [isSyncingDevice, setIsSyncingDevice] = useState(false);
   const syncInFlightRef = useRef(false);
+  const autoStoragePromptedRef = useRef(false);
   const pendingSyncOptsRef = useRef<{
     requestPermission?: boolean;
     openAllFilesSettings?: boolean;
@@ -415,7 +416,30 @@ export default function App() {
   );
 
   useEffect(() => {
-    refreshData().then(() => {
+    refreshData().then(async () => {
+      if (isNativeAndroidDevice() && !autoStoragePromptedRef.current) {
+        let alreadyPrompted = false;
+        try {
+          alreadyPrompted = sessionStorage.getItem('pivot_auto_storage_prompted') === '1';
+        } catch {
+          alreadyPrompted = false;
+        }
+        autoStoragePromptedRef.current = true;
+        if (!alreadyPrompted) {
+          try {
+            sessionStorage.setItem('pivot_auto_storage_prompted', '1');
+          } catch {
+            // Ignore sessionStorage errors
+          }
+          const st = await getNativeStorageStatus();
+          runDeviceSync({
+            requestPermission: true,
+            openAllFilesSettings: Boolean(st && !st.allFilesAccess),
+            silent: true,
+          });
+          return;
+        }
+      }
       runDeviceSync({
         requestPermission: isNativeAndroidDevice(),
         silent: true,
@@ -1776,7 +1800,7 @@ export default function App() {
                   return (
                     <div
                       key={item.id}
-                      className={`flex items-center justify-between gap-3 px-4 py-3 transition-colors min-h-[62px] ${
+                      className={`flex items-center justify-between gap-2.5 px-3 py-2 transition-colors min-h-[52px] ${
                         isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
                       }`}
                     >
@@ -1785,12 +1809,12 @@ export default function App() {
                           type="button"
                           onClick={() => toggleSelectItem(item.id)}
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-sky-600 shrink-0"
                         >
                           {isSelected ? (
-                            <CheckSquare className="w-5 h-5" />
+                            <CheckSquare className="w-4 h-4" />
                           ) : (
-                            <Square className="w-5 h-5 text-slate-300" />
+                            <Square className="w-4 h-4 text-slate-300" />
                           )}
                         </button>
                       )}
@@ -1799,7 +1823,7 @@ export default function App() {
                         onClick={() => handleItemClick(item)}
                         {...getMediaHoldProps(item)}
                         style={isHoldPreviewable(item) ? { WebkitTouchCallout: 'none' } : undefined}
-                        className={`flex items-center gap-3.5 flex-1 min-w-0 text-left ${
+                        className={`flex items-center gap-2.5 flex-1 min-w-0 text-left ${
                           isHoldPreviewable(item) ? 'select-none' : ''
                         }`}
                       >
@@ -1921,7 +1945,7 @@ export default function App() {
                 })}
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
                 {visibleItems.map((item) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
@@ -1929,7 +1953,7 @@ export default function App() {
                   return (
                     <div
                       key={item.id}
-                      className={`group relative rounded-2xl border bg-white transition-all flex flex-col overflow-hidden ${
+                      className={`group relative rounded-xl border bg-white transition-all flex flex-col overflow-hidden ${
                         isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                           : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
@@ -1940,12 +1964,12 @@ export default function App() {
                           type="button"
                           onClick={() => toggleSelectItem(item.id)}
                           aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                          className="absolute top-3 left-3 z-10 w-7 h-7 rounded-lg bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
+                          className="absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center"
                         >
                           {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-sky-600" />
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
                           ) : (
-                            <Square className="w-4 h-4 text-slate-400" />
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
                           )}
                         </button>
                       )}
@@ -1955,16 +1979,16 @@ export default function App() {
                         onClick={() => handleItemClick(item)}
                         {...getMediaHoldProps(item)}
                         style={isHoldPreviewable(item) ? { WebkitTouchCallout: 'none' } : undefined}
-                        className={`p-2.5 pb-2 text-left flex flex-col gap-2.5 flex-1 ${
+                        className={`p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1 ${
                           isHoldPreviewable(item) ? 'select-none' : ''
                         }`}
                       >
                         <FileThumbnail entry={item} variant="tile" />
-                        <div className="min-w-0 px-1">
-                          <p className="text-sm font-medium text-slate-900 truncate">
+                        <div className="min-w-0 px-0.5">
+                          <p className="text-xs font-medium text-slate-900 truncate">
                             {item.name}
                           </p>
-                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.kind === 'folder'
                               ? `${childCount} élément${childCount > 1 ? 's' : ''}`
                               : formatBytes(item.size)}
@@ -1975,7 +1999,7 @@ export default function App() {
                       </button>
 
                       {!item.isSystem && !selectionMode && (
-                        <div className="flex items-center justify-end gap-1 px-2.5 pb-2 pt-0.5 border-t border-slate-50">
+                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
                           {item.trashed ? (
                             <>
                               <button
@@ -1986,17 +2010,17 @@ export default function App() {
                                   notify('Fichier restauré.');
                                 }}
                                 aria-label="Restaurer"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
                               >
-                                <RotateCcw className="w-3.5 h-3.5" />
+                                <RotateCcw className="w-3 h-3" />
                               </button>
                               <button
                                 type="button"
                                 onClick={() => void handleDirectDelete([item.id])}
                                 aria-label="Supprimer définitivement"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-rose-600 hover:bg-rose-50"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Trash2 className="w-3 h-3" />
                               </button>
                             </>
                           ) : (
@@ -2012,26 +2036,26 @@ export default function App() {
                                     if (b) await downloadOrShareFile(item, b);
                                   }}
                                   aria-label="Télécharger"
-                                  className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                                  className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
                                 >
-                                  <Download className="w-3.5 h-3.5" />
+                                  <Download className="w-3 h-3" />
                                 </button>
                               )}
                               <button
                                 type="button"
                                 onClick={() => handleRenameEntry(item)}
                                 aria-label="Renommer"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
                               >
-                                <Pencil className="w-3.5 h-3.5" />
+                                <Pencil className="w-3 h-3" />
                               </button>
                               <button
                                 type="button"
                                 onClick={() => void handleDirectDelete([item.id])}
                                 aria-label="Supprimer"
-                                className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Trash2 className="w-3 h-3" />
                               </button>
                             </>
                           )}
@@ -2105,11 +2129,11 @@ export default function App() {
                       .map((app) => (
                         <div
                           key={app.packageName}
-                          className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50/70"
+                          className="flex items-center justify-between gap-2.5 px-3 py-2.5 hover:bg-slate-50/70"
                         >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-10 h-10 rounded-xl bg-lime-100 text-lime-700 flex items-center justify-center shrink-0">
-                              <Package className="w-5 h-5" />
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-lime-100 text-lime-700 flex items-center justify-center shrink-0">
+                              <Package className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
                               <p className="text-sm font-medium text-slate-900 truncate">
@@ -2153,8 +2177,8 @@ export default function App() {
           </section>
         ) : activeTab === 'local' ? (
           /* LOCAL TAB — Pivot Home Shortcuts */
-          <section className="space-y-7">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+          <section className="space-y-6">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-1">
               <button
                 type="button"
                 onClick={() =>
@@ -2164,16 +2188,16 @@ export default function App() {
                     title: 'Toutes les photos',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <ImageIcon className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <ImageIcon className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Photos
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.imagesCount} photo{categoryStats.imagesCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -2188,16 +2212,16 @@ export default function App() {
                     title: 'Stockage principal',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-amber-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-amber-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Smartphone className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Smartphone className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Stockage principal
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.primaryCount} élément{categoryStats.primaryCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -2212,16 +2236,16 @@ export default function App() {
                     title: 'Téléchargements',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Download className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Download className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Téléchargements
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.downloadsCount} fichier{categoryStats.downloadsCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -2236,16 +2260,16 @@ export default function App() {
                     title: 'Applications APK',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-lime-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-lime-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-lime-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Package className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-lime-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Package className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Applications
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {installedApps.length > 0
                       ? `${installedApps.filter((a) => !a.isSystem).length} installées`
                       : `${categoryStats.appsCount} APK`}
@@ -2262,16 +2286,16 @@ export default function App() {
                     title: 'Corbeille',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
-                  <Trash2 className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                  <Trash2 className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Corbeille
                   </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                  <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.trashCount} élément{categoryStats.trashCount > 1 ? 's' : ''}
                   </p>
                 </div>
@@ -2289,86 +2313,21 @@ export default function App() {
                     loadDriveDocs(googleToken);
                   }
                 }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 sm:p-4 text-left flex flex-col gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-2.5 sm:p-3 text-left flex flex-col gap-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Cloud className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Cloud className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
                     Google Docs
                   </p>
-                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                  <p className="text-[10px] text-slate-500 truncate mt-0.5">
                     {googleUser ? googleUser.email || 'Connecté' : 'Drive & Docs'}
                   </p>
                 </div>
               </button>
             </div>
-
-            {isNativeAndroidDevice() && deviceAccessStatus && (!deviceAccessStatus.hasAllMedia || !deviceAccessStatus.allFilesAccess || deviceAccessStatus.persistedTrees === 0) && (
-              <div className="p-4 rounded-2xl border border-amber-200/80 bg-amber-50/90 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <HardDrive className="w-5 h-5 text-amber-700 shrink-0" />
-                  <p className="text-xs sm:text-sm font-medium text-amber-950">
-                    {!deviceAccessStatus.hasAllMedia
-                      ? 'Autorisez l’accès aux photos, vidéos et musiques, et liez votre dossier Documents/Téléchargements pour voir tous vos fichiers.'
-                      : !deviceAccessStatus.allFilesAccess
-                      ? 'Activez l’accès à tous les fichiers pour supprimer vos photos et documents directement sans popup Android.'
-                      : 'Liez votre dossier Documents ou Téléchargements pour voir aussi les PDF et fichiers Word créés par d’autres applications.'}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {!deviceAccessStatus.hasAllMedia && (
-                    <button
-                      type="button"
-                      disabled={isSyncingDevice}
-                      onClick={() => runDeviceSync({ requestPermission: true })}
-                      className="h-9 px-3.5 rounded-xl bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold disabled:opacity-60"
-                    >
-                      Autoriser médias
-                    </button>
-                  )}
-                  {!deviceAccessStatus.allFilesAccess && (
-                    <button
-                      type="button"
-                      disabled={isSyncingDevice}
-                      onClick={() =>
-                        runDeviceSync({ requestPermission: true, openAllFilesSettings: true })
-                      }
-                      className="h-9 px-3.5 rounded-xl bg-amber-700 text-white hover:bg-amber-800 text-xs font-semibold disabled:opacity-60"
-                    >
-                      Accès tous les fichiers
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={isSyncingDevice}
-                    onClick={async () => {
-                      setIsSyncingDevice(true);
-                      try {
-                        const summary = await linkAndroidSafFolder();
-                        setInstalledApps(summary.apps);
-                        setDeviceAccessStatus({
-                          granted: summary.granted,
-                          hasAllMedia: summary.hasAllMedia,
-                          allFilesAccess: summary.allFilesAccess,
-                          persistedTrees: summary.persistedTrees,
-                        });
-                        await refreshData();
-                        notify(summary.message);
-                      } catch (err) {
-                        if (err instanceof Error) notify(err.message);
-                      } finally {
-                        setIsSyncingDevice(false);
-                      }
-                    }}
-                    className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold disabled:opacity-60"
-                  >
-                    Lier un dossier
-                  </button>
-                </div>
-              </div>
-            )}
 
             {/* Quick Access with Compact Visual Thumbnails (Photos, PDFs, Word, Videos) */}
             <div className="pt-2 space-y-3">
@@ -2422,7 +2381,7 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5 sm:gap-3">
+                <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
                   {recentPreviewItems.map((docItem) => {
                     const isSelected = selectedIds.has(docItem.id);
                     return (
@@ -2432,27 +2391,27 @@ export default function App() {
                         onClick={() => handleItemClick(docItem)}
                         {...getMediaHoldProps(docItem)}
                         style={isHoldPreviewable(docItem) ? { WebkitTouchCallout: 'none' } : undefined}
-                        className={`relative p-2 rounded-2xl border bg-white transition-all text-left flex flex-col gap-2 ${
+                        className={`relative p-1.5 rounded-xl border bg-white transition-all text-left flex flex-col gap-1.5 ${
                           isSelected
                             ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                             : 'border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                         } ${isHoldPreviewable(docItem) ? 'select-none' : ''}`}
                       >
                         {selectionMode && (
-                          <span className="absolute top-2.5 left-2.5 z-10 w-5 h-5 rounded-md bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
+                          <span className="absolute top-2 left-2 z-10 w-4 h-4 rounded bg-white/95 shadow-sm border border-slate-200 flex items-center justify-center">
                             {isSelected ? (
-                              <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                              <CheckSquare className="w-3 h-3 text-sky-600" />
                             ) : (
-                              <Square className="w-3.5 h-3.5 text-slate-400" />
+                              <Square className="w-3 h-3 text-slate-400" />
                             )}
                           </span>
                         )}
                         <FileThumbnail entry={docItem} variant="mini-tile" />
                         <div className="min-w-0 px-0.5">
-                          <p className="text-[11px] font-semibold text-slate-900 truncate">
+                          <p className="text-[10px] font-semibold text-slate-900 truncate">
                             {docItem.name}
                           </p>
-                          <p className="text-[10px] text-slate-500 tabular-nums truncate mt-0.5">
+                          <p className="text-[9px] text-slate-500 tabular-nums truncate mt-0.5">
                             {formatBytes(docItem.size)} · {formatDateRelative(docItem.modifiedAt)}
                           </p>
                         </div>
@@ -2466,7 +2425,7 @@ export default function App() {
         ) : activeTab === 'library' ? (
           /* BIBLIOTHÈQUE TAB */
           <section className="pt-1 space-y-5">
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <button
                 type="button"
                 onClick={() =>
@@ -2476,16 +2435,16 @@ export default function App() {
                     title: 'Images',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <ImageIcon className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <ImageIcon className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Images
                   </p>
-                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.imagesCount} fichier{categoryStats.imagesCount > 1 ? 's' : ''} · {formatBytes(categoryStats.imagesBytes)}
                   </p>
                 </div>
@@ -2500,16 +2459,16 @@ export default function App() {
                     title: 'Audio',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-teal-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-teal-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-teal-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Music className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-teal-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Music className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Audio
                   </p>
-                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.audioCount} piste{categoryStats.audioCount > 1 ? 's' : ''} · {formatBytes(categoryStats.audioBytes)}
                   </p>
                 </div>
@@ -2524,16 +2483,16 @@ export default function App() {
                     title: 'Vidéos',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-rose-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-rose-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-rose-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <FileVideo className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <FileVideo className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Vidéos
                   </p>
-                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.videosCount} vidéo{categoryStats.videosCount > 1 ? 's' : ''} · {formatBytes(categoryStats.videosBytes)}
                   </p>
                 </div>
@@ -2548,16 +2507,16 @@ export default function App() {
                     title: 'Documents (PDF & Word)',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <FileText className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <FileText className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Documents
                   </p>
-                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     {categoryStats.documentsCount} PDF/Word · {formatBytes(categoryStats.documentsBytes)}
                   </p>
                 </div>
@@ -2572,16 +2531,16 @@ export default function App() {
                     title: 'Google Docs & Drive',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-blue-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Cloud className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Cloud className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Google Docs
                   </p>
-                  <p className="text-xs text-slate-500 truncate mt-0.5">
+                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
                     {googleUser ? googleUser.email || 'Compte connecté' : 'Drive & Docs'}
                   </p>
                 </div>
@@ -2596,16 +2555,16 @@ export default function App() {
                     title: 'Nouveaux fichiers',
                   })
                 }
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-4 text-left flex items-center gap-3.5"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-12 h-12 rounded-xl bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Clock className="w-6 h-6" />
+                <div className="w-9 h-9 rounded-lg bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Clock className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
                     Nouveaux fichiers
                   </p>
-                  <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                     20 derniers ajouts
                   </p>
                 </div>
@@ -2616,7 +2575,7 @@ export default function App() {
           /* RÉSEAU TAB */
           <section className="space-y-6 pt-1">
             {/* Wi-Fi & Local Server Shortcuts */}
-            <div className="grid grid-cols-2 gap-3 pb-1">
+            <div className="grid grid-cols-2 gap-2.5 pb-1">
               <button
                 type="button"
                 onClick={() => {
@@ -2625,10 +2584,10 @@ export default function App() {
                   setNetworkInitialProtocol('Wi-Fi (LAN)');
                   setNetworkModalOpen(true);
                 }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex items-center gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Wifi className="w-5 h-5" />
+                <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Wifi className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
@@ -2646,10 +2605,10 @@ export default function App() {
                   setNetworkInitialProtocol('SMB');
                   setNetworkModalOpen(true);
                 }}
-                className="group rounded-2xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3.5 text-left flex items-center gap-3"
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-indigo-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-11 h-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Server className="w-5 h-5" />
+                <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Server className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
@@ -2712,15 +2671,15 @@ export default function App() {
                     : 'border-emerald-200 bg-emerald-50/70'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <div
-                    className={`w-10 h-10 rounded-xl text-white flex items-center justify-center shrink-0 ${
+                    className={`w-8 h-8 rounded-lg text-white flex items-center justify-center shrink-0 ${
                       wifiShareStatus?.error && !wifiShareStatus?.running
                         ? 'bg-amber-600'
                         : 'bg-emerald-600'
                     }`}
                   >
-                    <Smartphone className="w-5 h-5" />
+                    <Smartphone className="w-4 h-4" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p
@@ -2798,7 +2757,7 @@ export default function App() {
             <div className="p-4 rounded-2xl border border-sky-100 bg-sky-50/60 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-600 flex items-center justify-center shrink-0">
+                  <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-600 flex items-center justify-center shrink-0">
                     <Wifi className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
@@ -2900,27 +2859,29 @@ export default function App() {
                 </div>
               ) : !lanScanning ? (
                 <p className="text-xs text-slate-600">
-                  {lanScanProgress?.mixedContentRestricted
+                  {lanScanProgress?.permissionDenied
+                    ? 'Autorisez la permission « Réseau local » pour Pivot dans Paramètres > Applications > Pivot > Autorisations afin de détecter les PC et NAS sur votre Wi-Fi.'
+                    : lanScanProgress?.mixedContentRestricted
                     ? 'Dans un navigateur HTTPS, seuls les appareils HTTPS/localhost répondent ; ouvrez l’application Android Pivot pour détecter automatiquement tous les téléphones, PC et NAS sur votre Wi-Fi.'
                     : 'Aucun appareil détecté pour le moment. Ouvrez Pivot sur votre autre appareil ou activez le partage Wi-Fi / FTP / WebDAV sur votre PC ou NAS.'}
                 </p>
               ) : null}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {networks.map((conn) => {
                 const live = savedReachability[conn.id];
                 return (
                 <div
                   key={conn.id}
-                  className="p-4 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-3"
+                  className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2.5"
                 >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
                       {conn.protocol === 'Wi-Fi (LAN)' || conn.connected ? (
-                        <Wifi className="w-5 h-5" />
+                        <Wifi className="w-4 h-4" />
                       ) : (
-                        <Server className="w-5 h-5" />
+                        <Server className="w-4 h-4" />
                       )}
                     </div>
                     <div className="min-w-0">
