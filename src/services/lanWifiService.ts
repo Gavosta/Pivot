@@ -42,8 +42,61 @@ export interface LanScanProgress {
   permissionDenied?: boolean;
 }
 
+export function isElectronDesktop(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    (window as unknown as { pivotDesktop?: { isElectron?: boolean } }).pivotDesktop
+      ?.isElectron
+  );
+}
+
+interface DesktopProxyResponse {
+  status: number;
+  headers: Record<string, string>;
+  bodyBase64: string;
+}
+
+async function desktopHttpProxy(params: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  bodyBytes?: Uint8Array;
+}): Promise<DesktopProxyResponse> {
+  const res = await fetch('/__pivot_desktop/http-proxy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: params.url,
+      method: params.method || 'GET',
+      headers: params.headers || {},
+      bodyBase64: params.bodyBytes ? uint8ToBase64(params.bodyBytes) : undefined,
+    }),
+  });
+  const json = (await res.json()) as DesktopProxyResponse & { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || `Erreur proxy réseau (HTTP ${res.status}).`);
+  }
+  return json;
+}
+
+async function desktopSmbCall<T = Record<string, unknown>>(
+  payload: Record<string, unknown>
+): Promise<T> {
+  const res = await fetch('/__pivot_desktop/smb', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json()) as T & { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || `Erreur SMB Windows (HTTP ${res.status}).`);
+  }
+  return json;
+}
+
 export function isLanHttpMixedContentRestricted(): boolean {
   if (typeof window === 'undefined') return false;
+  if (isElectronDesktop()) return false;
   return window.location.protocol === 'https:' && !Capacitor.isNativePlatform();
 }
 
@@ -55,7 +108,13 @@ export function getWifiStatus(): WifiStatusInfo {
   const rawType = nav.connection?.type;
   const effectiveType = nav.connection?.effectiveType;
 
-  let connectionType = online ? 'Réseau actif' : 'Hors ligne';
+  let connectionType = isElectronDesktop()
+    ? online
+      ? 'Réseau local PC (Windows)'
+      : 'Hors ligne'
+    : online
+    ? 'Réseau actif'
+    : 'Hors ligne';
   if (rawType === 'wifi') connectionType = 'Wi-Fi connecté';
   else if (rawType === 'ethernet') connectionType = 'Réseau local (Ethernet)';
   else if (rawType === 'cellular') connectionType = 'Données mobiles';
@@ -104,6 +163,33 @@ function formatNativePluginError(err: unknown, fallback: string): string {
 export async function startWifiShareServer(
   port = 8765
 ): Promise<WifiShareStatusResult> {
+  if (isElectronDesktop()) {
+    try {
+      const res = await fetch('/__pivot_desktop/network-info');
+      const info = (await res.json()) as {
+        localIp?: string | null;
+        hostname?: string;
+        shareRunning?: boolean;
+        sharePort?: number;
+      };
+      const sharePort = info.sharePort || port;
+      return {
+        running: Boolean(info.shareRunning),
+        ip: info.localIp || null,
+        port: sharePort,
+        url: info.localIp ? `http://${info.localIp}:${sharePort}` : null,
+        deviceName: info.hostname || 'PC Windows',
+      };
+    } catch {
+      return {
+        running: false,
+        ip: null,
+        port,
+        url: null,
+        deviceName: 'PC Windows',
+      };
+    }
+  }
   if (!Capacitor.isNativePlatform()) {
     return {
       running: false,
@@ -159,6 +245,9 @@ export async function stopWifiShareServer(): Promise<WifiShareStatusResult | nul
 }
 
 export async function getWifiShareStatus(): Promise<WifiShareStatusResult | null> {
+  if (isElectronDesktop()) {
+    return startWifiShareServer(8765);
+  }
   if (!Capacitor.isNativePlatform()) return null;
   try {
     return await PivotDeviceSync.getWifiShareStatus();
@@ -287,6 +376,25 @@ export async function probeLanEndpoint(
   const isLoopback = normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
   if (Capacitor.isNativePlatform() && isLoopback) {
     return null;
+  }
+
+  if (isElectronDesktop()) {
+    try {
+      const qs = new URLSearchParams({
+        host,
+        port: String(port),
+        timeoutMs: String(timeoutMs),
+      });
+      if (protocolHint) qs.set('protocol', protocolHint);
+      const res = await fetch(`/__pivot_desktop/probe?${qs.toString()}`, {
+        signal: outerSignal,
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as { hit?: DiscoveredLanHost | null };
+      return json.hit || null;
+    } catch {
+      return null;
+    }
   }
 
   const isRawTcpProtocol =
@@ -653,6 +761,98 @@ export async function scanLocalWifiNetwork(options: {
     };
   }
 
+  // Windows Electron Desktop native discovery (OS networkInterfaces + UDP SSDP + NetBIOS + /24 TCP scan)
+  if (isElectronDesktop()) {
+    const found: DiscoveredLanHost[] = [];
+    const foundKeys = new Set<string>();
+    let desktopIp: string | null = null;
+    let desktopSubnet: string | null = null;
+
+    const pushDesktopHost = (item: DiscoveredLanHost) => {
+      if (!item) return;
+      if (foundKeys.has(item.id)) return;
+      foundKeys.add(item.id);
+      found.push(item);
+      onFound?.(item);
+    };
+
+    try {
+      const res = await fetch('/__pivot_desktop/discover-lan', {
+        signal,
+        cache: 'no-store',
+      });
+      if (res.ok && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nlIdx = buffer.indexOf('\n');
+          while (nlIdx >= 0) {
+            const line = buffer.slice(0, nlIdx).trim();
+            buffer = buffer.slice(nlIdx + 1);
+            if (line) {
+              try {
+                const evt = JSON.parse(line) as
+                  | { type: 'host'; host: DiscoveredLanHost }
+                  | {
+                      type: 'progress' | 'done';
+                      scanned: number;
+                      total: number;
+                      localIp: string | null;
+                      subnet: string | null;
+                    };
+                if (evt.type === 'host') {
+                  pushDesktopHost(evt.host);
+                } else {
+                  desktopIp = evt.localIp || desktopIp;
+                  desktopSubnet = evt.subnet || desktopSubnet;
+                  onProgress?.({
+                    scanned: evt.scanned,
+                    total: evt.total || 254,
+                    localIp: desktopIp,
+                    subnet: desktopSubnet,
+                    mixedContentRestricted: false,
+                  });
+                }
+              } catch {
+                // Ignore partial JSON line
+              }
+            }
+            nlIdx = buffer.indexOf('\n');
+          }
+        }
+      }
+    } catch {
+      // Aborted or unavailable
+    }
+
+    for (const conn of savedConnections) {
+      if (signal?.aborted) break;
+      const key = `${conn.host}:${conn.port}`;
+      if (foundKeys.has(key)) continue;
+      const hit = await probeLanEndpoint(
+        conn.host,
+        conn.port,
+        900,
+        signal,
+        conn.protocol
+      );
+      if (hit) {
+        pushDesktopHost({ ...hit, name: conn.name || hit.name });
+      }
+    }
+
+    return {
+      hosts: found,
+      localIp: desktopIp,
+      subnet: desktopSubnet,
+      mixedContentRestricted: false,
+    };
+  }
+
   // Browser fallback scan
   const localIp = await detectLocalIpViaWebRTC();
   if (signal?.aborted) {
@@ -943,6 +1143,40 @@ export async function browseWifiLanShare(
     return parseDirectoryListing(text, ct, targetUrl);
   }
 
+  if (isElectronDesktop()) {
+    try {
+      const propRes = await desktopHttpProxy({
+        url: targetUrl,
+        method: 'PROPFIND',
+        headers: { Depth: '1', ...authHeaders },
+      });
+      if (propRes.status >= 200 && propRes.status < 300) {
+        const xmlText = new TextDecoder().decode(base64ToUint8(propRes.bodyBase64));
+        const parsed = parseWebDavXml(xmlText, targetUrl);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // Fallback to HTTP GET via desktop proxy
+    }
+
+    const res = await desktopHttpProxy({
+      url: targetUrl,
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/html, */*',
+        ...authHeaders,
+      },
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(
+        `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
+      );
+    }
+    const ct = res.headers['content-type'] || '';
+    const bodyText = new TextDecoder().decode(base64ToUint8(res.bodyBase64));
+    return parseDirectoryListing(bodyText, ct, targetUrl);
+  }
+
   try {
     const propRes = await fetch(targetUrl, {
       method: 'PROPFIND',
@@ -1041,16 +1275,52 @@ export async function browseSmbShare(
   connection: NetworkConnection,
   subPath = ''
 ): Promise<{ items: LanRemoteItem[]; shareListingWarning?: string }> {
-  if (!Capacitor.isNativePlatform()) {
-    throw new Error(
-      `Le parcours SMB (${formatConnectionAddress(connection)}) fonctionne nativement dans l’application Android Pivot (APK). Dans un navigateur web, ouvrez ce partage depuis l’APK Android ou activez WebDAV / HTTP sur cet appareil.`
-    );
-  }
   const isAnon = isAnonymousConnection(connection);
   const effectiveSub =
     subPath ||
     (connection.shareName ? connection.shareName.replace(/^\/+|\/+$/g, '') : '');
   const smbPath = effectiveSub ? `/${effectiveSub.replace(/^\/+/, '')}` : '/';
+
+  if (isElectronDesktop()) {
+    try {
+      const res = await desktopSmbCall<{
+        items: Array<{
+          name: string;
+          path: string;
+          isDirectory: boolean;
+          size?: number;
+          isShare?: boolean;
+        }>;
+      }>({
+        action: 'browse',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: smbPath,
+        shareName: connection.shareName,
+      });
+      return {
+        items: (res.items || []).map((item) => ({
+          name: item.name,
+          url: `smb://${connection.host}:${connection.port || 445}${item.path}`,
+          isDirectory: item.isDirectory,
+          size: item.size,
+          smbPath: item.path,
+          isShare: item.isShare,
+        })),
+      };
+    } catch (err) {
+      throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+    }
+  }
+
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error(
+      `Le parcours SMB (${formatConnectionAddress(connection)}) fonctionne nativement dans l’application Android ou Windows Pivot.`
+    );
+  }
   try {
     const res = await PivotDeviceSync.browseSmb({
       host: connection.host,
@@ -1081,10 +1351,31 @@ export async function downloadSmbShareBytes(
   connection: NetworkConnection,
   remotePath: string
 ): Promise<{ bytes: Uint8Array; mimeType: string }> {
-  if (!Capacitor.isNativePlatform()) {
-    throw new Error('Le téléchargement SMB nécessite l’application Android Pivot.');
-  }
   const isAnon = isAnonymousConnection(connection);
+
+  if (isElectronDesktop()) {
+    try {
+      const res = await desktopSmbCall<{ dataBase64: string }>({
+        action: 'download',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: remotePath,
+      });
+      return {
+        bytes: base64ToUint8(res.dataBase64),
+        mimeType: 'application/octet-stream',
+      };
+    } catch (err) {
+      throw new Error(formatLanConnectionErrorMessage(err, connection.host));
+    }
+  }
+
+  if (!Capacitor.isNativePlatform()) {
+    throw new Error('Le téléchargement SMB nécessite l’application Android ou Windows Pivot.');
+  }
   try {
     const res = await PivotDeviceSync.downloadSmbFile({
       host: connection.host,
@@ -1137,6 +1428,21 @@ export async function fetchWifiLanFileBytes(
     };
   }
 
+  if (isElectronDesktop()) {
+    const res = await desktopHttpProxy({
+      url,
+      method: 'GET',
+      headers: authHeaders,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
+    }
+    return {
+      bytes: base64ToUint8(res.bodyBase64),
+      mimeType: res.headers['content-type'] || 'application/octet-stream',
+    };
+  }
+
   const res = await fetch(url, { headers: authHeaders });
   if (!res.ok) {
     throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
@@ -1174,14 +1480,27 @@ export async function uploadWifiLanFile(
   mimeType = 'application/octet-stream'
 ): Promise<void> {
   if (connection.protocol === 'SMB') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('L’envoi SMB nécessite l’application Android Pivot.');
-    }
     const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
     if (!cleanSub) {
       throw new Error('Ouvrez d’abord un dossier ou partage SMB avant d’envoyer un fichier.');
     }
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopSmbCall({
+        action: 'upload',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: `/${cleanSub}/${fileName}`,
+        dataBase64: uint8ToBase64(bytes),
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('L’envoi SMB nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.uploadSmbFile({
       host: connection.host,
       port: connection.port || 445,
@@ -1259,6 +1578,23 @@ export async function uploadWifiLanFile(
     return;
   }
 
+  if (isElectronDesktop()) {
+    const res = await desktopHttpProxy({
+      url: targetUrl,
+      method: isWebDav ? 'PUT' : 'POST',
+      headers: {
+        'Content-Type': mimeType,
+        'X-File-Name': encodeURIComponent(fileName),
+        ...authHeaders,
+      },
+      bodyBytes: bytes,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Envoi Wi-Fi refusé (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
   const res = await fetch(targetUrl, {
     method: isWebDav ? 'PUT' : 'POST',
     headers: {
@@ -1284,14 +1620,26 @@ export async function createRemoteFolder(
   }
 
   if (connection.protocol === 'SMB') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('La création de dossier SMB nécessite l’application Android Pivot.');
-    }
     const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
     if (!cleanSub) {
       throw new Error('Ouvrez d’abord un partage SMB avant de créer un dossier.');
     }
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopSmbCall({
+        action: 'mkdir',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: `/${cleanSub}/${cleanName}`,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La création de dossier SMB nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.createSmbFolder({
       host: connection.host,
       port: connection.port || 445,
@@ -1340,6 +1688,17 @@ export async function createRemoteFolder(
       }
       return;
     }
+    if (isElectronDesktop()) {
+      const res = await desktopHttpProxy({
+        url: targetUrl,
+        method: 'MKCOL',
+        headers: authHeaders,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Création de dossier WebDAV refusée (HTTP ${res.status}).`);
+      }
+      return;
+    }
     const res = await fetch(targetUrl, {
       method: 'MKCOL',
       headers: authHeaders,
@@ -1364,11 +1723,24 @@ export async function deleteRemoteItem(
   }
 
   if (connection.protocol === 'SMB') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('La suppression SMB nécessite l’application Android Pivot.');
-    }
     if (!item.smbPath) throw new Error('Chemin SMB introuvable.');
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopSmbCall({
+        action: 'delete',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        path: item.smbPath,
+        isDirectory: item.isDirectory,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('La suppression SMB nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.deleteSmbPath({
       host: connection.host,
       port: connection.port || 445,
@@ -1430,6 +1802,18 @@ export async function deleteRemoteItem(
     return;
   }
 
+  if (isElectronDesktop()) {
+    const res = await desktopHttpProxy({
+      url: item.url,
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Suppression réseau refusée (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
   const res = await fetch(item.url, {
     method: 'DELETE',
     headers: authHeaders,
@@ -1451,13 +1835,26 @@ export async function renameRemoteItem(
   }
 
   if (connection.protocol === 'SMB') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('Le renommage SMB nécessite l’application Android Pivot.');
-    }
     const fromPath = item.smbPath || '';
     const parent = fromPath.replace(/\/[^/]+$/, '');
     const toPath = `${parent}/${cleanName}`;
     const isAnon = isAnonymousConnection(connection);
+    if (isElectronDesktop()) {
+      await desktopSmbCall({
+        action: 'rename',
+        host: connection.host,
+        port: connection.port || 445,
+        username: isAnon ? '' : connection.username || '',
+        password: isAnon ? '' : connection.password || '',
+        anonymous: isAnon,
+        fromPath,
+        toPath,
+      });
+      return;
+    }
+    if (!Capacitor.isNativePlatform()) {
+      throw new Error('Le renommage SMB nécessite l’application Android ou Windows Pivot.');
+    }
     await PivotDeviceSync.renameSmbPath({
       host: connection.host,
       port: connection.port || 445,
@@ -1519,6 +1916,17 @@ export async function renameRemoteItem(
       }
       return;
     }
+    if (isElectronDesktop()) {
+      const res = await desktopHttpProxy({
+        url: item.url,
+        method: 'MOVE',
+        headers,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Renommage WebDAV refusé (HTTP ${res.status}).`);
+      }
+      return;
+    }
     const res = await fetch(item.url, {
       method: 'MOVE',
       headers,
@@ -1545,9 +1953,6 @@ export async function moveRemoteItem(
   const cleanTarget = targetSubPath.replace(/^\/+|\/+$/g, '');
 
   if (connection.protocol === 'SMB') {
-    if (!Capacitor.isNativePlatform()) {
-      throw new Error('Le déplacement SMB nécessite l’application Android Pivot.');
-    }
     if (!cleanTarget) {
       throw new Error('Choisissez un partage ou dossier SMB de destination.');
     }
@@ -1555,8 +1960,25 @@ export async function moveRemoteItem(
     const toPath = `/${cleanTarget}/${item.name}`;
     const fromShare = fromPath.replace(/^\/+/, '').split('/')[0] || '';
     const toShare = cleanTarget.split('/')[0] || '';
+    const isAnon = isAnonymousConnection(connection);
+
     if (fromShare.toLowerCase() === toShare.toLowerCase()) {
-      const isAnon = isAnonymousConnection(connection);
+      if (isElectronDesktop()) {
+        await desktopSmbCall({
+          action: 'rename',
+          host: connection.host,
+          port: connection.port || 445,
+          username: isAnon ? '' : connection.username || '',
+          password: isAnon ? '' : connection.password || '',
+          anonymous: isAnon,
+          fromPath,
+          toPath,
+        });
+        return;
+      }
+      if (!Capacitor.isNativePlatform()) {
+        throw new Error('Le déplacement SMB nécessite l’application Android ou Windows Pivot.');
+      }
       await PivotDeviceSync.renameSmbPath({
         host: connection.host,
         port: connection.port || 445,
@@ -1614,6 +2036,17 @@ export async function moveRemoteItem(
     };
     if (Capacitor.isNativePlatform()) {
       const res = await PivotDeviceSync.webdavRequest({
+        url: item.url,
+        method: 'MOVE',
+        headers,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Déplacement WebDAV refusé (HTTP ${res.status}).`);
+      }
+      return;
+    }
+    if (isElectronDesktop()) {
+      const res = await desktopHttpProxy({
         url: item.url,
         method: 'MOVE',
         headers,
