@@ -621,6 +621,23 @@ export async function listDesktopDirectory(dirPath: string): Promise<{
   };
 }
 
+export async function statDesktopPaths(paths: string[]): Promise<DesktopFsItem[]> {
+  if (paths.length === 0) return [];
+  const res = await fetch('/__pivot_desktop/fs/stat-paths', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    items?: DesktopFsItem[];
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de lire les éléments déposés.');
+  }
+  return Array.isArray(json.items) ? json.items : [];
+}
+
 export function getDesktopFileStreamUrl(filePath: string): string {
   const qs = new URLSearchParams({ path: filePath });
   return `/__pivot_desktop/fs/read?${qs.toString()}`;

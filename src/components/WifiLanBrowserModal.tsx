@@ -83,6 +83,11 @@ import {
 } from '../services/deviceSyncService';
 import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import { startBackgroundTransfer } from '../services/transferManager';
+import {
+  dropExternalToLanServer,
+  extractExternalDropPayload,
+  isExternalFileDrag,
+} from '../services/externalDropService';
 import { DeviceSourcePickerModal } from './DeviceSourcePickerModal';
 import { MoveFilesModal } from './MoveFilesModal';
 import {
@@ -418,7 +423,8 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
             alt={item.name}
             loading="lazy"
             decoding="async"
-            className="w-full h-full object-cover"
+            draggable={false}
+            className="w-full h-full object-cover select-none pointer-events-none"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
             <div
@@ -454,7 +460,8 @@ const RemoteItemIcon: React.FC<RemoteItemIconProps> = ({
           alt={item.name}
           loading="lazy"
           decoding="async"
-          className={`w-full h-full ${
+          draggable={false}
+          className={`w-full h-full select-none pointer-events-none ${
             category === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
           }`}
         />
@@ -714,6 +721,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const previewSeenKeysRef = useRef<Set<string>>(new Set());
   const previewWorkersActiveRef = useRef(0);
   const browseGenRef = useRef(0);
+  const [externalDropTarget, setExternalDropTarget] = useState<string | null>(null);
 
   useEffect(() => {
     thumbsRef.current = thumbs;
@@ -722,6 +730,18 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   useEffect(() => {
     folderPeeksRef.current = folderPeeks;
   }, [folderPeeks]);
+
+  useEffect(() => {
+    const clearDrop = () => {
+      setTimeout(() => setExternalDropTarget(null), 0);
+    };
+    window.addEventListener('dragend', clearDrop);
+    window.addEventListener('drop', clearDrop);
+    return () => {
+      window.removeEventListener('dragend', clearDrop);
+      window.removeEventListener('drop', clearDrop);
+    };
+  }, []);
 
   const isPasswordlessConn = (conn: NetworkConnection) =>
     typeof conn.anonymous === 'boolean'
@@ -2040,6 +2060,35 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     }));
   }, [mobileTransferState]);
 
+  const handleExternalDropOnServer = async (
+    e: React.DragEvent,
+    targetSubPath: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setExternalDropTarget(null);
+    if (!supportsTransfer) return;
+    if (activeConn.protocol === 'SMB' && !targetSubPath.trim()) {
+      setError('Déposez dans un partage SMB ou ouvrez un dossier partagé.');
+      return;
+    }
+    const drop = await extractExternalDropPayload(e.dataTransfer);
+    if (!drop) return;
+    const currentConn = activeConn;
+    const activeViewSubPath = subPath;
+    setError(null);
+    setStatusNote(null);
+    dropExternalToLanServer({
+      drop,
+      connection: currentConn,
+      targetSubPath,
+      onComplete: (summary) => {
+        setStatusNote(summary);
+        void loadDirectory(activeViewSubPath, currentConn);
+      },
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <input
@@ -2348,7 +2397,31 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           </form>
         )}
 
-        <div className="p-4 overflow-y-auto flex-1 space-y-3">
+        <div
+          onDragOver={(e) => {
+            if (!canWriteIntoCurrentPath || !isExternalFileDrag(e, false)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (externalDropTarget !== 'lan-current') {
+              setExternalDropTarget('lan-current');
+            }
+          }}
+          onDragLeave={(e) => {
+            if (
+              externalDropTarget === 'lan-current' &&
+              !e.currentTarget.contains(e.relatedTarget as Node | null)
+            ) {
+              setExternalDropTarget(null);
+            }
+          }}
+          onDrop={(e) => {
+            if (!canWriteIntoCurrentPath || !isExternalFileDrag(e, false)) return;
+            void handleExternalDropOnServer(e, subPath);
+          }}
+          className={`p-4 overflow-y-auto flex-1 min-h-[260px] space-y-3 transition-colors ${
+            externalDropTarget === 'lan-current' ? 'bg-sky-50/60 ring-2 ring-inset ring-sky-400' : ''
+          }`}
+        >
           {/* Navigation & View switcher row */}
           <div className="flex items-center justify-between gap-2">
             {subPath ? (
@@ -2359,7 +2432,38 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   parts.pop();
                   setSubPath(parts.join('/'));
                 }}
-                className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200"
+                onDragOver={(e) => {
+                  if (!supportsTransfer || !isExternalFileDrag(e, false)) return;
+                  const parts = subPath.split('/').filter(Boolean);
+                  parts.pop();
+                  const parentSub = parts.join('/');
+                  if (activeConn.protocol === 'SMB' && !parentSub) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setExternalDropTarget('lan-parent');
+                }}
+                onDragLeave={(e) => {
+                  if (
+                    externalDropTarget === 'lan-parent' &&
+                    !e.currentTarget.contains(e.relatedTarget as Node | null)
+                  ) {
+                    setExternalDropTarget(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!supportsTransfer || !isExternalFileDrag(e, false)) return;
+                  const parts = subPath.split('/').filter(Boolean);
+                  parts.pop();
+                  const parentSub = parts.join('/');
+                  if (activeConn.protocol === 'SMB' && !parentSub) return;
+                  void handleExternalDropOnServer(e, parentSub);
+                }}
+                className={`h-9 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                  externalDropTarget === 'lan-parent'
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 Dossier parent
@@ -2497,11 +2601,36 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                 const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isDownloading = downloadingName === item.name;
                 const isSelected = selectedKeys.has(itemKey);
+                const dirDropKey = `lan-dir::${itemKey}`;
+                const canDropDir = item.isDirectory && supportsTransfer;
+                const isDirDropOver = canDropDir && externalDropTarget === dirDropKey;
                 return (
                   <div
                     key={`${item.url}-${item.name}`}
+                    onDragOver={(e) => {
+                      if (!canDropDir || !isExternalFileDrag(e, false)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setExternalDropTarget(dirDropKey);
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        externalDropTarget === dirDropKey &&
+                        !e.currentTarget.contains(e.relatedTarget as Node | null)
+                      ) {
+                        setExternalDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!canDropDir || !isExternalFileDrag(e, false)) return;
+                      const nextSub = buildSubPathForDirectory(activeConn, subPath, item);
+                      void handleExternalDropOnServer(e, nextSub);
+                    }}
                     className={`group relative rounded-xl border bg-white transition-all flex flex-col overflow-hidden ${
-                      isSelected
+                      isDirDropOver
+                        ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
+                        : isSelected
                         ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                         : 'border-slate-200/80 hover:border-sky-300 hover:shadow-sm'
                     }`}
@@ -2577,11 +2706,38 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                 const peek = folderPeeks[peekKey];
                 const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isSelected = selectedKeys.has(itemKey);
+                const dirDropKey = `lan-dir::${itemKey}`;
+                const canDropDir = item.isDirectory && supportsTransfer;
+                const isDirDropOver = canDropDir && externalDropTarget === dirDropKey;
                 return (
                   <div
                     key={`${item.url}-${item.name}`}
+                    onDragOver={(e) => {
+                      if (!canDropDir || !isExternalFileDrag(e, false)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setExternalDropTarget(dirDropKey);
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        externalDropTarget === dirDropKey &&
+                        !e.currentTarget.contains(e.relatedTarget as Node | null)
+                      ) {
+                        setExternalDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!canDropDir || !isExternalFileDrag(e, false)) return;
+                      const nextSub = buildSubPathForDirectory(activeConn, subPath, item);
+                      void handleExternalDropOnServer(e, nextSub);
+                    }}
                     className={`flex items-center justify-between gap-2 px-3 py-2.5 transition-colors ${
-                      isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                      isDirDropOver
+                        ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                        : isSelected
+                        ? 'bg-sky-50/70'
+                        : 'hover:bg-slate-50'
                     }`}
                   >
                     {selectionMode && !item.isShare && (

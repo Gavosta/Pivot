@@ -127,7 +127,8 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
               alt={entry.name}
               loading="lazy"
               decoding="async"
-              className="w-full h-full object-cover"
+              draggable={false}
+              className="w-full h-full object-cover select-none pointer-events-none"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
               <div
@@ -175,7 +176,8 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             alt={entry.name}
             loading="lazy"
             decoding="async"
-            className={`w-full h-full ${
+            draggable={false}
+            className={`w-full h-full select-none pointer-events-none ${
               entry.kind === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
             }`}
           />

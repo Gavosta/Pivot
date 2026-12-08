@@ -271,12 +271,16 @@ async function createWindow() {
       void shell.openExternal(url);
       return { action: 'deny' };
     }
+    if (!url.startsWith(appUrl)) {
+      return { action: 'deny' };
+    }
     return { action: 'allow' };
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (/^https?:\/\//i.test(url) && !url.startsWith(appUrl)) {
-      event.preventDefault();
+    if (url.startsWith(appUrl)) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url);
     }
   });

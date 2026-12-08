@@ -65,6 +65,11 @@ import {
 import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import { startBackgroundTransfer } from '../services/transferManager';
 import {
+  dropExternalToCloudFolder,
+  extractExternalDropPayload,
+  isExternalFileDrag,
+} from '../services/externalDropService';
+import {
   generateThumbnailFromBytes,
   generateVideoThumbnailFromUrl,
   getCachedRemoteThumbnailSync,
@@ -241,7 +246,8 @@ const CloudItemIcon: React.FC<{
             alt={item.name}
             loading="lazy"
             decoding="async"
-            className="w-full h-full object-cover"
+            draggable={false}
+            className="w-full h-full object-cover select-none pointer-events-none"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/45 via-slate-950/10 to-transparent flex items-center justify-center">
             <div
@@ -277,7 +283,8 @@ const CloudItemIcon: React.FC<{
           alt={item.name}
           loading="lazy"
           decoding="async"
-          className={`w-full h-full ${
+          draggable={false}
+          className={`w-full h-full select-none pointer-events-none ${
             category === 'pdf' ? 'object-cover object-top bg-white' : 'object-cover'
           }`}
         />
@@ -480,6 +487,7 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   const previewSeenKeysRef = useRef<Set<string>>(new Set());
   const previewWorkersActiveRef = useRef(0);
   const browseGenRef = useRef(0);
+  const [externalDropTarget, setExternalDropTarget] = useState<string | null>(null);
 
   // Unified Cloud -> Mobile / Pivot / Server / Cloud transfer modal state
   const [transferRequest, setTransferRequest] = useState<{
@@ -493,6 +501,18 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
   useEffect(() => {
     thumbsRef.current = thumbs;
   }, [thumbs]);
+
+  useEffect(() => {
+    const clearDrop = () => {
+      setTimeout(() => setExternalDropTarget(null), 0);
+    };
+    window.addEventListener('dragend', clearDrop);
+    window.addEventListener('drop', clearDrop);
+    return () => {
+      window.removeEventListener('dragend', clearDrop);
+      window.removeEventListener('drop', clearDrop);
+    };
+  }, []);
 
   useEffect(() => {
     setLiveAccount(account);
@@ -1375,6 +1395,33 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
 
   const looksExpired = Boolean(error && /401|expir|reconnect/i.test(error));
 
+  const handleExternalDropOnCloud = async (
+    e: React.DragEvent,
+    targetFolderIdOrPath: string,
+    label?: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setExternalDropTarget(null);
+    const drop = await extractExternalDropPayload(e.dataTransfer);
+    if (!drop) return;
+    const accountSnapshot = liveAccount;
+    const activeViewFolderId = currentFolderId;
+    setError(null);
+    setStatusNote(null);
+    dropExternalToCloudFolder({
+      drop,
+      account: accountSnapshot,
+      targetFolderIdOrPath,
+      destinationLabel: label || meta.shortLabel,
+      onAccountRefreshed: handleAccountRefreshed,
+      onComplete: (summary) => {
+        setStatusNote(summary);
+        void loadFolder(activeViewFolderId);
+      },
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <input
@@ -1457,7 +1504,35 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           </div>
         </div>
 
-        <div className="p-4 overflow-y-auto flex-1 space-y-3">
+        <div
+          onDragOver={(e) => {
+            if (!isExternalFileDrag(e, false)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (externalDropTarget !== 'cloud-current') {
+              setExternalDropTarget('cloud-current');
+            }
+          }}
+          onDragLeave={(e) => {
+            if (
+              externalDropTarget === 'cloud-current' &&
+              !e.currentTarget.contains(e.relatedTarget as Node | null)
+            ) {
+              setExternalDropTarget(null);
+            }
+          }}
+          onDrop={(e) => {
+            if (!isExternalFileDrag(e, false)) return;
+            const label =
+              breadcrumbs.length > 0
+                ? breadcrumbs[breadcrumbs.length - 1].name
+                : meta.shortLabel;
+            void handleExternalDropOnCloud(e, currentFolderId, label);
+          }}
+          className={`p-4 overflow-y-auto flex-1 min-h-[260px] space-y-3 transition-colors ${
+            externalDropTarget === 'cloud-current' ? 'bg-sky-50/60 ring-2 ring-inset ring-sky-400' : ''
+          }`}
+        >
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 min-w-0">
               {breadcrumbs.length > 0 && (
@@ -1465,7 +1540,36 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setBreadcrumbs((prev) => prev.slice(0, -1))}
-                    className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium flex items-center gap-1.5 hover:bg-slate-200 shrink-0"
+                    onDragOver={(e) => {
+                      if (!isExternalFileDrag(e, false)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setExternalDropTarget('cloud-parent');
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        externalDropTarget === 'cloud-parent' &&
+                        !e.currentTarget.contains(e.relatedTarget as Node | null)
+                      ) {
+                        setExternalDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isExternalFileDrag(e, false)) return;
+                      const parent =
+                        breadcrumbs.length > 1 ? breadcrumbs[breadcrumbs.length - 2] : null;
+                      void handleExternalDropOnCloud(
+                        e,
+                        parent ? parent.id : '',
+                        parent ? parent.name : meta.shortLabel
+                      );
+                    }}
+                    className={`h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 shrink-0 transition-colors ${
+                      externalDropTarget === 'cloud-parent'
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                     Retour
@@ -1587,11 +1691,34 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                 const isSelected = selectedIds.has(item.id);
                 const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
                 const thumb = thumbs[cacheKey];
+                const dirDropKey = `cloud-dir::${item.id}`;
+                const isDirDropOver = item.isDirectory && externalDropTarget === dirDropKey;
                 return (
                   <div
                     key={item.id}
+                    onDragOver={(e) => {
+                      if (!item.isDirectory || !isExternalFileDrag(e, false)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setExternalDropTarget(dirDropKey);
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        externalDropTarget === dirDropKey &&
+                        !e.currentTarget.contains(e.relatedTarget as Node | null)
+                      ) {
+                        setExternalDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!item.isDirectory || !isExternalFileDrag(e, false)) return;
+                      void handleExternalDropOnCloud(e, item.path, item.name);
+                    }}
                     className={`relative rounded-xl border p-2 transition-colors flex flex-col gap-1.5 ${
-                      isSelected
+                      isDirDropOver
+                        ? 'bg-sky-50 border-sky-600 ring-2 ring-sky-500'
+                        : isSelected
                         ? 'bg-sky-50/80 border-sky-400'
                         : 'bg-white border-slate-200/80 hover:bg-slate-50'
                     }`}
@@ -1643,11 +1770,36 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
                 const isSelected = selectedIds.has(item.id);
                 const cacheKey = getCloudPreviewCacheKey(liveAccount, item);
                 const thumb = thumbs[cacheKey];
+                const dirDropKey = `cloud-dir::${item.id}`;
+                const isDirDropOver = item.isDirectory && externalDropTarget === dirDropKey;
                 return (
                   <div
                     key={item.id}
+                    onDragOver={(e) => {
+                      if (!item.isDirectory || !isExternalFileDrag(e, false)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      setExternalDropTarget(dirDropKey);
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        externalDropTarget === dirDropKey &&
+                        !e.currentTarget.contains(e.relatedTarget as Node | null)
+                      ) {
+                        setExternalDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!item.isDirectory || !isExternalFileDrag(e, false)) return;
+                      void handleExternalDropOnCloud(e, item.path, item.name);
+                    }}
                     className={`flex items-center justify-between gap-2 px-3.5 py-2.5 transition-colors ${
-                      isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                      isDirDropOver
+                        ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                        : isSelected
+                        ? 'bg-sky-50/70'
+                        : 'hover:bg-slate-50'
                     }`}
                   >
                     {selectionMode && (

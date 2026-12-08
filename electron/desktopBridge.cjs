@@ -3537,6 +3537,34 @@ async function listDesktopDirectory(targetPath) {
   };
 }
 
+async function inspectDesktopPaths(rawPaths) {
+  const list = Array.isArray(rawPaths) ? rawPaths.filter(Boolean) : [];
+  const results = [];
+  for (const raw of list) {
+    try {
+      const resolved = normalizeDesktopPath(raw);
+      if (!resolved || !fs.existsSync(resolved)) continue;
+      const st = await fs.promises.stat(resolved);
+      const isDirectory = st.isDirectory();
+      const name = path.basename(resolved) || resolved;
+      const ext = path.extname(name).toLowerCase();
+      results.push({
+        name,
+        path: resolved,
+        isDirectory,
+        size: isDirectory ? 0 : st.size,
+        modifiedAt: st.mtimeMs || Date.now(),
+        mimeType: isDirectory
+          ? 'inode/directory'
+          : MIME_TYPES[ext] || 'application/octet-stream',
+      });
+    } catch {
+      // Skip unreadable path
+    }
+  }
+  return results;
+}
+
 function streamFileWithRange(req, res, targetPath, mimeType, extraHeaders = {}) {
   const stat = fs.statSync(targetPath);
   const totalSize = stat.size;
@@ -5749,6 +5777,19 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     } catch (err) {
       sendJson(res, 400, {
         error: err instanceof Error ? err.message : 'Dossier inaccessible.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/fs/stat-paths' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const items = await inspectDesktopPaths(payload.paths);
+      sendJson(res, 200, { items });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Lecture des chemins impossible.',
       });
     }
     return true;
