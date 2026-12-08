@@ -5552,7 +5552,63 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       sharePort: wifiShareActivePort,
       appInfo: appInfo || null,
       updaterSupported: Boolean(appInfo?.isElectron),
+      dragStagingRoot: getDragStagingRoot(),
     });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/drag/staging-root') {
+    const stagingRoot = getDragStagingRoot();
+    await fs.promises.mkdir(stagingRoot, { recursive: true });
+    sendJson(res, 200, { stagingRoot });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/drag/stage-mkdir' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const targetDir = resolveSafeDragStagingPath(payload?.path);
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      sendJson(res, 200, { created: true, path: targetDir });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Chemin staging invalide.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/drag/stage-write-raw' && (req.method === 'POST' || req.method === 'PUT')) {
+    const rawPath = reqUrl.searchParams.get('path') || '';
+    try {
+      const targetPath = resolveSafeDragStagingPath(rawPath);
+      await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+      const written = await pipeStreamToFile(req, targetPath);
+      sendJson(res, 200, { saved: true, size: written, path: targetPath });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Échec écriture staging.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/drag/stage-copy' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const toDirPath = resolveSafeDragStagingPath(payload?.toDirPath);
+      await fs.promises.mkdir(toDirPath, { recursive: true });
+      const result = await copyOrMoveDesktopPaths({
+        fromPaths: payload?.fromPaths,
+        toDirPath,
+        mode: 'copy',
+      });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Échec copie staging.',
+      });
+    }
     return true;
   }
 
@@ -6023,6 +6079,50 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
   return false;
 }
 
+function getDragStagingRoot() {
+  return path.join(os.tmpdir(), 'pivot-drag-staging');
+}
+
+function resolveSafeDragStagingPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') {
+    throw new Error('Chemin staging requis.');
+  }
+  const root = path.resolve(getDragStagingRoot());
+  const resolved = path.resolve(normalizeDesktopPath(rawPath));
+  const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
+  const resolvedCmp = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  if (resolvedCmp !== rootCmp && !resolvedCmp.startsWith(rootCmp + path.sep)) {
+    throw new Error('Chemin en dehors du dossier temporaire de glisser-déposer.');
+  }
+  return resolved;
+}
+
+async function cleanupDragStagingDir(maxAgeMs = 0) {
+  const root = getDragStagingRoot();
+  try {
+    if (!fs.existsSync(root)) return;
+    if (maxAgeMs <= 0) {
+      await fs.promises.rm(root, { recursive: true, force: true });
+      return;
+    }
+    const entries = await fs.promises.readdir(root, { withFileTypes: true });
+    const now = Date.now();
+    for (const ent of entries) {
+      const full = path.join(root, ent.name);
+      try {
+        const st = await fs.promises.stat(full);
+        if (now - st.mtimeMs >= maxAgeMs) {
+          await fs.promises.rm(full, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore locked staging file
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 module.exports = {
   LAN_SHARE_PORT,
   MIME_TYPES,
@@ -6032,5 +6132,6 @@ module.exports = {
   decodeAtaSmartVendorData,
   decodeNvmeHealthLog,
   buildReliabilityFallbackAttributes,
+  cleanupDragStagingDir,
   sendJson,
 };

@@ -7,7 +7,9 @@ import {
   FolderInput,
   HardDrive,
   Monitor,
+  RefreshCw,
   Search,
+  ShieldAlert,
   Smartphone,
   Square,
   Upload,
@@ -30,11 +32,28 @@ import {
 import {
   type DeviceDirectoryItem,
   type DeviceStorageRoot,
+  PivotDeviceSync,
   type SafTreeRoot,
 } from '../services/pivotDevicePlugin';
 import { detectKindFromFilename, formatBytes } from '../services/fileStore';
 import { isElectronDesktop } from '../services/lanWifiService';
 import { FileThumbnail } from './FileThumbnail';
+
+function formatDesktopPickerPath(dirPath: string): string {
+  if (!dirPath) return 'Chargement...';
+  if (/^mtp:\/\//i.test(dirPath)) {
+    const rest = dirPath.replace(/^mtp:\/\//i, '').replace(/\/+$/, '');
+    const parts = rest.split('/').filter(Boolean).map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    });
+    return parts.length > 0 ? `Mobile USB · ${parts.join(' / ')}` : 'Mobile USB';
+  }
+  return dirPath;
+}
 
 interface DeviceSourcePickerModalProps {
   targetLabel: string;
@@ -76,9 +95,14 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   // Android Mobile real storage browser state
   const [mobileRoots, setMobileRoots] = useState<DeviceStorageRoot[]>([]);
   const [mobileSafTrees, setMobileSafTrees] = useState<SafTreeRoot[]>([]);
+  const [mobileAllFilesAccess, setMobileAllFilesAccess] = useState(true);
   const [mobileCurrentPath, setMobileCurrentPath] = useState('');
   const [mobileParentPath, setMobileParentPath] = useState('');
   const [mobileSafUri, setMobileSafUri] = useState<string | undefined>(undefined);
+  const [mobileSafDocId, setMobileSafDocId] = useState<string | undefined>(undefined);
+  const [safHistory, setSafHistory] = useState<
+    Array<{ safTreeUri?: string; documentId?: string }>
+  >([]);
   const [mobileDirs, setMobileDirs] = useState<DeviceDirectoryItem[]>([]);
   const [mobileFiles, setMobileFiles] = useState<
     Array<{
@@ -127,6 +151,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
         setMobileCurrentPath(listing.currentPath || '');
         setMobileParentPath(listing.parentPath || '');
         setMobileSafUri(opts.safTreeUri);
+        setMobileSafDocId(opts.documentId);
         setMobileDirs(
           (listing.directories || []).filter((d) => !d.name.startsWith('.'))
         );
@@ -144,6 +169,31 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     []
   );
 
+  const refreshDesktopDrives = useCallback(async () => {
+    if (!isDesktop) return;
+    setLoadingDesktop(true);
+    try {
+      const [uf, drv] = await Promise.all([
+        listDesktopUserFolders(),
+        listDesktopDrives(true),
+      ]);
+      setUserFolders(uf);
+      setDrives(drv);
+      if (currentPath) {
+        await loadDesktopPath(currentPath);
+      } else {
+        const startPath = uf[0]?.path || drv[0]?.rootPath || '';
+        if (startPath) await loadDesktopPath(startPath);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible d’actualiser les disques et mobiles.'
+      );
+    } finally {
+      setLoadingDesktop(false);
+    }
+  }, [currentPath, isDesktop, loadDesktopPath]);
+
   useEffect(() => {
     if (!isDesktop) return;
     let active = true;
@@ -152,7 +202,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
       try {
         const [uf, drv] = await Promise.all([
           listDesktopUserFolders(),
-          listDesktopDrives(),
+          listDesktopDrives(true),
         ]);
         if (!active) return;
         setUserFolders(uf);
@@ -176,6 +226,26 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     };
   }, [isDesktop, loadDesktopPath]);
 
+  const reloadMobileRootsAndList = useCallback(async () => {
+    if (!isNative) return;
+    setLoadingMobile(true);
+    try {
+      const res = await getMobileStorageRoots();
+      setMobileRoots(res.roots || []);
+      setMobileSafTrees(res.safTrees || []);
+      setMobileAllFilesAccess(Boolean(res.allFilesAccess));
+      setSafHistory([]);
+      const startPath = mobileCurrentPath || res.roots?.[0]?.path || '/storage/emulated/0';
+      await loadMobilePath({ dirPath: startPath });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible de lister le stockage mobile.'
+      );
+    } finally {
+      setLoadingMobile(false);
+    }
+  }, [isNative, loadMobilePath, mobileCurrentPath]);
+
   useEffect(() => {
     if (!isNative) return;
     let active = true;
@@ -186,6 +256,8 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
         if (!active) return;
         setMobileRoots(res.roots || []);
         setMobileSafTrees(res.safTrees || []);
+        setMobileAllFilesAccess(Boolean(res.allFilesAccess));
+        setSafHistory([]);
         const startPath = res.roots?.[0]?.path || '/storage/emulated/0';
         await loadMobilePath({ dirPath: startPath });
       } catch (err) {
@@ -459,6 +531,9 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                   );
                 })}
                 {drives.map((drv) => {
+                  const isMtpDrive = Boolean(
+                    drv.isMtp || drv.driveType === 'mobile-usb'
+                  );
                   const active = currentPath
                     .toLowerCase()
                     .startsWith(drv.rootPath.toLowerCase());
@@ -469,12 +544,22 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                       onClick={() => void loadDesktopPath(drv.rootPath)}
                       className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
                         active
-                          ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                          ? isMtpDrive
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
+                            : 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                          : isMtpDrive
+                          ? 'bg-emerald-50/40 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
                           : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                       }`}
                     >
-                      <HardDrive className="w-3 h-3 text-sky-600" />
-                      {drv.letter} {drv.label ? `(${drv.label})` : ''}
+                      {isMtpDrive ? (
+                        <Smartphone className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <HardDrive className="w-3 h-3 text-sky-600" />
+                      )}
+                      {isMtpDrive
+                        ? drv.label
+                        : `${drv.letter} ${drv.label ? `(${drv.label})` : ''}`}
                     </button>
                   );
                 })}
@@ -492,8 +577,17 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                   </button>
                 )}
                 <p className="text-[11px] font-mono text-slate-700 truncate flex-1">
-                  {currentPath || 'Chargement...'}
+                  {formatDesktopPickerPath(currentPath)}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshDesktopDrives()}
+                  aria-label="Actualiser les disques et mobiles USB"
+                  title="Actualiser"
+                  className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingDesktop ? 'animate-spin' : ''}`} />
+                </button>
                 {onOpenSystemFilePicker && (
                   <button
                     type="button"
@@ -513,6 +607,30 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
 
           {sourceTab === 'mobile' && isNative && (
             <>
+              {!mobileAllFilesAccess && (
+                <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                    <p className="text-[11px] text-amber-900 truncate">
+                      Autorisez l’accès complet pour voir tout le répertoire mobile.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await PivotDeviceSync.requestDeviceStorageAccess({
+                        requestPermission: true,
+                        openAllFilesSettings: true,
+                      }).catch(() => {});
+                      await reloadMobileRootsAndList();
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-amber-600 text-white text-[11px] font-semibold shrink-0 hover:bg-amber-700"
+                  >
+                    Autoriser tout
+                  </button>
+                </div>
+              )}
+
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                 {mobileRoots.map((rt) => {
                   const active =
@@ -522,7 +640,10 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                     <button
                       key={rt.id}
                       type="button"
-                      onClick={() => void loadMobilePath({ dirPath: rt.path })}
+                      onClick={() => {
+                        setSafHistory([]);
+                        void loadMobilePath({ dirPath: rt.path });
+                      }}
                       className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
                         active
                           ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
@@ -538,12 +659,13 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                   <button
                     key={tree.uri}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      setSafHistory([]);
                       void loadMobilePath({
                         safTreeUri: tree.uri,
                         documentId: tree.documentId,
-                      })
-                    }
+                      });
+                    }}
                     className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
                       mobileSafUri === tree.uri
                         ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
@@ -557,19 +679,36 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
               </div>
 
               <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5">
-                {mobileParentPath && !mobileSafUri && (
+                {(mobileParentPath && !mobileSafUri) || safHistory.length > 0 ? (
                   <button
                     type="button"
-                    onClick={() => void loadMobilePath({ dirPath: mobileParentPath })}
+                    onClick={() => {
+                      if (safHistory.length > 0) {
+                        const prev = safHistory[safHistory.length - 1];
+                        setSafHistory((h) => h.slice(0, -1));
+                        void loadMobilePath(prev);
+                      } else if (mobileParentPath) {
+                        void loadMobilePath({ dirPath: mobileParentPath });
+                      }
+                    }}
                     aria-label="Dossier parent"
                     className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 shrink-0"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                   </button>
-                )}
+                ) : null}
                 <p className="text-[11px] font-mono text-slate-700 truncate flex-1">
                   {mobileCurrentPath || 'Stockage interne'}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => void reloadMobileRootsAndList()}
+                  aria-label="Actualiser le mobile"
+                  title="Actualiser"
+                  className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingMobile ? 'animate-spin' : ''}`} />
+                </button>
                 {onOpenSystemFilePicker && (
                   <button
                     type="button"
@@ -752,9 +891,19 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                         type="button"
                         onClick={() => {
                           if (!rawDir) return;
+                          const nextSafUri = rawDir.safTreeUri || mobileSafUri;
+                          if (nextSafUri) {
+                            setSafHistory((h) => [
+                              ...h,
+                              {
+                                safTreeUri: mobileSafUri,
+                                documentId: mobileSafDocId,
+                              },
+                            ]);
+                          }
                           void loadMobilePath({
                             dirPath: rawDir.safTreeUri ? undefined : rawDir.path,
-                            safTreeUri: rawDir.safTreeUri || mobileSafUri,
+                            safTreeUri: nextSafUri,
                             documentId: rawDir.documentId,
                           });
                         }}
@@ -773,13 +922,23 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                       {rawDir && (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const nextSafUri = rawDir.safTreeUri || mobileSafUri;
+                            if (nextSafUri) {
+                              setSafHistory((h) => [
+                                ...h,
+                                {
+                                  safTreeUri: mobileSafUri,
+                                  documentId: mobileSafDocId,
+                                },
+                              ]);
+                            }
                             void loadMobilePath({
                               dirPath: rawDir.safTreeUri ? undefined : rawDir.path,
-                              safTreeUri: rawDir.safTreeUri || mobileSafUri,
+                              safTreeUri: nextSafUri,
                               documentId: rawDir.documentId,
-                            })
-                          }
+                            });
+                          }}
                           className="h-7 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-100 shrink-0"
                         >
                           Ouvrir

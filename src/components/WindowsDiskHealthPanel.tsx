@@ -5,6 +5,7 @@ import {
   FolderOpen,
   HardDrive,
   RefreshCw,
+  Smartphone,
 } from 'lucide-react';
 import type { DesktopDriveInfo } from '../types/files';
 import { formatBytes } from '../services/fileStore';
@@ -58,9 +59,15 @@ function getTempCardStyles(tempC: number | null | undefined): string {
 
 export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = React.memo(
   ({ drives, loading = false, onRefresh, onOpenDrive }) => {
+    const mobileUsbDrives = useMemo(
+      () => drives.filter((d) => d.isMtp || d.driveType === 'mobile-usb'),
+      [drives]
+    );
+
     const groups = useMemo<PhysicalDiskGroup[]>(() => {
       const map = new Map<string, DesktopDriveInfo[]>();
       for (const drv of drives) {
+        if (drv.isMtp || drv.driveType === 'mobile-usb') continue;
         const diskNum = drv.health?.diskNumber;
         const key =
           diskNum !== null && diskNum !== undefined && drv.driveType !== 'network'
@@ -190,6 +197,41 @@ export const WindowsDiskHealthPanel: React.FC<WindowsDiskHealthPanelProps> = Rea
         aria-label="Diagnostic des disques durs"
         className="rounded-xl bg-white text-slate-900 border border-slate-200/90 shadow-[0_8px_24px_rgba(15,23,42,0.14)] overflow-hidden"
       >
+        {mobileUsbDrives.length > 0 && (
+          <div className="bg-emerald-50/95 border-b border-emerald-200/80 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <Smartphone className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-emerald-950 truncate">
+                  {mobileUsbDrives.length === 1
+                    ? `Mobile connecté en USB : ${mobileUsbDrives[0].label}`
+                    : `${mobileUsbDrives.length} appareils mobiles connectés en USB`}
+                </p>
+                <p className="text-[11px] text-emerald-800 truncate">
+                  {mobileUsbDrives[0].note || 'Accès direct aux dossiers et transferts sans relier l’application mobile'}
+                </p>
+              </div>
+            </div>
+            {onOpenDrive && (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {mobileUsbDrives.map((mob) => (
+                  <button
+                    key={mob.rootPath}
+                    type="button"
+                    onClick={() => onOpenDrive(mob)}
+                    className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Explorer {mob.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Top Drive Selector Bar */}
         <div className="bg-slate-50 border-b border-slate-200 flex items-stretch justify-between gap-3 px-2.5 pt-1.5">
           <div className="flex items-stretch gap-1 overflow-x-auto no-scrollbar min-w-0">

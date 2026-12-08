@@ -234,6 +234,8 @@ import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -729,6 +731,57 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return "document";
     }
 
+    private File resolveStorageVolumeDir(StorageVolume vol) {
+        if (vol == null) return null;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                File dir = vol.getDirectory();
+                if (dir != null && dir.exists() && dir.isDirectory()) {
+                    return dir;
+                }
+            }
+            java.lang.reflect.Method m = vol.getClass().getMethod("getPathFile");
+            Object res = m.invoke(vol);
+            if (res instanceof File) {
+                File dir = (File) res;
+                if (dir.exists() && dir.isDirectory()) return dir;
+            }
+        } catch (Exception ignored) {
+            try {
+                java.lang.reflect.Method mp = vol.getClass().getMethod("getPath");
+                Object p = mp.invoke(vol);
+                if (p instanceof String && !((String) p).isEmpty()) {
+                    File dir = new File((String) p);
+                    if (dir.exists() && dir.isDirectory()) return dir;
+                }
+            } catch (Exception ignored2) {
+            }
+        }
+        return null;
+    }
+
+    private String resolveStorageVolumeLabel(File volDir, boolean isPrimary) {
+        if (isPrimary) return "Stockage interne";
+        try {
+            StorageManager sm = (StorageManager) getContext().getSystemService(Context.STORAGE_SERVICE);
+            if (sm != null && Build.VERSION.SDK_INT >= 24) {
+                String targetCanon = volDir.getCanonicalPath();
+                for (StorageVolume sv : sm.getStorageVolumes()) {
+                    File svDir = resolveStorageVolumeDir(sv);
+                    if (svDir != null && svDir.getCanonicalPath().equals(targetCanon)) {
+                        String desc = sv.getDescription(getContext());
+                        if (desc != null && !desc.trim().isEmpty()) {
+                            return desc.trim();
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String n = volDir.getName();
+        return (n != null && !n.isEmpty()) ? ("Volume externe · " + n) : "Volume externe";
+    }
+
     private List<File> collectAllStorageRoots() {
         List<File> roots = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -742,6 +795,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 seen.add(primary.getAbsolutePath());
                 roots.add(primary);
             }
+        }
+        try {
+            StorageManager sm = (StorageManager) getContext().getSystemService(Context.STORAGE_SERVICE);
+            if (sm != null && Build.VERSION.SDK_INT >= 24) {
+                for (StorageVolume sv : sm.getStorageVolumes()) {
+                    File svDir = resolveStorageVolumeDir(sv);
+                    if (svDir == null || !svDir.exists() || !svDir.isDirectory()) continue;
+                    try {
+                        String canon = svDir.getCanonicalPath();
+                        if (!seen.contains(canon)) {
+                            seen.add(canon);
+                            roots.add(svDir);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } catch (Exception ignored) {
         }
         try {
             File[] extDirs = getContext().getExternalFilesDirs(null);
@@ -1451,7 +1522,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     boolean isPrimary = vol.getAbsolutePath().equals(primaryPath);
                     JSObject row = new JSObject();
                     row.put("id", "vol-" + idx++);
-                    row.put("label", isPrimary ? "Stockage interne" : ("Carte / Volume " + vol.getName()));
+                    row.put("label", resolveStorageVolumeLabel(vol, isPrimary));
                     row.put("path", vol.getAbsolutePath());
                     row.put("kind", isPrimary ? "internal" : "external");
                     row.put("totalBytes", totalBytes);
@@ -1594,6 +1665,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             fileList.add(child);
                         }
                     }
+                } else if (currentPath.equals(primaryPath)) {
+                    String[] known = new String[] { "Download", "Documents", "DCIM", "Pictures", "Movies", "Music", "Alarms", "Podcasts", "Ringtones", "Recordings" };
+                    for (String k : known) {
+                        File kf = new File(primaryRoot, k);
+                        if (kf.exists() && kf.isDirectory()) dirs.add(kf);
+                    }
                 }
                 Collections.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
                 Collections.sort(fileList, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
@@ -1735,6 +1812,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         String name = child.getName();
                         if (name == null || name.equals(".") || name.equals("..") || name.startsWith(".")) continue;
                         dirs.add(child);
+                    }
+                } else if (currentPath.equals(rootPath)) {
+                    String[] known = new String[] { "Download", "Documents", "DCIM", "Pictures", "Movies", "Music", "Alarms", "Podcasts", "Ringtones", "Recordings" };
+                    for (String k : known) {
+                        File kf = new File(root, k);
+                        if (kf.exists() && kf.isDirectory()) dirs.add(kf);
                     }
                 }
                 Collections.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));

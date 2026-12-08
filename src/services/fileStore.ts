@@ -992,6 +992,11 @@ export type MoveDestination =
     };
 
 export function joinDesktopFsPath(dirPath: string, name: string): string {
+  if (/^mtp:\/\//i.test(dirPath)) {
+    const cleanDir = dirPath.replace(/\/+$/, '');
+    const cleanSeg = name.replace(/^[\\/]+/, '');
+    return cleanDir ? `${cleanDir}/${encodeURIComponent(cleanSeg)}` : cleanSeg;
+  }
   const sep = dirPath.includes('\\') || /^[a-zA-Z]:/.test(dirPath) ? '\\' : '/';
   const cleanDir = dirPath.replace(/[\\/]+$/, '');
   const cleanName = name.replace(/^[\\/]+/, '');

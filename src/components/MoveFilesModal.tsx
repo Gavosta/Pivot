@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Music,
+  RefreshCw,
   Scissors,
   Server,
   ShieldAlert,
@@ -41,12 +42,14 @@ import {
 } from '../services/fileStore';
 import {
   createDesktopFolder,
+  getMobileStorageRoots,
   listDesktopDirectory,
   listDesktopDrives,
   listDesktopUserFolders,
 } from '../services/deviceSyncService';
 import {
   type DeviceDirectoryItem,
+  type DeviceStorageRoot,
   PivotDeviceSync,
 } from '../services/pivotDevicePlugin';
 import {
@@ -121,6 +124,40 @@ function resolveLanDirSubPath(
     : item.name;
 }
 
+function formatDesktopDisplayPath(dirPath: string): string {
+  if (!dirPath) return '';
+  if (/^mtp:\/\//i.test(dirPath)) {
+    const rest = dirPath.replace(/^mtp:\/\//i, '').replace(/\/+$/, '');
+    const parts = rest.split('/').filter(Boolean).map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    });
+    return parts.length > 0 ? `Mobile USB · ${parts.join(' / ')}` : 'Mobile USB';
+  }
+  return dirPath;
+}
+
+function getDesktopFolderLeafName(dirPath: string): string {
+  if (!dirPath) return 'Disques PC';
+  if (/^mtp:\/\//i.test(dirPath)) {
+    const rest = dirPath.replace(/^mtp:\/\//i, '').replace(/\/+$/, '');
+    const parts = rest.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (!last) return 'Mobile USB';
+    try {
+      return decodeURIComponent(last);
+    } catch {
+      return last;
+    }
+  }
+  const trimmed = dirPath.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || dirPath;
+}
+
 export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   itemsToMove,
   allFiles,
@@ -161,7 +198,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   });
 
   // Android real storage browser state
+  const [mobileRoots, setMobileRoots] = useState<DeviceStorageRoot[]>([]);
   const [rootPath, setRootPath] = useState('/storage/emulated/0');
+  const [rootLabel, setRootLabel] = useState('Stockage interne');
   const [currentPath, setCurrentPath] = useState('/storage/emulated/0');
   const [parentPath, setParentPath] = useState('');
   const [allFilesAccess, setAllFilesAccess] = useState(true);
@@ -231,30 +270,57 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     [itemsToMove]
   );
 
-  const loadAndroidDirectories = useCallback(async (pathToLoad: string) => {
-    setLoadingDirs(true);
-    setDirError(null);
-    try {
-      const res = await PivotDeviceSync.listDeviceDirectories({
-        parentPath: pathToLoad || undefined,
-      });
-      setRootPath(res.rootPath || '/storage/emulated/0');
-      setCurrentPath(res.currentPath || '/storage/emulated/0');
-      setParentPath(res.parentPath || '');
-      setAllFilesAccess(Boolean(res.allFilesAccess));
-      setDeviceDirs(
-        (res.directories || []).filter((d) => !d.name.startsWith('.'))
-      );
-    } catch (err) {
-      setDirError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de charger les dossiers du mobile.'
-      );
-    } finally {
-      setLoadingDirs(false);
-    }
-  }, []);
+  const loadAndroidDirectories = useCallback(
+    async (pathToLoad: string, overrideRoot?: { path: string; label: string }) => {
+      setLoadingDirs(true);
+      setDirError(null);
+      try {
+        const [res, rootsRes] = await Promise.all([
+          PivotDeviceSync.listDeviceDirectories({
+            parentPath: pathToLoad || undefined,
+          }),
+          getMobileStorageRoots().catch(() => null),
+        ]);
+        const discoveredRoots = rootsRes?.roots || [];
+        if (discoveredRoots.length > 0) {
+          setMobileRoots(discoveredRoots);
+        }
+        const effectiveCurr = res.currentPath || pathToLoad || res.rootPath || '/storage/emulated/0';
+        const matchedRoot =
+          overrideRoot ||
+          discoveredRoots.find(
+            (r) =>
+              effectiveCurr === r.path ||
+              effectiveCurr.startsWith(`${r.path.replace(/\/+$/, '')}/`)
+          );
+        const resolvedRootPath = matchedRoot?.path || res.rootPath || '/storage/emulated/0';
+        setRootPath(resolvedRootPath);
+        setRootLabel(
+          matchedRoot?.label ||
+            (resolvedRootPath === '/storage/emulated/0'
+              ? 'Stockage interne'
+              : resolvedRootPath.split('/').filter(Boolean).pop() || 'Stockage')
+        );
+        setCurrentPath(effectiveCurr);
+        setParentPath(res.parentPath || '');
+        setAllFilesAccess(
+          rootsRes ? Boolean(rootsRes.allFilesAccess) : Boolean(res.allFilesAccess)
+        );
+        setDeviceDirs(
+          (res.directories || []).filter((d) => !d.name.startsWith('.'))
+        );
+      } catch (err) {
+        setDirError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de charger les dossiers du mobile.'
+        );
+      } finally {
+        setLoadingDirs(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (browseTab === 'mobile' && isNative) {
@@ -262,45 +328,48 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     }
   }, [browseTab, isNative, loadAndroidDirectories]);
 
-  const loadDesktopDrivesAndDir = useCallback(async (targetDirPath?: string) => {
-    setLoadingDesktop(true);
-    setDesktopError(null);
-    setCreatingFolder(false);
-    try {
-      const [drives, userFolders] = await Promise.all([
-        listDesktopDrives(),
-        listDesktopUserFolders(),
-      ]);
-      setDesktopDrives(drives);
-      setDesktopUserFolders(userFolders);
-      const nextPath =
-        targetDirPath !== undefined
-          ? targetDirPath
-          : desktopPathRef.current || userFolders[0]?.path || drives[0]?.rootPath || '';
-      if (!nextPath) {
-        setDesktopDirs([]);
-        desktopPathRef.current = '';
-        setDesktopPath('');
-        setDesktopParentPath(null);
-        return;
+  const loadDesktopDrivesAndDir = useCallback(
+    async (targetDirPath?: string, forceDriveRefresh = false) => {
+      setLoadingDesktop(true);
+      setDesktopError(null);
+      setCreatingFolder(false);
+      try {
+        const [drives, userFolders] = await Promise.all([
+          listDesktopDrives(forceDriveRefresh),
+          listDesktopUserFolders(),
+        ]);
+        setDesktopDrives(drives);
+        setDesktopUserFolders(userFolders);
+        const nextPath =
+          targetDirPath !== undefined
+            ? targetDirPath
+            : desktopPathRef.current || userFolders[0]?.path || drives[0]?.rootPath || '';
+        if (!nextPath) {
+          setDesktopDirs([]);
+          desktopPathRef.current = '';
+          setDesktopPath('');
+          setDesktopParentPath(null);
+          return;
+        }
+        const listing = await listDesktopDirectory(nextPath);
+        desktopPathRef.current = listing.path;
+        setDesktopPath(listing.path);
+        setDesktopParentPath(listing.parentPath);
+        setDesktopDirs(listing.items.filter((i) => i.isDirectory));
+      } catch (err) {
+        setDesktopError(
+          err instanceof Error ? err.message : 'Impossible de lire ce disque PC.'
+        );
+      } finally {
+        setLoadingDesktop(false);
       }
-      const listing = await listDesktopDirectory(nextPath);
-      desktopPathRef.current = listing.path;
-      setDesktopPath(listing.path);
-      setDesktopParentPath(listing.parentPath);
-      setDesktopDirs(listing.items.filter((i) => i.isDirectory));
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error ? err.message : 'Impossible de lire ce disque PC.'
-      );
-    } finally {
-      setLoadingDesktop(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     if (browseTab === 'desktop' && isDesktop) {
-      void loadDesktopDrivesAndDir();
+      void loadDesktopDrivesAndDir(undefined, true);
     }
   }, [browseTab, isDesktop, loadDesktopDrivesAndDir]);
 
@@ -386,18 +455,19 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   );
 
   const currentAndroidFolderName = useMemo(() => {
-    if (!currentPath || currentPath === rootPath) return 'Stockage interne';
+    if (!currentPath || currentPath === rootPath) return rootLabel || 'Stockage interne';
     const parts = currentPath.split('/').filter(Boolean);
-    return parts[parts.length - 1] || 'Stockage interne';
-  }, [currentPath, rootPath]);
+    return parts[parts.length - 1] || rootLabel || 'Stockage interne';
+  }, [currentPath, rootPath, rootLabel]);
 
   const androidBreadcrumb = useMemo(() => {
-    if (!currentPath || currentPath === rootPath) return 'Stockage interne';
+    const label = rootLabel || 'Stockage interne';
+    if (!currentPath || currentPath === rootPath) return label;
     const rel = currentPath.startsWith(rootPath)
       ? currentPath.slice(rootPath.length).replace(/^\/+/, '')
       : currentPath;
-    return rel ? `Stockage interne / ${rel}` : 'Stockage interne';
-  }, [currentPath, rootPath]);
+    return rel ? `${label} / ${rel}` : label;
+  }, [currentPath, rootPath, rootLabel]);
 
   // Pivot virtual folder children
   const pivotSubfolders = useMemo(() => {
@@ -559,8 +629,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           mode: effectiveMode,
         });
       } else if (browseTab === 'desktop' && isDesktop) {
-        const parts = desktopPath.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
-        const driveLabel = parts[parts.length - 1] || desktopPath;
+        const driveLabel = getDesktopFolderLeafName(desktopPath);
         resultTaskId = await onConfirmMove({
           kind: 'desktop-path',
           dirPath: desktopPath,
@@ -610,12 +679,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   const ctaVerb = actionVerb;
 
-  const desktopCurrentLabel = useMemo(() => {
-    if (!desktopPath) return 'Disques PC';
-    const trimmed = desktopPath.replace(/[\\/]+$/, '');
-    const parts = trimmed.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] || desktopPath;
-  }, [desktopPath]);
+  const desktopCurrentLabel = useMemo(
+    () => getDesktopFolderLeafName(desktopPath),
+    [desktopPath]
+  );
 
   const destinationDisplayName =
     browseTab === 'mobile' && isNative
@@ -858,7 +925,38 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 </div>
               )}
 
-              {/* Quick shortcuts across mobile */}
+              {/* All mobile storage volumes (Internal, SD Card, USB OTG) */}
+              {mobileRoots.length > 1 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {mobileRoots.map((rt) => {
+                    const active =
+                      currentPath === rt.path ||
+                      currentPath.startsWith(`${rt.path.replace(/\/+$/, '')}/`);
+                    return (
+                      <button
+                        key={rt.id}
+                        type="button"
+                        onClick={() =>
+                          void loadAndroidDirectories(rt.path, {
+                            path: rt.path,
+                            label: rt.label,
+                          })
+                        }
+                        className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          active
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
+                        {rt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Quick shortcuts across active mobile root */}
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
                 {androidQuickShortcuts.map((sc) => {
                   const Icon = sc.icon;
@@ -995,8 +1093,12 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     );
                   })}
                   {desktopDrives.map((drive) => {
-                    const active =
-                      desktopPath.toLowerCase().startsWith(drive.rootPath.toLowerCase());
+                    const isMtpDrive = Boolean(
+                      drive.isMtp || drive.driveType === 'mobile-usb'
+                    );
+                    const active = desktopPath
+                      .toLowerCase()
+                      .startsWith(drive.rootPath.toLowerCase());
                     return (
                       <button
                         key={drive.rootPath}
@@ -1004,12 +1106,22 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                         onClick={() => void loadDesktopDrivesAndDir(drive.rootPath)}
                         className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                           active
-                            ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                            ? isMtpDrive
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
+                              : 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                            : isMtpDrive
+                            ? 'bg-emerald-50/40 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
                             : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        <HardDrive className="w-3.5 h-3.5" />
-                        {drive.letter} {drive.label ? `(${drive.label})` : ''}
+                        {isMtpDrive ? (
+                          <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <HardDrive className="w-3.5 h-3.5" />
+                        )}
+                        {isMtpDrive
+                          ? drive.label
+                          : `${drive.letter} ${drive.label ? `(${drive.label})` : ''}`}
                       </button>
                     );
                   })}
@@ -1029,19 +1141,30 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     </button>
                   )}
                   <p className="text-xs font-semibold text-slate-800 truncate">
-                    {desktopPath || 'Choisissez un disque'}
+                    {formatDesktopDisplayPath(desktopPath) || 'Choisissez un disque'}
                   </p>
                 </div>
-                {desktopPath && (
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setCreatingFolder((v) => !v)}
-                    className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1 shrink-0"
+                    onClick={() => void loadDesktopDrivesAndDir(desktopPath || undefined, true)}
+                    title="Actualiser les disques et mobiles USB"
+                    aria-label="Actualiser"
+                    className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0"
                   >
-                    <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
-                    Nouveau
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingDesktop ? 'animate-spin' : ''}`} />
                   </button>
-                )}
+                  {desktopPath && (
+                    <button
+                      type="button"
+                      onClick={() => setCreatingFolder((v) => !v)}
+                      className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1 shrink-0"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5 text-sky-600" />
+                      Nouveau
+                    </button>
+                  )}
+                </div>
               </div>
 
               {creatingFolder && (

@@ -35,6 +35,10 @@ declare global {
       isElectron?: boolean;
       getPathForFile?: (file: File) => string;
       getPathsForFiles?: (files: FileList | File[]) => string[];
+      startNativeDrag?: (paths: string[]) => boolean;
+      onNativeDragEnded?: (
+        callback: (info?: { started?: boolean }) => void
+      ) => () => void;
     };
   }
 }
@@ -70,6 +74,16 @@ interface WebkitFileSystemEntryLike {
 
 export const PIVOT_INTERNAL_DRAG_MIME = 'application/x-pivot-drag';
 
+let nativeOutboundDragActive = false;
+
+export function setNativeOutboundDragActive(active: boolean): void {
+  nativeOutboundDragActive = active;
+}
+
+export function isNativeOutboundDragActive(): boolean {
+  return nativeOutboundDragActive;
+}
+
 export function isExternalFileDrag(
   e: React.DragEvent | DragEvent,
   internalDragActive: boolean
@@ -78,6 +92,7 @@ export function isExternalFileDrag(
   if (!dt) return false;
   const types = Array.from(dt.types || []);
   if (types.includes(PIVOT_INTERNAL_DRAG_MIME)) return false;
+  if (nativeOutboundDragActive && internalDragActive) return false;
   const hasFiles = types.some(
     (t) => t === 'Files' || t.toLowerCase() === 'files' || t === 'application/x-moz-file'
   );
@@ -148,14 +163,23 @@ async function buildExternalTreeNode(
 }
 
 function normalizeCmp(p: string): string {
-  return p.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
+  const trimmed = p.trim();
+  if (/^mtp:\/\//i.test(trimmed)) {
+    return trimmed
+      .replace(/^mtp:\/\//i, 'mtp://')
+      .replace(/\\+/g, '/')
+      .replace(/\/+$/, '')
+      .toLowerCase();
+  }
+  return trimmed.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
 }
 
 function isSameOrDescendantPath(srcPath: string, targetDirPath: string): boolean {
   const s = normalizeCmp(srcPath);
   const t = normalizeCmp(targetDirPath);
   if (!s || !t) return false;
-  return t === s || t.startsWith(`${s}\\`);
+  const sep = s.startsWith('mtp://') ? '/' : '\\';
+  return t === s || t.startsWith(`${s}${sep}`);
 }
 
 function countTreeNodes(nodes: ExternalDropTreeNode[]): {

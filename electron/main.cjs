@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeImage, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,6 +7,7 @@ const {
   MIME_TYPES,
   startWindowsWifiShareServer,
   handleDesktopBridgeRoute,
+  cleanupDragStagingDir,
   sendJson,
 } = require('./desktopBridge.cjs');
 
@@ -232,6 +233,70 @@ function resolveWindowIcon() {
   return candidates.find((p) => fs.existsSync(p));
 }
 
+function resolveDragIcon() {
+  const pngCandidates = [
+    path.join(getActiveDistDirFast(), 'pivot-icon.png'),
+    path.join(DIST_DIR, 'pivot-icon.png'),
+    path.join(__dirname, '..', 'public', 'pivot-icon.png'),
+  ];
+  for (const candidate of pngCandidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const img = nativeImage.createFromPath(candidate);
+        if (img && !img.isEmpty()) {
+          return img.resize({ width: 32, height: 32 });
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return nativeImage.createFromDataURL(
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAH0lEQVQ4T2Nk+M9QzwAEjDAGhgYGBgYGLAaMGoABBgBQAwH/gN4a8wAAAABJRU5ErkJggg=='
+  );
+}
+
+ipcMain.on('pivot-native-start-drag', (event, payload) => {
+  const rawPaths = Array.isArray(payload?.paths) ? payload.paths : [];
+  const validPaths = [];
+  for (const p of rawPaths) {
+    if (typeof p !== 'string' || !p.trim()) continue;
+    const resolved = path.resolve(p.trim());
+    try {
+      if (fs.existsSync(resolved) && !validPaths.includes(resolved)) {
+        validPaths.push(resolved);
+      }
+    } catch {
+      // Skip inaccessible path
+    }
+  }
+  if (validPaths.length === 0) {
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('pivot-native-drag-ended', { started: false });
+    }
+    return;
+  }
+  try {
+    event.sender.startDrag({
+      file: validPaths[0],
+      files: validPaths,
+      icon: resolveDragIcon(),
+    });
+  } catch {
+    // Ignore native drag failure
+  } finally {
+    setTimeout(() => {
+      try {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('pivot-native-drag-ended', { started: true });
+        }
+      } catch {
+        // Ignore
+      }
+    }, 120);
+  }
+});
+
 async function createWindow() {
   const started = await startStaticServer();
   staticServer = started.server;
@@ -300,6 +365,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    void cleanupDragStagingDir(0);
     void createWindow();
 
     app.on('activate', () => {
@@ -332,6 +398,7 @@ function closeBridgeServers() {
 }
 
 app.on('before-quit', () => {
+  void cleanupDragStagingDir(0);
   closeBridgeServers();
 });
 

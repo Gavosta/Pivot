@@ -1,4 +1,4 @@
-const { contextBridge, webUtils } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('pivotDesktop', {
   platform: process.platform,
@@ -36,5 +36,30 @@ contextBridge.exposeInMainWorld('pivotDesktop', {
     } catch {
       return [];
     }
+  },
+  startNativeDrag: (paths) => {
+    try {
+      if (!Array.isArray(paths) || paths.length === 0) return false;
+      const clean = paths.filter((p) => typeof p === 'string' && p.trim().length > 0);
+      if (clean.length === 0) return false;
+      ipcRenderer.send('pivot-native-start-drag', { paths: clean });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  onNativeDragEnded: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, info) => {
+      try {
+        callback(info);
+      } catch {
+        // Ignore callback error
+      }
+    };
+    ipcRenderer.on('pivot-native-drag-ended', listener);
+    return () => {
+      ipcRenderer.removeListener('pivot-native-drag-ended', listener);
+    };
   },
 });

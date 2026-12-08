@@ -111,6 +111,8 @@ export interface DesktopDriveInfo {
   totalBytes: number;
   freeBytes: number;
   usedBytes: number;
+  isMtp?: boolean;
+  note?: string;
   health?: DesktopDriveHealthInfo;
 }
 

@@ -765,6 +765,70 @@ export async function moveDesktopPaths(
   };
 }
 
+let cachedDragStagingRoot = '';
+
+export async function getDesktopDragStagingRoot(): Promise<string> {
+  if (cachedDragStagingRoot) return cachedDragStagingRoot;
+  const res = await fetch('/__pivot_desktop/drag/staging-root', { cache: 'no-store' });
+  const json = (await res.json().catch(() => ({}))) as { stagingRoot?: string };
+  if (res.ok && json.stagingRoot) {
+    cachedDragStagingRoot = json.stagingRoot;
+    return cachedDragStagingRoot;
+  }
+  throw new Error('Dossier temporaire de glisser-déposer indisponible.');
+}
+
+export async function createDesktopDragStagingFolder(dirPath: string): Promise<string> {
+  const res = await fetch('/__pivot_desktop/drag/stage-mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dirPath }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    path?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.path) {
+    throw new Error(json.error || 'Impossible de préparer le dossier temporaire.');
+  }
+  return json.path;
+}
+
+export async function writeDesktopDragStagingFile(
+  filePath: string,
+  bytes: Uint8Array | Blob
+): Promise<string> {
+  const qs = new URLSearchParams({ path: filePath });
+  const body = bytes instanceof Blob ? bytes : new Blob([new Uint8Array(bytes)]);
+  const res = await fetch(`/__pivot_desktop/drag/stage-write-raw?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    path?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.path) {
+    throw new Error(json.error || 'Impossible de préparer le fichier temporaire.');
+  }
+  return json.path;
+}
+
+export async function copyToDesktopDragStaging(
+  fromPaths: string[],
+  toDirPath: string
+): Promise<void> {
+  const res = await fetch('/__pivot_desktop/drag/stage-copy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fromPaths, toDirPath }),
+  });
+  if (!res.ok) {
+    throw new Error('Impossible de copier vers le dossier temporaire.');
+  }
+}
+
 export interface MobileFolderListing {
   rootPath: string;
   currentPath: string;

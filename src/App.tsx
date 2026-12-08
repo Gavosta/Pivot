@@ -86,10 +86,13 @@ import {
 } from './services/fileStore';
 import {
   copyDesktopPaths,
+  copyToDesktopDragStaging,
+  createDesktopDragStagingFolder,
   createDesktopFolder,
   createMobileFolder,
   deleteDesktopPath,
   deleteMobilePath,
+  getDesktopDragStagingRoot,
   getDesktopFileStreamUrl,
   getLinkedWebFolders,
   getMobileStorageRoots,
@@ -115,6 +118,7 @@ import {
   transferMobilePath,
   uninstallAndroidApp,
   unlinkWebFolder,
+  writeDesktopDragStagingFile,
   writeDesktopFileBytes,
   writeMobileFileBytes,
 } from './services/deviceSyncService';
@@ -123,7 +127,9 @@ import {
   dropExternalToPivotFolder,
   extractExternalDropPayload,
   isExternalFileDrag,
+  isNativeOutboundDragActive,
   PIVOT_INTERNAL_DRAG_MIME,
+  setNativeOutboundDragActive,
 } from './services/externalDropService';
 import {
   type DeviceStorageRoot,
@@ -346,13 +352,274 @@ export default function App() {
     dragPayloadRef.current = dragPayload;
   }, [dragPayload]);
 
+  const filesRef = useRef<FileEntry[]>(files);
+  useEffect(() => {
+    filesRef.current = files;
+  }, [files]);
+
+  const stagedPivotDragPathsRef = useRef<
+    Map<string, { path: string; fingerprint: string }>
+  >(new Map());
+  const stagingInFlightRef = useRef<Map<string, Promise<string[]>>>(new Map());
+  const dragStagingRootRef = useRef<string>('');
+  const hoverPrestageTimerRef = useRef<number | null>(null);
+  const internalDropHandledRef = useRef(false);
+
+  const sanitizeWinDragName = useCallback((rawName: string): string => {
+    const cleaned = String(rawName || 'element')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/[. ]+$/, '')
+      .trim();
+    return cleaned || 'element';
+  }, []);
+
+  const getPivotEntryFingerprint = useCallback((entryId: string): string => {
+    const all = filesRef.current;
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const visited = new Set<string>();
+    const walk = (id: string): string => {
+      if (visited.has(id)) return id;
+      visited.add(id);
+      const ent = byId.get(id);
+      if (!ent || ent.trashed) return '';
+      if (ent.kind !== 'folder') {
+        return `${ent.id}:${ent.name}:${ent.modifiedAt}:${ent.size}:${ent.devicePath || ''}`;
+      }
+      const children = all
+        .filter((f) => !f.trashed && f.parentId === ent.id)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return `${ent.id}:${ent.name}:${ent.modifiedAt}[${children.map((c) => walk(c.id)).join(',')}]`;
+    };
+    return walk(entryId);
+  }, []);
+
+  const resolveImmediateDiskPathsForPivot = useCallback(
+    (ids: string[]): string[] | null => {
+      if (!isElectronDesktop() || ids.length === 0) return null;
+      const byId = new Map(filesRef.current.map((f) => [f.id, f]));
+      const out: string[] = [];
+      for (const id of ids) {
+        const entry = byId.get(id);
+        if (!entry || entry.trashed || entry.isSystem) continue;
+        if (
+          entry.source === 'desktop-device' &&
+          entry.devicePath &&
+          entry.kind !== 'folder'
+        ) {
+          if (!out.includes(entry.devicePath)) out.push(entry.devicePath);
+          continue;
+        }
+        const fp = getPivotEntryFingerprint(id);
+        const cached = stagedPivotDragPathsRef.current.get(id);
+        if (!cached || cached.fingerprint !== fp) {
+          return null;
+        }
+        if (!out.includes(cached.path)) out.push(cached.path);
+      }
+      return out.length > 0 ? out : null;
+    },
+    [getPivotEntryFingerprint]
+  );
+
+  const prestagePivotEntriesForDrag = useCallback(
+    async (ids: string[]): Promise<string[]> => {
+      if (!isElectronDesktop() || ids.length === 0) return [];
+      const cleanIds = Array.from(new Set(ids)).filter(Boolean);
+      const immediate = resolveImmediateDiskPathsForPivot(cleanIds);
+      if (immediate) return immediate;
+
+      const key = [...cleanIds].sort().join('|');
+      const existing = stagingInFlightRef.current.get(key);
+      if (existing) return existing;
+
+      const task = (async () => {
+        try {
+          const all = filesRef.current;
+          const byId = new Map(all.map((f) => [f.id, f]));
+          const rootStaging =
+            dragStagingRootRef.current || (await getDesktopDragStagingRoot());
+          dragStagingRootRef.current = rootStaging;
+
+          const uncachedIds: string[] = [];
+          const resultPaths: string[] = [];
+          for (const id of cleanIds) {
+            const ent = byId.get(id);
+            if (!ent || ent.trashed || ent.isSystem) continue;
+            if (
+              ent.source === 'desktop-device' &&
+              ent.devicePath &&
+              ent.kind !== 'folder'
+            ) {
+              if (!resultPaths.includes(ent.devicePath)) {
+                resultPaths.push(ent.devicePath);
+              }
+              continue;
+            }
+            const fp = getPivotEntryFingerprint(id);
+            const cached = stagedPivotDragPathsRef.current.get(id);
+            if (cached && cached.fingerprint === fp) {
+              if (!resultPaths.includes(cached.path)) {
+                resultPaths.push(cached.path);
+              }
+              continue;
+            }
+            uncachedIds.push(id);
+          }
+
+          if (uncachedIds.length === 0) return resultPaths;
+
+          const batchDir = joinDesktopFsPath(
+            rootStaging,
+            `b-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+          );
+          await createDesktopDragStagingFolder(batchDir);
+
+          const dedupSiblingName = (
+            rawName: string,
+            used: Set<string>,
+            isDir: boolean
+          ): string => {
+            const safe = sanitizeWinDragName(rawName);
+            if (!used.has(safe.toLowerCase())) {
+              used.add(safe.toLowerCase());
+              return safe;
+            }
+            const dot = !isDir ? safe.lastIndexOf('.') : -1;
+            const stem = dot > 0 ? safe.slice(0, dot) : safe;
+            const ext = dot > 0 ? safe.slice(dot) : '';
+            let n = 2;
+            while (n < 500) {
+              const cand = `${stem} (${n})${ext}`;
+              if (!used.has(cand.toLowerCase())) {
+                used.add(cand.toLowerCase());
+                return cand;
+              }
+              n += 1;
+            }
+            return `${stem}-${Date.now()}${ext}`;
+          };
+
+          const stageRecursive = async (
+            entry: FileEntry,
+            targetDir: string,
+            usedNames: Set<string>,
+            visited = new Set<string>()
+          ): Promise<string | null> => {
+            if (visited.has(entry.id)) return null;
+            visited.add(entry.id);
+            const targetName = dedupSiblingName(
+              entry.name,
+              usedNames,
+              entry.kind === 'folder'
+            );
+            const targetPath = joinDesktopFsPath(targetDir, targetName);
+            if (entry.kind === 'folder') {
+              await createDesktopDragStagingFolder(targetPath);
+              const children = all.filter(
+                (f) => !f.trashed && f.parentId === entry.id
+              );
+              const childUsed = new Set<string>();
+              for (const child of children) {
+                await stageRecursive(child, targetPath, childUsed, visited);
+              }
+              return targetPath;
+            }
+            if (entry.source === 'desktop-device' && entry.devicePath) {
+              if (targetName === sanitizeWinDragName(entry.name)) {
+                await copyToDesktopDragStaging([entry.devicePath], targetDir);
+                return joinDesktopFsPath(
+                  targetDir,
+                  entry.devicePath.split(/[\\/]+/).filter(Boolean).pop() || targetName
+                );
+              }
+              const bytes = await readDesktopFileBytes(entry.devicePath);
+              await writeDesktopDragStagingFile(targetPath, bytes);
+              return targetPath;
+            }
+            const bytes = await getFileBlob(entry.id);
+            await writeDesktopDragStagingFile(
+              targetPath,
+              bytes ?? new Uint8Array(0)
+            );
+            return targetPath;
+          };
+
+          const rootUsed = new Set<string>();
+          for (const id of uncachedIds) {
+            const ent = byId.get(id);
+            if (!ent) continue;
+            const fp = getPivotEntryFingerprint(id);
+            const stagedPath = await stageRecursive(ent, batchDir, rootUsed);
+            if (stagedPath) {
+              stagedPivotDragPathsRef.current.set(id, {
+                path: stagedPath,
+                fingerprint: fp,
+              });
+              if (!resultPaths.includes(stagedPath)) {
+                resultPaths.push(stagedPath);
+              }
+            }
+          }
+          return resultPaths;
+        } catch {
+          return [];
+        } finally {
+          stagingInFlightRef.current.delete(key);
+        }
+      })();
+
+      stagingInFlightRef.current.set(key, task);
+      return task;
+    },
+    [getPivotEntryFingerprint, resolveImmediateDiskPathsForPivot, sanitizeWinDragName]
+  );
+
+  useEffect(() => {
+    if (!isElectronDesktop() || selectedIds.size === 0 || selectedIds.size > 40) {
+      return;
+    }
+    const ids = Array.from(selectedIds);
+    const timer = window.setTimeout(() => {
+      void prestagePivotEntriesForDrag(ids);
+    }, 25);
+    return () => window.clearTimeout(timer);
+  }, [prestagePivotEntriesForDrag, selectedIds]);
+
+  const handlePointerDownForPivotDrag = useCallback(
+    (entry: FileEntry) => {
+      if (!isElectronDesktop() || entry.isSystem || entry.trashed) return;
+      const ids =
+        selectedIds.has(entry.id) && selectedIds.size > 0
+          ? Array.from(selectedIds)
+          : [entry.id];
+      void prestagePivotEntriesForDrag(ids);
+    },
+    [prestagePivotEntriesForDrag, selectedIds]
+  );
+
+  const handleMouseEnterForPivotDrag = useCallback(
+    (entry: FileEntry) => {
+      if (!isElectronDesktop() || entry.isSystem || entry.trashed) return;
+      if (hoverPrestageTimerRef.current !== null) {
+        window.clearTimeout(hoverPrestageTimerRef.current);
+      }
+      hoverPrestageTimerRef.current = window.setTimeout(() => {
+        hoverPrestageTimerRef.current = null;
+        void prestagePivotEntriesForDrag([entry.id]);
+      }, 40);
+    },
+    [prestagePivotEntriesForDrag]
+  );
+
   const beginInternalDrag = useCallback(
     (
       e: React.DragEvent,
       payload:
         | { sourceKind: 'desktop'; paths: string[] }
-        | { sourceKind: 'pivot'; ids: string[] }
+        | { sourceKind: 'pivot'; ids: string[] },
+      nativeDiskPaths?: string[]
     ) => {
+      internalDropHandledRef.current = false;
       dragPayloadRef.current = payload;
       try {
         e.dataTransfer.effectAllowed = 'copyMove';
@@ -366,16 +633,47 @@ export default function App() {
       } catch {
         // Ignore dataTransfer write restriction
       }
+
+      const resolvedNativePaths =
+        nativeDiskPaths && nativeDiskPaths.length > 0
+          ? nativeDiskPaths
+          : payload.sourceKind === 'desktop'
+          ? payload.paths
+          : resolveImmediateDiskPathsForPivot(payload.ids);
+
+      const hasVirtualMtpPath = Boolean(
+        resolvedNativePaths?.some((p) => /^mtp:\/\//i.test(p))
+      );
+
+      if (
+        resolvedNativePaths &&
+        resolvedNativePaths.length > 0 &&
+        !hasVirtualMtpPath &&
+        isElectronDesktop() &&
+        window.pivotDesktop?.startNativeDrag
+      ) {
+        setNativeOutboundDragActive(true);
+        try {
+          e.preventDefault();
+        } catch {
+          // Ignore
+        }
+        window.pivotDesktop.startNativeDrag(resolvedNativePaths);
+      } else {
+        setNativeOutboundDragActive(false);
+      }
+
       requestAnimationFrame(() => {
         if (dragPayloadRef.current === payload) {
           setDragPayload(payload);
         }
       });
     },
-    []
+    [resolveImmediateDiskPathsForPivot]
   );
 
   const endInternalDrag = useCallback(() => {
+    setNativeOutboundDragActive(false);
     dragPayloadRef.current = null;
     setDragPayload(null);
     setDropTargetKey(null);
@@ -486,6 +784,10 @@ export default function App() {
     loading: boolean;
     error: string | null;
   } | null>(null);
+  const desktopDriveStateRef = useRef(desktopDriveState);
+  useEffect(() => {
+    desktopDriveStateRef.current = desktopDriveState;
+  }, [desktopDriveState]);
   const [desktopEditSession, setDesktopEditSession] = useState<{
     syntheticId: string;
     filePath: string;
@@ -770,9 +1072,18 @@ export default function App() {
       cleanupSub = unsub;
     });
 
+    let lastDesktopFocusRefreshAt = 0;
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         const nowTs = Date.now();
+        if (isElectronDesktop() && nowTs - lastDesktopFocusRefreshAt >= 4_500) {
+          lastDesktopFocusRefreshAt = nowTs;
+          void listDesktopDrives(true)
+            .then((drv) => {
+              setDesktopDrives(drv);
+            })
+            .catch(() => {});
+        }
         if (nowTs - lastSilentSyncAtRef.current < 25_000) return;
         lastSilentSyncAtRef.current = nowTs;
         runDeviceSync({ silent: true });
@@ -2494,6 +2805,10 @@ export default function App() {
 
   const joinDesktopPath = useCallback((dirPath: string, name: string) => {
     const cleanName = name.replace(/[\\/]+/g, '_').trim();
+    if (/^mtp:\/\//i.test(dirPath)) {
+      const base = dirPath.replace(/\/+$/, '');
+      return `${base}/${encodeURIComponent(cleanName)}`;
+    }
     const useBackslash = dirPath.includes('\\') || /^[a-zA-Z]:/.test(dirPath);
     const sep = useBackslash ? '\\' : '/';
     const base = dirPath.replace(/[\\/]+$/, '');
@@ -2525,10 +2840,11 @@ export default function App() {
 
   const openDesktopDrivePath = useCallback(
     async (drive: DesktopDriveInfo, targetPath: string) => {
+      const isMtpDrive = Boolean(drive.isMtp || drive.driveType === 'mobile-usb');
       setBrowseView({
         kind: 'desktop_drive',
         rootPath: drive.rootPath,
-        title: `${drive.label} (${drive.letter})`,
+        title: isMtpDrive ? drive.label : `${drive.label} (${drive.letter})`,
       });
       setDesktopDriveState((prev) => ({
         drive,
@@ -3463,6 +3779,38 @@ export default function App() {
     if (!desktopDriveState) return [] as Array<{ label: string; path: string }>;
     const rootRaw = desktopDriveState.drive.rootPath || '';
     const currentRaw = desktopDriveState.currentPath || '';
+    const isMtp = /^mtp:\/\//i.test(currentRaw) || /^mtp:\/\//i.test(rootRaw);
+    if (isMtp) {
+      const normRoot = rootRaw.replace(/\/+$/, '');
+      const normCurr = currentRaw.replace(/\/+$/, '');
+      const crumbs: Array<{ label: string; path: string }> = [
+        {
+          label: desktopDriveState.drive.label || desktopDriveState.drive.letter || 'Mobile USB',
+          path: normRoot ? `${normRoot}/` : rootRaw,
+        },
+      ];
+      if (!normCurr || normCurr.toLowerCase() === normRoot.toLowerCase()) {
+        return crumbs;
+      }
+      let remainder = normCurr;
+      if (normRoot && normCurr.toLowerCase().startsWith(normRoot.toLowerCase())) {
+        remainder = normCurr.slice(normRoot.length).replace(/^\/+/, '');
+      }
+      const parts = remainder.split('/').filter(Boolean);
+      let acc = normRoot;
+      for (const part of parts) {
+        acc = `${acc}/${part}`;
+        let decoded = part;
+        try {
+          decoded = decodeURIComponent(part);
+        } catch {
+          // Keep raw segment
+        }
+        crumbs.push({ label: decoded, path: acc });
+      }
+      return crumbs;
+    }
+
     const sep = currentRaw.includes('\\') || rootRaw.includes('\\') ? '\\' : '/';
     const normRoot = rootRaw.replace(/[\\/]+$/, '');
     const normCurr = currentRaw.replace(/[\\/]+$/, '');
@@ -3490,6 +3838,14 @@ export default function App() {
 
   const isDesktopPathSelfOrDescendant = useCallback(
     (srcPath: string, targetDirPath: string): boolean => {
+      const isMtp = /^mtp:\/\//i.test(srcPath) || /^mtp:\/\//i.test(targetDirPath);
+      if (isMtp) {
+        const normMtp = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const s = normMtp(srcPath);
+        const t = normMtp(targetDirPath);
+        if (!s || !t) return false;
+        return t === s || t.startsWith(`${s}/`);
+      }
       const norm = (p: string) => p.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
       const s = norm(srcPath);
       const t = norm(targetDirPath);
@@ -3915,6 +4271,8 @@ export default function App() {
 
   const handleDesktopDropToTarget = useCallback(
     async (targetDirPath: string, copyInsteadOfMove: boolean) => {
+      internalDropHandledRef.current = true;
+      setNativeOutboundDragActive(false);
       const activeDrag = dragPayloadRef.current ?? dragPayload;
       dragPayloadRef.current = null;
       setDragPayload(null);
@@ -4017,6 +4375,8 @@ export default function App() {
 
   const handleDesktopDropToPivotTarget = useCallback(
     async (targetFolderId: string, copyInsteadOfMove: boolean, folderName?: string) => {
+      internalDropHandledRef.current = true;
+      setNativeOutboundDragActive(false);
       const activeDrag = dragPayloadRef.current ?? dragPayload;
       dragPayloadRef.current = null;
       setDragPayload(null);
@@ -4118,6 +4478,8 @@ export default function App() {
 
   const handlePivotDropToTarget = useCallback(
     async (targetFolderId: string, copyInsteadOfMove: boolean) => {
+      internalDropHandledRef.current = true;
+      setNativeOutboundDragActive(false);
       const activeDrag = dragPayloadRef.current ?? dragPayload;
       dragPayloadRef.current = null;
       setDragPayload(null);
@@ -4214,6 +4576,8 @@ export default function App() {
 
   const handlePivotDropToDesktopTarget = useCallback(
     async (targetDirPath: string, copyInsteadOfMove: boolean, driveLabel?: string) => {
+      internalDropHandledRef.current = true;
+      setNativeOutboundDragActive(false);
       const activeDrag = dragPayloadRef.current ?? dragPayload;
       dragPayloadRef.current = null;
       setDragPayload(null);
@@ -4276,9 +4640,18 @@ export default function App() {
     [clearSelection, dragPayload, files, notify, refreshData]
   );
 
-  // Global external OS file/folder drag tracking + internal drag safety net + prevent unintended drop navigation
+  // Global external OS file/folder drag tracking + native outbound drag cleanup + prevent unintended drop navigation
   useEffect(() => {
     let dragDepth = 0;
+
+    const clearAllDragState = () => {
+      dragDepth = 0;
+      setNativeOutboundDragActive(false);
+      dragPayloadRef.current = null;
+      setDragPayload(null);
+      setExternalFileDrag(false);
+      setDropTargetKey(null);
+    };
 
     const handleWindowDragEnter = (e: DragEvent) => {
       if (!isExternalFileDrag(e, Boolean(dragPayloadRef.current))) return;
@@ -4306,11 +4679,13 @@ export default function App() {
     };
 
     const handleWindowDragEnd = () => {
-      dragDepth = 0;
-      dragPayloadRef.current = null;
-      setDragPayload(null);
-      setExternalFileDrag(false);
-      setDropTargetKey(null);
+      clearAllDragState();
+    };
+
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      if (e.buttons === 0 && (dragPayloadRef.current || isNativeOutboundDragActive())) {
+        clearAllDragState();
+      }
     };
 
     const handleWindowDrop = (e: DragEvent) => {
@@ -4323,6 +4698,7 @@ export default function App() {
       setTimeout(() => {
         setExternalFileDrag(false);
         setDropTargetKey(null);
+        setNativeOutboundDragActive(false);
         if (!isExt) {
           dragPayloadRef.current = null;
           setDragPayload(null);
@@ -4330,19 +4706,36 @@ export default function App() {
       }, 0);
     };
 
+    const unsubNativeDragEnded =
+      typeof window !== 'undefined' && window.pivotDesktop?.onNativeDragEnded
+        ? window.pivotDesktop.onNativeDragEnded(() => {
+            clearAllDragState();
+            if (!internalDropHandledRef.current && desktopDriveStateRef.current) {
+              const snap = desktopDriveStateRef.current;
+              window.setTimeout(() => {
+                void openDesktopDrivePath(snap.drive, snap.currentPath);
+                void refreshData();
+              }, 220);
+            }
+          })
+        : () => {};
+
     window.addEventListener('dragenter', handleWindowDragEnter);
     window.addEventListener('dragover', handleWindowDragOver);
     window.addEventListener('dragleave', handleWindowDragLeave);
     window.addEventListener('dragend', handleWindowDragEnd);
+    window.addEventListener('mousemove', handleWindowMouseMove);
     window.addEventListener('drop', handleWindowDrop, true);
     return () => {
+      unsubNativeDragEnded();
       window.removeEventListener('dragenter', handleWindowDragEnter);
       window.removeEventListener('dragover', handleWindowDragOver);
       window.removeEventListener('dragleave', handleWindowDragLeave);
       window.removeEventListener('dragend', handleWindowDragEnd);
+      window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('drop', handleWindowDrop, true);
     };
-  }, []);
+  }, [openDesktopDrivePath, refreshData]);
 
   const handleExternalDropToDesktopDir = useCallback(
     async (e: React.DragEvent, targetDirPath: string, driveLabel?: string) => {
@@ -4972,7 +5365,10 @@ export default function App() {
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 min-w-0">
                       <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
-                        {desktopDriveState.drive.label} ({desktopDriveState.drive.letter})
+                        {desktopDriveState.drive.isMtp ||
+                        desktopDriveState.drive.driveType === 'mobile-usb'
+                          ? desktopDriveState.drive.label
+                          : `${desktopDriveState.drive.label} (${desktopDriveState.drive.letter})`}
                       </h2>
                       <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
                         · {desktopDriveState.drive.mediaKind} · {sortedDesktopItems.length} élément{sortedDesktopItems.length > 1 ? 's' : ''}
@@ -5070,9 +5466,11 @@ export default function App() {
                           </React.Fragment>
                         );
                       })}
-                      <span className="text-slate-400 shrink-0 pl-1.5 font-sans">
-                        · Restant : {formatBytes(desktopDriveState.drive.freeBytes)}
-                      </span>
+                      {desktopDriveState.drive.totalBytes > 0 && (
+                        <span className="text-slate-400 shrink-0 pl-1.5 font-sans">
+                          · Restant : {formatBytes(desktopDriveState.drive.freeBytes)}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -5348,8 +5746,12 @@ export default function App() {
                             : 'bg-white text-slate-700 border-sky-200'
                         }`}
                       >
-                        <HardDrive className="w-3 h-3" />
-                        <span>{drv.letter}</span>
+                        {drv.isMtp || drv.driveType === 'mobile-usb' ? (
+                          <Smartphone className="w-3 h-3" />
+                        ) : (
+                          <HardDrive className="w-3 h-3" />
+                        )}
+                        <span>{drv.isMtp ? drv.label : drv.letter}</span>
                       </div>
                     );
                   })}
@@ -5462,11 +5864,13 @@ export default function App() {
                 <p className="text-xs">{desktopDriveState.error}</p>
               </div>
             ) : sortedDesktopItems.length === 0 ? (
-              <div className="py-14 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
+              <div className="py-14 px-4 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
                 <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
                 <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
-                <p className="text-xs text-slate-500">
-                  Clic droit pour coller ou créer un nouveau dossier.
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  {desktopDriveState.drive.isMtp || desktopDriveState.drive.driveType === 'mobile-usb'
+                    ? 'Si votre téléphone vient d’être branché en USB, déverrouillez son écran et activez le transfert de fichiers (MTP), puis cliquez sur Actualiser.'
+                    : 'Clic droit pour coller ou créer un nouveau dossier.'}
                 </p>
               </div>
             ) : viewMode === 'list' ? (
@@ -5492,7 +5896,7 @@ export default function App() {
                           selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
                             ? Array.from(selectedDesktopPaths)
                             : [item.path];
-                        beginInternalDrag(e, { sourceKind: 'desktop', paths });
+                        beginInternalDrag(e, { sourceKind: 'desktop', paths }, paths);
                       }}
                       onDragEnd={endInternalDrag}
                       onDragOver={(e) => {
@@ -5726,7 +6130,7 @@ export default function App() {
                           selectedDesktopPaths.has(item.path) && selectedDesktopPaths.size > 0
                             ? Array.from(selectedDesktopPaths)
                             : [item.path];
-                        beginInternalDrag(e, { sourceKind: 'desktop', paths });
+                        beginInternalDrag(e, { sourceKind: 'desktop', paths }, paths);
                       }}
                       onDragEnd={endInternalDrag}
                       onDragOver={(e) => {
@@ -7527,7 +7931,13 @@ export default function App() {
                         );
                       })}
                       {desktopDrives.map((drive) => {
+                        const isMtpDrive = Boolean(
+                          drive.isMtp || drive.driveType === 'mobile-usb'
+                        );
                         const drvDropKey = `pivot-pc-drv::${drive.rootPath}`;
+                        const driveTitle = isMtpDrive
+                          ? drive.label
+                          : `${drive.label} (${drive.letter})`;
                         return (
                           <button
                             key={drive.rootPath}
@@ -7564,7 +7974,7 @@ export default function App() {
                                 void handleExternalDropToDesktopDir(
                                   e,
                                   drive.rootPath,
-                                  `${drive.label} (${drive.letter})`
+                                  driveTitle
                                 );
                                 return;
                               }
@@ -7574,18 +7984,32 @@ export default function App() {
                                 void handlePivotDropToDesktopTarget(
                                   drive.rootPath,
                                   e.ctrlKey || e.metaKey || e.altKey,
-                                  `${drive.label} (${drive.letter})`
+                                  driveTitle
                                 );
                               }
                             }}
                             className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                               dropTargetKey === drvDropKey
                                 ? 'bg-sky-600 border-sky-600 text-white ring-2 ring-sky-400'
+                                : isMtpDrive
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-950 hover:bg-emerald-100'
                                 : 'bg-white border-sky-200 text-slate-900 hover:bg-sky-50'
                             }`}
                           >
-                            <HardDrive className={`w-3.5 h-3.5 ${dropTargetKey === drvDropKey ? 'text-white' : 'text-sky-600'}`} />
-                            {drive.label} ({drive.letter})
+                            {isMtpDrive ? (
+                              <Smartphone
+                                className={`w-3.5 h-3.5 ${
+                                  dropTargetKey === drvDropKey ? 'text-white' : 'text-emerald-600'
+                                }`}
+                              />
+                            ) : (
+                              <HardDrive
+                                className={`w-3.5 h-3.5 ${
+                                  dropTargetKey === drvDropKey ? 'text-white' : 'text-sky-600'
+                                }`}
+                              />
+                            )}
+                            {driveTitle}
                           </button>
                         );
                       })}
@@ -7702,13 +8126,21 @@ export default function App() {
                     <div
                       key={item.id}
                       draggable={!item.isSystem && !item.trashed}
+                      onMouseEnter={() => handleMouseEnterForPivotDrag(item)}
+                      onPointerDown={(e) => {
+                        if (e.button === 0) handlePointerDownForPivotDrag(item);
+                      }}
                       onDragStart={(e) => {
                         if (item.isSystem || item.trashed) return;
                         const ids =
                           selectedIds.has(item.id) && selectedIds.size > 0
                             ? Array.from(selectedIds)
                             : [item.id];
-                        beginInternalDrag(e, { sourceKind: 'pivot', ids });
+                        beginInternalDrag(
+                          e,
+                          { sourceKind: 'pivot', ids },
+                          resolveImmediateDiskPathsForPivot(ids) ?? undefined
+                        );
                       }}
                       onDragEnd={endInternalDrag}
                       onDragOver={(e) => {
@@ -7981,13 +8413,21 @@ export default function App() {
                     <div
                       key={item.id}
                       draggable={!item.isSystem && !item.trashed}
+                      onMouseEnter={() => handleMouseEnterForPivotDrag(item)}
+                      onPointerDown={(e) => {
+                        if (e.button === 0) handlePointerDownForPivotDrag(item);
+                      }}
                       onDragStart={(e) => {
                         if (item.isSystem || item.trashed) return;
                         const ids =
                           selectedIds.has(item.id) && selectedIds.size > 0
                             ? Array.from(selectedIds)
                             : [item.id];
-                        beginInternalDrag(e, { sourceKind: 'pivot', ids });
+                        beginInternalDrag(
+                          e,
+                          { sourceKind: 'pivot', ids },
+                          resolveImmediateDiskPathsForPivot(ids) ?? undefined
+                        );
                       }}
                       onDragEnd={endInternalDrag}
                       onDragOver={(e) => {
@@ -8658,14 +9098,14 @@ export default function App() {
               </div>
             )}
 
-            {/* PC Hard Drives (HDD / SSD / NVMe / USB) on Windows Desktop & Web */}
-            {!isNativeAndroidDevice() && (
+            {/* PC Hard Drives & USB Mobile Devices on Windows Desktop / Web, or Full Mobile Directory on Android */}
+            {!isNativeAndroidDevice() ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <HardDrive className="w-4 h-4 text-sky-600" />
                     <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                      Disques durs &amp; lecteurs PC (
+                      Disques PC &amp; mobiles USB (
                       {isElectronDesktop() ? desktopDrives.length : linkedWebFolders.length})
                     </h2>
                   </div>
@@ -8727,6 +9167,9 @@ export default function App() {
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                       {desktopDrives.map((drive) => {
+                        const isMtpDrive = Boolean(
+                          drive.isMtp || drive.driveType === 'mobile-usb'
+                        );
                         const pct =
                           drive.totalBytes > 0
                             ? Math.min(
@@ -8739,18 +9182,24 @@ export default function App() {
                             ? 'bg-rose-500'
                             : pct >= 75
                             ? 'bg-amber-500'
-                            : 'bg-sky-600';
-                        const iconBg =
-                          drive.mediaKind === 'NVMe'
-                            ? 'bg-indigo-600'
-                            : drive.mediaKind === 'SSD'
-                            ? 'bg-sky-600'
-                            : drive.mediaKind === 'HDD'
-                            ? 'bg-amber-600'
-                            : drive.mediaKind === 'USB'
+                            : isMtpDrive
                             ? 'bg-emerald-600'
-                            : 'bg-slate-600';
+                            : 'bg-sky-600';
+                        const iconBg = isMtpDrive
+                          ? 'bg-emerald-600'
+                          : drive.mediaKind === 'NVMe'
+                          ? 'bg-indigo-600'
+                          : drive.mediaKind === 'SSD'
+                          ? 'bg-sky-600'
+                          : drive.mediaKind === 'HDD'
+                          ? 'bg-amber-600'
+                          : drive.mediaKind === 'USB'
+                          ? 'bg-emerald-600'
+                          : 'bg-slate-600';
                         const drvDropKey = `home-drv::${drive.rootPath}`;
+                        const driveDisplayName = isMtpDrive
+                          ? drive.label
+                          : `${drive.label} (${drive.letter})`;
                         return (
                           <button
                             key={drive.rootPath}
@@ -8787,7 +9236,7 @@ export default function App() {
                                 void handleExternalDropToDesktopDir(
                                   e,
                                   drive.rootPath,
-                                  `${drive.label} (${drive.letter})`
+                                  driveDisplayName
                                 );
                                 return;
                               }
@@ -8797,13 +9246,15 @@ export default function App() {
                                 void handlePivotDropToDesktopTarget(
                                   drive.rootPath,
                                   e.ctrlKey || e.metaKey || e.altKey,
-                                  `${drive.label} (${drive.letter})`
+                                  driveDisplayName
                                 );
                               }
                             }}
                             className={`group rounded-xl border transition-all p-3.5 text-left space-y-2.5 ${
                               dropTargetKey === drvDropKey
                                 ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
+                                : isMtpDrive
+                                ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/70'
                                 : 'bg-white border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/20'
                             }`}
                           >
@@ -8812,43 +9263,64 @@ export default function App() {
                                 <div
                                   className={`w-9 h-9 rounded-lg ${iconBg} text-white flex items-center justify-center shrink-0`}
                                 >
-                                  <HardDrive className="w-4 h-4" />
+                                  {isMtpDrive ? (
+                                    <Smartphone className="w-4 h-4" />
+                                  ) : (
+                                    <HardDrive className="w-4 h-4" />
+                                  )}
                                 </div>
                                 <div className="min-w-0">
                                   <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                                    {drive.label} ({drive.letter})
+                                    {driveDisplayName}
                                   </p>
                                   <p className="text-[11px] text-slate-500 truncate">
-                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'} · {formatBytes(drive.totalBytes)}
+                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'}
+                                    {drive.totalBytes > 0
+                                      ? ` · ${formatBytes(drive.totalBytes)}`
+                                      : ''}
                                     {drive.health?.temperatureC != null
                                       ? ` · ${drive.health.temperatureC} °C`
                                       : ''}
                                   </p>
                                 </div>
                               </div>
-                              <span className="text-xs font-mono font-semibold text-slate-700 tabular-nums shrink-0">
-                                {pct}%
-                              </span>
+                              {drive.totalBytes > 0 ? (
+                                <span className="text-xs font-mono font-semibold text-slate-700 tabular-nums shrink-0">
+                                  {pct}%
+                                </span>
+                              ) : isMtpDrive ? (
+                                <span className="text-[11px] font-semibold text-emerald-700 shrink-0">
+                                  USB
+                                </span>
+                              ) : null}
                             </div>
 
-                            <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                              <div
-                                className={`h-full ${barColor} rounded-full transition-all`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
+                            {drive.totalBytes > 0 ? (
+                              <>
+                                <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                                  <div
+                                    className={`h-full ${barColor} rounded-full transition-all`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
 
-                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                              <span className="text-slate-600 font-medium">
-                                Utilisé :{' '}
-                                <strong className="text-slate-900">
-                                  {formatBytes(drive.usedBytes)}
-                                </strong>
-                              </span>
-                              <span className="text-emerald-700 font-semibold">
-                                Restant : {formatBytes(drive.freeBytes)}
-                              </span>
-                            </div>
+                                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                                  <span className="text-slate-600 font-medium">
+                                    Utilisé :{' '}
+                                    <strong className="text-slate-900">
+                                      {formatBytes(drive.usedBytes)}
+                                    </strong>
+                                  </span>
+                                  <span className="text-emerald-700 font-semibold">
+                                    Restant : {formatBytes(drive.freeBytes)}
+                                  </span>
+                                </div>
+                              </>
+                            ) : (
+                              <p className="text-[11px] text-emerald-800 truncate">
+                                {drive.note || 'Stockage mobile détecté automatiquement en USB'}
+                              </p>
+                            )}
                           </button>
                         );
                       })}
@@ -8914,6 +9386,126 @@ export default function App() {
                     </div>
                   </div>
                 )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Smartphone className="w-4 h-4 text-amber-600 shrink-0" />
+                    <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 truncate">
+                      Répertoire complet du mobile ({mobileRoots.roots.length || 1})
+                    </h2>
+                  </div>
+                  {!mobileRoots.allFilesAccess && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runDeviceSync({
+                          requestPermission: true,
+                          openAllFilesSettings: true,
+                        })
+                      }
+                      className="h-8 px-2.5 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
+                    >
+                      Autoriser tout
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {(mobileRoots.roots.length > 0
+                    ? mobileRoots.roots
+                    : [
+                        {
+                          id: 'primary',
+                          label: 'Stockage interne',
+                          path: '/storage/emulated/0',
+                          kind: 'internal' as const,
+                          totalBytes: 0,
+                          freeBytes: 0,
+                        },
+                      ]
+                  ).map((root) => (
+                    <button
+                      key={root.id}
+                      type="button"
+                      onClick={() => {
+                        setMobileNavStack([]);
+                        void openMobileFolderPath({
+                          dirPath: root.path,
+                          rootLabel: root.label,
+                          pushHistory: false,
+                        });
+                      }}
+                      className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 hover:bg-amber-50/40 transition-all p-3 text-left flex items-center gap-2.5"
+                    >
+                      <div className="w-9 h-9 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
+                        <Smartphone className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                          {root.label}
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-500 truncate">
+                          {root.path}
+                        </p>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                    </button>
+                  ))}
+
+                  {mobileRoots.safTrees.map((tree) => (
+                    <button
+                      key={tree.uri}
+                      type="button"
+                      onClick={() => {
+                        setMobileNavStack([]);
+                        void openMobileFolderPath({
+                          safTreeUri: tree.uri,
+                          documentId: tree.documentId,
+                          rootLabel: tree.label,
+                          pushHistory: false,
+                        });
+                      }}
+                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 hover:bg-sky-50/40 transition-all p-3 text-left flex items-center gap-2.5"
+                    >
+                      <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
+                        <FolderOpen className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
+                          {tree.label}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          Dossier système autorisé
+                        </p>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                    </button>
+                  ))}
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const summary = await linkAndroidSafFolder();
+                      await refreshData();
+                      notify(summary.message);
+                    }}
+                    className="rounded-xl bg-amber-50/70 border border-dashed border-amber-300 hover:bg-amber-100/60 p-3 text-left flex items-center gap-2.5 transition-all"
+                  >
+                    <div className="w-9 h-9 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                      <Plus className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-amber-950 truncate">
+                        Ajouter un dossier système
+                      </p>
+                      <p className="text-[11px] text-amber-800/80 truncate">
+                        Android/data, carte SD ou OTG
+                      </p>
+                    </div>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -9002,13 +9594,21 @@ export default function App() {
                       <div
                         key={docItem.id}
                         draggable={!docItem.isSystem && !docItem.trashed}
+                        onMouseEnter={() => handleMouseEnterForPivotDrag(docItem)}
+                        onPointerDown={(e) => {
+                          if (e.button === 0) handlePointerDownForPivotDrag(docItem);
+                        }}
                         onDragStart={(e) => {
                           if (docItem.isSystem || docItem.trashed) return;
                           const ids =
                             selectedIds.has(docItem.id) && selectedIds.size > 0
                               ? Array.from(selectedIds)
                               : [docItem.id];
-                          beginInternalDrag(e, { sourceKind: 'pivot', ids });
+                          beginInternalDrag(
+                            e,
+                            { sourceKind: 'pivot', ids },
+                            resolveImmediateDiskPathsForPivot(ids) ?? undefined
+                          );
                         }}
                         onDragEnd={endInternalDrag}
                         onContextMenu={(e) => {
@@ -9260,11 +9860,20 @@ export default function App() {
                         onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
                         onDragOver={(e) => {
                           const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          e.dataTransfer.dropEffect = 'copy';
-                          setDropTargetKey(libUfDropKey);
+                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            setDropTargetKey(libUfDropKey);
+                            return;
+                          }
+                          if (activeDrag?.sourceKind === 'pivot') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect =
+                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                            setDropTargetKey(libUfDropKey);
+                          }
                         }}
                         onDragLeave={(e) => {
                           if (
@@ -9276,8 +9885,19 @@ export default function App() {
                         }}
                         onDrop={(e) => {
                           const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                          void handleExternalDropToDesktopDir(e, uf.path, uf.label);
+                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                            void handleExternalDropToDesktopDir(e, uf.path, uf.label);
+                            return;
+                          }
+                          if (activeDrag?.sourceKind === 'pivot') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handlePivotDropToDesktopTarget(
+                              uf.path,
+                              e.ctrlKey || e.metaKey || e.altKey,
+                              uf.label
+                            );
+                          }
                         }}
                         className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
                           dropTargetKey === libUfDropKey
@@ -9298,7 +9918,13 @@ export default function App() {
                     );
                   })}
                   {desktopDrives.map((drive) => {
+                    const isMtpDrive = Boolean(
+                      drive.isMtp || drive.driveType === 'mobile-usb'
+                    );
                     const libDrvDropKey = `lib-drv::${drive.rootPath}`;
+                    const driveTitle = isMtpDrive
+                      ? drive.label
+                      : `${drive.label} (${drive.letter})`;
                     return (
                       <button
                         key={drive.rootPath}
@@ -9306,11 +9932,20 @@ export default function App() {
                         onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
                         onDragOver={(e) => {
                           const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          e.dataTransfer.dropEffect = 'copy';
-                          setDropTargetKey(libDrvDropKey);
+                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            setDropTargetKey(libDrvDropKey);
+                            return;
+                          }
+                          if (activeDrag?.sourceKind === 'pivot') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect =
+                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                            setDropTargetKey(libDrvDropKey);
+                          }
                         }}
                         onDragLeave={(e) => {
                           if (
@@ -9322,26 +9957,45 @@ export default function App() {
                         }}
                         onDrop={(e) => {
                           const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                          void handleExternalDropToDesktopDir(
-                            e,
-                            drive.rootPath,
-                            `${drive.label} (${drive.letter})`
-                          );
+                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                            void handleExternalDropToDesktopDir(
+                              e,
+                              drive.rootPath,
+                              driveTitle
+                            );
+                            return;
+                          }
+                          if (activeDrag?.sourceKind === 'pivot') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handlePivotDropToDesktopTarget(
+                              drive.rootPath,
+                              e.ctrlKey || e.metaKey || e.altKey,
+                              driveTitle
+                            );
+                          }
                         }}
                         className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
                           dropTargetKey === libDrvDropKey
                             ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
+                            : isMtpDrive
+                            ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:shadow-xs'
                             : 'bg-white border-sky-200 hover:border-sky-400 hover:shadow-xs'
                         }`}
                       >
-                        <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
+                        {isMtpDrive ? (
+                          <Smartphone className="w-5 h-5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
+                        )}
                         <div className="min-w-0">
                           <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                            {drive.label} ({drive.letter})
+                            {driveTitle}
                           </p>
                           <p className="text-[11px] font-mono text-slate-500 truncate">
-                            {drive.rootPath} · {formatBytes(drive.freeBytes)} libre
+                            {isMtpDrive
+                              ? drive.note || 'Mobile USB (MTP)'
+                              : `${drive.rootPath} · ${formatBytes(drive.freeBytes)} libre`}
                           </p>
                         </div>
                       </button>
@@ -9358,11 +10012,20 @@ export default function App() {
                     }
                     onDragOver={(e) => {
                       const activeDrag = dragPayloadRef.current ?? dragPayload;
-                      if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.dataTransfer.dropEffect = 'copy';
-                      setDropTargetKey('lib-primary');
+                      if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                        setDropTargetKey('lib-primary');
+                        return;
+                      }
+                      if (activeDrag?.sourceKind === 'pivot') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect =
+                          e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                        setDropTargetKey('lib-primary');
+                      }
                     }}
                     onDragLeave={(e) => {
                       if (
@@ -9374,12 +10037,22 @@ export default function App() {
                     }}
                     onDrop={(e) => {
                       const activeDrag = dragPayloadRef.current ?? dragPayload;
-                      if (!isExternalFileDrag(e, Boolean(activeDrag))) return;
-                      void handleExternalDropToPivotFolder(
-                        e,
-                        ROOT_IDS.PRIMARY,
-                        'Stockage principal'
-                      );
+                      if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                        void handleExternalDropToPivotFolder(
+                          e,
+                          ROOT_IDS.PRIMARY,
+                          'Stockage principal'
+                        );
+                        return;
+                      }
+                      if (activeDrag?.sourceKind === 'pivot') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void handlePivotDropToTarget(
+                          ROOT_IDS.PRIMARY,
+                          e.ctrlKey || e.metaKey || e.altKey
+                        );
+                      }
                     }}
                     className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
                       dropTargetKey === 'lib-primary'
