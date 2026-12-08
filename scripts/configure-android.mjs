@@ -322,11 +322,16 @@ import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo1;
 import com.rapid7.client.dcerpc.transport.RPCTransport;
 import com.rapid7.client.dcerpc.transport.SMBTransportFactories;
 import java.util.EnumSet;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import javax.net.SocketFactory;
 import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 @CapacitorPlugin(
     name = "PivotDeviceSync",
@@ -2270,6 +2275,36 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return isPrivateLanIpv4(ip) || isTailscaleCgnatIpv4(ip);
     }
 
+    private String normalizeSmbHost(String rawHost) {
+        if (rawHost == null) return "";
+        String clean = rawHost.trim().replaceFirst("^(?i)smb://", "").replaceAll("^[\\\\\\\\/]+", "");
+        int slash = clean.indexOf('/');
+        int bslash = clean.indexOf('\\\\');
+        int cut = (slash >= 0 && bslash >= 0) ? Math.min(slash, bslash) : Math.max(slash, bslash);
+        if (cut > 0) clean = clean.substring(0, cut);
+        if (clean.matches("^[^:]+:\\\\d+$")) {
+            clean = clean.replaceFirst(":\\\\d+$", "");
+        }
+        return clean.trim();
+    }
+
+    private SSLSocketFactory getLanOrTailscaleSslSocketFactory() {
+        try {
+            TrustManager[] trustAllLocal = new TrustManager[] {
+                new X509TrustManager() {
+                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                }
+            };
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, trustAllLocal, new SecureRandom());
+            return sc.getSocketFactory();
+        } catch (Exception ignored) {
+            return (SSLSocketFactory) SSLSocketFactory.getDefault();
+        }
+    }
+
     private String formatIntIpv4(int ipInt) {
         if (ipInt == 0) return null;
         return (ipInt & 0xff) + "." + ((ipInt >> 8) & 0xff) + "." + ((ipInt >> 16) & 0xff) + "." + ((ipInt >> 24) & 0xff);
@@ -2360,6 +2395,54 @@ public class PivotDeviceSyncPlugin extends Plugin {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    private String getDeviceTailscaleIpv4() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                Network[] allNets = cm.getAllNetworks();
+                if (allNets != null) {
+                    for (Network net : allNets) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            LinkProperties lp = cm.getLinkProperties(net);
+                            if (lp != null) {
+                                for (LinkAddress la : lp.getLinkAddresses()) {
+                                    InetAddress addr = la.getAddress();
+                                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                                        String ip = addr.getHostAddress();
+                                        if (isTailscaleCgnatIpv4(ip)) return ip;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = iface.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) {
+                        continue;
+                    }
+                    String ip = addr.getHostAddress();
+                    if (isTailscaleCgnatIpv4(ip)) {
+                        return ip;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private String getDeviceDisplayLabel() {
@@ -2470,6 +2553,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             long contentLength = -1;
             String acceptHeader = "";
             String rangeHeader = null;
+            String hostHeader = null;
             String xFileName = null;
             String xRelDir = null;
             for (int i = 1; i < lines.length; i++) {
@@ -2483,6 +2567,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     acceptHeader = v.toLowerCase(Locale.ROOT);
                 } else if (k.equals("range")) {
                     rangeHeader = v.toLowerCase(Locale.ROOT);
+                } else if (k.equals("host")) {
+                    hostHeader = v;
                 } else if (k.equals("x-file-name")) {
                     xFileName = URLDecoder.decode(v, "UTF-8");
                 } else if (k.equals("x-relative-dir")) {
@@ -2694,7 +2780,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
 
             String ip = getDeviceLocalIpv4();
-            String baseUrl = "http://" + (ip != null ? ip : "127.0.0.1") + ":" + wifiSharePort;
+            String tailscaleIp = getDeviceTailscaleIpv4();
+            String preferredIp = ip != null ? ip : tailscaleIp;
+            String safeHostHeader = (hostHeader != null && hostHeader.matches("^[a-zA-Z0-9.:\\\\[\\\\]-]+$")) ? hostHeader : null;
+            String baseUrl = safeHostHeader != null
+                ? ("http://" + safeHostHeader)
+                : ("http://" + (preferredIp != null ? preferredIp : "127.0.0.1") + ":" + wifiSharePort);
             boolean wantsJson = acceptHeader.contains("application/json") || queryStr.contains("format=json") || reqPath.startsWith("/folder/");
 
             if (reqPath.equals("/") || reqPath.equals("/index.html")) {
@@ -2892,11 +2983,16 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private JSObject buildWifiShareStatusObject() {
         JSObject ret = new JSObject();
-        String ip = getDeviceLocalIpv4();
+        String localIp = getDeviceLocalIpv4();
+        String tailscaleIp = getDeviceTailscaleIpv4();
+        String ip = localIp != null ? localIp : tailscaleIp;
         ret.put("running", wifiShareRunning);
         ret.put("ip", ip);
+        ret.put("localIp", localIp);
+        ret.put("tailscaleIp", tailscaleIp);
         ret.put("port", wifiSharePort);
         ret.put("url", (wifiShareRunning && ip != null) ? ("http://" + ip + ":" + wifiSharePort) : null);
+        ret.put("tailscaleUrl", (wifiShareRunning && tailscaleIp != null) ? ("http://" + tailscaleIp + ":" + wifiSharePort) : null);
         ret.put("deviceName", getDeviceDisplayLabel());
         ret.put("sharedCount", sharedFileIndex.size());
         return ret;
@@ -3070,20 +3166,16 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private Socket connectLanSocket(String host, int port, int timeoutMs, Network wifiNet, boolean retryOnTimeout) throws Exception {
         if (wifiNet != null && isPrivateLanIpv4(host)) {
             Socket wifiSock = null;
+            int wifiTimeout = retryOnTimeout ? Math.min(timeoutMs, 1500) : timeoutMs;
             try {
                 wifiSock = wifiNet.getSocketFactory().createSocket();
-                wifiSock.connect(new InetSocketAddress(host, port), timeoutMs);
+                wifiSock.connect(new InetSocketAddress(host, port), wifiTimeout);
                 return wifiSock;
-            } catch (java.net.ConnectException refusedEx) {
-                if (wifiSock != null) {
-                    try { wifiSock.close(); } catch (Exception ignored) {}
-                }
-                throw refusedEx;
             } catch (Exception firstEx) {
                 if (wifiSock != null) {
                     try { wifiSock.close(); } catch (Exception ignored) {}
                 }
-                if (!retryOnTimeout && (firstEx instanceof SocketTimeoutException)) {
+                if (!retryOnTimeout) {
                     throw firstEx;
                 }
             }
@@ -3360,6 +3452,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
     @PluginMethod
     public void getLocalNetworkInfo(PluginCall call) {
         String localIp = getDeviceLocalIpv4();
+        String tailscaleIp = getDeviceTailscaleIpv4();
+        String effectiveIp = localIp != null ? localIp : tailscaleIp;
         String subnet = null;
         if (isPrivateLanIpv4(localIp)) {
             String[] parts = localIp.split("\\\\.");
@@ -3368,7 +3462,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
         }
         JSObject res = new JSObject();
-        res.put("localIp", localIp);
+        res.put("localIp", effectiveIp);
+        res.put("lanIp", localIp);
+        res.put("tailscaleIp", tailscaleIp);
         res.put("subnet", subnet);
         call.resolve(res);
     }
@@ -3463,13 +3559,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
             final Set<String> priorityProbedIps = ConcurrentHashMap.newKeySet();
             final Map<String, String> netbiosNames = new ConcurrentHashMap<>();
             final String ownIpRef = localIp;
+            final String ownTailscaleIpRef = getDeviceTailscaleIpv4();
             final String subnetRef = subnet;
 
             final class Recorder {
                 void add(String host, int port, String customName, String customProto, int latencyMs, String serviceType) {
                     if (host == null || host.isEmpty() || !isLanOrVpnIpv4(host)) return;
-                    if (wifiShareRunning && host.equals(ownIpRef) && port == wifiSharePort) return;
-                    if (host.equals(ownIpRef) && port == wifiSharePort) return;
+                    if ((host.equals(ownIpRef) || host.equals(ownTailscaleIpRef)) && port == wifiSharePort) return;
                     liveIps.add(host);
                     String key = host + ":" + port;
                     JSObject existing = foundMap.get(key);
@@ -4656,13 +4752,21 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
                     Socket sock;
                     if ("https".equals(proto)) {
-                        SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                        boolean isLocalOrTailscaleIp = isLanOrVpnIpv4(host) || host.toLowerCase(Locale.ROOT).endsWith(".local");
+                        SSLSocketFactory factory = isLocalOrTailscaleIp
+                            ? getLanOrTailscaleSslSocketFactory()
+                            : (SSLSocketFactory) SSLSocketFactory.getDefault();
                         Socket raw = connectLanSocket(host, port, 15000, wifiNet, true);
                         raw.setSoTimeout(25000);
                         SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
                         try {
                             SSLParameters sslParams = ssl.getSSLParameters();
-                            sslParams.setServerNames(Collections.singletonList(new SNIHostName(host)));
+                            if (!host.matches("^[0-9.]+$")) {
+                                sslParams.setServerNames(Collections.singletonList(new SNIHostName(host)));
+                            }
+                            if (!isLocalOrTailscaleIp && Build.VERSION.SDK_INT >= 24) {
+                                sslParams.setEndpointIdentificationAlgorithm("HTTPS");
+                            }
                             ssl.setSSLParameters(sslParams);
                         } catch (Exception ignored) {
                         }
@@ -4836,23 +4940,33 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private Connection openSmbConnectionWithConfig(
         SMBClient[] outClient,
-        String host,
+        String rawHost,
         int port,
         int soTimeoutSec,
         Network wifiNet,
         int dialectMode
     ) throws Exception {
+        String host = normalizeSmbHost(rawHost);
         int targetPort = port > 0 ? port : 445;
         if (wifiNet != null && isPrivateLanIpv4(host)) {
-            SMBClient wifiClient = null;
-            try {
-                wifiClient = new SMBClient(buildSmbConfig(soTimeoutSec, dialectMode, wifiNet.getSocketFactory()));
-                Connection conn = wifiClient.connect(host, targetPort);
-                outClient[0] = wifiClient;
-                return conn;
-            } catch (Exception firstEx) {
-                if (wifiClient != null) {
-                    try { wifiClient.close(); } catch (Exception ignored) {}
+            boolean wifiReachable = false;
+            try (Socket probe = wifiNet.getSocketFactory().createSocket()) {
+                probe.connect(new InetSocketAddress(host, targetPort), 1500);
+                wifiReachable = true;
+            } catch (Exception ignored) {
+                wifiReachable = false;
+            }
+            if (wifiReachable) {
+                SMBClient wifiClient = null;
+                try {
+                    wifiClient = new SMBClient(buildSmbConfig(soTimeoutSec, dialectMode, wifiNet.getSocketFactory()));
+                    Connection conn = wifiClient.connect(host, targetPort);
+                    outClient[0] = wifiClient;
+                    return conn;
+                } catch (Exception firstEx) {
+                    if (wifiClient != null) {
+                        try { wifiClient.close(); } catch (Exception ignored) {}
+                    }
                 }
             }
         }
@@ -5129,14 +5243,21 @@ public class PivotDeviceSyncPlugin extends Plugin {
     private String formatLanConnectionError(Exception ex, String host, int port, String contextLabel) {
         String raw = ex != null && ex.getMessage() != null ? ex.getMessage() : "";
         String lower = raw.toLowerCase(Locale.ROOT);
+        boolean isTailscale = isTailscaleCgnatIpv4(host) || (host != null && host.toLowerCase(Locale.ROOT).endsWith(".ts.net"));
         if (raw.startsWith("AUTH_REQUIRED:")) {
             return raw;
         }
+        if (ex instanceof java.net.UnknownHostException || lower.contains("unknownhost") || lower.contains("unable to resolve host")) {
+            return "Nom d’hôte introuvable (" + host + "). Si vous utilisez Tailscale MagicDNS, essayez l’adresse IP Tailscale directe (100.x.y.z) et vérifiez que le VPN Tailscale est bien actif sur Android (désactivez temporairement le DNS privé Android si besoin).";
+        }
         if (ex instanceof SocketTimeoutException || lower.contains("failed to connect") || lower.contains("timed out") || lower.contains("ehostunreach") || lower.contains("enetunreach")) {
+            if (isTailscale || isVpnActive()) {
+                return "Impossible de joindre " + host + " via Tailscale / réseau local. Vérifiez que Tailscale est connecté sur les deux appareils et que le pare-feu du serveur autorise le port " + (port > 0 ? port : 445) + ".";
+            }
             return "Impossible de joindre " + host + " sur le réseau Wi-Fi. Vérifiez que le PC ou serveur est allumé sur le même Wi-Fi, que le dernier fichier .apk est installé (et non uniquement la mise à jour OTA), et qu’Android autorise l’accès au réseau local pour Pivot (Paramètres → Applications → Pivot).";
         }
         if (ex instanceof java.net.ConnectException || lower.contains("econnrefused") || lower.contains("connection refused")) {
-            return "Connexion refusée par " + host + " (service réseau inactif sur ce port). Vérifiez que le partage de fichiers Windows / NAS est bien activé.";
+            return "Connexion refusée par " + host + " (service réseau inactif sur ce port). Vérifiez que le partage de fichiers Windows / NAS est bien activé" + (isTailscale ? " et qu’il écoute sur l’interface Tailscale." : ".");
         }
         if (!raw.isEmpty()) {
             return contextLabel + " : " + raw;
@@ -5705,7 +5826,17 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private HttpURLConnection openHttpStreamingConnection(String rawUrl, String method, JSObject headersObj, Network wifiNet) throws Exception {
         URL url = new URL(rawUrl);
-        HttpURLConnection conn = (wifiNet != null && isPrivateLanIpv4(url.getHost()))
+        boolean useWifiNet = false;
+        if (wifiNet != null && isPrivateLanIpv4(url.getHost())) {
+            int probePort = url.getPort() > 0 ? url.getPort() : ("https".equalsIgnoreCase(url.getProtocol()) ? 443 : 80);
+            try (Socket probe = wifiNet.getSocketFactory().createSocket()) {
+                probe.connect(new InetSocketAddress(url.getHost(), probePort), 1500);
+                useWifiNet = true;
+            } catch (Exception ignored) {
+                useWifiNet = false;
+            }
+        }
+        HttpURLConnection conn = useWifiNet
             ? (HttpURLConnection) wifiNet.openConnection(url)
             : (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);

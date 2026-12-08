@@ -56,6 +56,7 @@ import {
   browseWifiLanShare,
   createRemoteFolder,
   isElectronDesktop,
+  normalizeLanUrl,
 } from '../services/lanWifiService';
 import {
   createCloudFolder,
@@ -109,8 +110,18 @@ function resolveLanDirSubPath(
   }
   if (item.url) {
     try {
+      const baseParsed = new URL(normalizeLanUrl(conn.host, conn.port));
+      const basePathname = baseParsed.pathname.replace(/\/+$/, '');
       const parsed = new URL(item.url);
-      const rel = decodeURIComponent(parsed.pathname).replace(/^\/+|\/+$/g, '');
+      let pathname = decodeURIComponent(parsed.pathname);
+      if (
+        basePathname &&
+        (pathname.toLowerCase() === basePathname.toLowerCase() ||
+          pathname.toLowerCase().startsWith(`${basePathname.toLowerCase()}/`))
+      ) {
+        pathname = pathname.slice(basePathname.length);
+      }
+      const rel = pathname.replace(/^\/+|\/+$/g, '');
       if (rel) return rel;
     } catch {
       // Ignore malformed URL
@@ -331,7 +342,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                   targetPath,
                   target.conn.username,
                   target.conn.password,
-                  target.conn.anonymous
+                  target.conn.anonymous,
+                  target.conn.protocol
                 );
           setServerFolders(
             list

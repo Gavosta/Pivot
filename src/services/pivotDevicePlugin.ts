@@ -49,6 +49,9 @@ export interface NativeDiscoveredDevice {
 export interface WifiShareStatusResult {
   running: boolean;
   ip: string | null;
+  localIp?: string | null;
+  tailscaleIp?: string | null;
+  tailscaleUrl?: string | null;
   port: number;
   url: string | null;
   deviceName: string;
@@ -265,6 +268,8 @@ export interface PivotDeviceSyncPlugin {
   getWifiShareStatus(): Promise<WifiShareStatusResult>;
   getLocalNetworkInfo(): Promise<{
     localIp: string | null;
+    lanIp?: string | null;
+    tailscaleIp?: string | null;
     subnet: string | null;
   }>;
   discoverLanDevices(options?: { timeoutMs?: number }): Promise<{

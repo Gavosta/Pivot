@@ -103,6 +103,8 @@ export async function probeDesktopBridgeAvailability(): Promise<boolean> {
     hostname === '127.0.0.1' ||
     hostname === '[::1]' ||
     isPrivateIpv4(hostname) ||
+    isTailscaleIpv4(hostname) ||
+    hostname.endsWith('.ts.net') ||
     hostname.endsWith('.local') ||
     !hostname.includes('.');
   if (window.location.protocol === 'https:' || !isLocalHostOrLan) {
@@ -229,11 +231,25 @@ export function formatLanConnectionErrorMessage(
 ): string {
   const raw = err instanceof Error ? err.message : String(err || '');
   const lower = raw.toLowerCase();
+  const cleanHost = (host || '').trim();
+  const isTailscaleTarget =
+    isTailscaleIpv4(cleanHost) || cleanHost.toLowerCase().endsWith('.ts.net');
+
   if (lower.includes('not implemented') || lower.includes('unimplemented')) {
     return 'Module Wi-Fi natif absent de cette version d’APK : installez la dernière mise à jour APK pour activer le partage Wi-Fi.';
   }
   if (raw.startsWith('AUTH_REQUIRED:')) {
     return raw;
+  }
+  if (
+    lower.includes('unknownhost') ||
+    lower.includes('enotfound') ||
+    lower.includes('unable to resolve host') ||
+    lower.includes('no address associated with hostname')
+  ) {
+    if (isTailscaleTarget || cleanHost) {
+      return `Nom d’hôte introuvable (${cleanHost || host}). Si vous utilisez Tailscale MagicDNS, essayez l’adresse IP Tailscale directe (100.x.y.z) et vérifiez que Tailscale est actif sur cet appareil.`;
+    }
   }
   if (
     lower.includes('failed to connect') ||
@@ -242,12 +258,17 @@ export function formatLanConnectionErrorMessage(
     lower.includes('ehostunreach') ||
     lower.includes('enetunreach')
   ) {
-    const target = host ? ` (${host})` : '';
-    return `Impossible de joindre cet appareil${target} sur le Wi-Fi. Vérifiez qu’il est allumé sur le même réseau, installez le dernier fichier .apk (la mise à jour OTA seule ne modifie pas le module réseau Android), et vérifiez qu’Android autorise le réseau local pour Pivot.`;
+    const target = cleanHost ? ` (${cleanHost})` : '';
+    if (isTailscaleTarget) {
+      return `Impossible de joindre l’appareil Tailscale${target}. Vérifiez que Tailscale est bien connecté sur les deux appareils, que le pare-feu autorise le port demandé (ex : SMB 445 ou WebDAV) et que vous utilisez Pivot Desktop Windows ou l’APK Android (le navigateur web seul ne peut pas joindre une IP privée 100.x à distance).`;
+    }
+    return `Impossible de joindre cet appareil${target} sur le Wi-Fi. Vérifiez qu’il est allumé sur le même réseau (ou connecté via Tailscale), installez le dernier fichier .apk (la mise à jour OTA seule ne modifie pas le module réseau Android), et vérifiez qu’Android autorise le réseau local pour Pivot.`;
   }
   if (lower.includes('econnrefused') || lower.includes('connection refused')) {
-    const target = host ? ` (${host})` : '';
-    return `Connexion refusée par l’appareil${target}. Vérifiez que le partage de fichiers est bien activé sur cet ordinateur ou serveur.`;
+    const target = cleanHost ? ` (${cleanHost})` : '';
+    return `Connexion refusée par l’appareil${target}. Vérifiez que le partage de fichiers est bien activé sur cet ordinateur ou serveur${
+      isTailscaleTarget ? ' et qu’il écoute sur l’interface Tailscale' : ''
+    }.`;
   }
   return raw || fallback;
 }
@@ -264,16 +285,21 @@ export async function startWifiShareServer(
       const res = await fetch('/__pivot_desktop/network-info');
       const info = (await res.json()) as {
         localIp?: string | null;
+        tailscaleIp?: string | null;
         hostname?: string;
         shareRunning?: boolean;
         sharePort?: number;
       };
       const sharePort = info.sharePort || port;
+      const effectiveIp = info.localIp || info.tailscaleIp || null;
       return {
         running: Boolean(info.shareRunning),
-        ip: info.localIp || null,
+        ip: effectiveIp,
+        localIp: info.localIp || null,
+        tailscaleIp: info.tailscaleIp || null,
+        tailscaleUrl: info.tailscaleIp ? `http://${info.tailscaleIp}:${sharePort}` : null,
         port: sharePort,
-        url: info.localIp ? `http://${info.localIp}:${sharePort}` : null,
+        url: effectiveIp ? `http://${effectiveIp}:${sharePort}` : null,
         deviceName: info.hostname || 'PC Windows',
       };
     } catch {
@@ -352,18 +378,187 @@ export async function getWifiShareStatus(): Promise<WifiShareStatusResult | null
   }
 }
 
+export function isTailscaleIpv4(ip: string): boolean {
+  const clean = ip.trim();
+  const parts = clean.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+export function isTailscaleHost(host: string): boolean {
+  const clean = host.trim().toLowerCase();
+  if (!clean) return false;
+  return isTailscaleIpv4(clean) || clean.endsWith('.ts.net');
+}
+
+export interface ParsedNetworkTarget {
+  host: string;
+  protocol?: NetworkConnection['protocol'];
+  port?: number;
+  shareName?: string;
+}
+
+export function parseNetworkTargetInput(
+  rawInput: string,
+  currentProtocol?: NetworkConnection['protocol'],
+  currentPort?: number
+): ParsedNetworkTarget {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return { host: '' };
+
+  // Handle Windows UNC path: \\100.64.1.2\Share\Sub or //100.64.1.2/Share
+  if (/^(\\\\|\/\/)[^\\/]+/.test(trimmed)) {
+    const normalized = trimmed.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = normalized.split('/').filter(Boolean);
+    const rawHost = parts[0] || '';
+    const sharePart = parts.slice(1).join('/');
+    const portMatch = rawHost.match(/^([^:]+):(\d+)$/);
+    return {
+      host: portMatch ? portMatch[1] : rawHost,
+      protocol: 'SMB',
+      port: portMatch ? Number.parseInt(portMatch[2], 10) || 445 : 445,
+      shareName: sharePart || undefined,
+    };
+  }
+
+  // Handle explicit protocol URLs: smb://, ftp://, sftp://, http://, https://, dav://, davs://
+  const schemeMatch = trimmed.match(/^(smb|ftp|sftp|http|https|webdav|dav|davs):\/\/(.+)$/i);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    const mappedScheme =
+      scheme === 'dav' || scheme === 'webdav'
+        ? 'http'
+        : scheme === 'davs'
+        ? 'https'
+        : scheme;
+    try {
+      const url = new URL(`${mappedScheme}://${schemeMatch[2]}`);
+      const cleanHost = url.hostname;
+      const parsedPort = url.port ? Number.parseInt(url.port, 10) : undefined;
+      const cleanPath = decodeURIComponent(url.pathname).replace(/^\/+|\/+$/g, '');
+      if (scheme === 'smb') {
+        return {
+          host: cleanHost,
+          protocol: 'SMB',
+          port: parsedPort || 445,
+          shareName: cleanPath || undefined,
+        };
+      }
+      if (scheme === 'ftp') {
+        return {
+          host: cleanHost,
+          protocol: 'FTP',
+          port: parsedPort || 21,
+        };
+      }
+      if (scheme === 'sftp') {
+        return {
+          host: cleanHost,
+          protocol: 'SFTP',
+          port: parsedPort || 22,
+        };
+      }
+      const effectivePort = parsedPort || (mappedScheme === 'https' ? 443 : 80);
+      const inferredProto: NetworkConnection['protocol'] =
+        scheme === 'dav' ||
+        scheme === 'davs' ||
+        scheme === 'webdav' ||
+        mappedScheme === 'https' ||
+        effectivePort === 5005 ||
+        effectivePort === 5006 ||
+        /\/(dav|webdav|remote\.php)/i.test(url.pathname)
+          ? 'WebDAV'
+          : currentProtocol === 'WebDAV' || currentProtocol === 'Wi-Fi (LAN)'
+          ? currentProtocol
+          : 'WebDAV';
+      const basePath = url.pathname.replace(/\/+$/, '');
+      const fullBaseUrl = `${url.origin}${basePath === '/' ? '' : basePath}`;
+      return {
+        host: fullBaseUrl,
+        protocol: inferredProto,
+        port: effectivePort,
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+
+  // Handle host:port[/path] without scheme (e.g. 100.64.1.2:5005 or 100.64.1.2:8765 or machine.ts.net:5005/dav)
+  const hpMatch = trimmed.match(/^([a-zA-Z0-9._-]+|\[[^\]]+\]):(\d{1,5})(\/.*)?$/);
+  if (hpMatch) {
+    const cleanHost = hpMatch[1].replace(/^\[|\]$/g, '');
+    const parsedPort = Number.parseInt(hpMatch[2], 10);
+    const tailPath = (hpMatch[3] || '').replace(/\/+$/, '');
+    if (parsedPort > 0 && parsedPort <= 65535) {
+      const inferredProto: NetworkConnection['protocol'] | undefined =
+        parsedPort === 445 || parsedPort === 139
+          ? 'SMB'
+          : parsedPort === 21 || parsedPort === 2121
+          ? 'FTP'
+          : parsedPort === 22
+          ? 'SFTP'
+          : parsedPort === 5005 || parsedPort === 5006 || parsedPort === 443
+          ? 'WebDAV'
+          : parsedPort === 8765
+          ? 'Wi-Fi (LAN)'
+          : currentProtocol;
+      if (tailPath && inferredProto !== 'SMB' && inferredProto !== 'FTP' && inferredProto !== 'SFTP') {
+        const scheme = parsedPort === 443 ? 'https' : 'http';
+        return {
+          host: `${scheme}://${cleanHost}:${parsedPort}${tailPath}`,
+          protocol: inferredProto || 'WebDAV',
+          port: parsedPort,
+        };
+      }
+      return {
+        host: cleanHost,
+        protocol: inferredProto,
+        port: parsedPort,
+      };
+    }
+  }
+
+  // Handle SMB/FTP bare host/share syntax like 100.64.1.2/Partage
+  if (
+    (currentProtocol === 'SMB' || !currentProtocol) &&
+    /^[a-zA-Z0-9._-]+\/[^/].*$/.test(trimmed)
+  ) {
+    const slashIdx = trimmed.indexOf('/');
+    const h = trimmed.slice(0, slashIdx);
+    const rest = trimmed.slice(slashIdx + 1).replace(/^\/+|\/+$/g, '');
+    if (currentProtocol === 'SMB') {
+      return {
+        host: h,
+        protocol: 'SMB',
+        port: currentPort || 445,
+        shareName: rest || undefined,
+      };
+    }
+  }
+
+  return { host: trimmed };
+}
+
 export function normalizeLanUrl(host: string, port: number): string {
   const trimmed = host.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     return trimmed.replace(/\/+$/, '');
   }
   const cleanHost = trimmed.replace(/^\/+|\/+$/g, '');
+  const slashIdx = cleanHost.indexOf('/');
+  const authorityPart = slashIdx >= 0 ? cleanHost.slice(0, slashIdx) : cleanHost;
+  const pathPart = slashIdx >= 0 ? cleanHost.slice(slashIdx).replace(/\/+$/, '') : '';
+  const hasExplicitPort = /^(\[[^\]]+\]|[^:]+):\d+$/.test(authorityPart);
   const protocol = port === 443 ? 'https' : 'http';
   const portSuffix =
-    (protocol === 'http' && port === 80) || (protocol === 'https' && port === 443)
+    hasExplicitPort ||
+    (protocol === 'http' && port === 80) ||
+    (protocol === 'https' && port === 443)
       ? ''
       : `:${port}`;
-  return `${protocol}://${cleanHost}${portSuffix}`;
+  return `${protocol}://${authorityPart}${portSuffix}${pathPart}`;
 }
 
 export function formatConnectionAddress(
@@ -1208,13 +1403,55 @@ function buildBasicAuthHeaders(
   return { Authorization: `Basic ${btoa(bin)}` };
 }
 
+async function webServerProxyRequest(params: {
+  url: string;
+  method: string;
+  headers?: Record<string, string>;
+  bodyText?: string;
+  bodyBytes?: Uint8Array;
+}): Promise<{
+  status: number;
+  headers: Record<string, string>;
+  dataText: string;
+  dataBytes?: Uint8Array;
+}> {
+  const res = await fetch('/api/cloud/webdav', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: params.url,
+      method: params.method,
+      headers: params.headers || {},
+      bodyText: params.bodyText,
+      bodyBase64: params.bodyBytes ? uint8ToBase64(params.bodyBytes) : undefined,
+    }),
+  });
+  const payload = (await res.json()) as {
+    status?: number;
+    headers?: Record<string, string>;
+    dataText?: string;
+    dataBase64?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error || `Erreur relais serveur (${res.status}).`);
+  }
+  return {
+    status: payload.status ?? 0,
+    headers: payload.headers || {},
+    dataText: payload.dataText || '',
+    dataBytes: payload.dataBase64 ? base64ToUint8(payload.dataBase64) : undefined,
+  };
+}
+
 export async function browseWifiLanShare(
   host: string,
   port: number,
   subPath = '',
   username?: string,
   password?: string,
-  anonymous?: boolean
+  anonymous?: boolean,
+  protocol?: NetworkConnection['protocol']
 ): Promise<LanRemoteItem[]> {
   const baseUrl = normalizeLanUrl(host, port);
   const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
@@ -1222,38 +1459,96 @@ export async function browseWifiLanShare(
   const authHeaders = buildBasicAuthHeaders(username, password, anonymous);
 
   if (Capacitor.isNativePlatform()) {
+    if (protocol === 'WebDAV') {
+      const propRes = await PivotDeviceSync.webdavRequest({
+        url: targetUrl,
+        method: 'PROPFIND',
+        headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8', ...authHeaders },
+      });
+      if (propRes.status === 401 || propRes.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Identifiants WebDAV requis (HTTP ${propRes.status}).`);
+      }
+      if (propRes.status >= 200 && propRes.status < 300 && propRes.dataText) {
+        const parsed = parseWebDavXml(propRes.dataText, targetUrl);
+        if (parsed) return parsed;
+      }
+      const getRes = await PivotDeviceSync.webdavRequest({
+        url: targetUrl,
+        method: 'GET',
+        headers: { Accept: 'application/json, text/html, */*', ...authHeaders },
+      });
+      if (getRes.status === 401 || getRes.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Identifiants WebDAV requis (HTTP ${getRes.status}).`);
+      }
+      if (getRes.status < 200 || getRes.status >= 300) {
+        throw new Error(
+          `Serveur WebDAV inaccessible (HTTP ${getRes.status}). Vérifiez l'adresse et le port.`
+        );
+      }
+      const ct = getRes.headers['content-type'] || getRes.headers['Content-Type'] || '';
+      return parseDirectoryListing(getRes.dataText || '', ct, targetUrl);
+    }
+
     try {
-      const propRes = await CapacitorHttp.request({
+      const propRes = await PivotDeviceSync.webdavRequest({
         url: targetUrl,
         method: 'PROPFIND',
         headers: { Depth: '1', ...authHeaders },
-        responseType: 'text',
       });
-      if (propRes.status >= 200 && propRes.status < 300 && typeof propRes.data === 'string') {
-        const parsed = parseWebDavXml(propRes.data, targetUrl);
+      if (propRes.status === 401 || propRes.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${propRes.status}).`);
+      }
+      if (propRes.status >= 200 && propRes.status < 300 && propRes.dataText) {
+        const parsed = parseWebDavXml(propRes.dataText, targetUrl);
         if (parsed) return parsed;
       }
-    } catch {
+    } catch (propErr) {
+      if (propErr instanceof Error && propErr.message.startsWith('AUTH_REQUIRED:')) {
+        throw propErr;
+      }
       // Fallback to native HTTP GET
     }
 
-    const res = await CapacitorHttp.get({
-      url: targetUrl,
-      headers: {
-        Accept: 'application/json, text/html, */*',
-        ...authHeaders,
-      },
-      responseType: 'text',
-    });
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(
-        `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
-      );
+    try {
+      const res = await CapacitorHttp.get({
+        url: targetUrl,
+        headers: {
+          Accept: 'application/json, text/html, */*',
+          ...authHeaders,
+        },
+        responseType: 'text',
+      });
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${res.status}).`);
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(
+          `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
+        );
+      }
+      const headers = res.headers || {};
+      const ct = headers['content-type'] || headers['Content-Type'] || '';
+      const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      return parseDirectoryListing(text, ct, targetUrl);
+    } catch (httpErr) {
+      if (httpErr instanceof Error && httpErr.message.startsWith('AUTH_REQUIRED:')) {
+        throw httpErr;
+      }
+      const nativeGet = await PivotDeviceSync.webdavRequest({
+        url: targetUrl,
+        method: 'GET',
+        headers: { Accept: 'application/json, text/html, */*', ...authHeaders },
+      }).catch(() => null);
+      if (nativeGet && nativeGet.status >= 200 && nativeGet.status < 300) {
+        const ct = nativeGet.headers['content-type'] || nativeGet.headers['Content-Type'] || '';
+        return parseDirectoryListing(nativeGet.dataText || '', ct, targetUrl);
+      }
+      throw httpErr;
     }
-    const headers = res.headers || {};
-    const ct = headers['content-type'] || headers['Content-Type'] || '';
-    const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-    return parseDirectoryListing(text, ct, targetUrl);
+  }
+
+  if (!isElectronDesktop()) {
+    await probeDesktopBridgeAvailability();
   }
 
   if (isElectronDesktop()) {
@@ -1263,12 +1558,18 @@ export async function browseWifiLanShare(
         method: 'PROPFIND',
         headers: { Depth: '1', ...authHeaders },
       });
+      if (propRes.status === 401 || propRes.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${propRes.status}).`);
+      }
       if (propRes.status >= 200 && propRes.status < 300) {
         const xmlText = new TextDecoder().decode(base64ToUint8(propRes.bodyBase64));
         const parsed = parseWebDavXml(xmlText, targetUrl);
         if (parsed) return parsed;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('AUTH_REQUIRED:')) {
+        throw err;
+      }
       // Fallback to HTTP GET via desktop proxy
     }
 
@@ -1280,6 +1581,9 @@ export async function browseWifiLanShare(
         ...authHeaders,
       },
     });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${res.status}).`);
+    }
     if (res.status < 200 || res.status >= 300) {
       throw new Error(
         `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
@@ -1288,6 +1592,38 @@ export async function browseWifiLanShare(
     const ct = res.headers['content-type'] || '';
     const bodyText = new TextDecoder().decode(base64ToUint8(res.bodyBase64));
     return parseDirectoryListing(bodyText, ct, targetUrl);
+  }
+
+  if (protocol === 'WebDAV') {
+    const propRes = await webServerProxyRequest({
+      url: targetUrl,
+      method: 'PROPFIND',
+      headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8', ...authHeaders },
+    });
+    if (propRes.status === 401 || propRes.status === 403) {
+      throw new Error(`AUTH_REQUIRED: Identifiants WebDAV requis (HTTP ${propRes.status}).`);
+    }
+    if (propRes.status >= 200 && propRes.status < 300) {
+      const parsed = parseWebDavXml(propRes.dataText, targetUrl);
+      if (parsed) return parsed;
+    }
+    const getRes = await webServerProxyRequest({
+      url: targetUrl,
+      method: 'GET',
+      headers: { Accept: 'application/json, text/html, */*', ...authHeaders },
+    });
+    if (getRes.status === 401 || getRes.status === 403) {
+      throw new Error(`AUTH_REQUIRED: Identifiants WebDAV requis (HTTP ${getRes.status}).`);
+    }
+    if (getRes.status < 200 || getRes.status >= 300) {
+      throw new Error(
+        `Serveur WebDAV inaccessible (HTTP ${getRes.status}). Vérifiez l'URL et le port.`
+      );
+    }
+    const bodyText = getRes.dataBytes
+      ? new TextDecoder().decode(getRes.dataBytes)
+      : getRes.dataText;
+    return parseDirectoryListing(bodyText, getRes.headers['content-type'] || '', targetUrl);
   }
 
   try {
@@ -1301,24 +1637,46 @@ export async function browseWifiLanShare(
       if (parsed) return parsed;
     }
   } catch {
-    // Fallback to standard HTTP GET index
+    // Fallback to standard HTTP GET index or backend proxy
   }
 
-  const res = await fetch(targetUrl, {
-    headers: {
-      Accept: 'application/json, text/html, */*',
-      ...authHeaders,
-    },
-  });
-  if (!res.ok) {
-    throw new Error(
-      `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
-    );
-  }
+  try {
+    const res = await fetch(targetUrl, {
+      headers: {
+        Accept: 'application/json, text/html, */*',
+        ...authHeaders,
+      },
+    });
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${res.status}).`);
+      }
+      throw new Error(
+        `Serveur Wi-Fi inaccessible (HTTP ${res.status}). Vérifiez l'adresse IP et le port.`
+      );
+    }
 
-  const contentType = res.headers.get('content-type') || '';
-  const bodyText = await res.text();
-  return parseDirectoryListing(bodyText, contentType, targetUrl);
+    const contentType = res.headers.get('content-type') || '';
+    const bodyText = await res.text();
+    return parseDirectoryListing(bodyText, contentType, targetUrl);
+  } catch (directErr) {
+    if (directErr instanceof Error && directErr.message.startsWith('AUTH_REQUIRED:')) {
+      throw directErr;
+    }
+    // Fallback through server proxy (helps Tailscale Funnel / CORS-restricted servers in web mode)
+    const proxyGet = await webServerProxyRequest({
+      url: targetUrl,
+      method: 'GET',
+      headers: { Accept: 'application/json, text/html, */*', ...authHeaders },
+    }).catch(() => null);
+    if (proxyGet && proxyGet.status >= 200 && proxyGet.status < 300) {
+      const bodyText = proxyGet.dataBytes
+        ? new TextDecoder().decode(proxyGet.dataBytes)
+        : proxyGet.dataText;
+      return parseDirectoryListing(bodyText, proxyGet.headers['content-type'] || '', targetUrl);
+    }
+    throw directErr;
+  }
 }
 
 function isAnonymousConnection(connection: NetworkConnection): boolean {
@@ -1447,6 +1805,7 @@ export async function browseSmbShare(
           size?: number;
           isShare?: boolean;
         }>;
+        shareListingWarning?: string;
       }>({
         action: 'browse',
         host: connection.host,
@@ -1466,6 +1825,7 @@ export async function browseSmbShare(
           smbPath: item.path,
           isShare: item.isShare,
         })),
+        shareListingWarning: res.shareListingWarning,
       };
     } catch (err) {
       throw new Error(formatLanConnectionErrorMessage(err, connection.host));
@@ -1561,27 +1921,51 @@ export async function fetchWifiLanFileBytes(
 }> {
   const authHeaders = buildBasicAuthHeaders(username, password, anonymous);
   if (Capacitor.isNativePlatform()) {
-    const res = await CapacitorHttp.get({
-      url,
-      headers: authHeaders,
-      responseType: 'arraybuffer',
-    });
-    if (res.status < 200 || res.status >= 300 || !res.data) {
+    try {
+      const res = await CapacitorHttp.get({
+        url,
+        headers: authHeaders,
+        responseType: 'arraybuffer',
+      });
+      if (res.status >= 200 && res.status < 300 && res.data) {
+        const headers = res.headers || {};
+        const mimeType =
+          headers['content-type'] || headers['Content-Type'] || 'application/octet-stream';
+        if (typeof res.data === 'string') {
+          return {
+            bytes: base64ToUint8(res.data.replace(/^data:[^;]+;base64,/, '')),
+            mimeType,
+          };
+        }
+        return {
+          bytes: new Uint8Array(res.data as ArrayBuffer),
+          mimeType,
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`AUTH_REQUIRED: Authentification requise (HTTP ${res.status}).`);
+      }
       throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
+    } catch (capErr) {
+      if (capErr instanceof Error && capErr.message.startsWith('AUTH_REQUIRED:')) {
+        throw capErr;
+      }
+      const nativeRes = await PivotDeviceSync.webdavRequest({
+        url,
+        method: 'GET',
+        headers: authHeaders,
+      }).catch(() => null);
+      if (nativeRes && nativeRes.status >= 200 && nativeRes.status < 300 && nativeRes.dataBase64) {
+        return {
+          bytes: base64ToUint8(nativeRes.dataBase64),
+          mimeType:
+            nativeRes.headers['content-type'] ||
+            nativeRes.headers['Content-Type'] ||
+            'application/octet-stream',
+        };
+      }
+      throw capErr;
     }
-    const headers = res.headers || {};
-    const mimeType =
-      headers['content-type'] || headers['Content-Type'] || 'application/octet-stream';
-    if (typeof res.data === 'string') {
-      return {
-        bytes: base64ToUint8(res.data.replace(/^data:[^;]+;base64,/, '')),
-        mimeType,
-      };
-    }
-    return {
-      bytes: new Uint8Array(res.data as ArrayBuffer),
-      mimeType,
-    };
   }
 
   if (isElectronDesktop()) {
@@ -1599,15 +1983,30 @@ export async function fetchWifiLanFileBytes(
     };
   }
 
-  const res = await fetch(url, { headers: authHeaders });
-  if (!res.ok) {
-    throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
+  try {
+    const res = await fetch(url, { headers: authHeaders });
+    if (!res.ok) {
+      throw new Error(`Impossible de télécharger le fichier (${res.status}).`);
+    }
+    const mimeType = res.headers.get('content-type') || 'application/octet-stream';
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()),
+      mimeType,
+    };
+  } catch (err) {
+    const proxyRes = await webServerProxyRequest({
+      url,
+      method: 'GET',
+      headers: authHeaders,
+    }).catch(() => null);
+    if (proxyRes && proxyRes.status >= 200 && proxyRes.status < 300) {
+      return {
+        bytes: proxyRes.dataBytes || new TextEncoder().encode(proxyRes.dataText),
+        mimeType: proxyRes.headers['content-type'] || 'application/octet-stream',
+      };
+    }
+    throw err;
   }
-  const mimeType = res.headers.get('content-type') || 'application/octet-stream';
-  return {
-    bytes: new Uint8Array(await res.arrayBuffer()),
-    mimeType,
-  };
 }
 
 export async function downloadRemoteItemBytes(
@@ -1771,8 +2170,24 @@ export async function uploadWifiLanFile(
     return;
   }
 
+  if (isWebDav) {
+    const res = await webServerProxyRequest({
+      url: targetUrl,
+      method: 'PUT',
+      headers: {
+        'Content-Type': mimeType,
+        ...authHeaders,
+      },
+      bodyBytes: bytes,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Envoi WebDAV refusé (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
   const res = await fetch(targetUrl, {
-    method: isWebDav ? 'PUT' : 'POST',
+    method: 'POST',
     headers: {
       'Content-Type': mimeType,
       'X-File-Name': encodeURIComponent(fileName),
@@ -1888,11 +2303,12 @@ export async function createRemoteFolder(
       }
       return;
     }
-    const res = await fetch(targetUrl, {
+    const res = await webServerProxyRequest({
+      url: targetUrl,
       method: 'MKCOL',
       headers: authHeaders,
     });
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(`Création de dossier WebDAV refusée (HTTP ${res.status}).`);
     }
     return;
@@ -2057,6 +2473,18 @@ export async function deleteRemoteItem(
     return;
   }
 
+  if (connection.protocol === 'WebDAV') {
+    const res = await webServerProxyRequest({
+      url: item.url,
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Suppression WebDAV refusée (HTTP ${res.status}).`);
+    }
+    return;
+  }
+
   const res = await fetch(item.url, {
     method: 'DELETE',
     headers: authHeaders,
@@ -2183,11 +2611,12 @@ export async function renameRemoteItem(
       }
       return;
     }
-    const res = await fetch(item.url, {
+    const res = await webServerProxyRequest({
+      url: item.url,
       method: 'MOVE',
       headers,
     });
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(`Renommage WebDAV refusé (HTTP ${res.status}).`);
     }
     return;
@@ -2325,11 +2754,12 @@ export async function moveRemoteItem(
       }
       return;
     }
-    const res = await fetch(item.url, {
+    const res = await webServerProxyRequest({
+      url: item.url,
       method: 'MOVE',
       headers,
     });
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(`Déplacement WebDAV refusé (HTTP ${res.status}).`);
     }
     return;
@@ -2568,8 +2998,19 @@ async function listLanChildrenForItem(
   }
   const baseUrl = normalizeLanUrl(connection.host, connection.port);
   let rel = '';
-  if (dirItem.url.startsWith(baseUrl)) {
-    rel = decodeURIComponent(dirItem.url.slice(baseUrl.length)).replace(/^\/+|\/+$/g, '');
+  try {
+    const baseParsed = new URL(baseUrl);
+    const itemParsed = new URL(dirItem.url, baseUrl);
+    const basePath = baseParsed.pathname.replace(/\/+$/, '');
+    let itemPath = itemParsed.pathname.replace(/\/+$/, '');
+    if (basePath && itemPath.toLowerCase().startsWith(basePath.toLowerCase())) {
+      itemPath = itemPath.slice(basePath.length);
+    }
+    rel = decodeURIComponent(itemPath).replace(/^\/+|\/+$/g, '');
+  } catch {
+    if (dirItem.url.startsWith(baseUrl)) {
+      rel = decodeURIComponent(dirItem.url.slice(baseUrl.length)).replace(/^\/+|\/+$/g, '');
+    }
   }
   return browseWifiLanShare(
     connection.host,
@@ -2577,7 +3018,8 @@ async function listLanChildrenForItem(
     rel,
     connection.username,
     connection.password,
-    connection.anonymous
+    connection.anonymous,
+    connection.protocol
   );
 }
 

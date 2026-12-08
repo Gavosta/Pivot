@@ -56,6 +56,7 @@ import {
   getRemoteDirectStreamUrl,
   isElectronDesktop,
   moveRemoteItem,
+  normalizeLanUrl,
   renameRemoteItem,
   transferBetweenServers,
   transferDesktopItemsToServer,
@@ -235,8 +236,18 @@ function buildSubPathForDirectory(
     return item.ftpPath.replace(/^\/+/, '');
   }
   try {
+    const baseParsed = new URL(normalizeLanUrl(conn.host, conn.port));
+    const basePathname = baseParsed.pathname.replace(/\/+$/, '');
     const parsed = new URL(item.url);
-    const rel = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    let pathname = decodeURIComponent(parsed.pathname);
+    if (
+      basePathname &&
+      (pathname.toLowerCase() === basePathname.toLowerCase() ||
+        pathname.toLowerCase().startsWith(`${basePathname.toLowerCase()}/`))
+    ) {
+      pathname = pathname.slice(basePathname.length);
+    }
+    const rel = pathname.replace(/^\/+|\/+$/g, '');
     if (rel) return rel;
   } catch {
     // Fallback
@@ -800,7 +811,8 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         pathToLoad,
         targetConn.username,
         targetConn.password,
-        targetConn.anonymous
+        targetConn.anonymous,
+        targetConn.protocol
       );
       return { items: res };
     },

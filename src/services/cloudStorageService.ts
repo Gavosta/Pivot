@@ -1077,10 +1077,50 @@ async function ensureFreshToken(
 // WebDAV Helpers (Nextcloud, ownCloud, kDrive, pCloud, Koofr, Generic WebDAV)
 // ============================================================================
 
+function isPrivateOrTailscaleHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local') || h.endsWith('.ts.net')) {
+    return true;
+  }
+  const parts = h.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  return false;
+}
+
+function isBarePrivateOrTailscaleIp(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+  const parts = h.split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  return false;
+}
+
 function normalizeWebDavOriginUrl(rawInput: string): string {
   const raw = rawInput.trim().replace(/\/+$/, '');
   if (!raw) throw new Error('URL du serveur Cloud / WebDAV requise.');
-  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const authority = raw.split('/')[0] || raw;
+  const hpMatch = authority.match(/^([^:]+):(\d+)$/);
+  const hostOnly = hpMatch ? hpMatch[1] : authority;
+  const portNum = hpMatch ? Number.parseInt(hpMatch[2], 10) : 0;
+  if (isBarePrivateOrTailscaleIp(hostOnly) && portNum !== 443 && portNum !== 5006) {
+    return `http://${raw}`;
+  }
+  return `https://${raw}`;
 }
 
 export function resolveWebDavBaseUrl(account: CloudAccount): string {
@@ -1272,6 +1312,37 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+let cloudDesktopBridgeChecked: boolean | null = null;
+
+async function isLocalDesktopProxyAvailable(): Promise<boolean> {
+  if (typeof window === 'undefined' || Capacitor.isNativePlatform()) return false;
+  if (
+    (window as unknown as { pivotDesktop?: { isElectron?: boolean } }).pivotDesktop?.isElectron ||
+    (typeof navigator !== 'undefined' && /\bElectron\//i.test(navigator.userAgent || ''))
+  ) {
+    return true;
+  }
+  if (cloudDesktopBridgeChecked !== null) return cloudDesktopBridgeChecked;
+  const host = window.location.hostname.toLowerCase();
+  if (window.location.protocol !== 'http:' || !isPrivateOrTailscaleHostname(host)) {
+    cloudDesktopBridgeChecked = false;
+    return false;
+  }
+  try {
+    const res = await fetch('/__pivot_desktop/capabilities', { cache: 'no-store' });
+    if (!res.ok) {
+      cloudDesktopBridgeChecked = false;
+      return false;
+    }
+    const json = (await res.json()) as { available?: boolean };
+    cloudDesktopBridgeChecked = Boolean(json?.available);
+    return cloudDesktopBridgeChecked;
+  } catch {
+    cloudDesktopBridgeChecked = false;
+    return false;
+  }
+}
+
 async function webdavRequestBytes(
   url: string,
   method: string,
@@ -1294,6 +1365,49 @@ async function webdavRequestBytes(
       dataText: res.dataText || '',
       dataBytes: res.dataBase64 ? base64ToUint8Array(res.dataBase64) : undefined,
       headers: res.headers || {},
+    };
+  }
+
+  // On Electron / local desktop PC bridge, route Tailscale/LAN WebDAV through desktop HTTP proxy (supports self-signed certs & Tailscale)
+  let targetIsLocalOrTailscale = false;
+  try {
+    targetIsLocalOrTailscale = isPrivateOrTailscaleHostname(new URL(url).hostname);
+  } catch {
+    targetIsLocalOrTailscale = false;
+  }
+
+  if (targetIsLocalOrTailscale && (await isLocalDesktopProxyAvailable())) {
+    const encodedBodyBase64 =
+      bodyBase64 ||
+      (bodyText !== undefined ? uint8ArrayToBase64(new TextEncoder().encode(bodyText)) : undefined);
+    const desktopRes = await fetch('/__pivot_desktop/http-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        method,
+        headers,
+        bodyBase64: encodedBodyBase64,
+      }),
+    });
+    const desktopPayload = (await desktopRes.json()) as {
+      status?: number;
+      headers?: Record<string, string>;
+      bodyBase64?: string;
+      error?: string;
+    };
+    if (!desktopRes.ok || desktopPayload.error) {
+      throw new Error(desktopPayload.error || `Erreur proxy local WebDAV (${desktopRes.status}).`);
+    }
+    const dataBytes = desktopPayload.bodyBase64
+      ? base64ToUint8Array(desktopPayload.bodyBase64)
+      : undefined;
+    const dataText = dataBytes ? new TextDecoder().decode(dataBytes) : '';
+    return {
+      status: desktopPayload.status ?? 0,
+      dataText,
+      dataBytes,
+      headers: desktopPayload.headers || {},
     };
   }
 
