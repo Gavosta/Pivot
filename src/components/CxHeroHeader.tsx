@@ -3,7 +3,6 @@ import {
   FilePlus2,
   FolderPlus,
   FolderUp,
-  MoreVertical,
   Plus,
   Search,
   Sparkles,
@@ -16,14 +15,12 @@ import type {
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
-  SavedSignature,
 } from '../types/files';
 import { formatBytes } from '../services/fileStore';
 import { WindowsDiskHealthPanel } from './WindowsDiskHealthPanel';
 
 interface CxHeroHeaderProps {
   files: FileEntry[];
-  signatures: SavedSignature[];
   storageStats?: DeviceStorageStats | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
@@ -45,7 +42,6 @@ interface CxHeroHeaderProps {
 export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
   ({
     files,
-    signatures,
     storageStats,
     searchQuery,
     onSearchChange,
@@ -63,8 +59,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
     onRefreshDesktopDrives,
     onOpenDesktopDrive,
   }) => {
-    const [heroSlide, setHeroSlide] = useState<0 | 1>(0);
-    const [menuOpen, setMenuOpen] = useState(false);
     const [addMenuOpen, setAddMenuOpen] = useState(false);
     const [searchOpen, setSearchOpen] = useState(false);
 
@@ -218,7 +212,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => {
-                      setMenuOpen(false);
                       setAddMenuOpen((prev) => !prev);
                     }}
                     aria-label="Ajouter"
@@ -227,17 +220,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                     <Plus className="w-4 h-4" />
                     <span>Ajouter</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      setMenuOpen((prev) => !prev);
-                    }}
-                    aria-label="Menu actions rapides"
-                    className="w-9 h-9 flex items-center justify-center rounded-lg bg-white/12 hover:bg-white/20 border border-white/15 transition-colors"
-                  >
-                    <MoreVertical className="w-4 h-4" />
-                  </button>
 
                   {addMenuOpen && (
                     <>
@@ -245,7 +227,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                         className="fixed inset-0 z-40"
                         onClick={() => setAddMenuOpen(false)}
                       />
-                      <div className="absolute right-10 top-11 z-50 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200/90 py-1.5 overflow-hidden">
+                      <div className="absolute right-0 top-11 z-50 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200/90 py-1.5 overflow-hidden">
                         <button
                           type="button"
                           onClick={() => {
@@ -322,61 +304,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                       </div>
                     </>
                   )}
-
-                  {menuOpen && (
-                    <>
-                      <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => setMenuOpen(false)}
-                      />
-                      <div className="absolute right-0 top-11 z-50 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200/90 py-1.5 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onImportFiles();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <Upload className="w-4 h-4 text-sky-600" />
-                          Importer PDF / fichiers
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateBlankPdf();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-rose-600" />
-                          Nouveau document PDF
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateBlankDoc();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-blue-600" />
-                          Nouveau document Word (.docx)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateFolder();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FolderPlus className="w-4 h-4 text-amber-600" />
-                          Nouveau dossier
-                        </button>
-                      </div>
-                    </>
-                  )}
                 </div>
               </>
             ) : searchOpen ? (
@@ -419,7 +346,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => {
-                      setMenuOpen(false);
                       setAddMenuOpen((prev) => !prev);
                     }}
                     aria-label="Ajouter"
@@ -439,17 +365,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                   >
                     <Search className="w-5 h-5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      setMenuOpen((prev) => !prev);
-                    }}
-                    aria-label="Menu principal"
-                    className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors"
-                  >
-                    <MoreVertical className="w-5 h-5" />
-                  </button>
 
                   {addMenuOpen && (
                     <>
@@ -457,7 +372,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                         className="fixed inset-0 z-40"
                         onClick={() => setAddMenuOpen(false)}
                       />
-                      <div className="absolute right-2 top-12 z-50 w-64 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200/80 py-1.5 overflow-hidden">
+                      <div className="absolute right-0 top-12 z-50 w-64 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200/80 py-1.5 overflow-hidden">
                         <button
                           type="button"
                           onClick={() => {
@@ -534,61 +449,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                       </div>
                     </>
                   )}
-
-                  {menuOpen && (
-                    <>
-                      <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => setMenuOpen(false)}
-                      />
-                      <div className="absolute right-0 top-12 z-50 w-64 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200/80 py-1.5 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onImportFiles();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <Upload className="w-4 h-4 text-sky-600" />
-                          Importer PDF / fichiers
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateBlankPdf();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-rose-600" />
-                          Nouveau document PDF
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateBlankDoc();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-blue-600" />
-                          Nouveau document Word (.docx)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onCreateFolder();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FolderPlus className="w-4 h-4 text-amber-600" />
-                          Nouveau dossier
-                        </button>
-                      </div>
-                    </>
-                  )}
                 </div>
               </>
             )}
@@ -596,7 +456,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
           {/* Hero Dashboard Content: Windows Desktop vs Mobile/Web */}
           {isDesktopApp ? (
-            activeTab === 'local' ? (
+            activeTab === 'library' ? (
               <div className="pt-2 pb-5">
                 <WindowsDiskHealthPanel
                   drives={desktopDrives}
@@ -608,8 +468,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
             ) : null
           ) : (
             <div className="pt-2 pb-6 sm:pb-8">
-              {heroSlide === 0 ? (
-                <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-5 md:gap-8 max-w-3xl mx-auto">
+              <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-5 md:gap-8 max-w-3xl mx-auto">
                   {/* Storage Gauge Ring */}
                   <div className="md:col-span-5 flex items-center justify-center">
                     <div className="relative w-36 h-36 sm:w-40 sm:h-40 flex items-center justify-center">
@@ -688,65 +547,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                     </button>
                   </div>
                 </div>
-              ) : (
-                <div className="rounded-2xl bg-white/12 backdrop-blur-md border border-white/18 p-5 grid grid-cols-1 md:grid-cols-12 items-center gap-5 max-w-3xl mx-auto">
-                  <div className="md:col-span-6 flex flex-col items-center md:items-start text-center md:text-left">
-                    <span className="text-xs font-semibold text-sky-100 uppercase tracking-wider">
-                      Atelier PDF &amp; Signature
-                    </span>
-                    <p className="font-display text-2xl sm:text-3xl font-bold tabular-nums mt-1">
-                      {stats.pdfCount} document{stats.pdfCount > 1 ? 's' : ''} PDF
-                    </p>
-                    <p className="text-xs sm:text-sm text-white/90 mt-1">
-                      {signatures.length} signature{signatures.length > 1 ? 's' : ''} mémorisée{signatures.length > 1 ? 's' : ''} · Formulaires AcroForm &amp; annotations
-                    </p>
-                  </div>
-                  <div className="md:col-span-6 flex flex-col sm:flex-row gap-2.5 justify-center md:justify-end">
-                    <button
-                      type="button"
-                      onClick={onImportFiles}
-                      className="h-10 px-4 rounded-xl border border-white/40 bg-white/10 hover:bg-white/20 text-sm font-medium transition-colors whitespace-nowrap"
-                    >
-                      Importer un PDF
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onCreateBlankPdf}
-                      className="h-10 px-4 rounded-xl bg-white text-sky-700 hover:bg-sky-50 text-sm font-semibold transition-colors whitespace-nowrap shadow-sm"
-                    >
-                      Créer un PDF
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Slide Switcher */}
-              <div className="flex items-center justify-center gap-2 mt-4">
-                <button
-                  type="button"
-                  onClick={() => setHeroSlide(0)}
-                  aria-label="Vue stockage"
-                  className="min-w-[32px] min-h-[28px] flex items-center justify-center"
-                >
-                  <span
-                    className={`h-1.5 rounded-full transition-all ${
-                      heroSlide === 0 ? 'w-6 bg-white' : 'w-2 bg-white/45 hover:bg-white/70'
-                    }`}
-                  />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHeroSlide(1)}
-                  aria-label="Vue atelier PDF"
-                  className="min-w-[32px] min-h-[28px] flex items-center justify-center"
-                >
-                  <span
-                    className={`h-1.5 rounded-full transition-all ${
-                      heroSlide === 1 ? 'w-6 bg-white' : 'w-2 bg-white/45 hover:bg-white/70'
-                    }`}
-                  />
-                </button>
-              </div>
             </div>
           )}
         </div>

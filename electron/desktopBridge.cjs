@@ -7228,6 +7228,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
 
   if (pathname === '/__pivot_desktop/fs/write-raw' && (req.method === 'POST' || req.method === 'PUT')) {
     const rawPath = reqUrl.searchParams.get('path') || '';
+    const forceAdmin = reqUrl.searchParams.get('admin') === '1';
     if (!rawPath) {
       sendJson(res, 400, { error: 'Chemin fichier requis.' });
       return true;
@@ -7255,10 +7256,16 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       return true;
     }
     const targetPath = normalizeDesktopPath(rawPath);
-    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-    const written = await pipeStreamToFile(req, targetPath);
-    invalidateDesktopLibraryCache();
-    sendJson(res, 200, { saved: true, size: written });
+    try {
+      const buf = await readRequestBuffer(req);
+      const result = await writeDesktopFileWithPrivilegeFallback(targetPath, buf, { forceAdmin });
+      invalidateDesktopLibraryCache();
+      sendJson(res, 200, { saved: true, size: buf.length, elevated: result.elevated });
+    } catch (err) {
+      sendJson(res, 403, {
+        error: err instanceof Error ? err.message : 'Écriture refusée (droits administrateur requis).',
+      });
+    }
     return true;
   }
 
@@ -7306,9 +7313,66 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       }
       return true;
     }
-    await fs.promises.writeFile(normalizeDesktopPath(targetPath), bytes);
-    invalidateDesktopLibraryCache();
-    sendJson(res, 200, { saved: true, size: bytes.length });
+    try {
+      const result = await writeDesktopFileWithPrivilegeFallback(
+        normalizeDesktopPath(targetPath),
+        bytes,
+        { forceAdmin: Boolean(payload.forceAdmin) }
+      );
+      invalidateDesktopLibraryCache();
+      sendJson(res, 200, { saved: true, size: bytes.length, elevated: result.elevated });
+    } catch (err) {
+      sendJson(res, 403, {
+        error: err instanceof Error ? err.message : 'Écriture refusée (droits administrateur requis).',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/admin-status' && req.method === 'GET') {
+    const status = await getWindowsAdminStatus();
+    sendJson(res, 200, status);
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/installed-apps' && req.method === 'GET') {
+    const force = reqUrl.searchParams.get('refresh') === '1';
+    try {
+      const apps = await listInstalledWindowsApps(force);
+      sendJson(res, 200, { apps });
+    } catch (err) {
+      sendJson(res, 500, {
+        apps: [],
+        error: err instanceof Error ? err.message : 'Impossible de lister les applications Windows.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/apps/launch' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      await launchWindowsApp(payload || {});
+      sendJson(res, 200, { launched: true });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Impossible d’ouvrir cette application.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/apps/uninstall' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      await uninstallWindowsApp(payload || {});
+      cachedWindowsApps = null;
+      sendJson(res, 200, { started: true });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Impossible de lancer la désinstallation.',
+      });
+    }
     return true;
   }
 
@@ -7560,6 +7624,286 @@ async function cleanupDragStagingDir(maxAgeMs = 0) {
   } catch {
     // Ignore cleanup errors
   }
+}
+
+function readRequestBuffer(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function execPowerShellEncoded(script, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const encoded = Buffer.from(String(script || ''), 'utf16le').toString('base64');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 12 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error((stderr || err.message || 'Erreur PowerShell').trim()));
+          return;
+        }
+        resolve(String(stdout || '').trim());
+      }
+    );
+  });
+}
+
+let cachedWinAdminStatus = null;
+let cachedWinAdminAt = 0;
+
+async function getWindowsAdminStatus() {
+  if (process.platform !== 'win32') {
+    const isRoot = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+    return { platform: process.platform, isElevated: isRoot, canElevate: false };
+  }
+  const now = Date.now();
+  if (cachedWinAdminStatus && now - cachedWinAdminAt < 30_000) {
+    return cachedWinAdminStatus;
+  }
+  try {
+    const out = await execPowerShellEncoded(
+      '([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+      4000
+    );
+    cachedWinAdminStatus = {
+      platform: 'win32',
+      isElevated: /^true$/i.test(out),
+      canElevate: true,
+    };
+  } catch {
+    cachedWinAdminStatus = { platform: 'win32', isElevated: false, canElevate: true };
+  }
+  cachedWinAdminAt = now;
+  return cachedWinAdminStatus;
+}
+
+function escapePsSingleQuoted(str) {
+  return String(str || '').replace(/'/g, "''");
+}
+
+async function writeDesktopFileWithPrivilegeFallback(targetPath, buffer, options = {}) {
+  const { forceAdmin = false } = options;
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+
+  if (!forceAdmin) {
+    try {
+      await fs.promises.writeFile(targetPath, buffer);
+      return { elevated: false };
+    } catch (err) {
+      const code = err && err.code ? String(err.code) : '';
+      if (process.platform !== 'win32' || (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS')) {
+        throw err;
+      }
+      // Clear Windows Read-Only attribute and retry direct write first
+      if (fs.existsSync(targetPath)) {
+        try {
+          await fs.promises.chmod(targetPath, 0o666);
+        } catch {
+          // Ignore chmod error
+        }
+        try {
+          await execPowerShellEncoded(
+            `Set-ItemProperty -LiteralPath '${escapePsSingleQuoted(targetPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue`,
+            4000
+          ).catch(() => {});
+          await fs.promises.writeFile(targetPath, buffer);
+          return { elevated: false };
+        } catch {
+          // Fall through to UAC RunAs elevation below
+        }
+      }
+    }
+  }
+
+  if (process.platform !== 'win32') {
+    await fs.promises.writeFile(targetPath, buffer);
+    return { elevated: false };
+  }
+
+  // Stage to temp and invoke UAC Admin PowerShell copy
+  const stagePath = path.join(
+    os.tmpdir(),
+    `pivot-admin-write-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  try {
+    await fs.promises.writeFile(stagePath, buffer);
+    const innerCmd = [
+      `$dst = '${escapePsSingleQuoted(targetPath)}'`,
+      `$src = '${escapePsSingleQuoted(stagePath)}'`,
+      '$parent = Split-Path -Parent $dst',
+      'if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }',
+      'if (Test-Path -LiteralPath $dst) { attrib -R -S -H "$dst" 2>$null }',
+      'Copy-Item -LiteralPath $src -Destination $dst -Force',
+    ].join('; ');
+    const innerEncoded = Buffer.from(innerCmd, 'utf16le').toString('base64');
+    await execPowerShellEncoded(
+      `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${innerEncoded}'); if (-not $p -or $p.ExitCode -ne 0) { throw 'Autorisation administrateur refusée.' }`,
+      45000
+    );
+    cachedWinAdminAt = 0;
+    return { elevated: true };
+  } finally {
+    fs.promises.rm(stagePath, { force: true }).catch(() => {});
+  }
+}
+
+let cachedWindowsApps = null;
+let cachedWindowsAppsAt = 0;
+
+async function listInstalledWindowsApps(force = false) {
+  if (process.platform !== 'win32') {
+    return [];
+  }
+  const now = Date.now();
+  if (!force && cachedWindowsApps && now - cachedWindowsAppsAt < 90_000) {
+    return cachedWindowsApps;
+  }
+
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$paths = @(
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+)
+$startApps = @{}
+try {
+  Get-StartApps | ForEach-Object {
+    $k = ($_.Name -replace '\\s+', ' ').Trim().ToLowerInvariant()
+    if ($k -and -not $startApps.ContainsKey($k)) { $startApps[$k] = $_.AppID }
+  }
+} catch {}
+
+$seen = @{}
+$out = New-Object System.Collections.Generic.List[object]
+foreach ($p in $paths) {
+  Get-ItemProperty $p | ForEach-Object {
+    $name = [string]$_.DisplayName
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    if ($_.SystemComponent -eq 1 -or $_.ParentKeyName) { return }
+    $cleanName = $name.Trim()
+    $dedupeKey = $cleanName.ToLowerInvariant()
+    if ($seen.ContainsKey($dedupeKey)) { return }
+    $seen[$dedupeKey] = $true
+
+    $installLoc = [string]$_.InstallLocation
+    $dispIcon = [string]$_.DisplayIcon
+    $launchPath = ''
+    if ($dispIcon) {
+      $cand = ($dispIcon -split ',')[0].Trim().Trim('"')
+      if ($cand -match '\\.exe$' -and (Test-Path -LiteralPath $cand)) {
+        $launchPath = $cand
+      }
+    }
+    if (-not $launchPath -and $installLoc -and (Test-Path -LiteralPath $installLoc)) {
+      $exe = Get-ChildItem -LiteralPath $installLoc -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch 'unins|setup|update|crash' } |
+        Select-Object -First 1
+      if ($exe) { $launchPath = $exe.FullName }
+    }
+    if (-not $launchPath) {
+      $sk = ($cleanName -replace '\\s+', ' ').ToLowerInvariant()
+      if ($startApps.ContainsKey($sk)) {
+        $launchPath = 'shell:AppsFolder\\' + $startApps[$sk]
+      }
+    }
+
+    $uninst = [string]$_.QuietUninstallString
+    if (-not $uninst) { $uninst = [string]$_.UninstallString }
+
+    $sizeBytes = 0L
+    if ($_.EstimatedSize -and [long]$_.EstimatedSize -gt 0) {
+      $sizeBytes = [long]$_.EstimatedSize * 1024L
+    }
+
+    $ts = 0L
+    $instDate = [string]$_.InstallDate
+    if ($instDate -match '^(\\d{4})(\\d{2})(\\d{2})$') {
+      try {
+        $dt = [datetime]::ParseExact($instDate, 'yyyyMMdd', $null)
+        $ts = [DateTimeOffset]$dt | ForEach-Object { $_.ToUnixTimeMilliseconds() }
+      } catch {}
+    }
+
+    $out.Add([PSCustomObject]@{
+      packageName = [string]$_.PSChildName
+      name = $cleanName
+      versionName = [string]$_.DisplayVersion
+      versionCode = 0
+      size = $sizeBytes
+      isSystem = $false
+      lastUpdateTime = $ts
+      canLaunch = (-not [string]::IsNullOrWhiteSpace($launchPath))
+      launchPath = $launchPath
+      uninstallString = $uninst
+      publisher = [string]$_.Publisher
+    })
+  }
+}
+$sorted = $out | Sort-Object -Property name
+$sorted | ConvertTo-Json -Compress -Depth 3
+`;
+
+  const raw = await execPowerShellEncoded(psScript, 15000);
+  if (!raw) {
+    cachedWindowsApps = [];
+    cachedWindowsAppsAt = now;
+    return [];
+  }
+  const parsed = JSON.parse(raw);
+  const arr = Array.isArray(parsed) ? parsed : [parsed];
+  const cleaned = arr
+    .filter((a) => a && a.name)
+    .map((a) => ({
+      packageName: String(a.packageName || a.name),
+      name: String(a.name),
+      versionName: String(a.versionName || ''),
+      versionCode: 0,
+      size: Number(a.size) || 0,
+      isSystem: false,
+      lastUpdateTime: Number(a.lastUpdateTime) || 0,
+      canLaunch: Boolean(a.canLaunch && a.launchPath),
+      launchPath: String(a.launchPath || ''),
+      uninstallString: String(a.uninstallString || ''),
+      publisher: String(a.publisher || ''),
+    }));
+  cachedWindowsApps = cleaned;
+  cachedWindowsAppsAt = now;
+  return cleaned;
+}
+
+async function launchWindowsApp({ launchPath }) {
+  if (process.platform !== 'win32') {
+    throw new Error('Lancement d’application Windows uniquement disponible sous Windows.');
+  }
+  const target = String(launchPath || '').trim();
+  if (!target) {
+    throw new Error('Aucun exécutable associé à cette application.');
+  }
+  await execPowerShellEncoded(
+    `Start-Process -FilePath '${escapePsSingleQuoted(target)}'`,
+    6000
+  );
+}
+
+async function uninstallWindowsApp({ uninstallString }) {
+  if (process.platform !== 'win32') {
+    throw new Error('Désinstallation Windows uniquement disponible sous Windows.');
+  }
+  const raw = String(uninstallString || '').trim();
+  if (!raw) {
+    await execPowerShellEncoded(`Start-Process 'ms-settings:appsfeatures'`, 6000);
+    return;
+  }
+  await execPowerShellEncoded(
+    `Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c','${escapePsSingleQuoted(raw)}')`,
+    6000
+  );
 }
 
 module.exports = {

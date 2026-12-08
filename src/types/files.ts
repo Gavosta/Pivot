@@ -43,6 +43,41 @@ export interface InstalledAppEntry {
   isSystem: boolean;
   lastUpdateTime: number;
   canLaunch: boolean;
+  launchPath?: string;
+  uninstallString?: string;
+  publisher?: string;
+}
+
+export type AudioCodecFormat =
+  | 'mp3'
+  | 'wav'
+  | 'flac'
+  | 'ogg'
+  | 'opus'
+  | 'm4a'
+  | 'aiff'
+  | 'wma'
+  | 'unknown';
+
+export interface AudioCoverArt {
+  mimeType: string;
+  data: Uint8Array;
+  dataUrl: string;
+}
+
+export interface AudioMetadata {
+  title: string;
+  composer: string;
+  artist: string;
+  albumArtist: string;
+  album: string;
+  genre: string;
+  year: string;
+  track: string;
+  lyrics: string;
+  coverArt: AudioCoverArt | null;
+  format: AudioCodecFormat;
+  writable: boolean;
 }
 
 export interface SyncRootRecord {
@@ -261,7 +296,7 @@ export interface CloudRemoteItem {
   webUrl?: string;
 }
 
-export type ExplorerTab = 'local' | 'library' | 'network';
+export type ExplorerTab = 'local' | 'library' | 'audio_edit' | 'network';
 
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';

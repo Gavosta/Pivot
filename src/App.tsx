@@ -6,7 +6,6 @@ import {
   CheckSquare,
   ChevronRight,
   ClipboardPaste,
-  Clock,
   Cloud,
   Copy,
   Download,
@@ -101,11 +100,13 @@ import {
   getRealStorageStats,
   isNativeAndroidDevice,
   launchAndroidApp,
+  launchDesktopApp,
   linkAndSyncWebDeviceFolder,
   linkAndroidSafFolder,
   listDesktopDirectory,
   listDesktopDrives,
   listDesktopUserFolders,
+  listInstalledDesktopApps,
   listMobileDirectoryContents,
   type MobileFolderListing,
   moveDesktopPaths,
@@ -118,6 +119,7 @@ import {
   syncLinkedWebFolders,
   transferMobilePath,
   uninstallAndroidApp,
+  uninstallDesktopApp,
   unlinkWebFolder,
   writeDesktopDragStagingFile,
   writeDesktopFileBytes,
@@ -163,6 +165,7 @@ import {
   uploadCloudFile,
 } from './services/cloudStorageService';
 import { CxHeroHeader } from './components/CxHeroHeader';
+import { AudioEditorTab } from './components/AudioEditorTab';
 import { CleanerModal } from './components/CleanerModal';
 import { PdfEditorModal } from './components/PdfEditorModal';
 import { DocEditorModal, type DocEditorTarget } from './components/DocEditorModal';
@@ -239,6 +242,7 @@ interface PromptDialogState {
 export default function App() {
   const [activeTab, setActiveTab] = useState<ExplorerTab>('local');
   const [browseView, setBrowseView] = useState<BrowseView>({ kind: 'home' });
+  const [editingAudioEntry, setEditingAudioEntry] = useState<FileEntry | null>(null);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [signatures, setSignatures] = useState<SavedSignature[]>([]);
   const [networks, setNetworks] = useState<NetworkConnection[]>([]);
@@ -870,7 +874,7 @@ export default function App() {
       setNetworks(allNets);
     }
 
-    const [stats, drivesList, userFoldersList, webRoots, mRoots] = await Promise.all([
+    const [stats, drivesList, userFoldersList, desktopAppsList, webRoots, mRoots] = await Promise.all([
       getRealStorageStats(allFiles),
       isElectronDesktop()
         ? listDesktopDrives().catch(() => [] as DesktopDriveInfo[])
@@ -878,6 +882,9 @@ export default function App() {
       isElectronDesktop()
         ? listDesktopUserFolders().catch(() => [] as DesktopUserFolder[])
         : Promise.resolve([] as DesktopUserFolder[]),
+      isElectronDesktop()
+        ? listInstalledDesktopApps().catch(() => [] as InstalledAppEntry[])
+        : Promise.resolve([] as InstalledAppEntry[]),
       !isElectronDesktop() && !isNativeAndroidDevice()
         ? getLinkedWebFolders().catch(() => [] as SyncRootRecord[])
         : Promise.resolve([] as SyncRootRecord[]),
@@ -898,6 +905,9 @@ export default function App() {
     if (isElectronDesktop()) {
       setDesktopDrives(drivesList);
       setDesktopUserFolders(userFoldersList);
+      if (desktopAppsList.length > 0) {
+        setInstalledApps(desktopAppsList);
+      }
     } else if (!isNativeAndroidDevice()) {
       setLinkedWebFolders(webRoots);
     } else {
@@ -961,7 +971,13 @@ export default function App() {
             notify(summary.message);
           }
         } else if (isElectronDesktop()) {
-          const summary = await syncAndroidDevice();
+          const [summary, winApps] = await Promise.all([
+            syncAndroidDevice(),
+            listInstalledDesktopApps().catch(() => [] as InstalledAppEntry[]),
+          ]);
+          if (winApps.length > 0) {
+            setInstalledApps(winApps);
+          }
           if (summary.storageStats) {
             setStorageStats(summary.storageStats);
           }
@@ -1101,7 +1117,7 @@ export default function App() {
 
   const lastLocalTabDriveRefreshRef = useRef(0);
   useEffect(() => {
-    if (activeTab !== 'local' || !isElectronDesktop()) return;
+    if (activeTab !== 'library' || !isElectronDesktop()) return;
     const nowTs = Date.now();
     if (nowTs - lastLocalTabDriveRefreshRef.current < 4_000) return;
     lastLocalTabDriveRefreshRef.current = nowTs;
@@ -3614,7 +3630,7 @@ export default function App() {
     return {
       folderChildCountMap: childCounts,
       categoryStats: stats,
-      recentPreviewItems: previewCandidates.slice(0, 20),
+      recentPreviewItems: previewCandidates.slice(0, 80),
     };
   }, [files]);
 
@@ -3695,7 +3711,12 @@ export default function App() {
             !isCrucialDeviceOrSystemFile(f)
         );
       } else if (cat === 'apps') {
-        list = files.filter((f) => !f.trashed && f.kind === 'apk');
+        list = files.filter(
+          (f) =>
+            !f.trashed &&
+            (f.kind === 'apk' ||
+              (isElectronDesktop() && /\.(exe|msi|msix|appx)$/i.test(f.name)))
+        );
       } else if (cat === 'recent') {
         list = files
           .filter(
@@ -3705,7 +3726,7 @@ export default function App() {
               !isCrucialDeviceOrSystemFile(f)
           )
           .sort((a, b) => b.modifiedAt - a.modifiedAt)
-          .slice(0, 20);
+          .slice(0, 150);
       }
     }
 
@@ -4964,7 +4985,7 @@ export default function App() {
           void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
           return;
         }
-        if (isElectronDesktop() && activeTab === 'local' && browseView.kind === 'home') {
+        if (isElectronDesktop() && activeTab === 'library' && browseView.kind === 'home') {
           e.preventDefault();
           void refreshDesktopDrivesList();
           return;
@@ -5068,7 +5089,6 @@ export default function App() {
 
       <CxHeroHeader
         files={files}
-        signatures={signatures}
         storageStats={storageStats}
         searchQuery={searchQuery}
         onSearchChange={(q) => setSearchQuery(q)}
@@ -5136,17 +5156,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Primary 3-Tab Navigation (Local / Bibliothèque / Réseau) */}
+      {/* Primary 4-Tab Navigation (Récents / Bibliothèque / Audio Edit / Réseau) */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
-          className={`mx-auto grid grid-cols-3 ${
+          className={`mx-auto grid grid-cols-4 ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
         >
           {(
             [
-              { id: 'local', label: isElectronDesktop() ? 'Local' : 'LOCAL' },
+              { id: 'local', label: isElectronDesktop() ? 'Récents' : 'RÉCENTS' },
               { id: 'library', label: isElectronDesktop() ? 'Bibliothèque' : 'BIBLIOTHÈQUE' },
+              { id: 'audio_edit', label: isElectronDesktop() ? 'Audio Edit' : 'AUDIO EDIT' },
               { id: 'network', label: isElectronDesktop() ? 'Réseau' : 'RÉSEAU' },
             ] as const
           ).map((tab) => {
@@ -5160,13 +5181,13 @@ export default function App() {
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
                 }}
-                className={`relative h-11 sm:h-12 text-xs sm:text-sm font-display font-semibold tracking-wide transition-colors whitespace-nowrap ${
+                className={`relative h-11 sm:h-12 px-1 text-[11px] sm:text-sm font-display font-semibold tracking-wide transition-colors whitespace-nowrap ${
                   active ? 'text-[#0284C7]' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {tab.label}
                 {active && (
-                  <span className="absolute bottom-0 left-8 right-8 sm:left-16 sm:right-16 h-[2.5px] bg-[#0284C7] rounded-t-full" />
+                  <span className="absolute bottom-0 left-3 right-3 sm:left-10 sm:right-10 h-[2.5px] bg-[#0284C7] rounded-t-full" />
                 )}
               </button>
             );
@@ -8783,20 +8804,38 @@ export default function App() {
               </div>
             )}
 
-            {/* Installed Mobile Applications Panel */}
+            {/* Installed Applications Panel (Windows Desktop & Android Mobile) */}
             {browseView.kind === 'category' && browseView.category === 'apps' && (
               <div className="pt-4 border-t border-slate-100 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
-                      Applications installées sur le mobile ({installedApps.filter((a) => showSystemApps || !a.isSystem).length})
+                      {isElectronDesktop()
+                        ? `Applications installées sur le PC (${installedApps.filter((a) => showSystemApps || !a.isSystem).length})`
+                        : `Applications installées sur le mobile (${installedApps.filter((a) => showSystemApps || !a.isSystem).length})`}
                     </h3>
                     <p className="text-xs text-slate-500">
                       Ouvrez ou désinstallez les applications directement depuis votre appareil.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    {installedApps.length > 0 && (
+                    {isElectronDesktop() && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const refreshed = await listInstalledDesktopApps(true).catch(
+                            () => [] as InstalledAppEntry[]
+                          );
+                          setInstalledApps(refreshed);
+                          notify(`${refreshed.length} application(s) Windows détectée(s).`);
+                        }}
+                        className="h-9 px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Actualiser
+                      </button>
+                    )}
+                    {installedApps.some((a) => a.isSystem) && (
                       <button
                         type="button"
                         onClick={() => setShowSystemApps((v) => !v)}
@@ -8813,12 +8852,16 @@ export default function App() {
                     <p className="font-medium text-slate-800">
                       {isNativeAndroidDevice()
                         ? 'Aucune application détectée pour le moment.'
-                        : 'La liste complète des applications installées est disponible automatiquement dans l’APK Android Pivot.'}
+                        : isElectronDesktop()
+                        ? 'Aucune application Windows détectée pour le moment — cliquez sur Actualiser.'
+                        : 'La liste complète des applications installées est disponible dans Pivot Android et Pivot Windows.'}
                     </p>
                     <p className="text-xs text-slate-500">
                       {isNativeAndroidDevice()
                         ? 'Les applications installées sur ce téléphone sont détectées et mises à jour automatiquement.'
-                        : 'Les fichiers installateurs .apk présents dans vos dossiers synchronisés apparaissent ci-dessus et peuvent être sélectionnés ou supprimés.'}
+                        : isElectronDesktop()
+                        ? 'Pivot détecte automatiquement vos logiciels Windows (.exe, Microsoft Store et programmes installés) pour les lancer ou les désinstaller.'
+                        : 'Les fichiers installateurs présents dans vos dossiers synchronisés apparaissent ci-dessus.'}
                     </p>
                   </div>
                 ) : (
@@ -8839,7 +8882,9 @@ export default function App() {
                                 {app.name}
                               </p>
                               <p className="text-xs text-slate-500 font-mono truncate">
-                                {app.packageName} · v{app.versionName || '1.0'}
+                                {app.publisher
+                                  ? `${app.publisher}${app.versionName ? ` · v${app.versionName}` : ''}`
+                                  : `${app.packageName} · v${app.versionName || '1.0'}`}
                                 {app.size > 0 ? ` · ${formatBytes(app.size)}` : ''}
                               </p>
                             </div>
@@ -8848,24 +8893,54 @@ export default function App() {
                             {app.canLaunch && (
                               <button
                                 type="button"
-                                onClick={() => launchAndroidApp(app.packageName)}
+                                onClick={async () => {
+                                  try {
+                                    if (isElectronDesktop()) {
+                                      await launchDesktopApp(app);
+                                      notify(`Lancement de ${app.name}...`);
+                                    } else {
+                                      await launchAndroidApp(app.packageName);
+                                    }
+                                  } catch (err) {
+                                    notify(
+                                      err instanceof Error
+                                        ? err.message
+                                        : `Impossible d'ouvrir ${app.name}.`
+                                    );
+                                  }
+                                }}
                                 className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1"
                               >
                                 <ExternalLink className="w-3.5 h-3.5" />
                                 Ouvrir
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await uninstallAndroidApp(app.packageName);
-                                notify(`Désinstallation demandée pour ${app.name}.`);
-                              }}
-                              className="h-9 px-3 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-semibold flex items-center gap-1"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span className="hidden sm:inline">Désinstaller</span>
-                            </button>
+                            {(isNativeAndroidDevice() || app.uninstallString) && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    if (isElectronDesktop()) {
+                                      await uninstallDesktopApp(app);
+                                      notify(`Désinstallation lancée pour ${app.name}.`);
+                                    } else {
+                                      await uninstallAndroidApp(app.packageName);
+                                      notify(`Désinstallation demandée pour ${app.name}.`);
+                                    }
+                                  } catch (err) {
+                                    notify(
+                                      err instanceof Error
+                                        ? err.message
+                                        : `Impossible de désinstaller ${app.name}.`
+                                    );
+                                  }
+                                }}
+                                className="h-9 px-3 rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-semibold flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">Désinstaller</span>
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -8875,768 +8950,13 @@ export default function App() {
             )}
           </section>
         ) : activeTab === 'local' ? (
-          /* LOCAL TAB — Pivot Home Shortcuts */
-          <section className="space-y-6">
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'images',
-                    title: 'Toutes les photos',
-                  })
-                }
-                className="group rounded-xl bg-white border border-slate-200/90 hover:border-purple-300 hover:bg-purple-50/20 transition-colors p-3 text-left flex flex-col gap-2"
-              >
-                <div className="w-8 h-8 rounded-lg bg-purple-600 text-white flex items-center justify-center shrink-0">
-                  <ImageIcon className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Photos
-                  </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {categoryStats.imagesCount} photo{categoryStats.imagesCount > 1 ? 's' : ''}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'folder',
-                    folderId: ROOT_IDS.PRIMARY,
-                    title: 'Stockage principal',
-                  })
-                }
-                onDragOver={(e) => {
-                  const activeDrag = dragPayloadRef.current ?? dragPayload;
-                  if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'copy';
-                    setDropTargetKey('home-primary');
-                    return;
-                  }
-                  if (
-                    activeDrag?.sourceKind === 'pivot' &&
-                    !activeDrag.ids.some((id) =>
-                      isPivotFolderSelfOrDescendant(id, ROOT_IDS.PRIMARY)
-                    )
-                  ) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect =
-                      e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                    setDropTargetKey('home-primary');
-                  }
-                }}
-                onDragLeave={(e) => {
-                  if (
-                    dropTargetKey === 'home-primary' &&
-                    !e.currentTarget.contains(e.relatedTarget as Node | null)
-                  ) {
-                    setDropTargetKey(null);
-                  }
-                }}
-                onDrop={(e) => {
-                  const activeDrag = dragPayloadRef.current ?? dragPayload;
-                  if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                    void handleExternalDropToPivotFolder(e, ROOT_IDS.PRIMARY, 'Stockage principal');
-                    return;
-                  }
-                  if (activeDrag?.sourceKind === 'pivot') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    void handlePivotDropToTarget(
-                      ROOT_IDS.PRIMARY,
-                      e.ctrlKey || e.metaKey || e.altKey
-                    );
-                  }
-                }}
-                className={`group rounded-xl border transition-all p-3 text-left flex flex-col gap-2 ${
-                  dropTargetKey === 'home-primary'
-                    ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-400'
-                    : 'bg-white border-slate-200/90 hover:border-amber-300 hover:bg-amber-50/20'
-                }`}
-              >
-                <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
-                  <Smartphone className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Stockage principal
-                  </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {categoryStats.primaryCount} élément{categoryStats.primaryCount > 1 ? 's' : ''}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'folder',
-                    folderId: ROOT_IDS.DOWNLOADS,
-                    title: 'Téléchargements',
-                  })
-                }
-                onDragOver={(e) => {
-                  const activeDrag = dragPayloadRef.current ?? dragPayload;
-                  if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'copy';
-                    setDropTargetKey('home-downloads');
-                    return;
-                  }
-                  if (
-                    activeDrag?.sourceKind === 'pivot' &&
-                    !activeDrag.ids.some((id) =>
-                      isPivotFolderSelfOrDescendant(id, ROOT_IDS.DOWNLOADS)
-                    )
-                  ) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect =
-                      e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                    setDropTargetKey('home-downloads');
-                  }
-                }}
-                onDragLeave={(e) => {
-                  if (
-                    dropTargetKey === 'home-downloads' &&
-                    !e.currentTarget.contains(e.relatedTarget as Node | null)
-                  ) {
-                    setDropTargetKey(null);
-                  }
-                }}
-                onDrop={(e) => {
-                  const activeDrag = dragPayloadRef.current ?? dragPayload;
-                  if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                    void handleExternalDropToPivotFolder(e, ROOT_IDS.DOWNLOADS, 'Téléchargements');
-                    return;
-                  }
-                  if (activeDrag?.sourceKind === 'pivot') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    void handlePivotDropToTarget(
-                      ROOT_IDS.DOWNLOADS,
-                      e.ctrlKey || e.metaKey || e.altKey
-                    );
-                  }
-                }}
-                className={`group rounded-xl border transition-all p-3 text-left flex flex-col gap-2 ${
-                  dropTargetKey === 'home-downloads'
-                    ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
-                    : 'bg-white border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/20'
-                }`}
-              >
-                <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
-                  <Download className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Téléchargements
-                  </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {categoryStats.downloadsCount} fichier{categoryStats.downloadsCount > 1 ? 's' : ''}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'apps',
-                    title: 'Applications APK',
-                  })
-                }
-                className="group rounded-xl bg-white border border-slate-200/90 hover:border-lime-300 hover:bg-lime-50/20 transition-colors p-3 text-left flex flex-col gap-2"
-              >
-                <div className="w-8 h-8 rounded-lg bg-lime-600 text-white flex items-center justify-center shrink-0">
-                  <Package className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Applications
-                  </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {installedApps.length > 0
-                      ? `${installedApps.filter((a) => !a.isSystem).length} installées`
-                      : `${categoryStats.appsCount} APK`}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'trash',
-                    title: 'Corbeille',
-                  })
-                }
-                className="group rounded-xl bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 transition-colors p-3 text-left flex flex-col gap-2"
-              >
-                <div className="w-8 h-8 rounded-lg bg-slate-600 text-white flex items-center justify-center shrink-0">
-                  <Trash2 className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Corbeille
-                  </p>
-                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    {categoryStats.trashCount} élément{categoryStats.trashCount > 1 ? 's' : ''}
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setBrowseView({
-                    kind: 'category',
-                    category: 'google_docs',
-                    title: 'Google Docs & Drive',
-                  });
-                  if (googleToken) {
-                    loadDriveDocs(googleToken);
-                  }
-                }}
-                className="group rounded-xl bg-white border border-slate-200/90 hover:border-blue-300 hover:bg-blue-50/20 transition-colors p-3 text-left flex flex-col gap-2"
-              >
-                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
-                  <Cloud className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-xs font-semibold text-slate-900 truncate">
-                    Google Docs
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                    {googleUser ? googleUser.email || 'Connecté' : 'Drive & Docs'}
-                  </p>
-                </div>
-              </button>
-            </div>
-
-            {/* Windows Personal Folders Quick Access */}
-            {isElectronDesktop() && desktopUserFolders.length > 0 && (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                    Dossiers utilisateur Windows
-                  </h2>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                  {desktopUserFolders.map((uf) => {
-                    const targetDrive =
-                      desktopDrives.find((d) =>
-                        uf.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
-                      ) ||
-                      desktopDrives[0] || {
-                        letter: uf.path.slice(0, 2) || 'C:',
-                        rootPath: uf.path.slice(0, 3) || 'C:\\',
-                        label: 'Disque local',
-                        driveType: 'fixed',
-                        mediaKind: 'SSD',
-                        fileSystem: 'NTFS',
-                        totalBytes: 0,
-                        freeBytes: 0,
-                        usedBytes: 0,
-                      };
-                    const ufDropKey = `home-uf::${uf.path}`;
-                    return (
-                      <button
-                        key={uf.key}
-                        type="button"
-                        onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
-                        onDragOver={(e) => {
-                          const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            e.dataTransfer.dropEffect = 'copy';
-                            setDropTargetKey(ufDropKey);
-                            return;
-                          }
-                          if (activeDrag?.sourceKind === 'pivot') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            e.dataTransfer.dropEffect =
-                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                            setDropTargetKey(ufDropKey);
-                          }
-                        }}
-                        onDragLeave={(e) => {
-                          if (
-                            dropTargetKey === ufDropKey &&
-                            !e.currentTarget.contains(e.relatedTarget as Node | null)
-                          ) {
-                            setDropTargetKey(null);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                            void handleExternalDropToDesktopDir(e, uf.path, uf.label);
-                            return;
-                          }
-                          if (activeDrag?.sourceKind === 'pivot') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handlePivotDropToDesktopTarget(
-                              uf.path,
-                              e.ctrlKey || e.metaKey || e.altKey,
-                              uf.label
-                            );
-                          }
-                        }}
-                        className={`rounded-xl border transition-all px-3 py-2.5 text-left flex items-center gap-2.5 ${
-                          dropTargetKey === ufDropKey
-                            ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
-                            : 'bg-white border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/30'
-                        }`}
-                      >
-                        <Folder className="w-4 h-4 text-amber-600 shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-slate-900 truncate">
-                            {uf.label}
-                          </p>
-                          <p className="text-[10px] font-mono text-slate-500 truncate">
-                            {targetDrive.letter}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* PC Hard Drives & USB Mobile Devices on Windows Desktop / Web, or Full Mobile Directory on Android */}
-            {!isNativeAndroidDevice() ? (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <HardDrive className="w-4 h-4 text-sky-600" />
-                    <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                      Disques PC &amp; mobiles USB (
-                      {isElectronDesktop() ? desktopDrives.length : linkedWebFolders.length})
-                    </h2>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {isElectronDesktop() ? (
-                      <button
-                        type="button"
-                        onClick={() => void refreshDesktopDrivesList()}
-                        className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${loadingDesktopDrives ? 'animate-spin' : ''}`}
-                        />
-                        Actualiser
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const res = await linkAndSyncWebDeviceFolder();
-                            await refreshData();
-                            if (res.linked) {
-                              notify(
-                                `${res.folderName} connecté (${res.filesSynced} fichier${
-                                  res.filesSynced > 1 ? 's' : ''
-                                }).`
-                              );
-                            }
-                          } catch (err) {
-                            if (err instanceof Error && err.name !== 'AbortError') {
-                              notify(err.message);
-                            }
-                          }
-                        }}
-                        className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Connecter un disque / dossier
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {isElectronDesktop() ? (
-                  desktopDrives.length === 0 ? (
-                    <div className="p-4 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-3 text-xs text-slate-600">
-                      <span>
-                        Aucun disque détecté pour le moment. Cliquez sur Actualiser pour relancer la lecture des disques Windows.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void refreshDesktopDrivesList()}
-                        className="h-8 px-3 rounded-lg bg-sky-50 text-sky-700 font-semibold shrink-0 hover:bg-sky-100"
-                      >
-                        Réessayer
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                      {desktopDrives.map((drive) => {
-                        const isMtpDrive = Boolean(
-                          drive.isMtp || drive.driveType === 'mobile-usb'
-                        );
-                        const pct =
-                          drive.totalBytes > 0
-                            ? Math.min(
-                                100,
-                                Math.max(1, Math.round((drive.usedBytes / drive.totalBytes) * 100))
-                              )
-                            : 0;
-                        const barColor =
-                          pct >= 90
-                            ? 'bg-rose-500'
-                            : pct >= 75
-                            ? 'bg-amber-500'
-                            : isMtpDrive
-                            ? 'bg-emerald-600'
-                            : 'bg-sky-600';
-                        const iconBg = isMtpDrive
-                          ? 'bg-emerald-600'
-                          : drive.mediaKind === 'NVMe'
-                          ? 'bg-indigo-600'
-                          : drive.mediaKind === 'SSD'
-                          ? 'bg-sky-600'
-                          : drive.mediaKind === 'HDD'
-                          ? 'bg-amber-600'
-                          : drive.mediaKind === 'USB'
-                          ? 'bg-emerald-600'
-                          : 'bg-slate-600';
-                        const drvDropKey = `home-drv::${drive.rootPath}`;
-                        const driveDisplayName = isMtpDrive
-                          ? drive.label
-                          : `${drive.label} (${drive.letter})`;
-                        return (
-                          <button
-                            key={drive.rootPath}
-                            type="button"
-                            onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
-                            onDragOver={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect = 'copy';
-                                setDropTargetKey(drvDropKey);
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect =
-                                  e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                                setDropTargetKey(drvDropKey);
-                              }
-                            }}
-                            onDragLeave={(e) => {
-                              if (
-                                dropTargetKey === drvDropKey &&
-                                !e.currentTarget.contains(e.relatedTarget as Node | null)
-                              ) {
-                                setDropTargetKey(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                void handleExternalDropToDesktopDir(
-                                  e,
-                                  drive.rootPath,
-                                  driveDisplayName
-                                );
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handlePivotDropToDesktopTarget(
-                                  drive.rootPath,
-                                  e.ctrlKey || e.metaKey || e.altKey,
-                                  driveDisplayName
-                                );
-                              }
-                            }}
-                            className={`group rounded-xl border transition-all p-3.5 text-left space-y-2.5 ${
-                              dropTargetKey === drvDropKey
-                                ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
-                                : isMtpDrive
-                                ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/70'
-                                : 'bg-white border-slate-200/90 hover:border-sky-300 hover:bg-sky-50/20'
-                            }`}
-                          >
-                            <div className="flex items-start justify-between gap-2.5">
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <div
-                                  className={`w-9 h-9 rounded-lg ${iconBg} text-white flex items-center justify-center shrink-0`}
-                                >
-                                  {isMtpDrive ? (
-                                    <Smartphone className="w-4 h-4" />
-                                  ) : (
-                                    <HardDrive className="w-4 h-4" />
-                                  )}
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                                    {driveDisplayName}
-                                  </p>
-                                  <p className="text-[11px] text-slate-500 truncate">
-                                    {drive.mediaKind} · {drive.fileSystem || 'NTFS'}
-                                    {drive.totalBytes > 0
-                                      ? ` · ${formatBytes(drive.totalBytes)}`
-                                      : ''}
-                                    {drive.health?.temperatureC != null
-                                      ? ` · ${drive.health.temperatureC} °C`
-                                      : ''}
-                                  </p>
-                                </div>
-                              </div>
-                              {drive.totalBytes > 0 ? (
-                                <span className="text-xs font-mono font-semibold text-slate-700 tabular-nums shrink-0">
-                                  {pct}%
-                                </span>
-                              ) : isMtpDrive ? (
-                                <span className="text-[11px] font-semibold text-emerald-700 shrink-0">
-                                  USB
-                                </span>
-                              ) : null}
-                            </div>
-
-                            {drive.totalBytes > 0 ? (
-                              <>
-                                <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
-                                  <div
-                                    className={`h-full ${barColor} rounded-full transition-all`}
-                                    style={{ width: `${pct}%` }}
-                                  />
-                                </div>
-
-                                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                                  <span className="text-slate-600 font-medium">
-                                    Utilisé :{' '}
-                                    <strong className="text-slate-900">
-                                      {formatBytes(drive.usedBytes)}
-                                    </strong>
-                                  </span>
-                                  <span className="text-emerald-700 font-semibold">
-                                    Restant : {formatBytes(drive.freeBytes)}
-                                  </span>
-                                </div>
-                              </>
-                            ) : (
-                              <p className="text-[11px] text-emerald-800 truncate">
-                                {drive.note || 'Stockage mobile détecté automatiquement en USB'}
-                              </p>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )
-                ) : (
-                  <div className="space-y-2.5">
-                    {linkedWebFolders.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                        {linkedWebFolders.map((root) => (
-                          <div
-                            key={root.id}
-                            className="rounded-xl bg-white border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-3.5 flex items-center justify-between gap-2.5"
-                          >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setBrowseView({
-                                  kind: 'folder',
-                                  folderId: ROOT_IDS.DOCUMENTS,
-                                  title: root.name,
-                                })
-                              }
-                              className="flex items-center gap-2.5 min-w-0 text-left flex-1"
-                            >
-                              <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
-                                <HardDrive className="w-4 h-4" />
-                              </div>
-                              <div className="min-w-0">
-                                <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                                  {root.name}
-                                </p>
-                                <p className="text-[11px] text-slate-500 tabular-nums truncate">
-                                  {root.fileCount} fichier{root.fileCount > 1 ? 's' : ''} synchronisé
-                                  {root.fileCount > 1 ? 's' : ''}
-                                </p>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await unlinkWebFolder(root.id);
-                                await refreshData();
-                                notify(`Dossier « ${root.name} » déconnecté.`);
-                              }}
-                              aria-label="Déconnecter ce lecteur"
-                              className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <div className="p-3.5 rounded-xl border border-sky-100 bg-sky-50/70 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        Dans l’aperçu navigateur, le navigateur bloque l’accès automatique à{' '}
-                        <span className="font-mono font-semibold">C:\</span> /{' '}
-                        <span className="font-mono font-semibold">D:\</span> : cliquez sur{' '}
-                        <strong>Connecter un disque / dossier</strong> ou installez la dernière version{' '}
-                        <strong>Pivot.exe</strong> Windows pour afficher tous vos disques NVMe, SSD et HDD avec leur espace utilisé et restant.
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Smartphone className="w-4 h-4 text-amber-600 shrink-0" />
-                    <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 truncate">
-                      Répertoire complet du mobile ({mobileRoots.roots.length || 1})
-                    </h2>
-                  </div>
-                  {!mobileRoots.allFilesAccess && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void runDeviceSync({
-                          requestPermission: true,
-                          openAllFilesSettings: true,
-                        })
-                      }
-                      className="h-8 px-2.5 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
-                    >
-                      Autoriser tout
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {(mobileRoots.roots.length > 0
-                    ? mobileRoots.roots
-                    : [
-                        {
-                          id: 'primary',
-                          label: 'Stockage interne',
-                          path: '/storage/emulated/0',
-                          kind: 'internal' as const,
-                          totalBytes: 0,
-                          freeBytes: 0,
-                        },
-                      ]
-                  ).map((root) => (
-                    <button
-                      key={root.id}
-                      type="button"
-                      onClick={() => {
-                        setMobileNavStack([]);
-                        void openMobileFolderPath({
-                          dirPath: root.path,
-                          rootLabel: root.label,
-                          pushHistory: false,
-                        });
-                      }}
-                      className="rounded-xl bg-white border border-amber-200/90 hover:border-amber-400 hover:bg-amber-50/40 transition-all p-3 text-left flex items-center gap-2.5"
-                    >
-                      <div className="w-9 h-9 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
-                        <Smartphone className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                          {root.label}
-                        </p>
-                        <p className="text-[11px] font-mono text-slate-500 truncate">
-                          {root.path}
-                        </p>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
-
-                  {mobileRoots.safTrees.map((tree) => (
-                    <button
-                      key={tree.uri}
-                      type="button"
-                      onClick={() => {
-                        setMobileNavStack([]);
-                        void openMobileFolderPath({
-                          safTreeUri: tree.uri,
-                          documentId: tree.documentId,
-                          rootLabel: tree.label,
-                          pushHistory: false,
-                        });
-                      }}
-                      className="rounded-xl bg-white border border-sky-200 hover:border-sky-400 hover:bg-sky-50/40 transition-all p-3 text-left flex items-center gap-2.5"
-                    >
-                      <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
-                        <FolderOpen className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="font-display text-sm font-semibold text-slate-900 truncate">
-                          {tree.label}
-                        </p>
-                        <p className="text-[11px] text-slate-500 truncate">
-                          Dossier système autorisé
-                        </p>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const summary = await linkAndroidSafFolder();
-                      await refreshData();
-                      notify(summary.message);
-                    }}
-                    className="rounded-xl bg-amber-50/70 border border-dashed border-amber-300 hover:bg-amber-100/60 p-3 text-left flex items-center gap-2.5 transition-all"
-                  >
-                    <div className="w-9 h-9 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
-                      <Plus className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs sm:text-sm font-semibold text-amber-950 truncate">
-                        Ajouter un dossier système
-                      </p>
-                      <p className="text-[11px] text-amber-800/80 truncate">
-                        Android/data, carte SD ou OTG
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Quick Access with Compact Visual Thumbnails (Photos, PDFs, Word, Videos) */}
-            <div className="pt-2 space-y-3">
+          /* RÉCENTS TAB — Aperçus récents uniquement */
+          <section className="space-y-4">
+            <div className="pt-1 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                    Aperçus récents
+                    Aperçus récents ({recentPreviewItems.length})
                   </h2>
                 </div>
                 <div className="flex items-center gap-3">
@@ -9647,7 +8967,7 @@ export default function App() {
                         setBrowseView({
                           kind: 'category',
                           category: 'recent',
-                          title: 'Nouveaux fichiers',
+                          title: 'Fichiers récents',
                         })
                       }
                       className="text-xs font-semibold text-sky-600 hover:text-sky-700"
@@ -10343,29 +9663,145 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  if (isElectronDesktop()) {
+                    const dlFolder = desktopUserFolders.find((uf) => uf.key === 'downloads');
+                    if (dlFolder) {
+                      const targetDrive =
+                        desktopDrives.find((d) =>
+                          dlFolder.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
+                        ) ||
+                        desktopDrives[0] || {
+                          letter: dlFolder.path.slice(0, 2) || 'C:',
+                          rootPath: dlFolder.path.slice(0, 3) || 'C:\\',
+                          label: 'Disque local',
+                          driveType: 'fixed',
+                          mediaKind: 'SSD/HDD',
+                          fileSystem: 'NTFS',
+                          totalBytes: 0,
+                          freeBytes: 0,
+                          usedBytes: 0,
+                        };
+                      void openDesktopDrivePath(targetDrive, dlFolder.path);
+                      return;
+                    }
+                  }
+                  if (isNativeAndroidDevice()) {
+                    const baseRoot = mobileRoots.roots[0]?.path || '/storage/emulated/0';
+                    setMobileNavStack([]);
+                    void openMobileFolderPath({
+                      dirPath: `${baseRoot}/Download`,
+                      rootLabel: 'Téléchargements',
+                      pushHistory: false,
+                    });
+                    return;
+                  }
                   setBrowseView({
-                    kind: 'category',
-                    category: 'recent',
-                    title: 'Nouveaux fichiers',
-                  })
-                }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-slate-300 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
+                    kind: 'folder',
+                    folderId: ROOT_IDS.DOWNLOADS,
+                    title: 'Téléchargements',
+                  });
+                }}
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
-                <div className="w-9 h-9 rounded-lg bg-slate-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
-                  <Clock className="w-4 h-4" />
+                <div className="w-9 h-9 rounded-lg bg-sky-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Download className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                    Nouveaux fichiers
+                    Téléchargements
                   </p>
                   <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
-                    20 derniers ajouts
+                    {isElectronDesktop() || isNativeAndroidDevice()
+                      ? 'Dossier de l’appareil'
+                      : `${categoryStats.downloadsCount} fichier${categoryStats.downloadsCount > 1 ? 's' : ''}`}
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setBrowseView({
+                    kind: 'category',
+                    category: 'apps',
+                    title: 'Applications',
+                  });
+                  if (isElectronDesktop() && installedApps.length === 0) {
+                    void listInstalledDesktopApps(true)
+                      .then((apps) => setInstalledApps(apps))
+                      .catch(() => {});
+                  }
+                }}
+                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-lime-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
+              >
+                <div className="w-9 h-9 rounded-lg bg-lime-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
+                  <Package className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                    Applications
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
+                    {installedApps.length > 0
+                      ? `${installedApps.filter((a) => !a.isSystem).length} installées`
+                      : isElectronDesktop()
+                      ? 'Logiciels Windows'
+                      : `${categoryStats.appsCount} APK`}
                   </p>
                 </div>
               </button>
             </div>
           </section>
+        ) : activeTab === 'audio_edit' ? (
+          /* AUDIO EDIT TAB */
+          <AudioEditorTab
+            audioFiles={files.filter(
+              (f) => !f.trashed && f.kind === 'audio' && !isCrucialDeviceOrSystemFile(f)
+            )}
+            initialEntry={editingAudioEntry}
+            onClearInitialEntry={() => setEditingAudioEntry(null)}
+            isDesktopApp={isElectronDesktop()}
+            isNativeAndroid={isNativeAndroidDevice()}
+            allFilesAccess={Boolean(mobileRoots.allFilesAccess || deviceAccessStatus?.allFilesAccess)}
+            onRequestAllFilesAccess={async () => {
+              await runDeviceSync({
+                requestPermission: true,
+                openAllFilesSettings: true,
+                silent: false,
+              });
+            }}
+            onImportAudioFiles={async (selectedFiles) => {
+              let lastSaved: FileEntry | null = null;
+              for (const file of selectedFiles) {
+                const buf = new Uint8Array(await file.arrayBuffer());
+                lastSaved = await saveNewFile({
+                  name: file.name,
+                  parentId: ROOT_IDS.PRIMARY,
+                  mimeType: file.type,
+                  kind: 'audio',
+                  data: buf,
+                });
+              }
+              await refreshData();
+              if (lastSaved) {
+                notify(
+                  selectedFiles.length > 1
+                    ? `${selectedFiles.length} pistes audio importées.`
+                    : `« ${lastSaved.name} » prêt pour l’édition.`
+                );
+              }
+              return lastSaved;
+            }}
+            onEntryUpdated={(updated) => {
+              setFiles((prev) => {
+                const exists = prev.some((f) => f.id === updated.id);
+                if (!exists) return prev;
+                return prev.map((f) => (f.id === updated.id ? updated : f));
+              });
+            }}
+            onNotify={notify}
+          />
         ) : (
           /* RÉSEAU TAB */
           <section className="space-y-6 pt-1">
@@ -10540,7 +9976,7 @@ export default function App() {
                     return (
                       <div
                         key={item.id}
-                        className={`p-3 rounded-xl bg-white border flex items-center justify-between gap-2.5 ${
+                        className={`p-3.5 rounded-xl bg-white border flex flex-col gap-3 ${
                           isPassive
                             ? isMobileDevice
                               ? 'border-emerald-200/80'
@@ -10548,31 +9984,51 @@ export default function App() {
                             : 'border-sky-200/80'
                         }`}
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {isMobileDevice && (
-                              <Smartphone className="w-4 h-4 text-emerald-600 shrink-0" />
-                            )}
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {displayName}
-                            </p>
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <div
+                            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                              isMobileDevice
+                                ? 'bg-emerald-50 text-emerald-600'
+                                : isPassive
+                                ? 'bg-slate-100 text-slate-600'
+                                : 'bg-sky-50 text-sky-600'
+                            }`}
+                          >
                             {isMobileDevice ? (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
-                                Mobile Wi-Fi
-                              </span>
-                            ) : isPassive ? (
-                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
-                                Détecté Wi-Fi
-                              </span>
-                            ) : null}
+                              <Smartphone className="w-4 h-4" />
+                            ) : (
+                              <Wifi className="w-4 h-4" />
+                            )}
                           </div>
-                          <p className="text-xs font-mono text-slate-500 truncate">
-                            {isPassive
-                              ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · ${item.hint || 'Partage fermé / Pare-feu'}`
-                              : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
-                          </p>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
+                                {displayName}
+                              </p>
+                              {isMobileDevice ? (
+                                <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                                  Mobile Wi-Fi
+                                </span>
+                              ) : isPassive ? (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                                  Détecté Wi-Fi
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="text-xs font-mono text-slate-600 break-all leading-relaxed">
+                              {isPassive
+                                ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''}`
+                                : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
+                            </p>
+                            {isPassive && item.hint && (
+                              <p className="text-[11px] text-slate-500 leading-snug">
+                                {item.hint}
+                              </p>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
+
+                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
                           {isPassive ? (
                             <>
                               <button
@@ -10622,7 +10078,7 @@ export default function App() {
                                     );
                                   }
                                 }}
-                                className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                                className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
                               >
                                 Tester
                               </button>
@@ -10636,7 +10092,7 @@ export default function App() {
                                   setNetworkInitialName(displayName);
                                   setNetworkModalOpen(true);
                                 }}
-                                className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                                className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
                               >
                                 Connecter
                               </button>
@@ -10646,7 +10102,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => setActiveLanBrowser(tempConn)}
-                                className="h-8 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                                className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
                               >
                                 Parcourir
                               </button>
@@ -10661,7 +10117,7 @@ export default function App() {
                                     await refreshData();
                                     notify(`${item.name} enregistré dans Réseau`);
                                   }}
-                                  className="h-8 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                                  className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
                                 >
                                   Enregistrer
                                 </button>
@@ -10694,9 +10150,9 @@ export default function App() {
                 return (
                 <div
                   key={conn.id}
-                  className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2.5"
+                  className="p-3.5 rounded-xl border border-slate-200 bg-white flex flex-col gap-3"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-start gap-3 min-w-0">
                     <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
                       {conn.protocol === 'Wi-Fi (LAN)' || conn.connected ? (
                         <Wifi className="w-4 h-4" />
@@ -10704,17 +10160,17 @@ export default function App() {
                         <Server className="w-4 h-4" />
                       )}
                     </div>
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 truncate">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
                         {conn.name}
                       </p>
-                      <p className="text-xs text-slate-500 font-mono truncate">
+                      <p className="text-xs text-slate-600 font-mono break-all leading-relaxed">
                         {conn.protocol} · {conn.host}:{conn.port}
                         {conn.anonymous ? ' · Anonyme' : ''}
                       </p>
                       {live && (
                         <p
-                          className={`text-[11px] font-medium mt-0.5 ${
+                          className={`text-xs font-medium leading-snug ${
                             live.checking
                               ? 'text-slate-400'
                               : live.reachable
@@ -10731,7 +10187,7 @@ export default function App() {
                       )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
                     <button
                       type="button"
                       onClick={() => setActiveLanBrowser(conn)}
@@ -11872,6 +11328,23 @@ export default function App() {
                     <span>Ouvrir</span>
                   </button>
                 )}
+                {single &&
+                  !item.isDirectory &&
+                  detectKindFromFilename(item.name, item.mimeType) === 'audio' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        setEditingAudioEntry(desktopItemToEntry(item));
+                        setActiveTab('audio_edit');
+                        setBrowseView({ kind: 'home' });
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
+                    >
+                      <Music className="w-3.5 h-3.5" />
+                      <span>Éditer tags audio</span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => {
@@ -12071,6 +11544,21 @@ export default function App() {
                         <span>Ouvrir</span>
                       </button>
                     )}
+                    {single && entry.kind === 'audio' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setContextMenuState(null);
+                          setEditingAudioEntry(entry);
+                          setActiveTab('audio_edit');
+                          setBrowseView({ kind: 'home' });
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
+                      >
+                        <Music className="w-3.5 h-3.5" />
+                        <span>Éditer tags audio</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -12235,6 +11723,21 @@ export default function App() {
                   <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
                   <span>Ouvrir</span>
                 </button>
+                {!isDirectory && entry.kind === 'audio' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenuState(null);
+                      setEditingAudioEntry(entry);
+                      setActiveTab('audio_edit');
+                      setBrowseView({ kind: 'home' });
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
+                  >
+                    <Music className="w-3.5 h-3.5" />
+                    <span>Éditer tags audio</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

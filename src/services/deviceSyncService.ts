@@ -658,9 +658,13 @@ export async function readDesktopFileBytes(filePath: string): Promise<Uint8Array
 
 export async function writeDesktopFileBytes(
   filePath: string,
-  bytes: Uint8Array | Blob
-): Promise<void> {
+  bytes: Uint8Array | Blob,
+  options: { forceAdmin?: boolean } = {}
+): Promise<{ elevated?: boolean }> {
   const qs = new URLSearchParams({ path: filePath });
+  if (options.forceAdmin) {
+    qs.set('admin', '1');
+  }
   const body =
     bytes instanceof Blob ? bytes : new Blob([new Uint8Array(bytes)]);
   const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
@@ -668,9 +672,87 @@ export async function writeDesktopFileBytes(
     headers: { 'Content-Type': 'application/octet-stream' },
     body,
   });
-  const json = (await res.json()) as { saved?: boolean; error?: string };
+  const json = (await res.json()) as {
+    saved?: boolean;
+    elevated?: boolean;
+    error?: string;
+  };
   if (!res.ok || json.error) {
     throw new Error(json.error || 'Impossible d’enregistrer le fichier sur le disque.');
+  }
+  return { elevated: Boolean(json.elevated) };
+}
+
+export async function getDesktopAdminStatus(): Promise<{
+  platform: string;
+  isElevated: boolean;
+  canElevate: boolean;
+}> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return { platform: 'web', isElevated: false, canElevate: false };
+  }
+  try {
+    const res = await fetch('/__pivot_desktop/admin-status', { cache: 'no-store' });
+    if (!res.ok) return { platform: 'win32', isElevated: false, canElevate: true };
+    const json = (await res.json()) as {
+      platform?: string;
+      isElevated?: boolean;
+      canElevate?: boolean;
+    };
+    return {
+      platform: json.platform || 'win32',
+      isElevated: Boolean(json.isElevated),
+      canElevate: Boolean(json.canElevate),
+    };
+  } catch {
+    return { platform: 'win32', isElevated: false, canElevate: false };
+  }
+}
+
+export async function listInstalledDesktopApps(
+  forceRefresh = false
+): Promise<InstalledAppEntry[]> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return [];
+  }
+  const qs = forceRefresh ? '?refresh=1' : '';
+  const res = await fetch(`/__pivot_desktop/installed-apps${qs}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) return [];
+  const json = (await res.json()) as { apps?: InstalledAppEntry[] };
+  return Array.isArray(json.apps) ? json.apps : [];
+}
+
+export async function launchDesktopApp(app: InstalledAppEntry): Promise<void> {
+  const res = await fetch('/__pivot_desktop/apps/launch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      packageName: app.packageName,
+      launchPath: app.launchPath || '',
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de lancer cette application.');
+  }
+}
+
+export async function uninstallDesktopApp(app: InstalledAppEntry): Promise<void> {
+  const res = await fetch('/__pivot_desktop/apps/uninstall', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      packageName: app.packageName,
+      uninstallString: app.uninstallString || '',
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de lancer la désinstallation.');
   }
 }
 

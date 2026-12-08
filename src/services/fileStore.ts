@@ -948,6 +948,93 @@ export async function updateFileBlob(
   return updated;
 }
 
+export async function saveAudioMetadataBytesToEntry(
+  entry: FileEntry,
+  data: Uint8Array,
+  options: { forceAdmin?: boolean } = {}
+): Promise<{ entry: FileEntry; elevated?: boolean; needsAllFilesAccess?: boolean }> {
+  const now = Date.now();
+  let updated: FileEntry = {
+    ...entry,
+    size: data.byteLength,
+    modifiedAt: now,
+  };
+  let elevated = false;
+
+  const isMobileSource =
+    (entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
+    Capacitor.isNativePlatform();
+  const isDesktopSource =
+    (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+    !Capacitor.isNativePlatform() &&
+    Boolean(entry.devicePath);
+
+  if (isMobileSource && (entry.devicePath || entry.deviceUri)) {
+    const written = await PivotDeviceSync.writeDeviceFile({
+      path: entry.devicePath,
+      uri: entry.deviceUri,
+      name: entry.name,
+      dataBase64: uint8ToBase64(data),
+      overwriteOnly: true,
+    });
+    if (written && written.saved === false) {
+      return {
+        entry,
+        needsAllFilesAccess: Boolean(written.needsAllFilesAccess),
+      };
+    }
+    if (written) {
+      updated = {
+        ...updated,
+        devicePath: written.path || entry.devicePath,
+        deviceUri: written.uri || entry.deviceUri,
+        modifiedAt: written.modifiedAt || now,
+      };
+    }
+  } else if (isDesktopSource && entry.devicePath) {
+    const qs = new URLSearchParams({ path: entry.devicePath });
+    if (options.forceAdmin) {
+      qs.set('admin', '1');
+    }
+    const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Blob([new Uint8Array(data)]),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      saved?: boolean;
+      elevated?: boolean;
+      error?: string;
+    };
+    if (!res.ok || json.error) {
+      throw new Error(
+        json.error || 'Droits administrateur requis pour modifier ce fichier audio.'
+      );
+    }
+    elevated = Boolean(json.elevated);
+  } else if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+    const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+    if (!syncRoot?.handle) {
+      throw new Error('Dossier synchronisé introuvable.');
+    }
+    const ok = await writeToFolderSyncHandle(syncRoot.handle, entry.relativePath, data);
+    if (!ok) {
+      throw new Error('Permission d’écriture refusée sur le dossier lié.');
+    }
+  }
+
+  const existingInIdb = await idbGetOne<FileEntry>('files', entry.id);
+  if (existingInIdb || entry.source === 'local' || !entry.source) {
+    await idbPut('files', updated);
+    if (data.byteLength <= 16 * 1024 * 1024) {
+      await idbPut('blobs', data, entry.id).catch(() => {});
+    }
+    schedulePersistentBackup();
+  }
+
+  return { entry: updated, elevated };
+}
+
 export async function createFolder(name: string, parentId: string): Promise<FileEntry> {
   const now = Date.now();
   const folder: FileEntry = {

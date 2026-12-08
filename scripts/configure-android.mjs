@@ -247,6 +247,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.ContentObserver;
 import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaScannerConnection;
 import android.net.ConnectivityManager;
 import android.net.DhcpInfo;
@@ -1308,13 +1309,64 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getAudioCoverArt(PluginCall call) {
+        String path = call.getString("path");
+        String uriStr = call.getString("uri");
+        new Thread(() -> {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+            try {
+                boolean setOk = false;
+                if (path != null && !path.isEmpty()) {
+                    File f = new File(path);
+                    if (f.exists() && f.canRead()) {
+                        mmr.setDataSource(path);
+                        setOk = true;
+                    }
+                }
+                if (!setOk && uriStr != null && !uriStr.isEmpty()) {
+                    mmr.setDataSource(getContext(), Uri.parse(uriStr));
+                    setOk = true;
+                }
+                byte[] art = setOk ? mmr.getEmbeddedPicture() : null;
+                JSObject res = new JSObject();
+                if (art != null && art.length > 0) {
+                    String mime = "image/jpeg";
+                    if (art.length >= 4 && art[0] == (byte) 0x89 && art[1] == 0x50 && art[2] == 0x4E && art[3] == 0x47) {
+                        mime = "image/png";
+                    } else if (art.length >= 12 && art[0] == 'R' && art[1] == 'I' && art[2] == 'F' && art[3] == 'F') {
+                        mime = "image/webp";
+                    }
+                    res.put("dataBase64", Base64.encodeToString(art, Base64.NO_WRAP));
+                    res.put("mimeType", mime);
+                } else {
+                    res.put("dataBase64", "");
+                    res.put("mimeType", "");
+                }
+                call.resolve(res);
+            } catch (Exception ignored) {
+                JSObject res = new JSObject();
+                res.put("dataBase64", "");
+                res.put("mimeType", "");
+                call.resolve(res);
+            } finally {
+                try {
+                    mmr.release();
+                } catch (Exception ignored) {
+                }
+            }
+        }).start();
+    }
+
+    @PluginMethod
     public void writeDeviceFile(PluginCall call) {
         String existingPath = call.getString("path");
+        String existingUri = call.getString("uri");
         String folder = call.getString("folder", "Documents/Pivot");
         String name = call.getString("name");
         String dataBase64 = call.getString("dataBase64");
-        if ((name == null || name.isEmpty()) && (existingPath == null || existingPath.isEmpty())) {
-            call.reject("name ou path requis");
+        boolean overwriteOnly = Boolean.TRUE.equals(call.getBoolean("overwriteOnly", false));
+        if ((name == null || name.isEmpty()) && (existingPath == null || existingPath.isEmpty()) && (existingUri == null || existingUri.isEmpty())) {
+            call.reject("name, uri ou path requis");
             return;
         }
         if (dataBase64 == null) {
@@ -1324,14 +1376,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
             try {
-                File target;
+                File target = null;
                 if (existingPath != null && !existingPath.isEmpty()) {
                     target = new File(existingPath);
                     File parent = target.getParentFile();
                     if (parent != null && !parent.exists()) {
                         parent.mkdirs();
                     }
-                } else {
+                } else if (!overwriteOnly) {
                     File root = Environment.getExternalStorageDirectory();
                     File dir = new File(root, folder);
                     if (!dir.exists()) {
@@ -1339,29 +1391,73 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                     target = new File(dir, name);
                 }
-                try (FileOutputStream fos = new FileOutputStream(target)) {
-                    fos.write(bytes);
+                if (target != null) {
+                    try (FileOutputStream fos = new FileOutputStream(target)) {
+                        fos.write(bytes);
+                    }
+                    MediaScannerConnection.scanFile(
+                        getContext(),
+                        new String[] { target.getAbsolutePath() },
+                        null,
+                        null
+                    );
+                    JSObject res = new JSObject();
+                    res.put("saved", true);
+                    res.put("path", target.getAbsolutePath());
+                    res.put("uri", Uri.fromFile(target).toString());
+                    res.put("size", target.length());
+                    res.put("modifiedAt", target.lastModified());
+                    call.resolve(res);
+                    return;
                 }
-                MediaScannerConnection.scanFile(
-                    getContext(),
-                    new String[] { target.getAbsolutePath() },
-                    null,
-                    null
-                );
-                JSObject res = new JSObject();
-                res.put("path", target.getAbsolutePath());
-                res.put("uri", Uri.fromFile(target).toString());
-                res.put("size", target.length());
-                res.put("modifiedAt", target.lastModified());
-                call.resolve(res);
-                return;
+                throw new Exception("Chemin direct indisponible");
             } catch (Exception directEx) {
+                if (existingUri != null && existingUri.startsWith("content://")) {
+                    try {
+                        Uri parsed = Uri.parse(existingUri);
+                        ContentResolver resolver = getContext().getContentResolver();
+                        try (OutputStream os = resolver.openOutputStream(parsed, "rwt")) {
+                            if (os != null) {
+                                os.write(bytes);
+                                os.flush();
+                                if (existingPath != null && !existingPath.isEmpty()) {
+                                    MediaScannerConnection.scanFile(
+                                        getContext(),
+                                        new String[] { existingPath },
+                                        null,
+                                        null
+                                    );
+                                }
+                                JSObject res = new JSObject();
+                                res.put("saved", true);
+                                res.put("path", existingPath != null ? existingPath : "");
+                                res.put("uri", existingUri);
+                                res.put("size", bytes.length);
+                                res.put("modifiedAt", System.currentTimeMillis());
+                                call.resolve(res);
+                                return;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (overwriteOnly) {
+                    boolean needsAllFiles = Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager();
+                    JSObject res = new JSObject();
+                    res.put("saved", false);
+                    res.put("needsAllFilesAccess", needsAllFiles);
+                    res.put("error", needsAllFiles
+                        ? "Autorisation « Tous les fichiers » requise pour modifier ce fichier audio."
+                        : ("Impossible de modifier ce fichier audio : " + directEx.getMessage()));
+                    call.resolve(res);
+                    return;
+                }
                 // Scoped Storage fallback on Android 10+ (no MANAGE_EXTERNAL_STORAGE required)
                 if (Build.VERSION.SDK_INT >= 29) {
                     try {
                         String fileName = (name != null && !name.isEmpty())
                             ? name
-                            : new File(existingPath).getName();
+                            : (existingPath != null ? new File(existingPath).getName() : ("pivot_" + System.currentTimeMillis()));
                         ContentResolver resolver = getContext().getContentResolver();
                         ContentValues values = new ContentValues();
                         values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
@@ -1376,6 +1472,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 }
                             }
                             JSObject res = new JSObject();
+                            res.put("saved", true);
                             res.put("path", "");
                             res.put("uri", inserted.toString());
                             res.put("size", bytes.length);

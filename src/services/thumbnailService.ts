@@ -8,6 +8,7 @@ import {
   getNativeMediaUrl,
 } from './fileStore';
 import { parseWordDocumentToHtml } from './docEngine';
+import { extractAudioCoverArt } from './audioMetadataEngine';
 import { PivotDeviceSync } from './pivotDevicePlugin';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -86,6 +87,23 @@ export function getCachedThumbnailSync(entry: FileEntry): ThumbnailData | null {
   cache.delete(key);
   cache.set(key, hit);
   return hit;
+}
+
+export function invalidateThumbnailCache(entryId: string): void {
+  const prefix = `${entryId}:`;
+  for (const k of Array.from(cache.keys())) {
+    if (k.startsWith(prefix)) {
+      const evicted = cache.get(k);
+      cache.delete(k);
+      if (evicted?.url && evicted.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(evicted.url);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
 }
 
 export function getCachedRemoteThumbnailSync(key: string): ThumbnailData | null {
@@ -461,6 +479,13 @@ export async function generateThumbnailFromBytes(params: {
   if (kind === 'word') {
     return runWithSemaphore(() => generateWordSnippet(bytes, name));
   }
+  if (kind === 'audio') {
+    const cover = extractAudioCoverArt(bytes, name);
+    if (cover?.dataUrl) {
+      return { kind: 'image-url', url: cover.dataUrl };
+    }
+    return null;
+  }
   if (kind === 'document') {
     return generateTextSnippet(bytes, name);
   }
@@ -503,6 +528,8 @@ async function readPreviewBytesForEntry(
       ? 12 * 1024 * 1024
       : entry.kind === 'video'
       ? 35 * 1024 * 1024
+      : entry.kind === 'audio'
+      ? 32 * 1024 * 1024
       : entry.kind === 'image'
       ? 25 * 1024 * 1024
       : 4 * 1024 * 1024;
@@ -557,6 +584,7 @@ export async function getOrCreateThumbnail(
     entry.kind !== 'pdf' &&
     entry.kind !== 'word' &&
     entry.kind !== 'video' &&
+    entry.kind !== 'audio' &&
     entry.kind !== 'document'
   ) {
     return null;
@@ -583,6 +611,37 @@ export async function getOrCreateThumbnail(
       if (result) {
         setCachedThumbnail(key, result);
         return result;
+      }
+    }
+    if (entry.kind === 'audio') {
+      if (Capacitor.isNativePlatform() && (entry.devicePath || entry.deviceUri)) {
+        try {
+          const nativeArt = await runWithSemaphore(() =>
+            PivotDeviceSync.getAudioCoverArt({
+              path: entry.devicePath,
+              uri: entry.deviceUri,
+            })
+          );
+          if (nativeArt?.dataBase64) {
+            const url = `data:${nativeArt.mimeType || 'image/jpeg'};base64,${nativeArt.dataBase64}`;
+            const result: ThumbnailData = { kind: 'image-url', url };
+            setCachedThumbnail(key, result);
+            return result;
+          }
+        } catch {
+          // Fall back to byte parsing below
+        }
+      }
+      if (nativeUrl && entry.size > 32 * 1024 * 1024) {
+        const headerBytes = await fetchUrlBytes(nativeUrl, 786431);
+        if (headerBytes && headerBytes.byteLength > 0) {
+          const cover = extractAudioCoverArt(headerBytes, entry.name);
+          if (cover?.dataUrl) {
+            const result: ThumbnailData = { kind: 'image-url', url: cover.dataUrl };
+            setCachedThumbnail(key, result);
+            return result;
+          }
+        }
       }
     }
 

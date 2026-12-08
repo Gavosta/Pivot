@@ -123,16 +123,25 @@ export interface PivotDeviceSyncPlugin {
     path?: string;
     uri?: string;
   }): Promise<{ dataBase64: string; size: number }>;
+  getAudioCoverArt(options: {
+    path?: string;
+    uri?: string;
+  }): Promise<{ dataBase64: string; mimeType: string }>;
   writeDeviceFile(options: {
     path?: string;
+    uri?: string;
     folder?: string;
     name: string;
     dataBase64: string;
+    overwriteOnly?: boolean;
   }): Promise<{
+    saved?: boolean;
     path: string;
     uri: string;
     size: number;
     modifiedAt: number;
+    needsAllFilesAccess?: boolean;
+    error?: string;
   }>;
   deleteDeviceFile(options: {
     path?: string;
