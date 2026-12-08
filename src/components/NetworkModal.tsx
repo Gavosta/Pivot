@@ -5,6 +5,7 @@ import {
   ExternalLink,
   RefreshCw,
   Server,
+  Smartphone,
   UserCheck,
   Wifi,
   X,
@@ -208,7 +209,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     setName(item.name);
     setHost(item.host);
     if (item.shareAvailable === false) {
-      if (protocol === 'Wi-Fi (LAN)') {
+      if (item.deviceType === 'mobile') {
+        setProtocol('Wi-Fi (LAN)');
+        setPort('8765');
+      } else if (protocol === 'Wi-Fi (LAN)') {
         setProtocol('SMB');
         setPort('445');
       }
@@ -429,18 +433,25 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                         className="min-w-0 flex-1 text-left"
                       >
                         <div className="flex items-center gap-1.5 min-w-0">
+                          {item.deviceType === 'mobile' && (
+                            <Smartphone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          )}
                           <p className="font-semibold text-slate-900 truncate">
                             {item.name}
                           </p>
-                          {isPassive && (
+                          {item.deviceType === 'mobile' ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                              Mobile Wi-Fi
+                            </span>
+                          ) : isPassive ? (
                             <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
                               Détecté Wi-Fi
                             </span>
-                          )}
+                          ) : null}
                         </div>
                         <p className="font-mono text-[11px] text-slate-500 truncate">
                           {isPassive
-                            ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · Partage fermé / Pare-feu`
+                            ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · ${item.hint || 'Partage fermé / Pare-feu'}`
                             : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                         </p>
                       </button>

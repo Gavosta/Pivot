@@ -44,6 +44,10 @@ export interface NativeDiscoveredDevice {
   latencyMs: number;
   corsReadable: boolean;
   serviceType?: string;
+  shareAvailable?: boolean;
+  macAddress?: string;
+  deviceType?: 'mobile' | 'pc' | 'nas' | 'device';
+  hint?: string;
 }
 
 export interface WifiShareStatusResult {

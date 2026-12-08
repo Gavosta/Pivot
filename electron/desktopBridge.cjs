@@ -72,6 +72,11 @@ let cachedDrivesResult = null;
 let cachedDrivesTimestamp = 0;
 const DRIVES_CACHE_TTL_MS = 12000;
 
+let cachedMtpDrivesResult = null;
+let cachedMtpDrivesTimestamp = 0;
+const MTP_DRIVES_CACHE_TTL_MS = 5000;
+const mtpReadTempCache = new Map();
+
 let libraryScanInFlightPromise = null;
 let cachedLibraryScanResult = null;
 let cachedLibraryScanTimestamp = 0;
@@ -81,6 +86,20 @@ const LIBRARY_SCAN_CACHE_TTL_MS = 20000;
 function invalidateDesktopLibraryCache() {
   cachedLibraryScanResult = null;
   cachedLibraryScanTimestamp = 0;
+}
+
+function invalidateMtpTempCache(mtpPath) {
+  if (!mtpPath) return;
+  const key = normalizeMtpPath(mtpPath).toLowerCase();
+  const entry = mtpReadTempCache.get(key);
+  if (entry) {
+    mtpReadTempCache.delete(key);
+    try {
+      fs.rmSync(entry.tempDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup error
+    }
+  }
 }
 
 async function mapWithConcurrency(items, limit, worker) {
@@ -365,6 +384,23 @@ function runPowerShellScript(scriptText, timeoutMs = 6000) {
     [
       '-NoProfile',
       '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      encoded,
+    ],
+    timeoutMs
+  );
+}
+
+function runPowerShellStaScript(scriptText, timeoutMs = 15000) {
+  const encoded = Buffer.from(scriptText, 'utf16le').toString('base64');
+  return runExecFile(
+    getPowershellExe(),
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Sta',
       '-ExecutionPolicy',
       'Bypass',
       '-EncodedCommand',
@@ -1185,13 +1221,207 @@ async function resolveHostDisplayName(ip) {
   });
 }
 
+const MOBILE_OUI_VENDORS = {
+  // Apple (iPhone / iPad)
+  '00-03-93': 'Apple', '00-0A-95': 'Apple', '00-16-CB': 'Apple', '00-17-F2': 'Apple',
+  '00-1B-63': 'Apple', '00-1E-52': 'Apple', '00-1F-F3': 'Apple', '00-21-E9': 'Apple',
+  '00-23-12': 'Apple', '00-25-00': 'Apple', '00-26-08': 'Apple', '00-26-B0': 'Apple',
+  '04-0C-CE': 'Apple', '04-15-52': 'Apple', '0C-74-C2': 'Apple', '10-41-7F': 'Apple',
+  '14-10-9F': 'Apple', '18-E7-F4': 'Apple', '1C-AB-A7': 'Apple', '20-78-F0': 'Apple',
+  '24-A0-74': 'Apple', '28-CF-E9': 'Apple', '34-15-9E': 'Apple', '38-C9-86': 'Apple',
+  '3C-15-C2': 'Apple', '40-30-04': 'Apple', '44-2A-60': 'Apple', '48-60-BC': 'Apple',
+  '54-26-96': 'Apple', '5C-96-9D': 'Apple', '60-03-08': 'Apple', '64-20-0C': 'Apple',
+  '68-96-7B': 'Apple', '70-CD-60': 'Apple', '78-31-C1': 'Apple', '7C-D1-C3': 'Apple',
+  '80-E6-50': 'Apple', '84-38-35': 'Apple', '88-63-DF': 'Apple', '8C-7C-92': 'Apple',
+  '90-84-0D': 'Apple', '98-01-A7': 'Apple', 'A4-5E-60': 'Apple', 'AC-87-A3': 'Apple',
+  'B8-09-8A': 'Apple', 'BC-52-B7': 'Apple', 'C8-2A-14': 'Apple', 'D0-03-4B': 'Apple',
+  'D8-30-62': 'Apple', 'DC-2B-2A': 'Apple', 'E0-F8-47': 'Apple', 'F0-B4-79': 'Apple',
+  'F4-F1-5A': 'Apple', 'F8-1E-DF': 'Apple',
+  // Samsung Galaxy
+  '00-12-47': 'Samsung', '00-15-99': 'Samsung', '00-16-32': 'Samsung', '00-18-AF': 'Samsung',
+  '00-1D-25': 'Samsung', '00-21-19': 'Samsung', '00-23-39': 'Samsung', '00-24-54': 'Samsung',
+  '08-08-C2': 'Samsung', '0C-14-20': 'Samsung', '10-1D-C0': 'Samsung', '14-49-E0': 'Samsung',
+  '18-22-7E': 'Samsung', '1C-5A-3E': 'Samsung', '20-64-32': 'Samsung', '24-4B-81': 'Samsung',
+  '28-98-7B': 'Samsung', '30-CD-A7': 'Samsung', '34-23-BA': 'Samsung', '38-AA-3C': 'Samsung',
+  '40-0E-85': 'Samsung', '48-44-F7': 'Samsung', '50-CC-F8': 'Samsung', '5C-0A-5B': 'Samsung',
+  '60-AF-6D': 'Samsung', '68-EB-AE': 'Samsung', '78-1F-DB': 'Samsung', '84-25-DB': 'Samsung',
+  '8C-77-12': 'Samsung', '94-35-0A': 'Samsung', 'A0-82-1F': 'Samsung', 'AC-5F-3E': 'Samsung',
+  'B4-3A-28': 'Samsung', 'BC-44-86': 'Samsung', 'C4-73-1E': 'Samsung', 'CC-07-AB': 'Samsung',
+  'D0-22-BE': 'Samsung', 'E4-7C-F9': 'Samsung', 'F0-25-B7': 'Samsung', 'FC-A1-3E': 'Samsung',
+  // Xiaomi / Redmi / POCO
+  '0C-1D-AF': 'Xiaomi', '10-2A-B3': 'Xiaomi', '14-F6-5A': 'Xiaomi', '18-59-36': 'Xiaomi',
+  '20-82-C0': 'Xiaomi', '28-6C-07': 'Xiaomi', '34-80-B3': 'Xiaomi', '38-A4-ED': 'Xiaomi',
+  '50-64-2B': 'Xiaomi', '58-44-98': 'Xiaomi', '64-09-80': 'Xiaomi', '64-B4-73': 'Xiaomi',
+  '74-23-44': 'Xiaomi', '78-11-DC': 'Xiaomi', '8C-BE-BE': 'Xiaomi', '98-FA-E3': 'Xiaomi',
+  'A4-50-46': 'Xiaomi', 'B0-E2-35': 'Xiaomi', 'C4-0B-CB': 'Xiaomi', 'D4-97-0B': 'Xiaomi',
+  'F0-B4-29': 'Xiaomi', 'F8-A4-5F': 'Xiaomi', 'FC-64-BA': 'Xiaomi',
+  // Google Pixel
+  '3C-5A-B4': 'Google Pixel', '54-60-09': 'Google Pixel', '6C-AD-F8': 'Google Pixel',
+  '94-EB-2C': 'Google Pixel', 'A4-77-33': 'Google Pixel', 'D8-6C-63': 'Google Pixel',
+  'F4-F5-D8': 'Google Pixel',
+  // Huawei / Honor
+  '00-E0-FC': 'Huawei', '04-02-1F': 'Huawei', '10-47-80': 'Huawei', '20-F3-A3': 'Huawei',
+  '28-31-52': 'Huawei', '34-6B-D3': 'Huawei', '48-46-FB': 'Huawei', '54-89-98': 'Huawei',
+  '60-DE-44': 'Huawei', '70-72-3C': 'Huawei', '80-71-7A': 'Huawei', '88-CE-FA': 'Huawei',
+  '9C-28-EF': 'Huawei', 'AC-85-3D': 'Huawei', 'C8-D1-5E': 'Huawei', 'D4-6A-A8': 'Huawei',
+  'E0-19-1D': 'Huawei', 'F4-E3-FB': 'Huawei',
+  // OnePlus / OPPO / Realme / Motorola
+  '1C-48-CE': 'OnePlus', '64-A2-F9': 'OnePlus', '94-65-2D': 'OnePlus', 'C0-EE-FB': 'OnePlus',
+  '1C-77-F6': 'OPPO / Realme', '38-29-5A': 'OPPO / Realme', 'A4-3B-FA': 'OPPO / Realme',
+  'B8-37-65': 'OPPO / Realme', 'E8-BB-A8': 'OPPO / Realme',
+  '14-1A-A3': 'Motorola', '40-78-6A': 'Motorola', '60-BE-B5': 'Motorola', '90-68-C3': 'Motorola',
+  'AC-37-43': 'HTC', 'D0-DF-9A': 'Motorola',
+};
+
+function identifyMobileVendor(mac) {
+  if (!mac) return null;
+  const norm = String(mac).trim().toUpperCase().replace(/:/g, '-');
+  if (!/^[0-9A-F]{2}(-[0-9A-F]{2}){5}$/.test(norm)) return null;
+  const oui = norm.slice(0, 8);
+  return MOBILE_OUI_VENDORS[oui] || null;
+}
+
+function isLocallyAdministeredMac(mac) {
+  if (!mac) return false;
+  const clean = String(mac).trim().replace(/[:-]/g, '');
+  if (clean.length < 2) return false;
+  const firstByte = Number.parseInt(clean.slice(0, 2), 16);
+  if (Number.isNaN(firstByte)) return false;
+  // Unicast + LAA bit set (Android 10+ & iOS 14+ Wi-Fi randomized MAC)
+  return (firstByte & 0x01) === 0 && (firstByte & 0x02) !== 0;
+}
+
+function isMobileHostname(name) {
+  if (!name) return false;
+  return /\b(iphone|ipad|ipod|galaxy|samsung|sm-[a-z0-9]+|pixel|xiaomi|redmi|poco|oneplus|oppo|realme|huawei|honor|android|phone|mobile|itel|tecno|infinix|moto|motorola|vivo|nothing|fairphone|xperia)\b/i.test(
+    String(name)
+  );
+}
+
+function inferDeviceTypeFromName(name) {
+  const lower = String(name || '').toLowerCase();
+  if (isMobileHostname(lower)) return 'mobile';
+  if (/\b(synology|qnap|nas|diskstation|freebox|truenas|openmediavault|asustor)\b/i.test(lower)) {
+    return 'nas';
+  }
+  if (/\b(desktop-|laptop-|win-|pc-|macbook|imac|mac-mini|thinkpad|workstation)\b/i.test(lower)) {
+    return 'pc';
+  }
+  return null;
+}
+
+function classifyLanDevice({
+  ip,
+  mac,
+  nameHint,
+  mdnsServices = [],
+  openMobilePorts = [],
+  pivotReply = null,
+}) {
+  const vendor = identifyMobileVendor(mac);
+  const randomizedMac = isLocallyAdministeredMac(mac);
+  const svcText = mdnsServices.join(' ').toLowerCase();
+  const hasAppleMdns =
+    svcText.includes('_apple-mobdev2') ||
+    svcText.includes('_companion-link') ||
+    svcText.includes('_airplay');
+  const hasAndroidMdns =
+    svcText.includes('_adb-tls') || svcText.includes('_kdeconnect');
+  const hasLockdownd = openMobilePorts.includes(62078);
+  const hasAdb = openMobilePorts.includes(5555);
+  const hasKde = openMobilePorts.includes(1716);
+  const nameLooksMobile = isMobileHostname(nameHint);
+  const inferredFromName = inferDeviceTypeFromName(nameHint);
+  const isGateway = ip.endsWith('.1') || ip.endsWith('.254');
+
+  if (pivotReply && (pivotReply.deviceType === 'mobile' || isMobileHostname(pivotReply.deviceName))) {
+    return {
+      deviceType: 'mobile',
+      label: pivotReply.deviceName || nameHint || `Mobile Pivot · ${ip}`,
+      hint: 'Application Pivot installée (partage fermé)',
+    };
+  }
+
+  if (hasLockdownd || hasAppleMdns) {
+    const cleanName = nameHint || 'iPhone / iPad';
+    return {
+      deviceType: 'mobile',
+      label: cleanName.toLowerCase().includes('iphone') || cleanName.toLowerCase().includes('ipad')
+        ? cleanName
+        : `${cleanName} · iPhone / iPad`,
+      hint: hasLockdownd ? 'iPhone / iPad détecté sur le Wi-Fi (Apple)' : 'Appareil Apple détecté (mDNS)',
+    };
+  }
+
+  if (hasAdb || hasKde || hasAndroidMdns) {
+    const cleanName = nameHint || (vendor ? `Mobile ${vendor}` : 'Mobile Android');
+    return {
+      deviceType: 'mobile',
+      label: cleanName,
+      hint: hasAdb
+        ? 'Android détecté (ADB Wi-Fi)'
+        : hasKde
+        ? 'Android détecté (KDE Connect)'
+        : 'Mobile Android détecté (mDNS)',
+    };
+  }
+
+  if (nameLooksMobile) {
+    return {
+      deviceType: 'mobile',
+      label: nameHint,
+      hint: vendor ? `Mobile ${vendor} détecté sur le Wi-Fi` : 'Mobile détecté sur le Wi-Fi',
+    };
+  }
+
+  if (vendor) {
+    const label = nameHint || (vendor === 'Apple' ? 'iPhone / Appareil Apple' : `Mobile ${vendor}`);
+    return {
+      deviceType: 'mobile',
+      label,
+      hint: `Détecté via réseau Wi-Fi (${vendor})`,
+    };
+  }
+
+  if (randomizedMac && !isGateway && inferredFromName !== 'pc' && inferredFromName !== 'nas') {
+    return {
+      deviceType: 'mobile',
+      label: nameHint || `Mobile Wi-Fi · ${ip}`,
+      hint: 'Mobile détecté (adresse Wi-Fi privée)',
+    };
+  }
+
+  if (inferredFromName === 'nas') {
+    return {
+      deviceType: 'nas',
+      label: nameHint || `NAS · ${ip}`,
+      hint: 'Serveur NAS détecté (SMB/WebDAV fermé)',
+    };
+  }
+
+  if (inferredFromName === 'pc') {
+    return {
+      deviceType: 'pc',
+      label: nameHint || `PC · ${ip}`,
+      hint: 'Ordinateur détecté (partage fermé / pare-feu)',
+    };
+  }
+
+  return {
+    deviceType: 'device',
+    label: nameHint || `Appareil Wi-Fi · ${ip}`,
+    hint: mac ? 'Détecté sur le réseau Wi-Fi (ARP)' : 'Appareil actif sur le Wi-Fi',
+  };
+}
+
 async function probeSingleEndpoint(
   host,
   port,
   timeoutMs = 800,
   protocolHint,
   knownTcpLatencyMs = null,
-  knownNameHint = null
+  knownNameHint = null,
+  knownDeviceType = null
 ) {
   const isFtpPort =
     protocolHint === 'FTP' || [21, 2121, 3721, 2221, 9999].includes(port);
@@ -1220,6 +1450,10 @@ async function probeSingleEndpoint(
       const resolved = await resolveHostDisplayName(host);
       if (resolved) displayHost = resolved;
     }
+    const inferredType =
+      knownDeviceType ||
+      inferDeviceTypeFromName(displayHost) ||
+      ([2121, 2221, 3721, 9999].includes(port) ? 'mobile' : protocol === 'SMB' ? 'pc' : 'device');
     return {
       id: `${host}:${port}`,
       host,
@@ -1236,6 +1470,7 @@ async function probeSingleEndpoint(
       latencyMs,
       corsReadable: true,
       shareAvailable: true,
+      deviceType: inferredType,
     };
   }
 
@@ -1273,6 +1508,7 @@ async function probeSingleEndpoint(
       latencyMs: tcpLatency,
       corsReadable: true,
       shareAvailable: true,
+      deviceType: knownDeviceType || inferDeviceTypeFromName(fallbackName) || (port === 8765 ? 'mobile' : 'device'),
     };
   }
 
@@ -1291,6 +1527,15 @@ async function probeSingleEndpoint(
   } else if (protocol === 'WebDAV') {
     name = `WebDAV · ${host}`;
   }
+  const serverLower = String(httpInfo.server || '').toLowerCase();
+  const deviceType =
+    knownDeviceType ||
+    inferDeviceTypeFromName(name) ||
+    (port === 8765 && (httpInfo.pivotDevice || serverLower.includes('pivot')) && !serverLower.includes('win')
+      ? 'mobile'
+      : protocol === 'WebDAV'
+      ? 'nas'
+      : 'device');
   return {
     id: `${host}:${port}`,
     host,
@@ -1300,6 +1545,7 @@ async function probeSingleEndpoint(
     latencyMs: httpInfo.latencyMs,
     corsReadable: true,
     shareAvailable: true,
+    deviceType,
   };
 }
 
@@ -1627,7 +1873,7 @@ async function handleDesktopHttpProxy(body) {
   });
 }
 
-function warmupArpTableForSubnets(subnets, ownIps) {
+function warmupArpTableForSubnets(subnets, ownIps, onPivotUdpReply) {
   return new Promise((resolve) => {
     if (!subnets || subnets.length === 0) {
       resolve();
@@ -1635,6 +1881,20 @@ function warmupArpTableForSubnets(subnets, ownIps) {
     }
     const sock = dgram.createSocket('udp4');
     sock.on('error', () => {});
+    sock.on('message', (msg, rinfo) => {
+      if (!rinfo || !rinfo.address || ownIps.has(rinfo.address)) return;
+      try {
+        const text = msg.toString('utf8').trim();
+        if (text.startsWith('{')) {
+          const json = JSON.parse(text);
+          if (json && json.pivot && typeof onPivotUdpReply === 'function') {
+            onPivotUdpReply(rinfo.address, json);
+          }
+        }
+      } catch {
+        // Ignore non-JSON UDP packets (e.g., NBSTAT)
+      }
+    });
     const pingPayload = Buffer.from('PIVOT');
     sock.bind(0, async () => {
       try {
@@ -1643,6 +1903,12 @@ function warmupArpTableForSubnets(subnets, ownIps) {
         // Ignore
       }
       for (const sub of subnets.slice(0, 2)) {
+        try {
+          sock.send(pingPayload, 8765, `${sub}.255`);
+          sock.send(NBSTAT_QUERY_PACKET, 137, `${sub}.255`);
+        } catch {
+          // Ignore broadcast error
+        }
         for (let octet = 1; octet <= 254; octet += 1) {
           const ip = `${sub}.${octet}`;
           if (ownIps.has(ip)) continue;
@@ -1664,7 +1930,7 @@ function warmupArpTableForSubnets(subnets, ownIps) {
           // Ignore
         }
         resolve();
-      }, 650);
+      }, 750);
     });
   });
 }
@@ -1738,19 +2004,35 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   const openServiceIps = new Set();
   const nameHintsByIp = new Map();
   const serviceSourceByIp = new Map();
+  const mdnsServicesByIp = new Map();
+  const pivotUdpMetaByIp = new Map();
+  const deviceTypeByIp = new Map();
   const discoveredPassiveIps = new Set();
   const immediateProbedIps = new Set();
   const immediateProbePromises = [];
 
-  const rememberHint = (ip, name, source, allowTailscale = false) => {
+  const rememberMdnsService = (ip, serviceLabel) => {
+    if (!ip || !serviceLabel || ownIps.has(ip)) return;
+    let set = mdnsServicesByIp.get(ip);
+    if (!set) {
+      set = new Set();
+      mdnsServicesByIp.set(ip, set);
+    }
+    set.add(String(serviceLabel));
+  };
+
+  const rememberHint = (ip, name, source, allowTailscale = false, devType = null) => {
     const validIp = isPrivateIpv4(ip) || (allowTailscale && isCgnatOrTunnelIpv4(ip));
     if (!ip || ownIps.has(ip) || !validIp) return;
     discoveredPassiveIps.add(ip);
-    if (name && !nameHintsByIp.has(ip)) {
+    if (name && (!nameHintsByIp.has(ip) || source === 'pivot-udp' || source === 'mdns')) {
       nameHintsByIp.set(ip, name);
     }
     if (source && !serviceSourceByIp.has(ip)) {
       serviceSourceByIp.set(ip, source);
+    }
+    if (devType && !deviceTypeByIp.has(ip)) {
+      deviceTypeByIp.set(ip, devType);
     }
   };
 
@@ -1808,7 +2090,8 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
             950,
             undefined,
             tcpRes.latencyMs,
-            nameHintsByIp.get(ip) || null
+            nameHintsByIp.get(ip) || null,
+            deviceTypeByIp.get(ip) || null
           );
           if (hit) emitHost(hit);
         }
@@ -1821,7 +2104,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   const netViewPromise = discoverNetViewComputers(ownIps)
     .then((nvHosts) => {
       for (const nv of nvHosts) {
-        rememberHint(nv.ip, nv.name, 'smb-netbios');
+        rememberHint(nv.ip, nv.name, 'smb-netbios', false, 'pc');
         probeImmediateIp(nv.ip, [445], 'smb-netbios');
       }
       return nvHosts;
@@ -1838,7 +2121,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     })
     .catch(() => []);
 
-  // Multi-interface UDP SSDP + WS-Discovery
+  // Multi-interface UDP SSDP + WS-Discovery + mDNS (including Apple/Android mobile services)
   const bindBindIps = Array.from(
     new Set([...activeIfaces.slice(0, 3).map((x) => x.ip), '0.0.0.0'])
   );
@@ -1910,7 +2193,20 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
         }
         for (const s of parsed.srvs) {
           const cleanName = s.instanceName.split('._')[0];
-          if (s.ip && cleanName) rememberHint(s.ip, cleanName, 'mdns');
+          const targetIp = s.ip || (parsed.ips.length === 1 ? parsed.ips[0] : rinfo.address);
+          if (targetIp) {
+            rememberMdnsService(targetIp, s.instanceName);
+          }
+          if (targetIp && cleanName) {
+            const lowerInst = s.instanceName.toLowerCase();
+            const isMobileSvc =
+              lowerInst.includes('_apple-mobdev2') ||
+              lowerInst.includes('_companion-link') ||
+              lowerInst.includes('_airplay') ||
+              lowerInst.includes('_adb-tls') ||
+              lowerInst.includes('_kdeconnect');
+            rememberHint(targetIp, cleanName, 'mdns', false, isMobileSvc ? 'mobile' : null);
+          }
           if (s.ip) probeImmediateIp(s.ip, [s.port], 'mdns');
         }
         for (const ip of parsed.ips) {
@@ -1933,6 +2229,13 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
           '_ftp._tcp.local',
           '_afpovertcp._tcp.local',
           '_workstation._tcp.local',
+          '_apple-mobdev2._tcp.local',
+          '_companion-link._tcp.local',
+          '_airplay._tcp.local',
+          '_adb-tls-connect._tcp.local',
+          '_adb-tls-pairing._tcp.local',
+          '_kdeconnect._tcp.local',
+          '_http._tcp.local',
         ]);
         try {
           mdnsSock.send(query, 5353, '224.0.0.251');
@@ -1972,8 +2275,21 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     // Ignore NetBIOS broadcast errors
   }
 
-  // Paced UDP ARP warmup + read ARP + Get-NetNeighbor
-  await warmupArpTableForSubnets(activeSubnets, ownIps);
+  // Paced UDP ARP warmup (with Pivot UDP 8765 responder detection) + read ARP + Get-NetNeighbor
+  await warmupArpTableForSubnets(activeSubnets, ownIps, (senderIp, json) => {
+    const replyPort = Number(json.port) || 8765;
+    const replyName = typeof json.deviceName === 'string' && json.deviceName.trim()
+      ? json.deviceName.trim()
+      : null;
+    const replyType = json.deviceType || (json.brand || json.model ? 'mobile' : 'device');
+    pivotUdpMetaByIp.set(senderIp, {
+      deviceName: replyName,
+      port: replyPort,
+      deviceType: replyType,
+    });
+    rememberHint(senderIp, replyName, 'pivot-udp', false, replyType);
+    probeImmediateIp(senderIp, [replyPort], 'pivot-udp');
+  });
   const arpData = await getArpDiscoveryData(ownIps);
 
   for (const arpIfaceIp of arpData.interfaceIps) {
@@ -2017,7 +2333,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
 
   // Resolve hostnames (NetBIOS + rDNS) for priority IPs concurrently early
   await Promise.allSettled(
-    priorityIps.slice(0, 32).map(async (ip) => {
+    priorityIps.slice(0, 40).map(async (ip) => {
       if (closed || nameHintsByIp.has(ip)) return;
       const resolved = await resolveHostDisplayName(ip);
       if (resolved) nameHintsByIp.set(ip, resolved);
@@ -2091,7 +2407,8 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
             Math.max(850, target.timeoutMs),
             undefined,
             tcpRes.latencyMs,
-            nameHintsByIp.get(target.host) || null
+            nameHintsByIp.get(target.host) || null,
+            deviceTypeByIp.get(target.host) || null
           );
           if (enriched) {
             emitHost(enriched);
@@ -2125,6 +2442,68 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     new Promise((r) => setTimeout(r, 900)),
   ]);
   await Promise.allSettled(immediateProbePromises);
+
+  // Stage 2: Emit passive live devices & mobiles detected across the Wi-Fi network (even when Pivot is closed)
+  if (!closed) {
+    const passiveCandidates = new Set();
+    for (const ip of arpData.macByIp.keys()) passiveCandidates.add(ip);
+    for (const ip of arpData.neighborIps) passiveCandidates.add(ip);
+    for (const ip of discoveredPassiveIps) passiveCandidates.add(ip);
+
+    const passiveList = Array.from(passiveCandidates)
+      .filter((ip) => ip && !ownIps.has(ip) && !openServiceIps.has(ip))
+      .slice(0, 48);
+
+    await mapWithConcurrency(passiveList, 12, async (ip) => {
+      if (closed) return;
+      const mac = arpData.macByIp.get(ip) || null;
+      const mdnsSvcs = mdnsServicesByIp.get(ip) ? Array.from(mdnsServicesByIp.get(ip)) : [];
+      const pivotReply = pivotUdpMetaByIp.get(ip) || null;
+      let nameHint = nameHintsByIp.get(ip) || null;
+      if (!nameHint && /^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+        nameHint = await resolveHostDisplayName(ip);
+        if (nameHint) nameHintsByIp.set(ip, nameHint);
+      }
+
+      const openMobilePorts = [];
+      for (const mp of [62078, 5555, 1716]) {
+        if (closed) break;
+        const mRes = await probeTcpSocketDetailed(ip, mp, 420);
+        if (mRes.status === 'open') {
+          openMobilePorts.push(mp);
+          break;
+        }
+      }
+
+      const classified = classifyLanDevice({
+        ip,
+        mac,
+        nameHint,
+        mdnsServices: mdnsSvcs,
+        openMobilePorts,
+        pivotReply,
+      });
+
+      const isGateway = ip.endsWith('.1') || ip.endsWith('.254');
+      if (isGateway && classified.deviceType !== 'mobile' && !pivotReply) {
+        return;
+      }
+
+      emitHost({
+        id: `${ip}:0`,
+        host: ip,
+        port: 0,
+        name: classified.label,
+        protocol: 'Wi-Fi (LAN)',
+        latencyMs: 5,
+        corsReadable: false,
+        shareAvailable: false,
+        macAddress: mac || undefined,
+        deviceType: classified.deviceType,
+        hint: classified.hint,
+      });
+    });
+  }
 
   emit({
     type: 'done',
@@ -3451,19 +3830,659 @@ async function computeDesktopStorageDrivesUncached() {
   return [];
 }
 
+function isMtpPath(rawPath) {
+  return /^mtp:\/\//i.test(String(rawPath || '').trim());
+}
+
+function safeDecodeUriSeg(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+function parseMtpPath(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  const rest = trimmed.replace(/^mtp:\/*/i, '').replace(/\\/g, '/');
+  const rawSegs = rest.split('/').filter(Boolean);
+  const decoded = rawSegs.map((s) => safeDecodeUriSeg(s));
+  const encoded = decoded.map((s) => encodeURIComponent(s));
+  return { decoded, encoded };
+}
+
+function normalizeMtpPath(rawPath) {
+  const { encoded } = parseMtpPath(rawPath);
+  if (encoded.length === 0) return 'mtp://';
+  if (encoded.length === 1) return `mtp://${encoded[0]}/`;
+  return `mtp://${encoded.join('/')}`;
+}
+
+function getMtpParentPath(mtpPath) {
+  const { encoded } = parseMtpPath(mtpPath);
+  if (encoded.length <= 1) return null;
+  if (encoded.length === 2) return `mtp://${encoded[0]}/`;
+  return `mtp://${encoded.slice(0, -1).join('/')}`;
+}
+
+function getMtpBaseName(mtpPath) {
+  const { decoded } = parseMtpPath(mtpPath);
+  return decoded[decoded.length - 1] || 'Mobile USB';
+}
+
+function joinMtpPath(baseMtpPath, childName) {
+  const cleanChild = String(childName || '').replace(/[\\/]+/g, '_').trim();
+  const { encoded } = parseMtpPath(baseMtpPath);
+  const next = cleanChild ? [...encoded, encodeURIComponent(cleanChild)] : encoded;
+  if (next.length === 0) return 'mtp://';
+  if (next.length === 1) return `mtp://${next[0]}/`;
+  return `mtp://${next.join('/')}`;
+}
+
+const WIN_MTP_PS_HELPERS = [
+  "$ErrorActionPreference = 'Stop'",
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+  'function Test-PivotIsMtpShellItem($item) {',
+  '  if ($null -eq $item -or -not $item.IsFolder) { return $false }',
+  '  $p = [string]$item.Path',
+  "  if ($p -match '^[A-Za-z]:[\\\\/]?$' -or $p -match '^[A-Za-z]:\\\\') { return $false }",
+  "  if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668)') { return $false }",
+  "  $pl = $p.ToLowerInvariant()",
+  "  if ($pl.Contains('wpdbusenum') -or $pl.Contains('usb#vid_') -or $pl.Contains('wudfwpd')) { return $true }",
+  "  $t = ([string]$item.Type).ToLowerInvariant()",
+  "  if ($t -match 'portable|mobile|phone|t[eé]l[eé]phone|smartphone|tablet|appareil mobile|p[eé]riph[eé]rique mobile|appareil photo|digital camera|mtp|wpd|media player|lecteur multim') { return $true }",
+  '  return $false',
+  '}',
+  'function Find-PivotMtpChild($folder, [string]$targetName) {',
+  '  if ($null -eq $folder -or [string]::IsNullOrEmpty($targetName)) { return $null }',
+  '  $items = @($folder.Items())',
+  '  foreach ($c in $items) {',
+  '    if ([string]$c.Name -eq $targetName) { return $c }',
+  '  }',
+  '  $tLower = $targetName.Trim().ToLowerInvariant()',
+  '  foreach ($c in $items) {',
+  '    if (([string]$c.Name).Trim().ToLowerInvariant() -eq $tLower) { return $c }',
+  '  }',
+  '  return $null',
+  '}',
+  'function Resolve-PivotMtpNode($shell, [string[]]$segments, [bool]$allowFallbackStorage = $false) {',
+  '  if ($null -eq $segments -or $segments.Count -eq 0) { throw "Chemin MTP vide." }',
+  '  $pc = $shell.NameSpace(17)',
+  '  if ($null -eq $pc) { throw "Shell This PC indisponible." }',
+  '  $devName = $segments[0]',
+  '  $devItem = $null',
+  '  foreach ($c in @($pc.Items())) {',
+  '    if (Test-PivotIsMtpShellItem $c) {',
+  '      if (([string]$c.Name).Trim().ToLowerInvariant() -eq $devName.Trim().ToLowerInvariant()) {',
+  '        $devItem = $c',
+  '        break',
+  '      }',
+  '    }',
+  '  }',
+  '  if ($null -eq $devItem) { throw ("Mobile USB déconnecté ou introuvable : " + $devName) }',
+  '  $curItem = $devItem',
+  '  $parentFolder = $pc',
+  '  $curFolder = $devItem.GetFolder',
+  '  if ($segments.Count -eq 1 -and $allowFallbackStorage -and $null -ne $curFolder) {',
+  '    $storages = @($curFolder.Items() | Where-Object { $_.IsFolder })',
+  '    if ($storages.Count -gt 0) {',
+  "      $preferred = $storages | Where-Object { ([string]$_.Name).ToLowerInvariant() -match 'interne|internal|stockage|storage|dcim' } | Select-Object -First 1",
+  '      $picked = if ($null -ne $preferred) { $preferred } else { $storages[0] }',
+  '      $parentFolder = $curFolder',
+  '      $curItem = $picked',
+  '      $curFolder = $picked.GetFolder',
+  '    }',
+  '  }',
+  '  for ($i = 1; $i -lt $segments.Count; $i++) {',
+  '    if ($null -eq $curFolder) { throw ("Dossier parent inaccessible : " + $segments[$i - 1]) }',
+  '    $child = Find-PivotMtpChild $curFolder $segments[$i]',
+  '    if ($null -eq $child) { throw ("Élément MTP introuvable : " + $segments[$i]) }',
+  '    $parentFolder = $curFolder',
+  '    $curItem = $child',
+  '    $curFolder = if ($child.IsFolder) { $child.GetFolder } else { $null }',
+  '  }',
+  '  return [PSCustomObject]@{ DeviceItem = $devItem; Item = $curItem; ParentFolder = $parentFolder; Folder = $curFolder }',
+  '}',
+  'function Ensure-PivotMtpDirectory($shell, [string[]]$segments) {',
+  '  $devNode = Resolve-PivotMtpNode $shell @($segments[0]) $false',
+  '  $curFolder = $devNode.Folder',
+  '  if ($segments.Count -le 1) { return (Resolve-PivotMtpNode $shell @($segments[0]) $true).Folder }',
+  '  for ($i = 1; $i -lt $segments.Count; $i++) {',
+  '    $seg = $segments[$i]',
+  '    if ($null -eq $curFolder) { throw ("Sous-dossier MTP inaccessible : " + $segments[$i - 1]) }',
+  '    $child = Find-PivotMtpChild $curFolder $seg',
+  '    if ($null -eq $child) {',
+  '      if ($i -eq 1) {',
+  '        throw ("Stockage mobile introuvable : " + $seg)',
+  '      }',
+  '      $curFolder.NewFolder($seg)',
+  '      for ($w = 0; $w -lt 25; $w++) {',
+  '        Start-Sleep -Milliseconds 120',
+  '        $child = Find-PivotMtpChild $curFolder $seg',
+  '        if ($null -ne $child) { break }',
+  '      }',
+  '      if ($null -eq $child) { throw ("Impossible de créer le dossier sur le mobile : " + $seg) }',
+  '    }',
+  '    $curFolder = $child.GetFolder',
+  '  }',
+  '  return $curFolder',
+  '}',
+  'function Get-PivotMtpItemSize($item) {',
+  '  $sz = 0.0',
+  '  try {',
+  '    $ep = $item.ExtendedProperty("System.Size")',
+  '    if ($null -ne $ep) { $sz = [double]$ep }',
+  '  } catch {}',
+  '  if ($sz -le 0) {',
+  '    try { if ($null -ne $item.Size) { $sz = [double]$item.Size } } catch {}',
+  '  }',
+  '  return $sz',
+  '}',
+  'function Get-PivotMtpItemModifiedMs($item) {',
+  '  $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
+  '  try {',
+  '    $dt = $item.ExtendedProperty("System.DateModified")',
+  '    if ($dt -is [DateTime] -and $dt.Year -ge 1980) {',
+  '      return [Math]::Floor(($dt.ToUniversalTime() - $epoch).TotalMilliseconds)',
+  '    }',
+  '  } catch {}',
+  '  try {',
+  '    $md = $item.ModifyDate',
+  '    if ($md -is [DateTime] -and $md.Year -ge 1980) {',
+  '      return [Math]::Floor(($md.ToUniversalTime() - $epoch).TotalMilliseconds)',
+  '    }',
+  '  } catch {}',
+  '  return [Math]::Floor(([DateTime]::UtcNow - $epoch).TotalMilliseconds)',
+  '}',
+  'function Remove-PivotMtpItemSilently($shell, $item) {',
+  '  if ($null -eq $item) { return }',
+  '  $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pivot-mtp-del-" + [Guid]::NewGuid().ToString("N"))',
+  '  [void][System.IO.Directory]::CreateDirectory($tmpRoot)',
+  '  try {',
+  '    $tmpShell = $shell.NameSpace($tmpRoot)',
+  '    if ($null -ne $tmpShell) {',
+  '      $tmpShell.MoveHere($item, 1044)',
+  '      Start-Sleep -Milliseconds 180',
+  '    }',
+  '  } finally {',
+  '    try { [System.IO.Directory]::Delete($tmpRoot, $true) } catch {}',
+  '  }',
+  '}',
+].join('\n');
+
+async function runMtpPowerShellAction(actionPayload, timeoutMs = 45000) {
+  const b64Payload = Buffer.from(JSON.stringify(actionPayload || {}), 'utf8').toString('base64');
+  const script = [
+    WIN_MTP_PS_HELPERS,
+    `$rawJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Payload}'))`,
+    '$req = ConvertFrom-Json -InputObject $rawJson',
+    '$shell = New-Object -ComObject Shell.Application',
+    'switch ($req.action) {',
+    "  'list' {",
+    '    $node = Resolve-PivotMtpNode $shell @($req.segments) $false',
+    '    if ($null -eq $node.Folder) { throw "Ce dossier mobile n’est pas consultable." }',
+    '    $out = @()',
+    '    foreach ($c in @($node.Folder.Items())) {',
+    '      $nm = [string]$c.Name',
+    '      if ([string]::IsNullOrWhiteSpace($nm) -or $nm.StartsWith(".")) { continue }',
+    '      $isDir = [bool]$c.IsFolder',
+    '      $sz = if ($isDir) { 0 } else { Get-PivotMtpItemSize $c }',
+    '      $mod = Get-PivotMtpItemModifiedMs $c',
+    '      $out += [PSCustomObject]@{ name = $nm; isDirectory = $isDir; size = $sz; modifiedAt = $mod }',
+    '    }',
+    '    ConvertTo-Json -InputObject @($out) -Depth 4 -Compress',
+    '  }',
+    "  'stat' {",
+    '    $out = @()',
+    '    foreach ($entry in @($req.items)) {',
+    '      try {',
+    '        $node = Resolve-PivotMtpNode $shell @($entry.segments) $false',
+    '        $it = $node.Item',
+    '        $isDir = [bool]$it.IsFolder',
+    '        $sz = if ($isDir) { 0 } else { Get-PivotMtpItemSize $it }',
+    '        $mod = Get-PivotMtpItemModifiedMs $it',
+    '        $out += [PSCustomObject]@{ path = [string]$entry.path; exists = $true; name = [string]$it.Name; isDirectory = $isDir; size = $sz; modifiedAt = $mod }',
+    '      } catch {}',
+    '    }',
+    '    ConvertTo-Json -InputObject @($out) -Depth 4 -Compress',
+    '  }',
+    "  'mkdir' {",
+    '    $null = Ensure-PivotMtpDirectory $shell @($req.segments)',
+    '    ConvertTo-Json -InputObject ([PSCustomObject]@{ created = $true }) -Compress',
+    '  }',
+    "  'rename' {",
+    '    $node = Resolve-PivotMtpNode $shell @($req.fromSegments) $false',
+    '    $node.Item.Name = [string]$req.newName',
+    '    Start-Sleep -Milliseconds 150',
+    '    ConvertTo-Json -InputObject ([PSCustomObject]@{ renamed = $true }) -Compress',
+    '  }',
+    "  'delete' {",
+    '    $node = Resolve-PivotMtpNode $shell @($req.segments) $false',
+    '    Remove-PivotMtpItemSilently $shell $node.Item',
+    '    ConvertTo-Json -InputObject ([PSCustomObject]@{ deleted = $true }) -Compress',
+    '  }',
+    "  'export' {",
+    '    $node = Resolve-PivotMtpNode $shell @($req.segments) $false',
+    '    $destDir = [string]$req.localDestDir',
+    '    [void][System.IO.Directory]::CreateDirectory($destDir)',
+    '    $destShell = $shell.NameSpace($destDir)',
+    '    if ($null -eq $destShell) { throw "Dossier local de destination inaccessible." }',
+    '    $isDir = [bool]$node.Item.IsFolder',
+    '    $expSize = if ($isDir) { 0 } else { Get-PivotMtpItemSize $node.Item }',
+    '    $itemName = [string]$node.Item.Name',
+    '    $destShell.CopyHere($node.Item, 1044)',
+    '    $targetLocal = Join-Path $destDir $itemName',
+    '    $deadline = [DateTime]::UtcNow.AddSeconds(180)',
+    '    $lastSize = -1',
+    '    $stableTicks = 0',
+    '    while ([DateTime]::UtcNow -lt $deadline) {',
+    '      if ($isDir) {',
+    '        if ([System.IO.Directory]::Exists($targetLocal)) {',
+    '          $entries = @()',
+    '          try {',
+    '            $entries = [System.IO.Directory]::GetFileSystemEntries($targetLocal, "*", [System.IO.SearchOption]::AllDirectories)',
+    '          } catch { $entries = @() }',
+    '          if ($entries.Length -eq $lastSize) { $stableTicks++ } else { $stableTicks = 0; $lastSize = $entries.Length }',
+    '          if ($stableTicks -ge 3) { break }',
+    '        }',
+    '      } else {',
+    '        if ([System.IO.File]::Exists($targetLocal)) {',
+    '          $fi = New-Object System.IO.FileInfo($targetLocal)',
+    '          $curSize = [double]$fi.Length',
+    '          $locked = $false',
+    '          try {',
+    "            $fs = [System.IO.File]::Open($targetLocal, 'Open', 'ReadWrite', 'None')",
+    '            $fs.Close()',
+    '          } catch { $locked = $true }',
+    '          if (-not $locked -and ($expSize -le 0 -or $curSize -ge $expSize)) {',
+    '            if ($curSize -eq $lastSize) { $stableTicks++ } else { $stableTicks = 0; $lastSize = $curSize }',
+    '            if ($stableTicks -ge 1) { break }',
+    '          } else {',
+    '            $lastSize = $curSize',
+    '            $stableTicks = 0',
+    '          }',
+    '        }',
+    '      }',
+    '      Start-Sleep -Milliseconds 180',
+    '    }',
+    '    ConvertTo-Json -InputObject ([PSCustomObject]@{ exported = ([System.IO.File]::Exists($targetLocal) -or [System.IO.Directory]::Exists($targetLocal)); localPath = $targetLocal; isDirectory = $isDir }) -Compress',
+    '  }',
+    "  'import' {",
+    '    $srcLocal = [string]$req.localSrcPath',
+    '    $srcIsDir = [System.IO.Directory]::Exists($srcLocal)',
+    '    if (-not $srcIsDir -and -not [System.IO.File]::Exists($srcLocal)) { throw "Source locale introuvable." }',
+    '    $destFolder = if ($req.segments.Count -eq 1) {',
+    '      (Resolve-PivotMtpNode $shell @($req.segments) $true).Folder',
+    '    } else {',
+    '      Ensure-PivotMtpDirectory $shell @($req.segments)',
+    '    }',
+    '    if ($null -eq $destFolder) { throw "Ouvrez d’abord le stockage interne ou un dossier du mobile USB." }',
+    '    $srcName = [System.IO.Path]::GetFileName($srcLocal)',
+    '    $existing = Find-PivotMtpChild $destFolder $srcName',
+    '    if ($null -ne $existing) {',
+    '      if ($req.overwrite) {',
+    '        Remove-PivotMtpItemSilently $shell $existing',
+    '      }',
+    '    }',
+    '    $srcSize = if ($srcIsDir) { 0 } else { [double](Get-Item -LiteralPath $srcLocal).Length }',
+    '    $destFolder.CopyHere($srcLocal, 1044)',
+    '    $deadline = [DateTime]::UtcNow.AddSeconds(180)',
+    '    $found = $null',
+    '    while ([DateTime]::UtcNow -lt $deadline) {',
+    '      Start-Sleep -Milliseconds 180',
+    '      $found = Find-PivotMtpChild $destFolder $srcName',
+    '      if ($null -ne $found) {',
+    '        if ($srcIsDir -or $srcSize -le 0) { break }',
+    '        $mSize = Get-PivotMtpItemSize $found',
+    '        if ($mSize -ge $srcSize) { break }',
+    '      }',
+    '    }',
+    '    ConvertTo-Json -InputObject ([PSCustomObject]@{ imported = ($null -ne $found); name = $srcName }) -Compress',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const { stdout } = await runPowerShellStaScript(script, timeoutMs);
+  return parseJsonFromStdout(stdout);
+}
+
+async function getDesktopMtpDrivesUncached() {
+  if (process.platform !== 'win32') return [];
+  const psScript = [
+    WIN_MTP_PS_HELPERS,
+    '$wpdNames = @{}',
+    'try {',
+    "  foreach ($pnp in @(Get-CimInstance Win32_PnPEntity | Where-Object { ($_.PNPClass -eq 'WPD' -or $_.PNPClass -eq 'MTP' -or $_.Service -eq 'WUDFWpdMtp' -or $_.DeviceID -match '^SWD\\\\WPDBUSENUM') -and $_.Status -eq 'OK' })) {",
+    '    if ($pnp.Name) { $wpdNames[([string]$pnp.Name).Trim().ToLowerInvariant()] = $true }',
+    '    if ($pnp.FriendlyName) { $wpdNames[([string]$pnp.FriendlyName).Trim().ToLowerInvariant()] = $true }',
+    '  }',
+    '} catch {}',
+    '$shell = New-Object -ComObject Shell.Application',
+    '$pc = $shell.NameSpace(17)',
+    '$out = @()',
+    'if ($null -ne $pc) {',
+    '  foreach ($item in @($pc.Items())) {',
+    '    if ($null -eq $item -or -not $item.IsFolder) { continue }',
+    '    $p = [string]$item.Path',
+    "    if ($p -match '^[A-Za-z]:[\\\\/]?$' -or $p -match '^[A-Za-z]:\\\\') { continue }",
+    "    if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668)') { continue }",
+    '    $nm = ([string]$item.Name).Trim()',
+    '    if ([string]::IsNullOrWhiteSpace($nm)) { continue }',
+    '    $isWpd = (Test-PivotIsMtpShellItem $item) -or $wpdNames.ContainsKey($nm.ToLowerInvariant())',
+    '    if (-not $isWpd) { continue }',
+    '    $total = 0.0',
+    '    $free = 0.0',
+    '    $volNames = New-Object System.Collections.ArrayList',
+    '    try {',
+    '      $devFolder = $item.GetFolder',
+    '      if ($null -ne $devFolder) {',
+    '        foreach ($vol in @($devFolder.Items())) {',
+    '          if ($vol.Name) { [void]$volNames.Add([string]$vol.Name) }',
+    '          try {',
+    '            $cap = $vol.ExtendedProperty("System.Capacity")',
+    '            if ($null -ne $cap -and [double]$cap -gt 0) { $total += [double]$cap }',
+    '          } catch {}',
+    '          try {',
+    '            $fr = $vol.ExtendedProperty("System.FreeSpace")',
+    '            if ($null -ne $fr -and [double]$fr -ge 0) { $free += [double]$fr }',
+    '          } catch {}',
+    '        }',
+    '      }',
+    '    } catch {}',
+    '    $out += [PSCustomObject]@{ name = $nm; totalBytes = $total; freeBytes = $free; storages = @($volNames) }',
+    '  }',
+    '}',
+    'ConvertTo-Json -InputObject @($out) -Depth 3 -Compress',
+  ].join('\n');
+
+  try {
+    const { stdout } = await runPowerShellStaScript(psScript, 9000);
+    const parsed = parseJsonFromStdout(stdout);
+    const arr = Array.isArray(parsed) ? parsed : parsed && parsed.name ? [parsed] : [];
+    const seen = new Set();
+    const drives = [];
+    for (const dev of arr) {
+      const name = String(dev?.name || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const totalBytes = Math.max(0, Number(dev.totalBytes) || 0);
+      const freeBytes = Math.max(0, Math.min(totalBytes || Number.MAX_SAFE_INTEGER, Number(dev.freeBytes) || 0));
+      const storages = Array.isArray(dev.storages) ? dev.storages.filter(Boolean).map(String) : [];
+      drives.push({
+        letter: 'USB',
+        rootPath: `mtp://${encodeURIComponent(name)}/`,
+        label: name,
+        driveType: 'mobile-usb',
+        mediaKind: 'Mobile USB',
+        fileSystem: 'MTP',
+        isMtp: true,
+        totalBytes,
+        freeBytes,
+        usedBytes: totalBytes > 0 ? Math.max(0, totalBytes - freeBytes) : 0,
+        note:
+          storages.length > 0
+            ? storages.join(' · ')
+            : 'Déverrouillez l’écran du téléphone et autorisez « Transfert de fichiers (MTP) » pour voir tous ses dossiers.',
+      });
+    }
+    return drives;
+  } catch {
+    return [];
+  }
+}
+
+async function getDesktopMtpDrives(forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedMtpDrivesResult &&
+    now - cachedMtpDrivesTimestamp < MTP_DRIVES_CACHE_TTL_MS
+  ) {
+    return cachedMtpDrivesResult;
+  }
+  const mtp = await getDesktopMtpDrivesUncached();
+  cachedMtpDrivesResult = mtp;
+  cachedMtpDrivesTimestamp = Date.now();
+  return mtp;
+}
+
+async function listMtpDirectory(mtpPath) {
+  const normalized = normalizeMtpPath(mtpPath);
+  const { decoded } = parseMtpPath(normalized);
+  if (decoded.length === 0) {
+    throw new Error('Périphérique mobile USB requis.');
+  }
+  const raw = await runMtpPowerShellAction({
+    action: 'list',
+    segments: decoded,
+  });
+  const list = Array.isArray(raw) ? raw : raw && raw.name ? [raw] : [];
+  const items = list.map((ent) => {
+    const name = String(ent.name || '').trim();
+    const isDirectory = Boolean(ent.isDirectory);
+    const ext = path.extname(name).toLowerCase();
+    return {
+      name,
+      path: joinMtpPath(normalized, name),
+      isDirectory,
+      size: isDirectory ? 0 : Math.max(0, Number(ent.size) || 0),
+      modifiedAt: Number(ent.modifiedAt) || Date.now(),
+      mimeType: isDirectory ? 'inode/directory' : MIME_TYPES[ext] || 'application/octet-stream',
+    };
+  });
+  items.sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    return a.name.localeCompare(b.name, 'fr');
+  });
+  return {
+    path: normalized,
+    parentPath: getMtpParentPath(normalized),
+    items,
+  };
+}
+
+async function inspectMtpPaths(mtpPaths) {
+  const valid = (mtpPaths || [])
+    .filter((p) => isMtpPath(p))
+    .map((p) => {
+      const normalized = normalizeMtpPath(p);
+      return { path: normalized, segments: parseMtpPath(normalized).decoded };
+    })
+    .filter((x) => x.segments.length > 0);
+  if (valid.length === 0) return [];
+  const raw = await runMtpPowerShellAction({ action: 'stat', items: valid });
+  const list = Array.isArray(raw) ? raw : raw && raw.path ? [raw] : [];
+  return list
+    .filter((x) => x && x.exists)
+    .map((x) => {
+      const name = String(x.name || getMtpBaseName(x.path));
+      const isDirectory = Boolean(x.isDirectory);
+      const ext = path.extname(name).toLowerCase();
+      return {
+        name,
+        path: String(x.path),
+        isDirectory,
+        size: isDirectory ? 0 : Math.max(0, Number(x.size) || 0),
+        modifiedAt: Number(x.modifiedAt) || Date.now(),
+        mimeType: isDirectory ? 'inode/directory' : MIME_TYPES[ext] || 'application/octet-stream',
+      };
+    });
+}
+
+async function resolveMtpReadLocalPath(mtpPath) {
+  const normalized = normalizeMtpPath(mtpPath);
+  const cacheKey = normalized.toLowerCase();
+  const existing = mtpReadTempCache.get(cacheKey);
+  if (existing && existing.expiresAt > Date.now() && fs.existsSync(existing.localPath)) {
+    existing.expiresAt = Date.now() + 25000;
+    return existing.localPath;
+  }
+  if (existing) {
+    mtpReadTempCache.delete(cacheKey);
+    try {
+      fs.rmSync(existing.tempDir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  const { decoded } = parseMtpPath(normalized);
+  if (decoded.length < 2) {
+    throw new Error('Fichier mobile USB invalide.');
+  }
+  const tempDir = path.join(
+    os.tmpdir(),
+    `pivot-mtp-read-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  await fs.promises.mkdir(tempDir, { recursive: true });
+  try {
+    const res = await runMtpPowerShellAction(
+      { action: 'export', segments: decoded, localDestDir: tempDir },
+      180000
+    );
+    if (!res?.exported || !res?.localPath || !fs.existsSync(res.localPath)) {
+      throw new Error('Impossible de lire ce fichier depuis le mobile USB.');
+    }
+    if (mtpReadTempCache.size >= 8) {
+      const oldestKey = mtpReadTempCache.keys().next().value;
+      if (oldestKey) {
+        const old = mtpReadTempCache.get(oldestKey);
+        mtpReadTempCache.delete(oldestKey);
+        if (old?.tempDir) {
+          fs.promises.rm(old.tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+    mtpReadTempCache.set(cacheKey, {
+      tempDir,
+      localPath: res.localPath,
+      expiresAt: Date.now() + 25000,
+    });
+    setTimeout(() => {
+      const cur = mtpReadTempCache.get(cacheKey);
+      if (cur && cur.expiresAt <= Date.now()) {
+        mtpReadTempCache.delete(cacheKey);
+        fs.promises.rm(cur.tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }, 26000);
+    return res.localPath;
+  } catch (err) {
+    fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function resolveUniqueMtpTargetName(destMtpDir, desiredName, isDirectory) {
+  let existingNames = new Set();
+  try {
+    const listing = await listMtpDirectory(destMtpDir);
+    existingNames = new Set(listing.items.map((i) => i.name.toLowerCase()));
+  } catch {
+    return desiredName;
+  }
+  const cleanName = String(desiredName || (isDirectory ? 'dossier' : 'fichier')).trim();
+  if (!existingNames.has(cleanName.toLowerCase())) {
+    return cleanName;
+  }
+  const ext = isDirectory ? '' : path.extname(cleanName);
+  const stem = ext ? cleanName.slice(0, -ext.length) : cleanName;
+  for (let i = 1; i < 500; i += 1) {
+    const candidate = `${stem} (${i})${ext}`;
+    if (!existingNames.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return `${stem}_${Date.now()}${ext}`;
+}
+
+async function importLocalFileToMtpFilePath(localTempFilePath, targetMtpFilePath) {
+  const normalized = normalizeMtpPath(targetMtpFilePath);
+  const { decoded } = parseMtpPath(normalized);
+  if (decoded.length < 2) {
+    throw new Error('Ouvrez d’abord le stockage interne ou un dossier du mobile USB.');
+  }
+  const destDirSegments = decoded.slice(0, -1);
+  invalidateMtpTempCache(normalized);
+  const res = await runMtpPowerShellAction(
+    {
+      action: 'import',
+      segments: destDirSegments,
+      localSrcPath: localTempFilePath,
+      overwrite: true,
+    },
+    180000
+  );
+  if (!res?.imported) {
+    throw new Error('Impossible d’écrire le fichier sur le mobile USB.');
+  }
+}
+
+async function createMtpDirectory(mtpDirPath) {
+  const { decoded } = parseMtpPath(mtpDirPath);
+  if (decoded.length < 2) {
+    throw new Error('Ouvrez le stockage interne du mobile avant de créer un dossier.');
+  }
+  await runMtpPowerShellAction({ action: 'mkdir', segments: decoded }, 30000);
+}
+
+async function renameMtpPath(fromMtpPath, toMtpPath) {
+  const fromNorm = normalizeMtpPath(fromMtpPath);
+  const toNorm = normalizeMtpPath(toMtpPath);
+  const fromSegs = parseMtpPath(fromNorm).decoded;
+  const toSegs = parseMtpPath(toNorm).decoded;
+  if (fromSegs.length < 2 || toSegs.length < 2) {
+    throw new Error('Chemin MTP invalide pour le renommage.');
+  }
+  const newName = toSegs[toSegs.length - 1];
+  invalidateMtpTempCache(fromNorm);
+  invalidateMtpTempCache(toNorm);
+  await runMtpPowerShellAction(
+    { action: 'rename', fromSegments: fromSegs, newName },
+    30000
+  );
+}
+
+async function deleteMtpPath(mtpPath) {
+  const normalized = normalizeMtpPath(mtpPath);
+  const { decoded } = parseMtpPath(normalized);
+  if (decoded.length < 2) {
+    throw new Error('Impossible de supprimer la racine du mobile USB.');
+  }
+  invalidateMtpTempCache(normalized);
+  await runMtpPowerShellAction({ action: 'delete', segments: decoded }, 45000);
+}
+
 async function getDesktopStorageDrives(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && cachedDrivesResult && now - cachedDrivesTimestamp < DRIVES_CACHE_TTL_MS) {
     return cachedDrivesResult;
   }
-  if (drivesInFlightPromise) {
+  if (drivesInFlightPromise && !forceRefresh) {
     return drivesInFlightPromise;
   }
-  drivesInFlightPromise = computeDesktopStorageDrivesUncached()
-    .then((drives) => {
-      cachedDrivesResult = drives;
+  drivesInFlightPromise = Promise.allSettled([
+    computeDesktopStorageDrivesUncached(),
+    process.platform === 'win32' ? getDesktopMtpDrives(forceRefresh) : Promise.resolve([]),
+  ])
+    .then(([fixedRes, mtpRes]) => {
+      const fixedDrives = fixedRes.status === 'fulfilled' && Array.isArray(fixedRes.value)
+        ? fixedRes.value
+        : [];
+      const mtpDrives = mtpRes.status === 'fulfilled' && Array.isArray(mtpRes.value)
+        ? mtpRes.value
+        : [];
+      const merged = [...fixedDrives];
+      const seenRoots = new Set(merged.map((d) => String(d.rootPath || '').toLowerCase()));
+      for (const m of mtpDrives) {
+        const key = String(m.rootPath || '').toLowerCase();
+        if (key && !seenRoots.has(key)) {
+          seenRoots.add(key);
+          merged.push(m);
+        }
+      }
+      cachedDrivesResult = merged;
       cachedDrivesTimestamp = Date.now();
-      return drives;
+      return merged;
     })
     .finally(() => {
       drivesInFlightPromise = null;
@@ -3473,6 +4492,9 @@ async function getDesktopStorageDrives(forceRefresh = false) {
 
 function normalizeDesktopPath(rawPath) {
   const trimmed = String(rawPath || '').trim();
+  if (isMtpPath(trimmed)) {
+    return normalizeMtpPath(trimmed);
+  }
   if (/^[a-zA-Z]:$/.test(trimmed)) {
     return `${trimmed}\\`;
   }
@@ -3480,6 +4502,9 @@ function normalizeDesktopPath(rawPath) {
 }
 
 function getDesktopParentPath(targetPath) {
+  if (isMtpPath(targetPath)) {
+    return getMtpParentPath(targetPath);
+  }
   const clean = normalizeDesktopPath(targetPath);
   const root = path.parse(clean).root;
   if (clean.toLowerCase() === root.toLowerCase()) return null;
@@ -3488,6 +4513,9 @@ function getDesktopParentPath(targetPath) {
 }
 
 async function listDesktopDirectory(targetPath) {
+  if (isMtpPath(targetPath)) {
+    return listMtpDirectory(targetPath);
+  }
   const resolved = normalizeDesktopPath(targetPath);
   const dirents = await fs.promises.readdir(resolved, { withFileTypes: true });
   const visibleEntries = dirents.filter(
@@ -3539,8 +4567,20 @@ async function listDesktopDirectory(targetPath) {
 
 async function inspectDesktopPaths(rawPaths) {
   const list = Array.isArray(rawPaths) ? rawPaths.filter(Boolean) : [];
+  const mtpRaw = list.filter((p) => isMtpPath(p));
+  const fsRaw = list.filter((p) => !isMtpPath(p));
   const results = [];
-  for (const raw of list) {
+
+  if (mtpRaw.length > 0) {
+    try {
+      const mtpItems = await inspectMtpPaths(mtpRaw);
+      results.push(...mtpItems);
+    } catch {
+      // Skip unreachable MTP paths
+    }
+  }
+
+  for (const raw of fsRaw) {
     try {
       const resolved = normalizeDesktopPath(raw);
       if (!resolved || !fs.existsSync(resolved)) continue;
@@ -3994,15 +5034,22 @@ async function handleDesktopRemoteTransfer(payload) {
 
   let ftpSrc = null;
   let ftpDst = null;
+  let tempInDir = null;
   try {
     let sourceStream = null;
     let knownSize = -1;
     const srcProto = String(source.protocol || '').toLowerCase();
 
     if (srcProto === 'desktop-fs') {
-      const abs = normalizeDesktopPath(source.path);
-      knownSize = fs.statSync(abs).size;
-      sourceStream = fs.createReadStream(abs);
+      if (isMtpPath(source.path)) {
+        const localTmp = await resolveMtpReadLocalPath(source.path);
+        knownSize = fs.statSync(localTmp).size;
+        sourceStream = fs.createReadStream(localTmp);
+      } else {
+        const abs = normalizeDesktopPath(source.path);
+        knownSize = fs.statSync(abs).size;
+        sourceStream = fs.createReadStream(abs);
+      }
     } else if (srcProto === 'smb') {
       const unc = resolveUncPath(source.host, source.path);
       knownSize = fs.statSync(unc).size;
@@ -4026,6 +5073,18 @@ async function handleDesktopRemoteTransfer(payload) {
 
     const dstProto = String(dest.protocol || '').toLowerCase();
     if (dstProto === 'desktop-fs') {
+      if (isMtpPath(dest.path)) {
+        const fileName = getMtpBaseName(dest.path);
+        tempInDir = path.join(
+          os.tmpdir(),
+          `pivot-mtp-remote-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        );
+        await fs.promises.mkdir(tempInDir, { recursive: true });
+        const tmpFile = path.join(tempInDir, fileName);
+        const written = await pipeStreamToFile(sourceStream, tmpFile);
+        await importLocalFileToMtpFilePath(tmpFile, dest.path);
+        return { transferred: true, bytes: written };
+      }
       const abs = normalizeDesktopPath(dest.path);
       await fs.promises.mkdir(path.dirname(abs), { recursive: true });
       const written = await pipeStreamToFile(sourceStream, abs);
@@ -4098,6 +5157,9 @@ async function handleDesktopRemoteTransfer(payload) {
   } finally {
     if (ftpSrc && ftpSrc.socket) try { ftpSrc.socket.destroy(); } catch {}
     if (ftpDst && ftpDst.socket) try { ftpDst.socket.destroy(); } catch {}
+    if (tempInDir) {
+      fs.promises.rm(tempInDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -4194,11 +5256,18 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
         if (reqPath === '/' || reqPath === '/index.html') {
           const cats = ['Photos', 'Videos', 'Audio', 'Documents'];
           if (accept.includes('application/json') || reqUrl.searchParams.get('format') === 'json') {
-            const payload = cats.map((c) => ({
-              name: c,
-              url: `${baseUrl}/folder/${c}/`,
-              isDirectory: true,
-            }));
+            const payload = [
+              {
+                name: 'Dossiers PC',
+                url: `${baseUrl}/dir/`,
+                isDirectory: true,
+              },
+              ...cats.map((c) => ({
+                name: c,
+                url: `${baseUrl}/folder/${c}/`,
+                isDirectory: true,
+              })),
+            ];
             res.writeHead(200, {
               ...corsHeaders,
               'Content-Type': 'application/json; charset=utf-8',
@@ -4206,11 +5275,90 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
             res.end(JSON.stringify(payload));
             return;
           }
-          const html = `<!doctype html><html><head><meta charset="utf-8"><title>${hostnameLabel}</title></head><body><h2>${hostnameLabel}</h2><ul>${cats
+          const html = `<!doctype html><html><head><meta charset="utf-8"><title>${hostnameLabel}</title></head><body><h2>${hostnameLabel}</h2><ul><li><a href="/dir/">Dossiers PC/</a></li>${cats
             .map((c) => `<li><a href="/folder/${c}/">${c}/</a></li>`)
             .join('')}</ul></body></html>`;
           res.writeHead(200, { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8' });
           res.end(html);
+          return;
+        }
+
+        if (reqPath === '/dir' || reqPath.startsWith('/dir/')) {
+          const rawDirParam = reqUrl.searchParams.get('path') || '';
+          let targetDirPath = rawDirParam.trim();
+          if (!targetDirPath && reqPath.length > 5) {
+            try {
+              targetDirPath = decodeURIComponent(reqPath.slice(5));
+            } catch {
+              targetDirPath = '';
+            }
+          }
+          if (!targetDirPath) {
+            const folders = getDesktopUserFolders();
+            const drives = await getDesktopStorageDrives(false).catch(() => []);
+            const out = [
+              ...folders.map((f) => ({
+                name: f.label,
+                url: `${baseUrl}/dir/?path=${encodeURIComponent(f.path)}`,
+                isDirectory: true,
+              })),
+              ...drives.map((d) => ({
+                name: d.isMtp ? `${d.label} (USB)` : `${d.label} (${d.letter})`,
+                url: `${baseUrl}/dir/?path=${encodeURIComponent(d.rootPath)}`,
+                isDirectory: true,
+              })),
+            ];
+            res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(out));
+            return;
+          }
+          const listing = await listDesktopDirectory(targetDirPath);
+          const out = listing.items.map((item) => ({
+            name: item.name,
+            url: item.isDirectory
+              ? `${baseUrl}/dir/?path=${encodeURIComponent(item.path)}`
+              : `${baseUrl}/dir-file/?path=${encodeURIComponent(item.path)}`,
+            isDirectory: item.isDirectory,
+            size: item.size,
+          }));
+          res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out));
+          return;
+        }
+
+        if (reqPath === '/dir-file' || reqPath === '/dir-file/') {
+          const rawFilePath = reqUrl.searchParams.get('path') || '';
+          if (!rawFilePath) {
+            res.writeHead(400, { ...corsHeaders, 'Content-Type': 'text/plain' });
+            res.end('Path required');
+            return;
+          }
+          if (isMtpPath(rawFilePath)) {
+            if (req.method === 'DELETE') {
+              await deleteMtpPath(rawFilePath);
+              res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ deleted: true }));
+              return;
+            }
+            const localTmp = await resolveMtpReadLocalPath(rawFilePath);
+            const ext = path.extname(localTmp).toLowerCase();
+            streamFileWithRange(req, res, localTmp, MIME_TYPES[ext] || 'application/octet-stream', corsHeaders);
+            return;
+          }
+          const resolved = normalizeDesktopPath(rawFilePath);
+          if (!fs.existsSync(resolved)) {
+            res.writeHead(404, { ...corsHeaders, 'Content-Type': 'text/plain' });
+            res.end('Not found');
+            return;
+          }
+          if (req.method === 'DELETE') {
+            await fs.promises.unlink(resolved);
+            res.writeHead(200, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ deleted: true }));
+            return;
+          }
+          const ext = path.extname(resolved).toLowerCase();
+          streamFileWithRange(req, res, resolved, MIME_TYPES[ext] || 'application/octet-stream', corsHeaders);
           return;
         }
 
@@ -4278,11 +5426,45 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
       }
     });
 
+    const startUdpResponder = (boundPort) => {
+      try {
+        const udpSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+        udpSock.on('error', () => {});
+        udpSock.on('message', (msg, rinfo) => {
+          try {
+            const text = msg.toString('utf8').trim().toUpperCase();
+            if (text.startsWith('PIVOT')) {
+              const payload = JSON.stringify({
+                pivot: true,
+                deviceName: `Pivot (${os.hostname()})`,
+                deviceType: 'pc',
+                port: boundPort,
+              });
+              udpSock.send(Buffer.from(payload, 'utf8'), rinfo.port, rinfo.address);
+            }
+          } catch {
+            // Ignore malformed UDP message
+          }
+        });
+        udpSock.bind(8765);
+        server.once('close', () => {
+          try {
+            udpSock.close();
+          } catch {
+            // Ignore
+          }
+        });
+      } catch {
+        // Ignore if UDP 8765 is already bound
+      }
+    };
+
     server.once('error', () => {
       const fallback = server.listen(0, '0.0.0.0', () => {
         const addr = fallback.address();
         activePort = addr && typeof addr === 'object' ? addr.port : port;
         if (onActivePort) onActivePort(activePort);
+        startUdpResponder(activePort);
         resolve(fallback);
       });
       fallback.once('error', () => resolve(null));
@@ -4292,12 +5474,16 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
       activePort = port;
       if (onActivePort) onActivePort(activePort);
       refreshWindowsSharedIndex();
+      startUdpResponder(activePort);
       resolve(server);
     });
   });
 }
 
 function normalizeDesktopComparePath(p) {
+  if (isMtpPath(p)) {
+    return normalizeMtpPath(p).replace(/\/+$/, '').toLowerCase();
+  }
   const clean = normalizeDesktopPath(p).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? clean.toLowerCase() : clean;
 }
@@ -4306,7 +5492,11 @@ function isSameOrDescendantDesktopPath(ancestorPath, candidateDir) {
   const a = normalizeDesktopComparePath(ancestorPath);
   const c = normalizeDesktopComparePath(candidateDir);
   if (a === c) return true;
-  const sep = process.platform === 'win32' ? '\\' : path.sep;
+  const sep = isMtpPath(ancestorPath) || isMtpPath(candidateDir)
+    ? '/'
+    : process.platform === 'win32'
+    ? '\\'
+    : path.sep;
   return c.startsWith(a + sep);
 }
 
@@ -4348,8 +5538,26 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
   if (list.length === 0 || !toDirPath) {
     throw new Error('Chemins source et dossier de destination requis.');
   }
-  const destDir = normalizeDesktopPath(toDirPath);
-  await fs.promises.mkdir(destDir, { recursive: true });
+  let destDir = normalizeDesktopPath(toDirPath);
+  let destIsMtp = isMtpPath(destDir);
+  if (destIsMtp) {
+    const parsedDest = parseMtpPath(destDir);
+    if (parsedDest.decoded.length === 1) {
+      const listing = await listMtpDirectory(destDir);
+      const firstVol =
+        listing.items.find((i) =>
+          /interne|internal|stockage|storage|dcim/i.test(i.name)
+        ) || listing.items[0];
+      if (!firstVol) {
+        throw new Error(
+          'Déverrouillez le téléphone USB et ouvrez son stockage interne.'
+        );
+      }
+      destDir = firstVol.path;
+    }
+  } else {
+    await fs.promises.mkdir(destDir, { recursive: true });
+  }
 
   let processedCount = 0;
   let skippedCount = 0;
@@ -4357,8 +5565,142 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
   const isMove = mode === 'move';
 
   for (const rawFrom of list) {
+    let tempStageDir = null;
     try {
       const srcPath = normalizeDesktopPath(rawFrom);
+      const srcIsMtp = isMtpPath(srcPath);
+
+      if (srcIsMtp && destIsMtp) {
+        const metaList = await inspectMtpPaths([srcPath]);
+        const meta = metaList[0];
+        if (!meta) {
+          skippedCount += 1;
+          continue;
+        }
+        if (meta.isDirectory && isSameOrDescendantDesktopPath(srcPath, destDir)) {
+          errors.push(`Impossible de transférer « ${meta.name} » dans lui-même.`);
+          skippedCount += 1;
+          continue;
+        }
+        const srcParent = normalizeDesktopComparePath(getMtpParentPath(srcPath) || '');
+        const destCompare = normalizeDesktopComparePath(destDir);
+        if (isMove && srcParent === destCompare) {
+          processedCount += 1;
+          continue;
+        }
+        tempStageDir = path.join(
+          os.tmpdir(),
+          `pivot-mtp-x-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        );
+        await fs.promises.mkdir(tempStageDir, { recursive: true });
+        const expRes = await runMtpPowerShellAction(
+          { action: 'export', segments: parseMtpPath(srcPath).decoded, localDestDir: tempStageDir },
+          180000
+        );
+        if (!expRes?.exported || !expRes?.localPath) {
+          throw new Error(`Impossible de lire « ${meta.name} » depuis le mobile USB.`);
+        }
+        const uniqueName = await resolveUniqueMtpTargetName(destDir, meta.name, meta.isDirectory);
+        let uploadSrc = expRes.localPath;
+        if (uniqueName !== meta.name) {
+          const renamedLocal = path.join(tempStageDir, uniqueName);
+          await fs.promises.rename(expRes.localPath, renamedLocal);
+          uploadSrc = renamedLocal;
+        }
+        const impRes = await runMtpPowerShellAction(
+          {
+            action: 'import',
+            segments: parseMtpPath(destDir).decoded,
+            localSrcPath: uploadSrc,
+            overwrite: false,
+          },
+          180000
+        );
+        if (!impRes?.imported) {
+          throw new Error(`Impossible d’écrire « ${uniqueName} » sur le mobile USB.`);
+        }
+        if (isMove) {
+          await deleteMtpPath(srcPath);
+        }
+        processedCount += 1;
+        continue;
+      }
+
+      if (srcIsMtp && !destIsMtp) {
+        const metaList = await inspectMtpPaths([srcPath]);
+        const meta = metaList[0];
+        if (!meta) {
+          skippedCount += 1;
+          continue;
+        }
+        tempStageDir = path.join(
+          os.tmpdir(),
+          `pivot-mtp-out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        );
+        await fs.promises.mkdir(tempStageDir, { recursive: true });
+        const expRes = await runMtpPowerShellAction(
+          { action: 'export', segments: parseMtpPath(srcPath).decoded, localDestDir: tempStageDir },
+          180000
+        );
+        if (!expRes?.exported || !expRes?.localPath) {
+          throw new Error(`Impossible de copier « ${meta.name} » depuis le mobile USB.`);
+        }
+        const targetLocal = await resolveUniqueDesktopTarget(destDir, meta.name, meta.isDirectory);
+        try {
+          await fs.promises.rename(expRes.localPath, targetLocal);
+        } catch {
+          await copyDesktopRecursive(expRes.localPath, targetLocal);
+        }
+        if (isMove) {
+          await deleteMtpPath(srcPath);
+        }
+        processedCount += 1;
+        continue;
+      }
+
+      if (!srcIsMtp && destIsMtp) {
+        if (!fs.existsSync(srcPath)) {
+          skippedCount += 1;
+          continue;
+        }
+        const st = await fs.promises.stat(srcPath);
+        const isDir = st.isDirectory();
+        const baseName = path.basename(srcPath);
+        const uniqueName = await resolveUniqueMtpTargetName(destDir, baseName, isDir);
+        let importLocal = srcPath;
+        if (uniqueName !== baseName) {
+          tempStageDir = path.join(
+            os.tmpdir(),
+            `pivot-mtp-in-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          );
+          await fs.promises.mkdir(tempStageDir, { recursive: true });
+          const stagedPath = path.join(tempStageDir, uniqueName);
+          await copyDesktopRecursive(srcPath, stagedPath);
+          importLocal = stagedPath;
+        }
+        const impRes = await runMtpPowerShellAction(
+          {
+            action: 'import',
+            segments: parseMtpPath(destDir).decoded,
+            localSrcPath: importLocal,
+            overwrite: false,
+          },
+          180000
+        );
+        if (!impRes?.imported) {
+          throw new Error(`Impossible de copier « ${baseName} » vers le mobile USB.`);
+        }
+        if (isMove) {
+          if (isDir) {
+            await fs.promises.rm(srcPath, { recursive: true, force: true });
+          } else {
+            await fs.promises.unlink(srcPath);
+          }
+        }
+        processedCount += 1;
+        continue;
+      }
+
       if (!fs.existsSync(srcPath)) {
         skippedCount += 1;
         continue;
@@ -4407,6 +5749,10 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
       errors.push(
         itemErr instanceof Error ? itemErr.message : 'Erreur opération fichier'
       );
+    } finally {
+      if (tempStageDir) {
+        fs.promises.rm(tempStageDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
@@ -5853,7 +7199,23 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
 
   if (pathname === '/__pivot_desktop/fs/read') {
     const rawPath = reqUrl.searchParams.get('path') || '';
-    const targetPath = rawPath ? normalizeDesktopPath(rawPath) : '';
+    if (!rawPath) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return true;
+    }
+    if (isMtpPath(rawPath)) {
+      try {
+        const localTmp = await resolveMtpReadLocalPath(rawPath);
+        const ext = path.extname(localTmp).toLowerCase();
+        streamFileWithRange(req, res, localTmp, MIME_TYPES[ext] || 'application/octet-stream');
+      } catch {
+        res.writeHead(404);
+        res.end('Not Found');
+      }
+      return true;
+    }
+    const targetPath = normalizeDesktopPath(rawPath);
     if (!targetPath || !fs.existsSync(targetPath)) {
       res.writeHead(404);
       res.end('Not Found');
@@ -5868,6 +7230,28 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const rawPath = reqUrl.searchParams.get('path') || '';
     if (!rawPath) {
       sendJson(res, 400, { error: 'Chemin fichier requis.' });
+      return true;
+    }
+    if (isMtpPath(rawPath)) {
+      const targetMtp = normalizeMtpPath(rawPath);
+      const fileName = getMtpBaseName(targetMtp);
+      const tempDir = path.join(
+        os.tmpdir(),
+        `pivot-mtp-raw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      );
+      try {
+        await fs.promises.mkdir(tempDir, { recursive: true });
+        const tmpFile = path.join(tempDir, fileName);
+        const written = await pipeStreamToFile(req, tmpFile);
+        await importLocalFileToMtpFilePath(tmpFile, targetMtp);
+        sendJson(res, 200, { saved: true, size: written });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : 'Erreur écriture mobile USB.',
+        });
+      } finally {
+        fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
       return true;
     }
     const targetPath = normalizeDesktopPath(rawPath);
@@ -5900,6 +7284,28 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       return true;
     }
     const bytes = Buffer.from(payload.dataBase64 || '', 'base64');
+    if (isMtpPath(targetPath)) {
+      const targetMtp = normalizeMtpPath(targetPath);
+      const fileName = getMtpBaseName(targetMtp);
+      const tempDir = path.join(
+        os.tmpdir(),
+        `pivot-mtp-w-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      );
+      try {
+        await fs.promises.mkdir(tempDir, { recursive: true });
+        const tmpFile = path.join(tempDir, fileName);
+        await fs.promises.writeFile(tmpFile, bytes);
+        await importLocalFileToMtpFilePath(tmpFile, targetMtp);
+        sendJson(res, 200, { saved: true, size: bytes.length });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : 'Erreur écriture mobile USB.',
+        });
+      } finally {
+        fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+      return true;
+    }
     await fs.promises.writeFile(normalizeDesktopPath(targetPath), bytes);
     invalidateDesktopLibraryCache();
     sendJson(res, 200, { saved: true, size: bytes.length });
@@ -5912,6 +7318,17 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       sendJson(res, 400, { error: 'Chemin dossier requis.' });
       return true;
     }
+    if (isMtpPath(payload.path)) {
+      try {
+        await createMtpDirectory(payload.path);
+        sendJson(res, 200, { created: true });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : 'Création dossier mobile USB impossible.',
+        });
+      }
+      return true;
+    }
     await fs.promises.mkdir(normalizeDesktopPath(payload.path), { recursive: true });
     invalidateDesktopLibraryCache();
     sendJson(res, 200, { created: true });
@@ -5922,6 +7339,17 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const payload = await getJsonBody();
     if (!payload.fromPath || !payload.toPath) {
       sendJson(res, 400, { error: 'Chemins source et destination requis.' });
+      return true;
+    }
+    if (isMtpPath(payload.fromPath) || isMtpPath(payload.toPath)) {
+      try {
+        await renameMtpPath(payload.fromPath, payload.toPath);
+        sendJson(res, 200, { renamed: true });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : 'Renommage mobile USB impossible.',
+        });
+      }
       return true;
     }
     await fs.promises.rename(
@@ -5973,6 +7401,17 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const payload = await getJsonBody();
     if (!payload.path) {
       sendJson(res, 400, { error: 'Chemin requis.' });
+      return true;
+    }
+    if (isMtpPath(payload.path)) {
+      try {
+        await deleteMtpPath(payload.path);
+        sendJson(res, 200, { deleted: true });
+      } catch (err) {
+        sendJson(res, 400, {
+          error: err instanceof Error ? err.message : 'Suppression mobile USB impossible.',
+        });
+      }
       return true;
     }
     const absPath = normalizeDesktopPath(payload.path);

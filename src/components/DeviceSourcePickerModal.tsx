@@ -226,6 +226,26 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
     };
   }, [isDesktop, loadDesktopPath]);
 
+  useEffect(() => {
+    if (!isDesktop) return;
+    let cancelled = false;
+    const syncDrivesSilently = () => {
+      if (document.visibilityState === 'hidden') return;
+      void listDesktopDrives(true)
+        .then((drv) => {
+          if (!cancelled) setDrives(drv);
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(syncDrivesSilently, 5_000);
+    window.addEventListener('focus', syncDrivesSilently);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncDrivesSilently);
+    };
+  }, [isDesktop]);
+
   const reloadMobileRootsAndList = useCallback(async () => {
     if (!isNative) return;
     setLoadingMobile(true);
@@ -618,8 +638,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
                   <button
                     type="button"
                     onClick={async () => {
-                      await PivotDeviceSync.requestDeviceStorageAccess({
-                        requestPermission: true,
+                      await PivotDeviceSync.requestStorageAccess({
                         openAllFilesSettings: true,
                       }).catch(() => {});
                       await reloadMobileRootsAndList();

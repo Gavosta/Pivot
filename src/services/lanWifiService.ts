@@ -47,6 +47,7 @@ export interface DiscoveredLanHost {
   serviceType?: string;
   shareAvailable?: boolean;
   macAddress?: string;
+  deviceType?: 'mobile' | 'pc' | 'nas' | 'device';
   hint?: string;
 }
 
@@ -924,8 +925,23 @@ export async function scanLocalWifiNetwork(options: {
       latencyMs?: number;
       corsReadable?: boolean;
       serviceType?: string;
+      shareAvailable?: boolean;
+      macAddress?: string;
+      deviceType?: 'mobile' | 'pc' | 'nas' | 'device';
+      hint?: string;
     }) => {
       const id = dev.id || `${dev.host}:${dev.port}`;
+      const isActiveShare = dev.shareAvailable !== false;
+      if (isActiveShare) {
+        const passiveId = `${dev.host}:0`;
+        if (foundKeys.has(passiveId)) {
+          foundKeys.delete(passiveId);
+          const pIdx = found.findIndex((item) => item.id === passiveId);
+          if (pIdx >= 0) found.splice(pIdx, 1);
+        }
+      } else if (found.some((item) => item.host === dev.host && item.shareAvailable !== false)) {
+        return;
+      }
       const hostItem: DiscoveredLanHost = {
         id,
         host: dev.host,
@@ -935,10 +951,18 @@ export async function scanLocalWifiNetwork(options: {
         latencyMs: dev.latencyMs || 10,
         corsReadable: dev.corsReadable !== false,
         serviceType: dev.serviceType,
+        shareAvailable: dev.shareAvailable,
+        macAddress: dev.macAddress,
+        deviceType: dev.deviceType,
+        hint: dev.hint,
       };
       if (foundKeys.has(id)) {
         const existingIdx = found.findIndex((item) => item.id === id);
-        if (existingIdx >= 0 && found[existingIdx].name !== hostItem.name) {
+        if (
+          existingIdx >= 0 &&
+          (found[existingIdx].name !== hostItem.name ||
+            found[existingIdx].deviceType !== hostItem.deviceType)
+        ) {
           found[existingIdx] = hostItem;
           onFound?.(hostItem);
         }

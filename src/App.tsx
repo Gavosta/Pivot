@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   ArrowUpDown,
   CheckSquare,
+  ChevronRight,
   ClipboardPaste,
   Clock,
   Cloud,
@@ -1098,6 +1099,23 @@ export default function App() {
     };
   }, [refreshData, runDeviceSync]);
 
+  const lastLocalTabDriveRefreshRef = useRef(0);
+  useEffect(() => {
+    if (activeTab !== 'local' || !isElectronDesktop()) return;
+    const nowTs = Date.now();
+    if (nowTs - lastLocalTabDriveRefreshRef.current < 4_000) return;
+    lastLocalTabDriveRefreshRef.current = nowTs;
+    let cancelled = false;
+    void listDesktopDrives(true)
+      .then((drv) => {
+        if (!cancelled) setDesktopDrives(drv);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
+
   useEffect(() => {
     try {
       localStorage.setItem('pivot_ui_sort_field_v1', sortField);
@@ -1245,9 +1263,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (isNativeAndroidDevice() || isElectronDesktop()) {
+      void startWifiShareServer(8765).catch(() => {});
+    }
+  }, []);
+
+  const lastAutoLanScanAtRef = useRef(0);
+  useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
       if (isNativeAndroidDevice() || isElectronDesktop()) {
         void startWifiShareServer(8765).catch(() => {});
+      }
+      const nowTs = Date.now();
+      if (nowTs - lastAutoLanScanAtRef.current >= 12_000) {
+        lastAutoLanScanAtRef.current = nowTs;
+        void runLocalWifiScan();
       }
     } else {
       lanScanAbortRef.current?.abort();
@@ -1256,7 +1286,7 @@ export default function App() {
     return () => {
       lanScanAbortRef.current?.abort();
     };
-  }, [activeTab, browseView.kind]);
+  }, [activeTab, browseView.kind, runLocalWifiScan]);
 
   useEffect(() => {
     const unsubscribe = initGoogleAuth(
@@ -2953,7 +2983,14 @@ export default function App() {
         }
         await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
         await refreshData();
-        notify(`${count} fichier${count > 1 ? 's' : ''} enregistré${count > 1 ? 's' : ''} sur ${desktopDriveState.drive.letter}.`);
+        const driveTargetLabel =
+          desktopDriveState.drive.isMtp ||
+          desktopDriveState.drive.driveType === 'mobile-usb'
+            ? desktopDriveState.drive.label
+            : desktopDriveState.drive.letter;
+        notify(
+          `${count} fichier${count > 1 ? 's' : ''} enregistré${count > 1 ? 's' : ''} sur ${driveTargetLabel}.`
+        );
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Erreur d’écriture sur le disque.');
       } finally {
@@ -2965,9 +3002,14 @@ export default function App() {
 
   const handleCreateDesktopFolder = useCallback(() => {
     if (!desktopDriveState) return;
+    const driveTargetLabel =
+      desktopDriveState.drive.isMtp ||
+      desktopDriveState.drive.driveType === 'mobile-usb'
+        ? desktopDriveState.drive.label
+        : desktopDriveState.drive.letter;
     setPromptInput('Nouveau dossier');
     setPromptDialog({
-      title: `Nouveau dossier sur ${desktopDriveState.drive.letter}`,
+      title: `Nouveau dossier sur ${driveTargetLabel}`,
       placeholder: 'Nom du dossier',
       initialValue: 'Nouveau dossier',
       confirmLabel: 'Créer',
@@ -2976,16 +3018,21 @@ export default function App() {
         if (!clean || !desktopDriveState) return;
         await createDesktopFolder(joinDesktopPath(desktopDriveState.currentPath, clean));
         await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
-        notify('Dossier créé sur le disque.');
+        notify('Dossier créé.');
       },
     });
   }, [desktopDriveState, joinDesktopPath, notify, openDesktopDrivePath]);
 
   const handleCreateDesktopBlankPdf = useCallback(() => {
     if (!desktopDriveState) return;
+    const driveTargetLabel =
+      desktopDriveState.drive.isMtp ||
+      desktopDriveState.drive.driveType === 'mobile-usb'
+        ? desktopDriveState.drive.label
+        : desktopDriveState.drive.letter;
     setPromptInput('Nouveau_Document.pdf');
     setPromptDialog({
-      title: `Nouveau PDF sur ${desktopDriveState.drive.letter}`,
+      title: `Nouveau PDF sur ${driveTargetLabel}`,
       placeholder: 'Nom du document (ex. Contrat.pdf)',
       initialValue: 'Nouveau_Document.pdf',
       confirmLabel: 'Créer et ouvrir',
@@ -3025,9 +3072,14 @@ export default function App() {
 
   const handleCreateDesktopBlankWord = useCallback(() => {
     if (!desktopDriveState) return;
+    const driveTargetLabel =
+      desktopDriveState.drive.isMtp ||
+      desktopDriveState.drive.driveType === 'mobile-usb'
+        ? desktopDriveState.drive.label
+        : desktopDriveState.drive.letter;
     setPromptInput('Nouveau_Document.docx');
     setPromptDialog({
-      title: `Nouveau document Word sur ${desktopDriveState.drive.letter}`,
+      title: `Nouveau document Word sur ${driveTargetLabel}`,
       placeholder: 'Nom du document (ex. Note.docx)',
       initialValue: 'Nouveau_Document.docx',
       confirmLabel: 'Créer et éditer',
@@ -3079,7 +3131,7 @@ export default function App() {
           const destPath = joinDesktopPath(desktopDriveState.currentPath, clean);
           await renameDesktopPath(item.path, destPath);
           await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
-          notify('Élément renommé sur le disque.');
+          notify('Élément renommé.');
         },
       });
     },
@@ -3093,7 +3145,16 @@ export default function App() {
         await deleteDesktopPath(item.path, item.isDirectory);
         await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
         await refreshData();
-        notify(`« ${item.name} » déplacé vers la Corbeille Windows.`);
+        const isMtpItem = Boolean(
+          desktopDriveState.drive.isMtp ||
+            desktopDriveState.drive.driveType === 'mobile-usb' ||
+            /^mtp:\/\//i.test(item.path)
+        );
+        notify(
+          isMtpItem
+            ? `« ${item.name} » supprimé du mobile USB.`
+            : `« ${item.name} » déplacé vers la Corbeille Windows.`
+        );
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Erreur lors de la suppression.');
       }
@@ -4999,13 +5060,37 @@ export default function App() {
         searchQuery={searchQuery}
         onSearchChange={(q) => setSearchQuery(q)}
         onOpenCleaner={() => setCleanerOpen(true)}
-        onCreateBlankPdf={handleCreateBlankPdf}
-        onCreateBlankDoc={handleCreateBlankWordDoc}
-        onImportFiles={() => fileInputRef.current?.click()}
-        onCreateFolder={handleCreateFolder}
-        onOpenAppUpdate={() => openAppUpdateDialog(false)}
-        hasUpdateAvailable={Boolean(updateCheckResult?.hasUpdate)}
-        isUpdatingApp={updateModalOpen}
+        onCreateBlankPdf={
+          isDesktopDriveView && desktopDriveState
+            ? handleCreateDesktopBlankPdf
+            : handleCreateBlankPdf
+        }
+        onCreateBlankDoc={
+          isDesktopDriveView && desktopDriveState
+            ? handleCreateDesktopBlankWord
+            : handleCreateBlankWordDoc
+        }
+        onImportFiles={() =>
+          isDesktopDriveView && desktopDriveState
+            ? desktopFileInputRef.current?.click()
+            : fileInputRef.current?.click()
+        }
+        onImportFolder={
+          !isDesktopDriveView
+            ? () => mobileFolderInputRef.current?.click()
+            : undefined
+        }
+        onCreateFolder={
+          isDesktopDriveView && desktopDriveState
+            ? handleCreateDesktopFolder
+            : handleCreateFolder
+        }
+        onConnectNetwork={() => {
+          setNetworkInitialProtocol('Wi-Fi (LAN)');
+          setNetworkInitialHost('');
+          setNetworkInitialName('');
+          setNetworkModalOpen(true);
+        }}
         isDesktopApp={isElectronDesktop()}
         activeTab={activeTab}
         desktopDrives={desktopDrives}
@@ -5272,7 +5357,10 @@ export default function App() {
               if (isExternalFileDrag(e, Boolean(activeDrag))) {
                 const currentFolderLabel =
                   desktopBreadcrumbs[desktopBreadcrumbs.length - 1]?.label ||
-                  desktopDriveState.drive.letter;
+                  (desktopDriveState.drive.isMtp ||
+                  desktopDriveState.drive.driveType === 'mobile-usb'
+                    ? desktopDriveState.drive.label
+                    : desktopDriveState.drive.letter);
                 void handleExternalDropToDesktopDir(
                   e,
                   desktopDriveState.currentPath,
@@ -5719,10 +5807,14 @@ export default function App() {
                         onDrop={(e) => {
                           const activeDrag = dragPayloadRef.current ?? dragPayload;
                           if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                            const drvLabel =
+                              drv.isMtp || drv.driveType === 'mobile-usb'
+                                ? drv.label
+                                : `${drv.label} (${drv.letter})`;
                             void handleExternalDropToDesktopDir(
                               e,
                               drv.rootPath,
-                              `${drv.label} (${drv.letter})`
+                              drvLabel
                             );
                             return;
                           }
@@ -5856,7 +5948,12 @@ export default function App() {
 
             {desktopDriveState.loading ? (
               <div className="py-16 text-center text-sm text-slate-500">
-                Lecture du disque {desktopDriveState.drive.letter}...
+                Lecture de{' '}
+                {desktopDriveState.drive.isMtp ||
+                desktopDriveState.drive.driveType === 'mobile-usb'
+                  ? desktopDriveState.drive.label
+                  : `disque ${desktopDriveState.drive.letter}`}
+                ...
               </div>
             ) : desktopDriveState.error ? (
               <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-rose-700 space-y-2">
@@ -7668,6 +7765,12 @@ export default function App() {
                       desktopDrives.map((drv) => {
                         const dKey = `pivot-quick-drv::${drv.rootPath}`;
                         const isOver = dropTargetKey === dKey;
+                        const isMtpDrive = Boolean(
+                          drv.isMtp || drv.driveType === 'mobile-usb'
+                        );
+                        const drvDisplayLabel = isMtpDrive
+                          ? drv.label
+                          : `${drv.label} (${drv.letter})`;
                         return (
                           <div
                             key={drv.rootPath}
@@ -7702,7 +7805,7 @@ export default function App() {
                                 void handleExternalDropToDesktopDir(
                                   e,
                                   drv.rootPath,
-                                  `${drv.label} (${drv.letter})`
+                                  drvDisplayLabel
                                 );
                                 return;
                               }
@@ -7712,18 +7815,24 @@ export default function App() {
                                 void handlePivotDropToDesktopTarget(
                                   drv.rootPath,
                                   e.ctrlKey || e.metaKey || e.altKey,
-                                  `${drv.label} (${drv.letter})`
+                                  drvDisplayLabel
                                 );
                               }
                             }}
                             className={`h-7 px-2.5 rounded-lg border flex items-center gap-1 shrink-0 transition-colors ${
                               isOver
                                 ? 'bg-sky-600 text-white border-sky-600 font-semibold'
+                                : isMtpDrive
+                                ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
                                 : 'bg-white text-slate-700 border-sky-200'
                             }`}
                           >
-                            <HardDrive className="w-3 h-3" />
-                            <span>{drv.letter}</span>
+                            {isMtpDrive ? (
+                              <Smartphone className="w-3 h-3" />
+                            ) : (
+                              <HardDrive className="w-3 h-3" />
+                            )}
+                            <span>{isMtpDrive ? drv.label : drv.letter}</span>
                           </div>
                         );
                       })}
@@ -10397,6 +10506,7 @@ export default function App() {
                     })
                     .map((item) => {
                     const isPassive = item.shareAvailable === false;
+                    const isMobileDevice = item.deviceType === 'mobile';
                     const savedMatch = networks.find(
                       (n) =>
                         n.host.toLowerCase() === item.host.toLowerCase() &&
@@ -10406,9 +10516,9 @@ export default function App() {
                     const tempConn: NetworkConnection = savedMatch || {
                       id: `discovered-${item.id}`,
                       name: item.name,
-                      protocol: isPassive ? 'SMB' : item.protocol,
+                      protocol: isPassive ? (isMobileDevice ? 'Wi-Fi (LAN)' : 'SMB') : item.protocol,
                       host: item.host,
-                      port: isPassive ? 445 : item.port,
+                      port: isPassive ? (isMobileDevice ? 8765 : 445) : item.port,
                       username: 'anonymous',
                       anonymous: true,
                       connected: true,
@@ -10418,19 +10528,30 @@ export default function App() {
                       <div
                         key={item.id}
                         className={`p-3 rounded-xl bg-white border flex items-center justify-between gap-2.5 ${
-                          isPassive ? 'border-slate-200' : 'border-sky-200/80'
+                          isPassive
+                            ? isMobileDevice
+                              ? 'border-emerald-200/80'
+                              : 'border-slate-200'
+                            : 'border-sky-200/80'
                         }`}
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 min-w-0">
+                            {isMobileDevice && (
+                              <Smartphone className="w-4 h-4 text-emerald-600 shrink-0" />
+                            )}
                             <p className="text-sm font-semibold text-slate-900 truncate">
                               {displayName}
                             </p>
-                            {isPassive && (
+                            {isMobileDevice ? (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                                Mobile Wi-Fi
+                              </span>
+                            ) : isPassive ? (
                               <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
                                 Détecté Wi-Fi
                               </span>
-                            )}
+                            ) : null}
                           </div>
                           <p className="text-xs font-mono text-slate-500 truncate">
                             {isPassive
@@ -10471,7 +10592,10 @@ export default function App() {
                                     }
                                   }
                                   if (firstHit) {
-                                    const resolvedHit = firstHit;
+                                    const resolvedHit = {
+                                      ...firstHit,
+                                      deviceType: firstHit.deviceType || item.deviceType,
+                                    };
                                     setDiscoveredLanHosts((prev) => [
                                       ...prev.filter((x) => x.id !== `${item.host}:0`),
                                       resolvedHit,
@@ -10492,7 +10616,9 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setNetworkInitialProtocol('SMB');
+                                  setNetworkInitialProtocol(
+                                    isMobileDevice ? 'Wi-Fi (LAN)' : 'SMB'
+                                  );
                                   setNetworkInitialHost(item.host);
                                   setNetworkInitialName(displayName);
                                   setNetworkModalOpen(true);

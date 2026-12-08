@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
-  DownloadCloud,
   FilePlus2,
   FolderPlus,
+  FolderUp,
   MoreVertical,
+  Plus,
   Search,
   Sparkles,
   Upload,
+  Wifi,
   X,
 } from 'lucide-react';
 import type {
@@ -29,10 +31,9 @@ interface CxHeroHeaderProps {
   onCreateBlankPdf: () => void;
   onCreateBlankDoc: () => void;
   onImportFiles: () => void;
+  onImportFolder?: () => void;
   onCreateFolder: () => void;
-  onOpenAppUpdate: () => void;
-  hasUpdateAvailable?: boolean;
-  isUpdatingApp?: boolean;
+  onConnectNetwork?: () => void;
   isDesktopApp?: boolean;
   activeTab?: ExplorerTab;
   desktopDrives?: DesktopDriveInfo[];
@@ -52,10 +53,9 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
     onCreateBlankPdf,
     onCreateBlankDoc,
     onImportFiles,
+    onImportFolder,
     onCreateFolder,
-    onOpenAppUpdate,
-    hasUpdateAvailable = false,
-    isUpdatingApp = false,
+    onConnectNetwork,
     isDesktopApp = false,
     activeTab = 'local',
     desktopDrives = [],
@@ -65,6 +65,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
   }) => {
     const [heroSlide, setHeroSlide] = useState<0 | 1>(0);
     const [menuOpen, setMenuOpen] = useState(false);
+    const [addMenuOpen, setAddMenuOpen] = useState(false);
     const [searchOpen, setSearchOpen] = useState(false);
 
     const stats = useMemo(() => {
@@ -156,7 +157,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
     return (
       <header
-        className={`relative text-white select-none overflow-hidden ${
+        className={`relative z-30 text-white select-none ${
           isDesktopApp
             ? 'bg-gradient-to-r from-[#0F172A] via-[#0C4A6E] to-[#0369A1] border-b border-slate-200/80'
             : 'bg-gradient-to-br from-[#0369A1] via-[#0EA5E9] to-[#2563EB]'
@@ -165,7 +166,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
         {!isDesktopApp && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,rgba(255,255,255,0.22),transparent_58%)]"
+            className="pointer-events-none absolute inset-0 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,rgba(255,255,255,0.22),transparent_58%)]"
           />
         )}
 
@@ -216,24 +217,111 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 <div className="flex items-center gap-1.5 shrink-0 relative">
                   <button
                     type="button"
-                    disabled={isUpdatingApp}
-                    onClick={onOpenAppUpdate}
-                    title="Mettre à jour l'application"
-                    className="h-9 px-3 rounded-lg bg-white/12 hover:bg-white/20 border border-white/15 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setAddMenuOpen((prev) => !prev);
+                    }}
+                    aria-label="Ajouter"
+                    className="h-9 px-3 rounded-lg bg-white text-sky-700 hover:bg-sky-50 text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors whitespace-nowrap shrink-0"
                   >
-                    <DownloadCloud className={`w-4 h-4 ${isUpdatingApp ? 'animate-pulse' : ''}`} />
-                    <span className="hidden sm:inline">
-                      {hasUpdateAvailable ? 'Mise à jour prête' : 'Mise à jour'}
-                    </span>
+                    <Plus className="w-4 h-4" />
+                    <span>Ajouter</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setMenuOpen((prev) => !prev)}
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      setMenuOpen((prev) => !prev);
+                    }}
                     aria-label="Menu actions rapides"
                     className="w-9 h-9 flex items-center justify-center rounded-lg bg-white/12 hover:bg-white/20 border border-white/15 transition-colors"
                   >
                     <MoreVertical className="w-4 h-4" />
                   </button>
+
+                  {addMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setAddMenuOpen(false)}
+                      />
+                      <div className="absolute right-10 top-11 z-50 w-64 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200/90 py-1.5 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onImportFiles();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <Upload className="w-4 h-4 text-sky-600" />
+                          Ajouter des fichiers / PDF
+                        </button>
+                        {onImportFolder && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddMenuOpen(false);
+                              onImportFolder();
+                            }}
+                            className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                          >
+                            <FolderUp className="w-4 h-4 text-indigo-600" />
+                            Ajouter un dossier
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateFolder();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FolderPlus className="w-4 h-4 text-amber-600" />
+                          Nouveau dossier
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateBlankPdf();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FilePlus2 className="w-4 h-4 text-rose-600" />
+                          Nouveau document PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateBlankDoc();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FilePlus2 className="w-4 h-4 text-blue-600" />
+                          Nouveau document Word (.docx)
+                        </button>
+                        {onConnectNetwork && (
+                          <>
+                            <div className="my-1 border-t border-slate-100" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAddMenuOpen(false);
+                                onConnectNetwork();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                            >
+                              <Wifi className="w-4 h-4 text-emerald-600" />
+                              Connecter un appareil / Wi-Fi
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
 
                   {menuOpen && (
                     <>
@@ -286,21 +374,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                           <FolderPlus className="w-4 h-4 text-amber-600" />
                           Nouveau dossier
                         </button>
-                        <div className="my-1 border-t border-slate-100" />
-                        <button
-                          type="button"
-                          disabled={isUpdatingApp}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onOpenAppUpdate();
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors disabled:opacity-60"
-                        >
-                          <DownloadCloud className="w-4 h-4 text-sky-600" />
-                          <span>
-                            {isUpdatingApp ? 'Mise à jour en cours...' : 'Mettre à jour l’application'}
-                          </span>
-                        </button>
                       </div>
                     </>
                   )}
@@ -345,20 +418,22 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 <div className="flex items-center gap-1 shrink-0 relative">
                   <button
                     type="button"
-                    disabled={isUpdatingApp}
-                    onClick={onOpenAppUpdate}
-                    aria-label="Mettre à jour l'application"
-                    title="Mettre à jour l'application"
-                    className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors disabled:opacity-60"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setAddMenuOpen((prev) => !prev);
+                    }}
+                    aria-label="Ajouter"
+                    className="h-9 px-3 rounded-xl bg-white text-sky-700 hover:bg-sky-50 active:scale-[0.98] text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap shrink-0"
                   >
-                    <DownloadCloud className={`w-5 h-5 ${isUpdatingApp ? 'animate-pulse' : ''}`} />
-                    {hasUpdateAvailable && !isUpdatingApp && (
-                      <span className="absolute top-2.5 right-2.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0284C7]" />
-                    )}
+                    <Plus className="w-4 h-4" />
+                    <span>Ajouter</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSearchOpen(true)}
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      setSearchOpen(true);
+                    }}
                     aria-label="Rechercher des fichiers"
                     className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors"
                   >
@@ -366,12 +441,99 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    onClick={() => setMenuOpen((prev) => !prev)}
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      setMenuOpen((prev) => !prev);
+                    }}
                     aria-label="Menu principal"
                     className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors"
                   >
                     <MoreVertical className="w-5 h-5" />
                   </button>
+
+                  {addMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setAddMenuOpen(false)}
+                      />
+                      <div className="absolute right-2 top-12 z-50 w-64 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200/80 py-1.5 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onImportFiles();
+                          }}
+                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <Upload className="w-4 h-4 text-sky-600" />
+                          Ajouter des fichiers / PDF
+                        </button>
+                        {onImportFolder && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddMenuOpen(false);
+                              onImportFolder();
+                            }}
+                            className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                          >
+                            <FolderUp className="w-4 h-4 text-indigo-600" />
+                            Ajouter un dossier
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateFolder();
+                          }}
+                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FolderPlus className="w-4 h-4 text-amber-600" />
+                          Nouveau dossier
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateBlankPdf();
+                          }}
+                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FilePlus2 className="w-4 h-4 text-rose-600" />
+                          Nouveau document PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddMenuOpen(false);
+                            onCreateBlankDoc();
+                          }}
+                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                        >
+                          <FilePlus2 className="w-4 h-4 text-blue-600" />
+                          Nouveau document Word (.docx)
+                        </button>
+                        {onConnectNetwork && (
+                          <>
+                            <div className="my-1 border-t border-slate-100" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAddMenuOpen(false);
+                                onConnectNetwork();
+                              }}
+                              className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
+                            >
+                              <Wifi className="w-4 h-4 text-emerald-600" />
+                              Connecter un appareil / Wi-Fi
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
 
                   {menuOpen && (
                     <>
@@ -423,21 +585,6 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                         >
                           <FolderPlus className="w-4 h-4 text-amber-600" />
                           Nouveau dossier
-                        </button>
-                        <div className="my-1 border-t border-slate-100" />
-                        <button
-                          type="button"
-                          disabled={isUpdatingApp}
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onOpenAppUpdate();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center justify-between gap-3 hover:bg-slate-50 transition-colors disabled:opacity-60"
-                        >
-                          <span className="flex items-center gap-3">
-                            <DownloadCloud className="w-4 h-4 text-sky-600" />
-                            {isUpdatingApp ? 'Mise à jour en cours...' : 'Mettre à jour l’application'}
-                          </span>
                         </button>
                       </div>
                     </>
