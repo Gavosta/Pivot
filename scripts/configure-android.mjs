@@ -1471,6 +1471,73 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
+    private boolean copySafDirectoryRecursive(Uri treeUri, String parentDocId, File destDir, List<String> scannedPaths) {
+        if (treeUri == null || parentDocId == null || parentDocId.isEmpty() || destDir == null) {
+            return false;
+        }
+        try {
+            if (!destDir.exists() && !destDir.mkdirs()) {
+                return false;
+            }
+            ContentResolver resolver = getContext().getContentResolver();
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+            String[] projection = new String[] {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            };
+            List<String[]> childEntries = new ArrayList<>();
+            try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+                if (cursor != null) {
+                    int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                    int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                    int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                    while (cursor.moveToNext()) {
+                        String docId = idCol >= 0 ? cursor.getString(idCol) : null;
+                        String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                        String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                        if (docId == null || docId.isEmpty() || name == null || name.isEmpty()) continue;
+                        childEntries.add(new String[] { docId, name, mime != null ? mime : "" });
+                    }
+                }
+            }
+            for (String[] entry : childEntries) {
+                String childDocId = entry[0];
+                String rawName = entry[1];
+                String childMime = entry[2];
+                String safeName = rawName.replace("/", "_").replace("\\\\", "_").trim();
+                if (safeName.isEmpty() || ".".equals(safeName) || "..".equals(safeName)) continue;
+                File childDest = new File(destDir, safeName);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(childMime)) {
+                    if (!copySafDirectoryRecursive(treeUri, childDocId, childDest, scannedPaths)) {
+                        return false;
+                    }
+                } else {
+                    if (childDest.getParentFile() != null && !childDest.getParentFile().exists()) {
+                        childDest.getParentFile().mkdirs();
+                    }
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
+                    InputStream in = resolver.openInputStream(docUri);
+                    if (in == null) {
+                        return false;
+                    }
+                    copySingleStreamToFile(in, childDest);
+                    if (!childDest.exists()) {
+                        return false;
+                    }
+                    if (scannedPaths != null) {
+                        scannedPaths.add(childDest.getAbsolutePath());
+                    }
+                }
+            }
+            return true;
+        } catch (SecurityException secEx) {
+            throw secEx;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
     @PluginMethod
     public void deleteDeviceFile(PluginCall call) {
         String path = call.getString("path");
