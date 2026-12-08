@@ -15,7 +15,7 @@ import {
   type LanScanProgress,
   getWifiStatus,
   normalizeLanUrl,
-  parseNetworkTargetInput,
+  parseNetworkHostInput,
   scanLocalWifiNetwork,
 } from '../services/lanWifiService';
 
@@ -74,6 +74,13 @@ const HOME_PRESETS: Array<{
     anonymous: true,
   },
   {
+    label: 'Tailscale (SMB)',
+    protocol: 'SMB',
+    port: '445',
+    defaultName: 'Tailscale PC / NAS',
+    anonymous: false,
+  },
+  {
     label: 'NAS Synology / QNAP',
     protocol: 'WebDAV',
     port: '5005',
@@ -88,13 +95,6 @@ const HOME_PRESETS: Array<{
     defaultName: 'Box Internet',
     defaultHost: 'mafreebox.freebox.fr',
     anonymous: true,
-  },
-  {
-    label: 'Tailscale (PC / NAS)',
-    protocol: 'SMB',
-    port: '445',
-    defaultName: 'Tailscale SMB',
-    anonymous: false,
   },
 ];
 
@@ -259,24 +259,19 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
       setAnonymous(true);
       return;
     }
+    // Auto-detect full pasted URL or UNC path (e.g. smb://100.x.y.z/Share, \\100.x.y.z\Share, https://pc.ts.net)
     if (
-      /^(\\\\|\/\/|smb:\/\/|ftp:\/\/|sftp:\/\/|https?:\/\/|davs?:\/\/|webdav:\/\/)/i.test(
-        trimmed
-      ) ||
-      /:\d{1,5}(\/.*)?$/.test(trimmed)
+      trimmed.startsWith('\\\\') ||
+      /^(smb|cifs|ftp|ftps|sftp|https?):\/\//i.test(trimmed)
     ) {
-      const parsed = parseNetworkTargetInput(
-        trimmed,
-        protocol,
-        Number.parseInt(port, 10) || undefined
-      );
+      const parsed = parseNetworkHostInput(trimmed, protocol);
       if (parsed.protocol && parsed.protocol !== protocol) {
         setProtocol(parsed.protocol);
       }
       if (parsed.port) {
         setPort(String(parsed.port));
       }
-      if (parsed.shareName !== undefined && parsed.shareName !== shareName) {
+      if (parsed.shareName && !shareName.trim()) {
         setShareName(parsed.shareName);
       }
     }
@@ -287,41 +282,43 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
     if (!host.trim()) return;
     setSaving(true);
     try {
-      const parsed = parseNetworkTargetInput(
+      const parsed = parseNetworkHostInput(
         host.trim(),
         protocol,
         Number.parseInt(port, 10) || undefined
       );
       const effectiveProtocol = parsed.protocol || protocol;
       const cleanHost = parsed.host || host.trim();
-      const effectiveDefaultPort =
-        PROTOCOLS.find((p) => p.id === effectiveProtocol)?.defaultPort || defaultPort;
       const effectivePort =
         parsed.port ||
         Number.parseInt(port, 10) ||
-        Number.parseInt(effectiveDefaultPort, 10) ||
+        Number.parseInt(
+          PROTOCOLS.find((p) => p.id === effectiveProtocol)?.defaultPort || defaultPort,
+          10
+        ) ||
         8765;
-      const effectiveShareName =
+      const effectiveShare =
         effectiveProtocol === 'SMB'
           ? (shareName.trim() || parsed.shareName || '').trim() || undefined
           : undefined;
+      const displayHostLabel = cleanHost.replace(/^https?:\/\//i, '').split('/')[0] || cleanHost;
       const isAnon = anonymous || (!username.trim() && !password);
       await onAddConnection({
         id: `net-${crypto.randomUUID()}`,
         name:
           name.trim() ||
-          (cleanHost === 'localhost' || cleanHost === '127.0.0.1'
-            ? `Localhost · ${cleanHost}`
+          (displayHostLabel === 'localhost' || displayHostLabel === '127.0.0.1'
+            ? `Localhost · ${displayHostLabel}`
             : effectiveProtocol === 'Wi-Fi (LAN)'
-            ? `Wi-Fi · ${cleanHost}`
-            : `${effectiveProtocol} · ${cleanHost}`),
+            ? `Wi-Fi · ${displayHostLabel}`
+            : `${effectiveProtocol} · ${displayHostLabel}`),
         protocol: effectiveProtocol,
         host: cleanHost,
         port: effectivePort,
         username: isAnon ? 'anonymous' : username.trim(),
         password: isAnon ? undefined : password || undefined,
         anonymous: isAnon,
-        shareName: effectiveShareName,
+        shareName: effectiveShare,
         connected: true,
         lastSyncedAt: Date.now(),
       });
@@ -544,7 +541,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   required
                   value={host}
                   onChange={(e) => handleHostChange(e.target.value)}
-                  placeholder="Ex : 100.x.y.z, pc.ts.net, 192.168.1.25 ou localhost"
+                  placeholder="Ex : 192.168.1.25, 100.x.y.z ou mon-pc.ts.net"
                   className="flex-1 h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
                 {webPortalUrl && (

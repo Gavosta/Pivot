@@ -1754,44 +1754,47 @@ export const CloudBrowserModal: React.FC<CloudBrowserModalProps> = ({
           )}
 
           {selectedCloudItems.length > 0 && (
-            <div className="sticky bottom-0 z-10 bg-slate-900 text-white rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-xl">
-              <span className="text-xs sm:text-sm font-semibold tabular-nums">
-                {selectedCloudItems.length} sélectionné{selectedCloudItems.length > 1 ? 's' : ''}
-              </span>
-              <div className="flex items-center gap-1.5">
+            <div className="sticky bottom-0 z-10 bg-slate-900/95 backdrop-blur-md text-white rounded-2xl border border-white/10 p-3 sm:px-4 sm:py-3 shadow-xl space-y-2.5">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+                <span className="text-xs sm:text-sm font-semibold tabular-nums truncate">
+                  {selectedCloudItems.length} sélectionné
+                  {selectedCloudItems.length > 1 ? 's' : ''}
+                </span>
                 <button
                   type="button"
                   onClick={() => {
                     setSelectionMode(false);
                     setSelectedIds(new Set());
                   }}
-                  className="h-8 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium"
+                  className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
                 >
                   Annuler
                 </button>
+              </div>
+              <div className="grid grid-cols-3 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
                 <button
                   type="button"
                   onClick={() => setTransferRequest({ items: selectedCloudItems, mode: 'copy' })}
-                  className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                  className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                 >
-                  <Copy className="w-3.5 h-3.5" />
-                  Copier
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                  <span>Copier</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setTransferRequest({ items: selectedCloudItems, mode: 'move' })}
-                  className="h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                  className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                 >
-                  <FolderInput className="w-3.5 h-3.5" />
-                  Déplacer
+                  <FolderInput className="w-3.5 h-3.5 shrink-0" />
+                  <span>Déplacer</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteItems(selectedCloudItems)}
-                  className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5"
+                  className="h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Supprimer
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Supprimer</span>
                 </button>
               </div>
             </div>

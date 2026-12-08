@@ -149,6 +149,59 @@ function isCgnatOrTunnelIpv4(ip) {
   return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
+function sanitizeDesktopRemoteHost(rawHost) {
+  let cleaned = String(rawHost || '').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('\\\\') || (cleaned.startsWith('//') && !cleaned.startsWith('///'))) {
+    cleaned = cleaned.replace(/^[\\/]+/, '').replace(/\\/g, '/');
+    const slash = cleaned.indexOf('/');
+    if (slash >= 0) cleaned = cleaned.slice(0, slash);
+  } else {
+    cleaned = cleaned.replace(/^(smb|cifs|ftp|ftps|sftp|https?):\/\//i, '');
+    const slash = cleaned.indexOf('/');
+    if (slash >= 0) cleaned = cleaned.slice(0, slash);
+  }
+  const bracketed = cleaned.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketed) return bracketed[1].trim();
+  const colon = cleaned.lastIndexOf(':');
+  if (colon > 0 && /^\d+$/.test(cleaned.slice(colon + 1))) {
+    cleaned = cleaned.slice(0, colon);
+  }
+  return cleaned.trim();
+}
+
+async function discoverTailscalePeers() {
+  const bins = process.platform === 'win32'
+    ? ['tailscale', 'C:\\Program Files\\Tailscale\\tailscale.exe']
+    : ['tailscale'];
+  for (const bin of bins) {
+    try {
+      const { stdout } = await runExecFile(bin, ['status', '--json'], 1500);
+      const parsed = JSON.parse(stdout || '{}');
+      const peers = [];
+      const peerMap = parsed && parsed.Peer && typeof parsed.Peer === 'object' ? parsed.Peer : {};
+      for (const peer of Object.values(peerMap)) {
+        if (!peer || peer.Online === false) continue;
+        const ips = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs : [];
+        const ipv4 = ips.find((ip) => isCgnatOrTunnelIpv4(ip));
+        if (!ipv4) continue;
+        const dnsName = String(peer.DNSName || '').replace(/\.+$/, '');
+        const shortDns = dnsName ? dnsName.split('.')[0] : '';
+        const displayName = String(peer.HostName || shortDns || ipv4).trim();
+        peers.push({
+          ip: ipv4,
+          name: displayName,
+          dnsName: dnsName || null,
+        });
+      }
+      return peers;
+    } catch {
+      // Try next binary path or fail silently if Tailscale CLI is absent
+    }
+  }
+  return [];
+}
+
 function isVirtualAdapterName(name) {
   const lower = String(name || '').toLowerCase();
   return (
@@ -438,95 +491,13 @@ function dnsLookupIpv4(hostname, timeoutMs = 1500) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!err && address && (isPrivateIpv4(address) || isCgnatOrTunnelIpv4(address))) {
+      if (!err && address && isPrivateIpv4(address)) {
         resolve(address);
       } else {
         resolve(null);
       }
     });
   });
-}
-
-function getTailscaleCliCandidates() {
-  if (process.platform === 'win32') {
-    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
-    const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localAppData = process.env.LOCALAPPDATA || '';
-    return [
-      path.join(progFiles, 'Tailscale', 'tailscale.exe'),
-      path.join(progFilesX86, 'Tailscale', 'tailscale.exe'),
-      ...(localAppData ? [path.join(localAppData, 'Tailscale', 'tailscale.exe')] : []),
-      'tailscale',
-    ];
-  }
-  if (process.platform === 'darwin') {
-    return [
-      '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-      '/usr/local/bin/tailscale',
-      '/opt/homebrew/bin/tailscale',
-      'tailscale',
-    ];
-  }
-  return ['/usr/bin/tailscale', '/usr/local/bin/tailscale', 'tailscale'];
-}
-
-async function discoverTailscalePeers(ownIps = new Set()) {
-  const result = { selfIp: null, selfName: null, peers: [] };
-  const candidates = getTailscaleCliCandidates();
-  let json = null;
-  for (const bin of candidates) {
-    if (bin !== 'tailscale' && !fs.existsSync(bin)) continue;
-    try {
-      const { stdout } = await runExecFile(bin, ['status', '--json'], 2500);
-      const parsed = parseJsonFromStdout(stdout);
-      if (parsed && typeof parsed === 'object') {
-        json = parsed;
-        break;
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-  if (!json) return result;
-
-  const extractIpv4 = (ips) => {
-    if (!Array.isArray(ips)) return null;
-    for (const candidate of ips) {
-      const s = String(candidate || '').trim();
-      if (isCgnatOrTunnelIpv4(s)) return s;
-    }
-    return null;
-  };
-
-  if (json.Self && typeof json.Self === 'object') {
-    const sIp = extractIpv4(json.Self.TailscaleIPs);
-    if (sIp) result.selfIp = sIp;
-    const rawDns = String(json.Self.DNSName || '').replace(/\.+$/, '');
-    result.selfName =
-      String(json.Self.HostName || '').trim() ||
-      (rawDns ? rawDns.split('.')[0] : null);
-  }
-
-  const peerMap = json.Peer && typeof json.Peer === 'object' ? json.Peer : {};
-  const seen = new Set();
-  for (const peer of Object.values(peerMap)) {
-    if (!peer || typeof peer !== 'object') continue;
-    if (peer.Online === false) continue;
-    const ip = extractIpv4(peer.TailscaleIPs);
-    if (!ip || ownIps.has(ip) || seen.has(ip)) continue;
-    seen.add(ip);
-    const dnsName = String(peer.DNSName || '').replace(/\.+$/, '');
-    const hostName = String(peer.HostName || '').trim();
-    const shortDns = dnsName ? dnsName.split('.')[0] : '';
-    const displayName = hostName || shortDns || ip;
-    result.peers.push({
-      ip,
-      name: `${displayName} · Tailscale`,
-      hostName: displayName,
-      dnsName: dnsName || null,
-    });
-  }
-  return result;
 }
 
 async function discoverNetViewComputers(ownIps) {
@@ -1373,94 +1344,37 @@ function parseNetViewShares(output) {
   return shares;
 }
 
-function hasExplicitWindowsSmbAuthError(rawMessage) {
-  const msg = String(rawMessage || '').toLowerCase();
-  if (!msg) return false;
-  return (
-    /\b1326\b/.test(msg) ||
-    /\b86\b/.test(msg) ||
-    /\b1311\b/.test(msg) ||
-    /\b(?:erreur\s+syst[eè]me|system\s+error)\s+5\b/.test(msg) ||
-    /\berror\s+5\b/.test(msg) ||
-    msg.includes('logon') ||
-    msg.includes('mot de passe') ||
-    msg.includes('accès refusé') ||
-    msg.includes('acces refuse') ||
-    msg.includes('access is denied')
-  );
-}
-
-function normalizeSmbHostInput(rawHost) {
-  let clean = String(rawHost || '').trim();
-  clean = clean.replace(/^smb:\/\//i, '').replace(/^\\+|^\/+/, '');
-  const slashIdx = clean.search(/[\\/]/);
-  if (slashIdx > 0) {
-    clean = clean.slice(0, slashIdx);
-  }
-  if (/^\[[^\]]+\](:\d+)?$/.test(clean)) {
-    clean = clean.replace(/^\[|\]$/g, '').replace(/\]:\d+$/, '');
-  } else if (/^[^:]+:\d+$/.test(clean)) {
-    clean = clean.replace(/:\d+$/, '');
-  }
-  return clean.trim();
-}
-
-async function clearWindowsSmbConnectionsForHost(host) {
-  const targetPrefix = `\\\\${host.toLowerCase()}`;
-  try {
-    const { stdout } = await runExecFile(getNetExe(), ['use'], 4000);
-    const matches = String(stdout || '').matchAll(/(\\\\[^\s]+)/g);
-    const remotes = new Set([`\\\\${host}\\IPC$`]);
-    for (const m of matches) {
-      const unc = String(m[1] || '').trim();
-      const lower = unc.toLowerCase();
-      if (lower === targetPrefix || lower.startsWith(`${targetPrefix}\\`)) {
-        remotes.add(unc);
-      }
-    }
-    for (const remote of remotes) {
-      await runExecFile(getNetExe(), ['use', remote, '/delete', '/y'], 3000).catch(() => {});
-    }
-  } catch {
-    await runExecFile(getNetExe(), ['use', `\\\\${host}\\IPC$`, '/delete', '/y'], 3000).catch(
-      () => {}
-    );
-  }
-}
-
 async function ensureWindowsSmbSession(host, username, password, anonymous) {
-  if (anonymous || !username || !password) return;
-  const connectArgs = [
-    'use',
-    `\\\\${host}\\IPC$`,
-    password,
-    `/user:${username}`,
-    '/persistent:no',
-  ];
+  const cleanHost = sanitizeDesktopRemoteHost(host);
+  if (!cleanHost || anonymous || !username || !password || process.platform !== 'win32') return;
   try {
-    await runExecFile(getNetExe(), connectArgs, 7000);
+    await runExecFile(getNetExe(), [
+      'use',
+      `\\\\${cleanHost}\\IPC$`,
+      password,
+      `/user:${username}`,
+      '/persistent:no',
+    ]);
   } catch (err) {
     const msg = String(err.message || '').toLowerCase();
-    if (msg.includes('1219')) {
-      await clearWindowsSmbConnectionsForHost(host);
-      try {
-        await runExecFile(getNetExe(), connectArgs, 7000);
-        return;
-      } catch (retryErr) {
-        if (hasExplicitWindowsSmbAuthError(retryErr.message)) {
-          throw new Error(`AUTH_REQUIRED:SMB:${host}`);
-        }
-        return;
+    if (!msg.includes('1219')) {
+      if (
+        msg.includes('1326') ||
+        msg.includes('86') ||
+        msg.includes('5') ||
+        msg.includes('logon') ||
+        msg.includes('mot de passe') ||
+        msg.includes('accès refusé') ||
+        msg.includes('access is denied')
+      ) {
+        throw new Error(`AUTH_REQUIRED:SMB:${cleanHost}`);
       }
-    }
-    if (hasExplicitWindowsSmbAuthError(msg)) {
-      throw new Error(`AUTH_REQUIRED:SMB:${host}`);
     }
   }
 }
 
 function resolveUncPath(host, smbPath) {
-  const cleanHost = normalizeSmbHostInput(host);
+  const cleanHost = sanitizeDesktopRemoteHost(host);
   const clean = String(smbPath || '')
     .replace(/\//g, '\\')
     .replace(/^\\+/, '');
@@ -1468,65 +1382,48 @@ function resolveUncPath(host, smbPath) {
   return `\\\\${cleanHost}\\${clean}`;
 }
 
-const COMMON_SMB_SHARE_PROBES = [
-  'Public',
-  'Users',
-  'Utilisateurs',
-  'Shared',
-  'Share',
-  'Partage',
-  'Documents',
-  'Downloads',
-  'Téléchargements',
-  'Telechargements',
-  'Pictures',
-  'Images',
-  'Photos',
-  'Desktop',
-  'Bureau',
-  'Media',
-  'Videos',
-  'Vidéos',
-  'Movies',
-  'Films',
-  'Music',
-  'Musique',
-  'Data',
-  'Files',
-  'Fichiers',
-  'Freebox',
-  'NAS',
-  'Disk',
-  'USB',
-  'SharedDocs',
-  'home',
-  'homes',
-];
-
-async function probeCommonUncShares(host) {
+async function probeCommonSmbShares(host) {
+  const commonShares = [
+    'Public',
+    'Users',
+    'Utilisateurs',
+    'Shared',
+    'Share',
+    'Partage',
+    'Documents',
+    'Downloads',
+    'Téléchargements',
+    'Data',
+    'Files',
+    'Media',
+    'Videos',
+    'Music',
+    'Pictures',
+    'NAS',
+    'Disk',
+    'USB',
+    'SharedDocs',
+  ];
   const found = [];
-  let sawAuthError = false;
-  await mapWithConcurrency(COMMON_SMB_SHARE_PROBES, 8, async (cand) => {
-    const unc = `\\\\${host}\\${cand}`;
+  await mapWithConcurrency(commonShares, 6, async (share) => {
+    const unc = `\\\\${host}\\${share}`;
     try {
-      await fs.promises.readdir(unc);
-      found.push(cand);
-    } catch (err) {
-      const code = String(err?.code || '').toUpperCase();
-      const msg = String(err?.message || '').toLowerCase();
-      if (code === 'EACCES' || code === 'EPERM' || hasExplicitWindowsSmbAuthError(msg)) {
-        sawAuthError = true;
-      }
+      await Promise.race([
+        fs.promises.readdir(unc),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1400)),
+      ]);
+      found.push(share);
+    } catch {
+      // Share missing or inaccessible
     }
   });
-  found.sort((a, b) => a.localeCompare(b, 'fr'));
-  return { found, sawAuthError };
+  return found;
 }
 
 async function handleDesktopSmbRequest(body) {
   const {
     action,
-    host: rawHost,
+    host,
     port = 445,
     username,
     password,
@@ -1539,9 +1436,12 @@ async function handleDesktopSmbRequest(body) {
     dataBase64,
   } = body;
 
-  const host = normalizeSmbHostInput(rawHost);
-  if (!host) throw new Error('Adresse serveur SMB requise.');
-  await ensureWindowsSmbSession(host, username, password, anonymous);
+  const cleanHost = sanitizeDesktopRemoteHost(host);
+  if (!cleanHost) throw new Error('Adresse serveur SMB requise.');
+  if (process.platform !== 'win32') {
+    throw new Error('Le parcours SMB direct sur bureau nécessite Windows.');
+  }
+  await ensureWindowsSmbSession(cleanHost, username, password, anonymous);
 
   const effectivePath =
     smbPath && smbPath !== '/'
@@ -1552,63 +1452,50 @@ async function handleDesktopSmbRequest(body) {
 
   if (action === 'browse') {
     if (effectivePath === '/' || !effectivePath.replace(/^\/+|\/+$/g, '')) {
-      let lastViewErr = null;
-      for (const viewArgs of [['view', `\\\\${host}`], ['view', `\\\\${host}`, '/all']]) {
-        try {
-          const { stdout } = await runExecFile(getNetExe(), viewArgs, 6000);
-          const shares = parseNetViewShares(stdout);
-          if (shares.length > 0) {
-            return {
-              items: shares.map((s) => ({
-                name: s,
-                path: `/${s}`,
-                isDirectory: true,
-                isShare: true,
-              })),
-            };
-          }
-        } catch (err) {
-          lastViewErr = err;
-          if (hasExplicitWindowsSmbAuthError(err?.message)) {
-            throw new Error(`AUTH_REQUIRED:SMB:${host}`);
-          }
-        }
-      }
-
-      const targetPort = Number(port) > 0 ? Number(port) : 445;
-      const tcpLatency = await probeTcpSocket(host, targetPort, 2500);
-      if (tcpLatency === null) {
-        const hintTailscale =
-          isCgnatOrTunnelIpv4(host) || /\.ts\.net$/i.test(host)
-            ? ' Vérifiez que Tailscale est actif et connecté sur les deux appareils.'
-            : '';
-        throw new Error(
-          `Impossible de joindre ${host}:${targetPort} (SMB).${hintTailscale} Vérifiez que le partage de fichiers Windows / SMB (port 445) est actif et autorisé dans le pare-feu.`
-        );
-      }
-
-      const { found, sawAuthError } = await probeCommonUncShares(host);
-      if (found.length > 0) {
+      try {
+        const { stdout } = await runExecFile(getNetExe(), ['view', `\\\\${cleanHost}`], 7000);
+        const shares = parseNetViewShares(stdout);
         return {
-          items: found.map((s) => ({
+          items: shares.map((s) => ({
             name: s,
             path: `/${s}`,
             isDirectory: true,
             isShare: true,
           })),
         };
+      } catch (err) {
+        const msg = String(err.message || '').toLowerCase();
+        if (
+          msg.includes('1326') ||
+          msg.includes('86') ||
+          msg.includes('access is denied') ||
+          msg.includes('accès refusé') ||
+          msg.includes('logon')
+        ) {
+          throw new Error(`AUTH_REQUIRED:SMB:${cleanHost}`);
+        }
+        // Over Tailscale/WireGuard L3 tunnels, `net view` (NetBIOS/SRVSVC) often fails with Error 53 / 6118 / 1231 even when SMB2/3 works.
+        const smbPortOpen = await probeTcpSocket(cleanHost, Number(port) || 445, 2500);
+        if (smbPortOpen === null) {
+          throw err;
+        }
+        const probedShares = await probeCommonSmbShares(cleanHost);
+        if (probedShares.length > 0) {
+          return {
+            items: probedShares.map((s) => ({
+              name: s,
+              path: `/${s}`,
+              isDirectory: true,
+              isShare: true,
+            })),
+          };
+        }
+        return {
+          items: [],
+          shareListingWarning:
+            'Connexion possible mais la liste des partages est masquée (Windows / Tailscale). Saisissez le nom exact du dossier partagé ci-dessus.',
+        };
       }
-      if (sawAuthError) {
-        throw new Error(`AUTH_REQUIRED:SMB:${host}`);
-      }
-      if (lastViewErr && hasExplicitWindowsSmbAuthError(lastViewErr.message)) {
-        throw new Error(`AUTH_REQUIRED:SMB:${host}`);
-      }
-      return {
-        items: [],
-        shareListingWarning:
-          'Connexion SMB établie, mais cet appareil masque la liste automatique des dossiers partagés (fréquent via Tailscale). Saisissez le nom exact du partage (ex : Public, Users) ci-dessus.',
-      };
     }
 
     const uncDir = resolveUncPath(host, effectivePath);
@@ -1643,11 +1530,7 @@ async function handleDesktopSmbRequest(body) {
     } catch (err) {
       const code = String(err.code || '').toUpperCase();
       const msg = String(err.message || '').toLowerCase();
-      if (
-        code === 'EACCES' ||
-        code === 'EPERM' ||
-        hasExplicitWindowsSmbAuthError(msg)
-      ) {
+      if (code === 'EACCES' || code === 'EPERM' || msg.includes('access') || msg.includes('1326')) {
         throw new Error(`AUTH_REQUIRED:SMB:${host}`);
       }
       throw err;
@@ -1698,102 +1581,50 @@ async function handleDesktopHttpProxy(body) {
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
     throw new Error('URL HTTP/WebDAV invalide.');
   }
-  const assertSafeProxyUrl = (parsedUrl) => {
-    if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')) {
-      throw new Error('Protocole HTTP/WebDAV invalide.');
-    }
-    const rawHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    const host = rawHost.startsWith('::ffff:') ? rawHost.slice(7) : rawHost;
-    if (
-      host === '169.254.169.254' ||
-      host.startsWith('169.254.') ||
-      host === '100.100.100.200' ||
-      host === 'metadata.google.internal' ||
-      host === 'fd00:ec2::254' ||
-      host.startsWith('fe80:') ||
-      host.startsWith('0.')
-    ) {
-      throw new Error('Adresse système ou métadonnée non autorisée.');
-    }
-  };
-  const initialParsed = new URL(targetUrl);
-  assertSafeProxyUrl(initialParsed);
-  const originalHost = initialParsed.hostname.toLowerCase();
+  const parsed = new URL(targetUrl);
+  const mod = parsed.protocol === 'https:' ? https : http;
   const reqBody = bodyBase64 ? Buffer.from(bodyBase64, 'base64') : null;
-  const upperMethod = String(method).toUpperCase();
 
-  const sendOnce = (parsedUrl, currentHeaders) =>
-    new Promise((resolve, reject) => {
-      const mod = parsedUrl.protocol === 'https:' ? https : http;
-      const reqHeaders = { ...currentHeaders };
-      if (reqBody && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
-        reqHeaders['Content-Length'] = String(reqBody.length);
-      }
-      const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-      const allowSelfSigned =
-        isPrivateIpv4(cleanHost) ||
-        isCgnatOrTunnelIpv4(cleanHost) ||
-        cleanHost === 'localhost' ||
-        cleanHost === '127.0.0.1' ||
-        cleanHost === '::1' ||
-        cleanHost.endsWith('.local');
-      const req = mod.request(
-        {
-          hostname: parsedUrl.hostname,
-          port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
-          path: `${parsedUrl.pathname}${parsedUrl.search}`,
-          method: upperMethod,
-          headers: reqHeaders,
-          timeout: 20000,
-          rejectUnauthorized: !allowSelfSigned,
-        },
-        (res) => {
-          const chunks = [];
-          res.on('data', (c) => chunks.push(c));
-          res.on('end', () => {
-            const buf = Buffer.concat(chunks);
-            const outHeaders = {};
-            for (const [k, v] of Object.entries(res.headers || {})) {
-              if (typeof v === 'string') outHeaders[k.toLowerCase()] = v;
-              else if (Array.isArray(v)) outHeaders[k.toLowerCase()] = v.join(', ');
-            }
-            resolve({
-              status: res.statusCode || 200,
-              headers: outHeaders,
-              bodyBase64: buf.toString('base64'),
-            });
+  return new Promise((resolve, reject) => {
+    const reqHeaders = { ...headers };
+    if (reqBody && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
+      reqHeaders['Content-Length'] = String(reqBody.length);
+    }
+    const req = mod.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: String(method).toUpperCase(),
+        headers: reqHeaders,
+        timeout: 20000,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          const outHeaders = {};
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (typeof v === 'string') outHeaders[k.toLowerCase()] = v;
+            else if (Array.isArray(v)) outHeaders[k.toLowerCase()] = v.join(', ');
+          }
+          resolve({
+            status: res.statusCode || 200,
+            headers: outHeaders,
+            bodyBase64: buf.toString('base64'),
           });
-        }
-      );
-      req.setTimeout(20000, () => {
-        req.destroy(new Error('Délai réseau dépassé'));
-      });
-      req.on('error', reject);
-      if (reqBody) req.write(reqBody);
-      req.end();
-    });
-
-  let currentUrl = initialParsed;
-  let lastRes = null;
-  for (let hop = 0; hop < 4; hop += 1) {
-    assertSafeProxyUrl(currentUrl);
-    const hopHeaders = { ...headers };
-    if (currentUrl.hostname.toLowerCase() !== originalHost) {
-      delete hopHeaders.Authorization;
-      delete hopHeaders.authorization;
-    }
-    lastRes = await sendOnce(currentUrl, hopHeaders);
-    if ([301, 302, 303, 307, 308].includes(lastRes.status) && lastRes.headers.location) {
-      try {
-        currentUrl = new URL(lastRes.headers.location, currentUrl);
-        continue;
-      } catch {
-        break;
+        });
       }
-    }
-    break;
-  }
-  return lastRes;
+    );
+    req.setTimeout(20000, () => {
+      req.destroy(new Error('Délai réseau dépassé'));
+    });
+    req.on('error', reject);
+    if (reqBody) req.write(reqBody);
+    req.end();
+  });
 }
 
 function warmupArpTableForSubnets(subnets, ownIps) {
@@ -1911,8 +1742,9 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   const immediateProbedIps = new Set();
   const immediateProbePromises = [];
 
-  const rememberHint = (ip, name, source) => {
-    if (!ip || ownIps.has(ip) || (!isPrivateIpv4(ip) && !isCgnatOrTunnelIpv4(ip))) return;
+  const rememberHint = (ip, name, source, allowTailscale = false) => {
+    const validIp = isPrivateIpv4(ip) || (allowTailscale && isCgnatOrTunnelIpv4(ip));
+    if (!ip || ownIps.has(ip) || !validIp) return;
     discoveredPassiveIps.add(ip);
     if (name && !nameHintsByIp.has(ip)) {
       nameHintsByIp.set(ip, name);
@@ -1939,8 +1771,9 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     emit({ type: 'host', host: hostObj });
   };
 
-  const probeImmediateIp = (ip, extraPorts = [], source = 'lan') => {
-    if (!ip || closed || ownIps.has(ip) || (!isPrivateIpv4(ip) && !isCgnatOrTunnelIpv4(ip))) return;
+  const probeImmediateIp = (ip, extraPorts = [], source = 'lan', allowTailscale = false) => {
+    const validIp = isPrivateIpv4(ip) || (allowTailscale && isCgnatOrTunnelIpv4(ip));
+    if (!ip || closed || ownIps.has(ip) || !validIp) return;
     discoveredPassiveIps.add(ip);
     if (source && !serviceSourceByIp.has(ip)) serviceSourceByIp.set(ip, source);
     if (immediateProbedIps.has(ip)) return;
@@ -1965,14 +1798,14 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       for (const p of ports) {
         if (closed) break;
         if (p === 139 && seenKeys.has(`${ip}:445`)) continue;
-        const tcpRes = await probeTcpSocketDetailed(ip, p, source === 'tailscale' ? 1400 : 950);
+        const tcpRes = await probeTcpSocketDetailed(ip, p, 950);
         if (tcpRes.status === 'refused') {
-          rememberHint(ip, null, source === 'tailscale' ? 'tailscale' : 'tcp-rst');
+          rememberHint(ip, null, 'tcp-rst', allowTailscale);
         } else if (tcpRes.status === 'open' && !closed) {
           const hit = await probeSingleEndpoint(
             ip,
             p,
-            source === 'tailscale' ? 1400 : 950,
+            950,
             undefined,
             tcpRes.latencyMs,
             nameHintsByIp.get(ip) || null
@@ -1984,17 +1817,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     immediateProbePromises.push(task);
   };
 
-  // Start non-blocking net view + Tailscale peer discovery in background
-  const tailscalePromise = discoverTailscalePeers(ownIps)
-    .then((ts) => {
-      for (const peer of ts.peers) {
-        rememberHint(peer.ip, peer.name, 'tailscale');
-        probeImmediateIp(peer.ip, [445, 8765, 5005, 5006, 21, 2121], 'tailscale');
-      }
-      return ts;
-    })
-    .catch(() => ({ selfIp: null, selfName: null, peers: [] }));
-
+  // Start non-blocking net view + Tailscale peer CLI discovery in background
   const netViewPromise = discoverNetViewComputers(ownIps)
     .then((nvHosts) => {
       for (const nv of nvHosts) {
@@ -2002,6 +1825,16 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
         probeImmediateIp(nv.ip, [445], 'smb-netbios');
       }
       return nvHosts;
+    })
+    .catch(() => []);
+
+  const tailscalePromise = discoverTailscalePeers()
+    .then((tsPeers) => {
+      for (const tp of tsPeers) {
+        rememberHint(tp.ip, `${tp.name} · Tailscale`, 'tailscale', true);
+        probeImmediateIp(tp.ip, [8765, 445, 5005, 5006, 21, 2121], 'tailscale', true);
+      }
+      return tsPeers;
     })
     .catch(() => []);
 
@@ -2171,7 +2004,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   const priorityIps = [];
   const seenPriority = new Set();
   const addPriorityIp = (ip) => {
-    if (!ip || ownIps.has(ip) || (!isPrivateIpv4(ip) && !isCgnatOrTunnelIpv4(ip)) || seenPriority.has(ip)) return;
+    if (!ip || ownIps.has(ip) || !isPrivateIpv4(ip) || seenPriority.has(ip)) return;
     seenPriority.add(ip);
     priorityIps.push(ip);
   };
@@ -2289,7 +2122,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   await runJobBatch(wave3ExtraJobs, 32);
   await Promise.race([
     Promise.allSettled([netViewPromise, tailscalePromise]),
-    new Promise((r) => setTimeout(r, 1500)),
+    new Promise((r) => setTimeout(r, 900)),
   ]);
   await Promise.allSettled(immediateProbePromises);
 
@@ -3817,7 +3650,9 @@ function openDesktopHttpStream(targetUrl, method, headers = {}, hop = 0) {
 }
 
 async function createNodeFtpStreamConnection({ host, port = 21, username = 'anonymous', password = '', anonymous = false }) {
-  const socket = net.createConnection({ host, port: port || 21 });
+  const cleanHost = sanitizeDesktopRemoteHost(host);
+  if (!cleanHost) throw new Error('Adresse FTP requise.');
+  const socket = net.createConnection({ host: cleanHost, port: port || 21 });
   socket.setTimeout(180000);
   let buf = '';
   const lineQueue = [];
@@ -3884,18 +3719,43 @@ async function createNodeFtpStreamConnection({ host, port = 21, username = 'anon
   await cmd('TYPE I');
   await cmd('OPTS UTF8 ON').catch(() => '');
 
+  const connectPassiveSocket = (targetHost, targetPort, timeoutMs = 4000) =>
+    new Promise((resolve, reject) => {
+      const s = net.createConnection({ host: targetHost, port: targetPort });
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        s.setTimeout(0);
+        if (err) {
+          try { s.destroy(); } catch {}
+          reject(err);
+        } else {
+          resolve(s);
+        }
+      };
+      s.setTimeout(timeoutMs, () => done(new Error('Délai PASV dépassé')));
+      s.once('connect', () => done(null));
+      s.once('error', (err) => done(err));
+    });
+
   const openPassive = async () => {
     const pasv = await cmd('PASV');
     const m = pasv.match(/\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)/);
     if (!m) throw new Error(`Réponse PASV FTP invalide : ${pasv}`);
     const dataHost = `${m[1]}.${m[2]}.${m[3]}.${m[4]}`;
     const dataPort = Number.parseInt(m[5], 10) * 256 + Number.parseInt(m[6], 10);
-    const dataSock = net.createConnection({ host: dataHost, port: dataPort });
-    await new Promise((resolve, reject) => {
-      dataSock.once('connect', resolve);
-      dataSock.once('error', reject);
-    });
-    return dataSock;
+    // Over Tailscale, FTP servers often reply with an unreachable local 192.168/127.0.0.1/0.0.0.0 IP in PASV.
+    const pasvUnroutable =
+      dataHost === '0.0.0.0' || dataHost.startsWith('127.');
+    if (!pasvUnroutable && dataHost.toLowerCase() !== cleanHost.toLowerCase()) {
+      try {
+        return await connectPassiveSocket(dataHost, dataPort, 2500);
+      } catch {
+        // Fall back to control host (Tailscale IP / DNS) on the same PASV data port
+      }
+    }
+    return connectPassiveSocket(cleanHost, dataPort, 8000);
   };
 
   return { socket, cmd, readResp, openPassive };
@@ -4116,9 +3976,7 @@ async function handleDesktopRemoteTransfer(payload) {
       knownSize = fs.statSync(abs).size;
       sourceStream = fs.createReadStream(abs);
     } else if (srcProto === 'smb') {
-      const cleanSrcHost = normalizeSmbHostInput(source.host);
-      await ensureWindowsSmbSession(cleanSrcHost, source.username, source.password, source.anonymous);
-      const unc = resolveUncPath(cleanSrcHost, source.path);
+      const unc = resolveUncPath(source.host, source.path);
       knownSize = fs.statSync(unc).size;
       sourceStream = fs.createReadStream(unc);
     } else if (srcProto === 'ftp') {
@@ -4146,9 +4004,7 @@ async function handleDesktopRemoteTransfer(payload) {
       return { transferred: true, bytes: written };
     }
     if (dstProto === 'smb') {
-      const cleanDstHost = normalizeSmbHostInput(dest.host);
-      await ensureWindowsSmbSession(cleanDstHost, dest.username, dest.password, dest.anonymous);
-      const unc = resolveUncPath(cleanDstHost, dest.path);
+      const unc = resolveUncPath(dest.host, dest.path);
       await fs.promises.mkdir(path.dirname(unc), { recursive: true });
       const written = await pipeStreamToFile(sourceStream, unc);
       return { transferred: true, bytes: written };
@@ -5808,21 +5664,15 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const nonVirtual = ifaces.filter((x) => !x.virtual);
     const primary = nonVirtual[0] || ifaces[0] || null;
     const tailscaleIface = ifaces.find((x) => isCgnatOrTunnelIpv4(x.ip)) || null;
-    let tailscaleIp = tailscaleIface ? tailscaleIface.ip : null;
-    let tailscaleHostname = null;
-    if (!tailscaleIp || !tailscaleHostname) {
-      const ts = await discoverTailscalePeers().catch(() => null);
-      if (!tailscaleIp && ts && ts.selfIp) tailscaleIp = ts.selfIp;
-      if (ts && ts.selfName) tailscaleHostname = ts.selfName;
-    }
+    const tailscaleIp = tailscaleIface ? tailscaleIface.ip : null;
+    const localIp = (primary ? primary.ip : preferredIp) || tailscaleIp || null;
     sendJson(res, 200, {
-      localIp: primary ? primary.ip : preferredIp || tailscaleIp || null,
+      localIp,
       tailscaleIp,
-      tailscaleHostname,
       subnet: primary
         ? primary.subnet
-        : preferredIp
-        ? preferredIp.split('.').slice(0, 3).join('.')
+        : localIp
+        ? localIp.split('.').slice(0, 3).join('.')
         : null,
       interfaces: ifaces,
       hostname: os.hostname(),

@@ -53,10 +53,10 @@ import {
   downloadRemoteToMobileFolder,
   ensureLanFolderPath,
   formatConnectionAddress,
+  getLanUrlSubpath,
   getRemoteDirectStreamUrl,
   isElectronDesktop,
   moveRemoteItem,
-  normalizeLanUrl,
   renameRemoteItem,
   transferBetweenServers,
   transferDesktopItemsToServer,
@@ -235,23 +235,8 @@ function buildSubPathForDirectory(
   if (conn.protocol === 'FTP' && item.ftpPath) {
     return item.ftpPath.replace(/^\/+/, '');
   }
-  try {
-    const baseParsed = new URL(normalizeLanUrl(conn.host, conn.port));
-    const basePathname = baseParsed.pathname.replace(/\/+$/, '');
-    const parsed = new URL(item.url);
-    let pathname = decodeURIComponent(parsed.pathname);
-    if (
-      basePathname &&
-      (pathname.toLowerCase() === basePathname.toLowerCase() ||
-        pathname.toLowerCase().startsWith(`${basePathname.toLowerCase()}/`))
-    ) {
-      pathname = pathname.slice(basePathname.length);
-    }
-    const rel = pathname.replace(/^\/+|\/+$/g, '');
-    if (rel) return rel;
-  } catch {
-    // Fallback
-  }
+  const relFromBase = getLanUrlSubpath(conn.host, conn.port, item.url);
+  if (relFromBase) return relFromBase;
   return currentSubPath
     ? `${currentSubPath.replace(/\/$/, '')}/${item.name}`
     : item.name;
@@ -811,8 +796,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         pathToLoad,
         targetConn.username,
         targetConn.password,
-        targetConn.anonymous,
-        targetConn.protocol
+        targetConn.anonymous
       );
       return { items: res };
     },
@@ -2683,11 +2667,23 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
 
         {/* Multi-selection Bottom Action Bar */}
         {selectionMode && selectedItems.length > 0 && (
-          <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 border-t border-slate-800">
-            <span className="text-xs font-semibold tabular-nums">
-              {selectedItems.length} sélectionné{selectedItems.length > 1 ? 's' : ''}
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
+          <div className="p-3 sm:px-4 sm:py-3 bg-slate-900 text-white border-t border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+              <span className="text-xs sm:text-sm font-semibold tabular-nums truncate">
+                {selectedItems.length} sélectionné{selectedItems.length > 1 ? 's' : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectionMode(false);
+                  setSelectedKeys(new Set());
+                }}
+                className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+              >
+                Annuler
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-1.5 w-full">
               <button
                 type="button"
                 onClick={() =>
@@ -2696,10 +2692,10 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                     deleteFromServer: false,
                   })
                 }
-                className="h-8 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium flex items-center gap-1"
+                className="h-9 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Download className="w-3.5 h-3.5" />
-                Copier → Mobile
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>Copier → Mobile</span>
               </button>
               <button
                 type="button"
@@ -2709,19 +2705,19 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                     deleteFromServer: true,
                   })
                 }
-                className="h-8 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold flex items-center gap-1"
+                className="h-9 px-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <FolderInput className="w-3.5 h-3.5" />
-                Déplacer → Mobile
+                <FolderInput className="w-3.5 h-3.5 shrink-0" />
+                <span>Déplacer → Mobile</span>
               </button>
               {supportsFolderAndMove && (
                 <button
                   type="button"
                   onClick={() => void openServerMoveBrowser(selectedItems)}
-                  className="h-8 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-semibold flex items-center gap-1"
+                  className="h-9 px-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
                 >
-                  <Folder className="w-3.5 h-3.5" />
-                  Déplacer (Serveur)
+                  <Folder className="w-3.5 h-3.5 shrink-0" />
+                  <span>Déplacer (Serveur)</span>
                 </button>
               )}
               <button
@@ -2734,10 +2730,10 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   setTransferTarget(null);
                   setTransferTargetPath('');
                 }}
-                className="h-8 px-2.5 rounded-lg bg-indigo-500/80 hover:bg-indigo-600 text-xs font-semibold flex items-center gap-1"
+                className="h-9 px-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Copy className="w-3.5 h-3.5" />
-                Copier → Serveur
+                <Copy className="w-3.5 h-3.5 shrink-0" />
+                <span>Copier → Serveur</span>
               </button>
               <button
                 type="button"
@@ -2749,18 +2745,18 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   setTransferTarget(null);
                   setTransferTargetPath('');
                 }}
-                className="h-8 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-xs font-semibold flex items-center gap-1"
+                className="h-9 px-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <ArrowRightLeft className="w-3.5 h-3.5" />
-                Déplacer → Serveur
+                <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                <span>Déplacer → Serveur</span>
               </button>
               <button
                 type="button"
                 onClick={() => setDeleteConfirmItems(selectedItems)}
-                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold flex items-center gap-1"
+                className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Effacer
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Supprimer</span>
               </button>
             </div>
           </div>

@@ -4355,9 +4355,13 @@ export default function App() {
 
       {/* Main Content Area */}
       <main
-        className={`flex-1 w-full mx-auto px-4 sm:px-6 py-5 pb-20 ${
-          isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
-        }`}
+        className={`flex-1 w-full mx-auto px-4 sm:px-6 py-5 ${
+          selectedIds.size > 0 ||
+          selectedDesktopPaths.size > 0 ||
+          selectedMobileKeys.size > 0
+            ? 'pb-44 sm:pb-28'
+            : 'pb-20'
+        } ${isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'}`}
       >
         {loading ? (
           <div className="py-16 text-center text-sm text-slate-500">
@@ -7681,6 +7685,29 @@ export default function App() {
                       Tout voir
                     </button>
                   )}
+                  {selectionMode && recentPreviewItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const selectableIds = recentPreviewItems
+                          .filter((i) => !i.isSystem)
+                          .map((i) => i.id);
+                        const allSelected =
+                          selectableIds.length > 0 &&
+                          selectableIds.every((id) => selectedIds.has(id));
+                        if (allSelected) {
+                          setSelectedIds(new Set());
+                        } else {
+                          setSelectedIds(new Set(selectableIds));
+                        }
+                      }}
+                      className="text-xs font-semibold text-slate-600 hover:text-slate-900"
+                    >
+                      {recentPreviewItems.filter((i) => !i.isSystem).every((i) => selectedIds.has(i.id))
+                        ? 'Tout désél.'
+                        : 'Tout sél.'}
+                    </button>
+                  )}
                   {categoryStats.recentCount > 0 && (
                     <button
                       type="button"
@@ -9347,67 +9374,61 @@ export default function App() {
       )}
 
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
-          <div className="min-w-0">
+        <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] sm:bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1rem)] sm:w-[calc(100%-2rem)] max-w-2xl bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border border-white/10 p-3 sm:px-4 sm:py-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
-              {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''}
+              {selectedIds.size} élément{selectedIds.size > 1 ? 's' : ''} sélectionné
+              {selectedIds.size > 1 ? 's' : ''}
             </p>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isElectronDesktop() && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const chosen = files.filter((f) => selectedIds.has(f.id));
+                      handleCopyOrCutPivotItems(chosen, 'copy');
+                    }}
+                    title="Copier dans le presse-papiers"
+                    className="h-8 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Presse-papiers</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const chosen = files.filter((f) => selectedIds.has(f.id));
+                      handleCopyOrCutPivotItems(chosen, 'cut');
+                    }}
+                    title="Couper dans le presse-papiers"
+                    className="h-8 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Couper</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium whitespace-nowrap transition-colors"
+              >
+                Annuler
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-            <button
-              type="button"
-              onClick={clearSelection}
-              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
-            >
-              Annuler
-            </button>
-            {isElectronDesktop() && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const chosen = files.filter((f) => selectedIds.has(f.id));
-                    handleCopyOrCutPivotItems(chosen, 'copy');
-                  }}
-                  className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Copier</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const chosen = files.filter((f) => selectedIds.has(f.id));
-                    handleCopyOrCutPivotItems(chosen, 'cut');
-                  }}
-                  className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
-                >
-                  <Scissors className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Couper</span>
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                const chosen = files.filter((f) => selectedIds.has(f.id));
-                handleOpenMoveModal(chosen, 'servers', 'copy');
-              }}
-              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Server className="w-3.5 h-3.5" />
-              Vers serveur / Cloud
-            </button>
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
             <button
               type="button"
               onClick={() => {
                 const chosen = files.filter((f) => selectedIds.has(f.id));
                 handleOpenMoveModal(chosen, undefined, 'copy');
               }}
-              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Copy className="w-3.5 h-3.5" />
-              Copier
+              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <span>Copier</span>
             </button>
             <button
               type="button"
@@ -9415,38 +9436,49 @@ export default function App() {
                 const chosen = files.filter((f) => selectedIds.has(f.id));
                 handleOpenMoveModal(chosen, undefined, 'move');
               }}
-              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <FolderInput className="w-3.5 h-3.5" />
-              Déplacer
+              <FolderInput className="w-3.5 h-3.5 shrink-0" />
+              <span>Déplacer</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = files.filter((f) => selectedIds.has(f.id));
+                handleOpenMoveModal(chosen, 'servers', 'copy');
+              }}
+              className="h-10 sm:h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+            >
+              <Server className="w-3.5 h-3.5 shrink-0" />
+              <span>Serveur / Cloud</span>
             </button>
             <button
               type="button"
               onClick={() => void handleDirectDelete(Array.from(selectedIds))}
-              className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              Supprimer
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Supprimer</span>
             </button>
           </div>
         </div>
       )}
 
       {isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0 && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-3xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
-          <div className="min-w-0">
+        <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] sm:bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1rem)] sm:w-[calc(100%-2rem)] max-w-3xl bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border border-white/10 p-3 sm:px-4 sm:py-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
               {selectedDesktopPaths.size} sélectionné{selectedDesktopPaths.size > 1 ? 's' : ''}
             </p>
-          </div>
-          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <button
               type="button"
               onClick={clearSelection}
-              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+              className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             >
               Annuler
             </button>
+          </div>
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
             <button
               type="button"
               onClick={() => {
@@ -9455,10 +9487,10 @@ export default function App() {
                 );
                 handleCopyOrCutDesktopItems(chosen, 'copy');
               }}
-              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-[0.98] text-white text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Copy className="w-3.5 h-3.5" />
-              Copier
+              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <span>Copier</span>
             </button>
             <button
               type="button"
@@ -9468,23 +9500,10 @@ export default function App() {
                 );
                 handleCopyOrCutDesktopItems(chosen, 'cut');
               }}
-              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-[0.98] text-white text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Scissors className="w-3.5 h-3.5" />
-              Couper
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const chosen = sortedDesktopItems
-                  .filter((i) => selectedDesktopPaths.has(i.path))
-                  .map(desktopItemToEntry);
-                handleOpenMoveModal(chosen, 'servers', 'copy');
-              }}
-              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Server className="w-3.5 h-3.5" />
-              Vers serveur / Cloud
+              <Scissors className="w-3.5 h-3.5 shrink-0" />
+              <span>Couper</span>
             </button>
             <button
               type="button"
@@ -9494,10 +9513,10 @@ export default function App() {
                   .map(desktopItemToEntry);
                 handleOpenMoveModal(chosen, undefined, 'copy');
               }}
-              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Copy className="w-3.5 h-3.5" />
-              Copier vers...
+              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <span>Copier vers...</span>
             </button>
             <button
               type="button"
@@ -9507,20 +9526,33 @@ export default function App() {
                   .map(desktopItemToEntry);
                 handleOpenMoveModal(chosen, undefined, 'move');
               }}
-              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <FolderInput className="w-3.5 h-3.5" />
-              Déplacer vers...
+              <FolderInput className="w-3.5 h-3.5 shrink-0" />
+              <span>Déplacer vers...</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = sortedDesktopItems
+                  .filter((i) => selectedDesktopPaths.has(i.path))
+                  .map(desktopItemToEntry);
+                handleOpenMoveModal(chosen, 'servers', 'copy');
+              }}
+              className="h-10 sm:h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+            >
+              <Server className="w-3.5 h-3.5 shrink-0" />
+              <span>Serveur / Cloud</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 void handleBatchDeleteDesktop(Array.from(selectedDesktopPaths))
               }
-              className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              Supprimer
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Supprimer</span>
             </button>
           </div>
         </div>
@@ -9578,59 +9610,60 @@ export default function App() {
           return chosen;
         };
         return (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-slate-900 text-white rounded-2xl shadow-2xl px-3.5 py-3 flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
-          <div className="min-w-0">
+        <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] sm:bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1rem)] sm:w-[calc(100%-2rem)] max-w-2xl bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border border-white/10 p-3 sm:px-4 sm:py-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
             <p className="text-xs sm:text-sm font-semibold tabular-nums truncate">
-              {selectedMobileKeys.size} élément{selectedMobileKeys.size > 1 ? 's' : ''}
+              {selectedMobileKeys.size} élément{selectedMobileKeys.size > 1 ? 's' : ''} sélectionné
+              {selectedMobileKeys.size > 1 ? 's' : ''}
             </p>
-          </div>
-          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <button
               type="button"
               onClick={clearSelection}
-              className="h-9 px-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium transition-colors"
+              className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             >
               Annuler
             </button>
-            <button
-              type="button"
-              onClick={() =>
-                handleOpenMoveModal(buildChosenMobileEntries(), 'servers', 'copy')
-              }
-              className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Server className="w-3.5 h-3.5" />
-              Vers serveur / Cloud
-            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
             <button
               type="button"
               onClick={() =>
                 handleOpenMoveModal(buildChosenMobileEntries(), undefined, 'copy')
               }
-              className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Copy className="w-3.5 h-3.5" />
-              Copier
+              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <span>Copier</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 handleOpenMoveModal(buildChosenMobileEntries(), undefined, 'move')
               }
-              className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <FolderInput className="w-3.5 h-3.5" />
-              Déplacer
+              <FolderInput className="w-3.5 h-3.5 shrink-0" />
+              <span>Déplacer</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleOpenMoveModal(buildChosenMobileEntries(), 'servers', 'copy')
+              }
+              className="h-10 sm:h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+            >
+              <Server className="w-3.5 h-3.5 shrink-0" />
+              <span>Serveur / Cloud</span>
             </button>
             <button
               type="button"
               onClick={() =>
                 void handleBatchDeleteMobile(Array.from(selectedMobileKeys))
               }
-              className="h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              className="h-10 sm:h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              Supprimer
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Supprimer</span>
             </button>
           </div>
         </div>
@@ -10101,7 +10134,15 @@ export default function App() {
       <TransferProgressOverlay />
 
       {statusMessage && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs sm:text-sm font-medium px-4 py-2.5 rounded-xl shadow-xl">
+        <div
+          className={`fixed left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white text-xs sm:text-sm font-medium px-4 py-2.5 rounded-xl shadow-xl max-w-[calc(100%-2rem)] text-center ${
+            selectedIds.size > 0 ||
+            selectedDesktopPaths.size > 0 ||
+            selectedMobileKeys.size > 0
+              ? 'bottom-44 sm:bottom-24'
+              : 'bottom-5'
+          }`}
+        >
           {statusMessage}
         </div>
       )}

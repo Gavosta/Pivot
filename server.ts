@@ -80,27 +80,65 @@ const ALLOWED_WEBDAV_METHODS = new Set([
   'PUT',
   'DELETE',
   'MKCOL',
-  'MOVE',
-  'COPY',
   'HEAD',
   'OPTIONS',
 ]);
 
-function isTailscaleCgnatIpv4(rawIp: string): boolean {
-  const cleanIp = rawIp.trim().toLowerCase().replace(/^::ffff:/, '');
-  if (net.isIP(cleanIp) !== 4) return false;
-  if (cleanIp === '100.100.100.200') return false; // Alibaba Cloud metadata
-  const parts = cleanIp.split('.').map((n) => Number.parseInt(n, 10));
-  return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase();
+  if (!ip) return true;
+
+  // Strip IPv6 zone index if present
+  const zoneIdx = ip.indexOf('%');
+  const cleanIp = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+
+  // Handle IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1
+  if (cleanIp.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(cleanIp.slice(7));
+  }
+
+  const family = net.isIP(cleanIp);
+  if (family === 4) {
+    const parts = cleanIp.split('.').map((n) => Number.parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  if (family === 6) {
+    if (cleanIp === '::' || cleanIp === '::1') return true;
+    if (cleanIp.startsWith('fe80:') || cleanIp.startsWith('feb') || cleanIp.startsWith('fe9') || cleanIp.startsWith('fea')) {
+      return true; // fe80::/10 link-local
+    }
+    if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) {
+      return true; // fc00::/7 unique local
+    }
+    if (cleanIp.startsWith('ff')) {
+      return true; // ff00::/8 multicast
+    }
+    return false;
+  }
+
+  return true;
 }
 
-function isMetadataOrInvalidIp(rawIp: string): boolean {
+function isLinkLocalOrAlwaysBlockedIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase();
   if (!ip) return true;
   const zoneIdx = ip.indexOf('%');
   const cleanIp = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
   if (cleanIp.startsWith('::ffff:')) {
-    return isMetadataOrInvalidIp(cleanIp.slice(7));
+    return isLinkLocalOrAlwaysBlockedIp(cleanIp.slice(7));
   }
   const family = net.isIP(cleanIp);
   if (family === 4) {
@@ -110,65 +148,30 @@ function isMetadataOrInvalidIp(rawIp: string): boolean {
     }
     const [a, b] = parts;
     if (a === 0) return true; // 0.0.0.0/8
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
-    if (cleanIp === '100.100.100.200') return true; // Alibaba metadata
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 cloud metadata / link-local
     if (a >= 224) return true; // Multicast & reserved
     return false;
   }
   if (family === 6) {
-    if (cleanIp === '::' || cleanIp === 'fd00:ec2::254') return true;
-    if (
-      cleanIp.startsWith('fe80:') ||
-      cleanIp.startsWith('feb') ||
-      cleanIp.startsWith('fe9') ||
-      cleanIp.startsWith('fea')
-    ) {
-      return true; // fe80::/10 link-local
+    if (cleanIp === '::') return true;
+    if (cleanIp.startsWith('fe80:') || cleanIp.startsWith('feb') || cleanIp.startsWith('fe9') || cleanIp.startsWith('fea')) {
+      return true;
     }
-    if (cleanIp.startsWith('ff')) return true; // ff00::/8 multicast
+    if (cleanIp.startsWith('ff')) return true;
     return false;
   }
   return true;
 }
 
-function isPrivateOrReservedIp(rawIp: string): boolean {
-  if (isMetadataOrInvalidIp(rawIp)) return true;
-  const ip = rawIp.trim().toLowerCase();
-  const zoneIdx = ip.indexOf('%');
-  const cleanIp = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
-
-  if (cleanIp.startsWith('::ffff:')) {
-    return isPrivateOrReservedIp(cleanIp.slice(7));
-  }
-
-  const family = net.isIP(cleanIp);
-  if (family === 4) {
-    const parts = cleanIp.split('.').map((n) => Number.parseInt(n, 10));
-    const [a, b] = parts;
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-    return false;
-  }
-
-  if (family === 6) {
-    if (cleanIp === '::1') return true;
-    if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) {
-      return true; // fc00::/7 unique local (includes Tailscale IPv6 ULA fd7a:115c:a1e0::/48)
-    }
-    return false;
-  }
-
-  return true;
+function isLoopbackIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^::ffff:/, '');
+  return ip === '::1' || ip === '127.0.0.1' || ip.startsWith('127.');
 }
 
 async function assertSafePublicWebDavUrl(
   rawUrl: string,
-  options?: { allowLocalNetwork?: boolean }
+  allowLocalOrTailnet = false
 ): Promise<URL> {
-  const allowLocal = Boolean(options?.allowLocalNetwork);
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -180,54 +183,63 @@ async function assertSafePublicWebDavUrl(
   }
 
   const host = parsed.hostname.trim().toLowerCase();
-  const isTailscaleHost = host.endsWith('.ts.net') || isTailscaleCgnatIpv4(host);
+  const targetPort =
+    Number.parseInt(parsed.port || '', 10) || (parsed.protocol === 'https:' ? 443 : 80);
+
+  if (!host) {
+    throw new Error('Nom d’hôte WebDAV manquant.');
+  }
 
   if (
-    !allowLocal &&
-    (!host ||
-      host === 'localhost' ||
+    !allowLocalOrTailnet &&
+    (host === 'localhost' ||
       host.endsWith('.localhost') ||
       host.endsWith('.local') ||
       host.endsWith('.internal'))
   ) {
     throw new Error(
-      'Les adresses locales/privées ne passent pas par le relais Cloud : utilisez l’onglet Wi-Fi local ou l’application Android.'
+      'Les adresses locales, LAN ou Tailscale nécessitent l’application Android, le logiciel Windows Pivot ou le serveur local sur le même réseau/tailnet.'
     );
   }
 
+  if (
+    (host === 'localhost' || host.endsWith('.localhost')) &&
+    targetPort === PORT
+  ) {
+    throw new Error('Auto-requête vers le serveur Pivot refusée.');
+  }
+
   if (net.isIP(host)) {
-    if (isMetadataOrInvalidIp(host) || (!allowLocal && isPrivateOrReservedIp(host))) {
-      if (isTailscaleCgnatIpv4(host)) {
-        throw new Error(
-          `Cette adresse Tailscale privée (${host}) n’est pas joignable depuis le relais Cloud distant : utilisez l’application Windows / locale Pivot ou l’APK Android avec Tailscale actif (ou Tailscale Funnel en HTTPS public).`
-        );
-      }
-      throw new Error('Adresse IP privée ou réservée non autorisée sur le relais Cloud.');
+    if (isLinkLocalOrAlwaysBlockedIp(host)) {
+      throw new Error('Adresse IP système non autorisée sur le relais Cloud.');
+    }
+    if (isLoopbackIp(host) && targetPort === PORT) {
+      throw new Error('Auto-requête vers le serveur Pivot refusée.');
+    }
+    if (!allowLocalOrTailnet && isPrivateOrReservedIp(host)) {
+      throw new Error(
+        'Adresse IP privée ou Tailscale non joignable depuis le relais Cloud distant : ouvrez l’app Android ou Windows Pivot connectée à Tailscale.'
+      );
     }
     return parsed;
   }
 
-  const records = await dns.lookup(host, { all: true }).catch(() => []);
+  const records = await dns.lookup(host, { all: true });
   if (!records || records.length === 0) {
-    if (isTailscaleHost) {
-      throw new Error(
-        `Nom MagicDNS Tailscale introuvable (${host}). Vérifiez que Tailscale est actif ou saisissez directement l’IP Tailscale (100.x.y.z).`
-      );
-    }
     throw new Error(`Nom d’hôte introuvable : ${host}`);
   }
   for (const rec of records) {
-    if (isMetadataOrInvalidIp(rec.address)) {
-      throw new Error('L’adresse résolue du serveur pointe vers une adresse système bloquée.');
-    }
-    if (!allowLocal && isPrivateOrReservedIp(rec.address)) {
-      if (isTailscaleHost || isTailscaleCgnatIpv4(rec.address) || rec.address.toLowerCase().startsWith('fd7a:115c:')) {
-        throw new Error(
-          `Le domaine Tailscale (${host}) pointe vers une IP privée Tailnet (${rec.address}) non joignable depuis le relais Cloud distant : utilisez l’application Windows / locale Pivot ou l’APK Android avec Tailscale actif (ou activez Tailscale Funnel).`
-        );
-      }
+    if (isLinkLocalOrAlwaysBlockedIp(rec.address)) {
       throw new Error(
-        'L’adresse résolue du serveur pointe vers un réseau privé non autorisé.'
+        'L’adresse résolue du serveur pointe vers une plage système non autorisée.'
+      );
+    }
+    if (isLoopbackIp(rec.address) && targetPort === PORT) {
+      throw new Error('Auto-requête vers le serveur Pivot refusée.');
+    }
+    if (!allowLocalOrTailnet && isPrivateOrReservedIp(rec.address)) {
+      throw new Error(
+        'L’adresse résolue du serveur pointe vers un réseau privé ou Tailscale non joignable depuis ce serveur distant : utilisez l’app Android ou Windows Pivot.'
       );
     }
   }
@@ -692,8 +704,8 @@ async function startServer() {
         return;
       }
 
-      const allowLocalNetwork = isLocalLoopbackDesktopRequest(req);
-      let currentUrl = await assertSafePublicWebDavUrl(body.url, { allowLocalNetwork });
+      const allowLocalOrTailnet = isLocalLoopbackDesktopRequest(req);
+      let currentUrl = await assertSafePublicWebDavUrl(body.url, allowLocalOrTailnet);
 
       const forwardHeaders: Record<string, string> = {};
       if (body.headers && typeof body.headers === 'object') {
@@ -703,18 +715,12 @@ async function startServer() {
           'content-type',
           'accept',
           'overwrite',
-          'destination',
           'user-agent',
         ]);
         for (const [k, v] of Object.entries(body.headers)) {
           const lower = k.toLowerCase();
           if (allowHeader.has(lower) && typeof v === 'string') {
-            if (lower === 'destination') {
-              const safeDest = await assertSafePublicWebDavUrl(v, { allowLocalNetwork });
-              forwardHeaders[lower] = safeDest.toString();
-            } else {
-              forwardHeaders[lower] = v;
-            }
+            forwardHeaders[lower] = v;
           }
         }
       }
@@ -750,24 +756,6 @@ async function startServer() {
             redirect: 'manual',
             signal: controller.signal,
           });
-        } catch (fetchErr) {
-          const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr || '');
-          const causeCode =
-            fetchErr && typeof fetchErr === 'object' && 'cause' in fetchErr
-              ? String((fetchErr as { cause?: { code?: string } }).cause?.code || '')
-              : '';
-          if (msg.toLowerCase().includes('abort') || causeCode === 'ETIMEDOUT') {
-            throw new Error(`Délai réseau dépassé vers ${currentUrl.hostname}.`);
-          }
-          if (causeCode === 'ECONNREFUSED') {
-            throw new Error(`Connexion refusée par ${currentUrl.host}.`);
-          }
-          if (causeCode === 'EHOSTUNREACH' || causeCode === 'ENETUNREACH') {
-            throw new Error(
-              `Appareil ${currentUrl.hostname} injoignable. Vérifiez que Tailscale ou le réseau local est actif.`
-            );
-          }
-          throw fetchErr;
         } finally {
           clearTimeout(timer);
         }
@@ -782,7 +770,7 @@ async function startServer() {
           const loc = upstream.headers.get('location');
           if (!loc) break;
           const nextResolved = new URL(loc, currentUrl).toString();
-          currentUrl = await assertSafePublicWebDavUrl(nextResolved, { allowLocalNetwork });
+          currentUrl = await assertSafePublicWebDavUrl(nextResolved, allowLocalOrTailnet);
           continue;
         }
         break;
@@ -821,7 +809,6 @@ async function startServer() {
   // ============================================================================
   app.post('/api/cloud/nextcloud-login-v2/start', async (req: Request, res: Response) => {
     try {
-      const allowLocalNetwork = isLocalLoopbackDesktopRequest(req);
       const body = req.body as { serverUrl?: string };
       const rawInput = (body.serverUrl || '').trim();
       if (!rawInput) {
@@ -834,7 +821,8 @@ async function startServer() {
         .replace(/\/index\.php\/.*$/i, '')
         .replace(/\/+$/, '');
 
-      const safeBase = await assertSafePublicWebDavUrl(baseClean, { allowLocalNetwork });
+      const allowLocalOrTailnet = isLocalLoopbackDesktopRequest(req);
+      const safeBase = await assertSafePublicWebDavUrl(baseClean, allowLocalOrTailnet);
       const candidates = [
         `${safeBase.origin}/index.php/login/v2`,
         `${safeBase.origin}/login/v2`,
@@ -873,8 +861,8 @@ async function startServer() {
         return;
       }
 
-      const safeLogin = await assertSafePublicWebDavUrl(data.login, { allowLocalNetwork });
-      const safePoll = await assertSafePublicWebDavUrl(data.poll.endpoint, { allowLocalNetwork });
+      const safeLogin = await assertSafePublicWebDavUrl(data.login, allowLocalOrTailnet);
+      const safePoll = await assertSafePublicWebDavUrl(data.poll.endpoint, allowLocalOrTailnet);
 
       res.json({
         loginUrl: safeLogin.toString(),
@@ -894,7 +882,6 @@ async function startServer() {
 
   app.post('/api/cloud/nextcloud-login-v2/poll', async (req: Request, res: Response) => {
     try {
-      const allowLocalNetwork = isLocalLoopbackDesktopRequest(req);
       const body = req.body as { pollEndpoint?: string; token?: string };
       const pollEndpoint = (body.pollEndpoint || '').trim();
       const token = (body.token || '').trim();
@@ -903,7 +890,8 @@ async function startServer() {
         return;
       }
 
-      const safePoll = await assertSafePublicWebDavUrl(pollEndpoint, { allowLocalNetwork });
+      const allowLocalOrTailnet = isLocalLoopbackDesktopRequest(req);
+      const safePoll = await assertSafePublicWebDavUrl(pollEndpoint, allowLocalOrTailnet);
       const upstream = await fetch(safePoll.toString(), {
         method: 'POST',
         headers: {
