@@ -3587,10 +3587,10 @@ export default function App() {
       if (f.parentId === ROOT_IDS.DOWNLOADS) stats.downloadsCount += 1;
 
       if (f.kind === 'folder') continue;
-      if (!isCrucialDeviceOrSystemFile(f)) {
-        stats.recentCount += 1;
-        previewCandidates.push(f);
-      }
+      if (isCrucialDeviceOrSystemFile(f)) continue;
+
+      stats.recentCount += 1;
+      previewCandidates.push(f);
 
       if (f.kind === 'image') {
         stats.imagesCount += 1;
@@ -3627,7 +3627,7 @@ export default function App() {
     }
     const counts = new Map<string, number>();
     for (const f of files) {
-      if (f.trashed || f.kind !== 'image') continue;
+      if (f.trashed || f.kind !== 'image' || isCrucialDeviceOrSystemFile(f)) continue;
       const folderLabel =
         f.parentFolderName ||
         (f.parentId && idNameMap.get(f.parentId)) ||
@@ -3636,7 +3636,11 @@ export default function App() {
           : f.parentId === ROOT_IDS.DCIM
           ? 'Photos'
           : 'Pivot');
-      counts.set(folderLabel, (counts.get(folderLabel) || 0) + 1);
+      const trimmedLabel = folderLabel.trim();
+      if (!trimmedLabel || trimmedLabel.startsWith('.') || trimmedLabel === '0') {
+        continue;
+      }
+      counts.set(trimmedLabel, (counts.get(trimmedLabel) || 0) + 1);
     }
     const sorted = Array.from(counts.entries())
       .map(([name, count]) => ({ name, count }))
@@ -3650,7 +3654,9 @@ export default function App() {
     let list: FileEntry[] = [];
 
     if (q) {
-      list = files.filter((f) => !f.trashed && f.name.toLowerCase().includes(q));
+      list = files.filter(
+        (f) => !f.trashed && f.name.toLowerCase().includes(q) && (f.kind === 'folder' || !isCrucialDeviceOrSystemFile(f))
+      );
     } else if (browseView.kind === 'folder') {
       list = files.filter((f) => !f.trashed && f.parentId === browseView.folderId);
     } else if (browseView.kind === 'category') {
@@ -3658,9 +3664,15 @@ export default function App() {
       if (cat === 'trash') {
         list = files.filter((f) => f.trashed);
       } else if (cat === 'images') {
+        const activePhotoFilter =
+          photoFolderFilter !== 'ALL' &&
+          !photoFolderFilter.startsWith('.') &&
+          photoFolderFilter !== '0'
+            ? photoFolderFilter
+            : 'ALL';
         list = files.filter((f) => {
-          if (f.trashed || f.kind !== 'image') return false;
-          if (photoFolderFilter === 'ALL') return true;
+          if (f.trashed || f.kind !== 'image' || isCrucialDeviceOrSystemFile(f)) return false;
+          if (activePhotoFilter === 'ALL') return true;
           const folderLabel =
             f.parentFolderName ||
             (f.parentId && folderNameById.get(f.parentId)) ||
@@ -3669,17 +3681,18 @@ export default function App() {
               : f.parentId === ROOT_IDS.DCIM
               ? 'Photos'
               : 'Pivot');
-          return folderLabel === photoFolderFilter;
+          return folderLabel === activePhotoFilter;
         });
       } else if (cat === 'audio') {
-        list = files.filter((f) => !f.trashed && f.kind === 'audio');
+        list = files.filter((f) => !f.trashed && f.kind === 'audio' && !isCrucialDeviceOrSystemFile(f));
       } else if (cat === 'videos') {
-        list = files.filter((f) => !f.trashed && f.kind === 'video');
+        list = files.filter((f) => !f.trashed && f.kind === 'video' && !isCrucialDeviceOrSystemFile(f));
       } else if (cat === 'documents') {
         list = files.filter(
           (f) =>
             !f.trashed &&
-            (f.kind === 'pdf' || f.kind === 'word' || f.kind === 'document')
+            (f.kind === 'pdf' || f.kind === 'word' || f.kind === 'document') &&
+            !isCrucialDeviceOrSystemFile(f)
         );
       } else if (cat === 'apps') {
         list = files.filter((f) => !f.trashed && f.kind === 'apk');

@@ -675,6 +675,45 @@ const CRUCIAL_PATH_SEGMENTS = [
   '/__pycache__/',
   '/.gradle/',
   '/.android/',
+  '/.gs_fs0/',
+  '/saved searches/',
+  '/lost+found/',
+];
+
+const CRUCIAL_SYSTEM_PARENT_FOLDERS = new Set([
+  'appdata',
+  'system32',
+  'syswow64',
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  '.thumbnails',
+  '.gs_fs0',
+  '.trashed',
+  '.trash',
+  'obb',
+  'cache',
+  'code_cache',
+  'lost.dir',
+  'lost+found',
+  '$recycle.bin',
+  'node_modules',
+  '.git',
+  'saved searches',
+  'download files',
+]);
+
+const VALID_USER_MEDIA_MIME_PREFIXES = [
+  'image/',
+  'video/',
+  'audio/',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument',
+  'application/vnd.ms-excel',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.android.package-archive',
 ];
 
 export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
@@ -683,15 +722,37 @@ export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
   const lowerName = (entry.name || '').trim().toLowerCase();
   if (!lowerName) return true;
 
+  const lowerMime = (entry.mimeType || '').trim().toLowerCase();
+  if (
+    lowerMime === 'inode/directory' ||
+    lowerMime === 'vnd.android.document/directory' ||
+    lowerMime.endsWith('/directory')
+  ) {
+    return true;
+  }
+
   if (CRUCIAL_EXACT_FILENAMES.has(lowerName)) return true;
   if (CRUCIAL_FILENAME_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {
     return true;
   }
 
   const dotIdx = lowerName.lastIndexOf('.');
-  if (dotIdx > 0 && dotIdx < lowerName.length - 1) {
+  const hasExtension = dotIdx > 0 && dotIdx < lowerName.length - 1;
+  if (hasExtension) {
     const ext = lowerName.slice(dotIdx);
     if (CRUCIAL_SYSTEM_EXTENSIONS.has(ext)) {
+      return true;
+    }
+  } else {
+    // MediaStore.Files on Android often indexes directories & system nodes (e.g. Pivot, Reddit, files, dirs, Watch, Facebook, Messages)
+    // as extensionless entries with size 0 or 3.4 KB/4 KB and empty/octet-stream mimeType.
+    const hasExplicitMediaOrDocMime = VALID_USER_MEDIA_MIME_PREFIXES.some((p) =>
+      lowerMime.startsWith(p)
+    );
+    if (!hasExplicitMediaOrDocMime) {
+      return true;
+    }
+    if (entry.size === 0 || entry.size === 3488 || entry.size === 4096) {
       return true;
     }
   }
@@ -701,6 +762,9 @@ export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')}`;
   if (normalizedPath.length > 1) {
+    if (normalizedPath.includes('/.')) {
+      return true;
+    }
     if (CRUCIAL_PATH_SEGMENTS.some((seg) => normalizedPath.includes(seg))) {
       return true;
     }
@@ -708,21 +772,8 @@ export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
 
   const parentLower = (entry.parentFolderName || '').trim().toLowerCase();
   if (
-    parentLower === 'appdata' ||
-    parentLower === 'system32' ||
-    parentLower === 'syswow64' ||
-    parentLower === 'windows' ||
-    parentLower === 'program files' ||
-    parentLower === 'program files (x86)' ||
-    parentLower === 'programdata' ||
-    parentLower === '.thumbnails' ||
-    parentLower === 'obb' ||
-    parentLower === 'cache' ||
-    parentLower === 'code_cache' ||
-    parentLower === 'lost.dir' ||
-    parentLower === '$recycle.bin' ||
-    parentLower === 'node_modules' ||
-    parentLower === '.git'
+    parentLower.startsWith('.') ||
+    CRUCIAL_SYSTEM_PARENT_FOLDERS.has(parentLower)
   ) {
     return true;
   }

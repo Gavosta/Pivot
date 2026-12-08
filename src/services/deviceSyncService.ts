@@ -17,6 +17,7 @@ import {
   ROOT_IDS,
   deleteSyncRoot,
   detectKindFromFilename,
+  isCrucialDeviceOrSystemFile,
   listSyncRoots,
   permanentlyDeleteMultipleFiles,
   saveSyncRoot,
@@ -304,21 +305,23 @@ export async function syncAndroidDevice(options: {
   }
 
   const now = Date.now();
-  const mappedEntries: FileEntry[] = (scanRes.files || []).map((item) => ({
-    id: item.id,
-    name: item.name,
-    parentId: mapScannedFileToParentId(item),
-    kind: item.kind,
-    size: item.size || 0,
-    mimeType: item.mimeType || 'application/octet-stream',
-    createdAt: item.modifiedAt || now,
-    modifiedAt: item.modifiedAt || now,
-    trashed: false,
-    source: 'android-device',
-    devicePath: item.path,
-    deviceUri: item.uri,
-    parentFolderName: item.parentFolder,
-  }));
+  const mappedEntries: FileEntry[] = (scanRes.files || [])
+    .map((item): FileEntry => ({
+      id: item.id,
+      name: item.name,
+      parentId: mapScannedFileToParentId(item),
+      kind: item.kind,
+      size: item.size || 0,
+      mimeType: item.mimeType || 'application/octet-stream',
+      createdAt: item.modifiedAt || now,
+      modifiedAt: item.modifiedAt || now,
+      trashed: false,
+      source: 'android-device',
+      devicePath: item.path,
+      deviceUri: item.uri,
+      parentFolderName: item.parentFolder === '0' ? 'Stockage interne' : item.parentFolder,
+    }))
+    .filter((entry) => !isCrucialDeviceOrSystemFile(entry));
 
   await upsertSyncedEntries(mappedEntries, undefined, 'android-device');
 

@@ -929,9 +929,27 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if ((name == null || name.isEmpty()) && path != null) {
                     name = new File(path).getName();
                 }
-                if (name == null || name.isEmpty()) continue;
+                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
 
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                String mimeLower = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
+                if (mimeLower.equals("vnd.android.document/directory") || mimeLower.equals("inode/directory") || mimeLower.endsWith("/directory")) {
+                    continue;
+                }
+                if (path != null && !path.isEmpty()) {
+                    if (path.contains("/.")) continue;
+                    File fCheck = new File(path);
+                    if (fCheck.exists() && fCheck.isDirectory()) continue;
+                }
+                if (relPath != null && (relPath.startsWith(".") || relPath.contains("/."))) continue;
+                if (forcedKind == null) {
+                    boolean hasExt = name.lastIndexOf('.') > 0 && name.lastIndexOf('.') < name.length() - 1;
+                    boolean hasKnownMime = mimeLower.startsWith("image/") || mimeLower.startsWith("video/")
+                        || mimeLower.startsWith("audio/") || mimeLower.equals("application/pdf")
+                        || mimeLower.equals("application/msword") || mimeLower.contains("wordprocessingml")
+                        || mimeLower.equals("application/vnd.android.package-archive");
+                    if (!hasExt && !hasKnownMime) continue;
+                }
                 String kind = forcedKind != null ? forcedKind : detectKind(name, mime);
                 if (kind == null) kind = "document";
 
@@ -954,6 +972,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         parentFolder = seg;
                     }
                 }
+                if (parentFolder.startsWith(".")) continue;
+                if (parentFolder.equals("0")) parentFolder = "Stockage interne";
 
                 String dedupKey = (path != null && !path.isEmpty())
                     ? path
@@ -987,9 +1007,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
         for (File child : children) {
             if (out.length() >= limit) break;
             String fname = child.getName();
-            if (fname == null || fname.equals(".") || fname.equals("..")) continue;
+            if (fname == null || fname.equals(".") || fname.equals("..") || fname.startsWith(".")) continue;
             if (child.isDirectory()) {
-                if (fname.equals(".thumbnails")) continue;
+                if (fname.equals(".thumbnails") || fname.equals("LOST.DIR")) continue;
                 String absLower = child.getAbsolutePath().toLowerCase(Locale.ROOT);
                 if (absLower.endsWith("/android/data") || absLower.endsWith("/android/obb")) {
                     // Android 11+ blocks /Android/data & /Android/obb without SAF, skip silently if unreadable
@@ -7779,8 +7799,24 @@ public class PivotWifiShareService extends Service {
                 String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
                 if ((name == null || name.isEmpty()) && path != null) name = new File(path).getName();
-                if (name == null || name.isEmpty()) continue;
+                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                String mimeLower = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
+                if (mimeLower.equals("vnd.android.document/directory") || mimeLower.equals("inode/directory") || mimeLower.endsWith("/directory")) continue;
+                if (path != null && !path.isEmpty()) {
+                    if (path.contains("/.")) continue;
+                    File fCheck = new File(path);
+                    if (fCheck.exists() && fCheck.isDirectory()) continue;
+                }
+                if (relPath != null && (relPath.startsWith(".") || relPath.contains("/."))) continue;
+                if (forcedKind == null) {
+                    boolean hasExt = name.lastIndexOf('.') > 0 && name.lastIndexOf('.') < name.length() - 1;
+                    boolean hasKnownMime = mimeLower.startsWith("image/") || mimeLower.startsWith("video/")
+                        || mimeLower.startsWith("audio/") || mimeLower.equals("application/pdf")
+                        || mimeLower.equals("application/msword") || mimeLower.contains("wordprocessingml")
+                        || mimeLower.equals("application/vnd.android.package-archive");
+                    if (!hasExt && !hasKnownMime) continue;
+                }
                 String kind = forcedKind != null ? forcedKind : detectKind(name, mime);
                 long id = idCol >= 0 ? cursor.getLong(idCol) : 0L;
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
@@ -7796,6 +7832,8 @@ public class PivotWifiShareService extends Service {
                     String seg = lastSlash >= 0 ? cleanRel.substring(lastSlash + 1) : cleanRel;
                     if (!seg.isEmpty()) parentFolder = seg;
                 }
+                if (parentFolder.startsWith(".")) continue;
+                if (parentFolder.equals("0")) parentFolder = "Stockage interne";
                 String dedupKey = (path != null && !path.isEmpty()) ? path : (itemUri != null ? itemUri.toString() : (collection.toString() + "/" + name + ":" + size));
                 if (seenKeys.contains(dedupKey)) continue;
                 seenKeys.add(dedupKey);
@@ -7823,9 +7861,9 @@ public class PivotWifiShareService extends Service {
         for (File child : children) {
             if (out.length() >= limit) break;
             String fname = child.getName();
-            if (fname == null || fname.equals(".") || fname.equals("..")) continue;
+            if (fname == null || fname.equals(".") || fname.equals("..") || fname.startsWith(".")) continue;
             if (child.isDirectory()) {
-                if (fname.equals(".thumbnails")) continue;
+                if (fname.equals(".thumbnails") || fname.equals("LOST.DIR")) continue;
                 String absLower = child.getAbsolutePath().toLowerCase(Locale.ROOT);
                 if (absLower.endsWith("/android/data") || absLower.endsWith("/android/obb")) {
                     File[] testList = child.listFiles();
@@ -8124,12 +8162,12 @@ public class PivotWifiShareService extends Service {
             OutputStream out = client.getOutputStream();
 
             ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
-            int b;
+            int headerByte;
             int prev3 = 0, prev2 = 0, prev1 = 0;
-            while ((b = bis.read()) != -1) {
-                headerBuf.write(b);
-                if (prev3 == '\\r' && prev2 == '\\n' && prev1 == '\\r' && b == '\\n') break;
-                prev3 = prev2; prev2 = prev1; prev1 = b;
+            while ((headerByte = bis.read()) != -1) {
+                headerBuf.write(headerByte);
+                if (prev3 == '\\r' && prev2 == '\\n' && prev1 == '\\r' && headerByte == '\\n') break;
+                prev3 = prev2; prev2 = prev1; prev1 = headerByte;
                 if (headerBuf.size() > 32768) break;
             }
 
@@ -8458,8 +8496,8 @@ public class PivotWifiShareService extends Service {
                         seenDirNames.add(subName.toLowerCase(Locale.ROOT));
                     }
                 }
-                Collections.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
-                Collections.sort(fileList, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                Collections.sort(dirs, (d1, d2) -> d1.getName().compareToIgnoreCase(d2.getName()));
+                Collections.sort(fileList, (f1, f2) -> f1.getName().compareToIgnoreCase(f2.getName()));
 
                 JSArray outList = new JSArray();
                 StringBuilder html = new StringBuilder("<!doctype html><html><head><meta charset='utf-8'><title>Pivot</title></head><body><ul>");
