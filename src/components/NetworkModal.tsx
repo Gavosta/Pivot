@@ -419,7 +419,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   return (
                     <div
                       key={item.id}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition-colors ${
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition-colors ${
                         selected
                           ? 'bg-white border-sky-500 ring-1 ring-sky-500'
                           : isPassive
@@ -436,20 +436,20 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                           {item.deviceType === 'mobile' && (
                             <Smartphone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           )}
-                          <p className="font-semibold text-slate-900 truncate">
+                          <p className="text-xs font-semibold text-slate-900 truncate leading-tight">
                             {item.name}
                           </p>
                           {item.deviceType === 'mobile' ? (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[9.5px] font-semibold shrink-0 leading-none">
                               Mobile Wi-Fi
                             </span>
                           ) : isPassive ? (
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9.5px] font-medium shrink-0 leading-none">
                               Détecté Wi-Fi
                             </span>
                           ) : null}
                         </div>
-                        <p className="font-mono text-[11px] text-slate-500 truncate">
+                        <p className="font-mono text-[10.5px] text-slate-500 truncate leading-tight mt-0.5">
                           {isPassive
                             ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''} · ${item.hint || 'Partage fermé / Pare-feu'}`
                             : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
@@ -459,7 +459,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSelectDiscovered(item)}
-                          className="h-8 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-semibold shrink-0"
+                          className="h-7 px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-semibold shrink-0"
                         >
                           Utiliser IP
                         </button>
@@ -468,7 +468,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                           type="button"
                           disabled={saving}
                           onClick={() => handleQuickConnectDiscovered(item)}
-                          className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold shrink-0 disabled:opacity-60"
+                          className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold shrink-0 disabled:opacity-60"
                         >
                           Connecter
                         </button>

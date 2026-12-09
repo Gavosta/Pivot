@@ -4956,6 +4956,7 @@ export default function App() {
       }
 
       if (mod && (key === 'c' || key === 'x')) {
+        if (activeTab === 'audio_edit') return;
         const mode = key === 'x' ? 'cut' : 'copy';
         if (isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0) {
           e.preventDefault();
@@ -4972,6 +4973,7 @@ export default function App() {
       }
 
       if (mod && key === 'v') {
+        if (activeTab === 'audio_edit') return;
         if (clipboardState && (isDesktopDriveView || browseView.kind === 'folder')) {
           e.preventDefault();
           void handlePasteClipboard();
@@ -9793,12 +9795,22 @@ export default function App() {
               }
               return lastSaved;
             }}
-            onEntryUpdated={(updated) => {
+            onEntryUpdated={(updated, previousId) => {
+              const targetId = previousId || updated.id;
               setFiles((prev) => {
-                const exists = prev.some((f) => f.id === updated.id);
+                const exists = prev.some(
+                  (f) => f.id === targetId || f.id === updated.id
+                );
                 if (!exists) return prev;
-                return prev.map((f) => (f.id === updated.id ? updated : f));
+                return prev.map((f) =>
+                  f.id === targetId || f.id === updated.id ? updated : f
+                );
               });
+              setEditingAudioEntry((prev) =>
+                prev && (prev.id === targetId || prev.id === updated.id)
+                  ? updated
+                  : prev
+              );
             }}
             onNotify={notify}
           />
@@ -9976,7 +9988,7 @@ export default function App() {
                     return (
                       <div
                         key={item.id}
-                        className={`p-3.5 rounded-xl bg-white border flex flex-col gap-3 ${
+                        className={`px-2.5 py-2 rounded-xl bg-white border flex items-center justify-between gap-2 ${
                           isPassive
                             ? isMobileDevice
                               ? 'border-emerald-200/80'
@@ -9984,9 +9996,9 @@ export default function App() {
                             : 'border-sky-200/80'
                         }`}
                       >
-                        <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
                           <div
-                            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
                               isMobileDevice
                                 ? 'bg-emerald-50 text-emerald-600'
                                 : isPassive
@@ -9995,40 +10007,35 @@ export default function App() {
                             }`}
                           >
                             {isMobileDevice ? (
-                              <Smartphone className="w-4 h-4" />
+                              <Smartphone className="w-3.5 h-3.5" />
                             ) : (
-                              <Wifi className="w-4 h-4" />
+                              <Wifi className="w-3.5 h-3.5" />
                             )}
                           </div>
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-start justify-between gap-2">
-                              <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="text-xs sm:text-[13px] font-semibold text-slate-900 truncate leading-tight">
                                 {displayName}
                               </p>
                               {isMobileDevice ? (
-                                <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[9.5px] font-semibold shrink-0 leading-none">
                                   Mobile Wi-Fi
                                 </span>
                               ) : isPassive ? (
-                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium shrink-0">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9.5px] font-medium shrink-0 leading-none">
                                   Détecté Wi-Fi
                                 </span>
                               ) : null}
                             </div>
-                            <p className="text-xs font-mono text-slate-600 break-all leading-relaxed">
+                            <p className="text-[11px] font-mono text-slate-500 truncate leading-tight mt-0.5">
                               {isPassive
-                                ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''}`
+                                ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''}${item.hint ? ` · ${item.hint}` : ''}`
                                 : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                             </p>
-                            {isPassive && item.hint && (
-                              <p className="text-[11px] text-slate-500 leading-snug">
-                                {item.hint}
-                              </p>
-                            )}
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
+                        <div className="flex items-center gap-1 shrink-0">
                           {isPassive ? (
                             <>
                               <button
@@ -10078,7 +10085,7 @@ export default function App() {
                                     );
                                   }
                                 }}
-                                className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                                className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
                               >
                                 Tester
                               </button>
@@ -10092,7 +10099,7 @@ export default function App() {
                                   setNetworkInitialName(displayName);
                                   setNetworkModalOpen(true);
                                 }}
-                                className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                                className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
                               >
                                 Connecter
                               </button>
@@ -10102,7 +10109,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => setActiveLanBrowser(tempConn)}
-                                className="h-9 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold"
+                                className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
                               >
                                 Parcourir
                               </button>
@@ -10117,7 +10124,7 @@ export default function App() {
                                     await refreshData();
                                     notify(`${item.name} enregistré dans Réseau`);
                                   }}
-                                  className="h-9 px-3 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-medium"
+                                  className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
                                 >
                                   Enregistrer
                                 </button>
@@ -10144,54 +10151,56 @@ export default function App() {
               ) : null}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {networks.map((conn) => {
                 const live = savedReachability[conn.id];
                 return (
                 <div
                   key={conn.id}
-                  className="p-3.5 rounded-xl border border-slate-200 bg-white flex flex-col gap-3"
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2"
                 >
-                  <div className="flex items-start gap-3 min-w-0">
-                    <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="w-7 h-7 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
                       {conn.protocol === 'Wi-Fi (LAN)' || conn.connected ? (
-                        <Wifi className="w-4 h-4" />
+                        <Wifi className="w-3.5 h-3.5" />
                       ) : (
-                        <Server className="w-4 h-4" />
+                        <Server className="w-3.5 h-3.5" />
                       )}
                     </div>
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <p className="text-sm font-semibold text-slate-900 break-words leading-snug">
-                        {conn.name}
-                      </p>
-                      <p className="text-xs text-slate-600 font-mono break-all leading-relaxed">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p className="text-xs sm:text-[13px] font-semibold text-slate-900 truncate leading-tight">
+                          {conn.name}
+                        </p>
+                        {live && (
+                          <span
+                            className={`text-[10px] font-medium shrink-0 leading-none ${
+                              live.checking
+                                ? 'text-slate-400'
+                                : live.reachable
+                                ? 'text-emerald-600'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {live.checking
+                              ? '· ...'
+                              : live.reachable
+                              ? `· ${live.latencyMs ?? 1} ms`
+                              : '· Hors ligne'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 font-mono truncate leading-tight mt-0.5">
                         {conn.protocol} · {conn.host}:{conn.port}
                         {conn.anonymous ? ' · Anonyme' : ''}
                       </p>
-                      {live && (
-                        <p
-                          className={`text-xs font-medium leading-snug ${
-                            live.checking
-                              ? 'text-slate-400'
-                              : live.reachable
-                              ? 'text-emerald-600'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          {live.checking
-                            ? 'Vérification locale...'
-                            : live.reachable
-                            ? `Disponible en local (${live.latencyMs ?? 1} ms)`
-                            : 'Non joignable sur le réseau local'}
-                        </p>
-                      )}
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => setActiveLanBrowser(conn)}
-                      className="h-9 px-3 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold transition-colors"
+                      className="h-7 px-2.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-[11px] font-semibold transition-colors"
                     >
                       Parcourir
                     </button>
@@ -10210,7 +10219,7 @@ export default function App() {
                             : `Déconnecté de ${conn.name}`
                         );
                       }}
-                      className={`h-9 px-3 rounded-lg text-xs font-medium transition-colors ${
+                      className={`h-7 px-2 rounded-lg text-[11px] font-medium transition-colors ${
                         conn.connected
                           ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
                           : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -10223,9 +10232,9 @@ export default function App() {
                       onClick={() => handleRenameNetworkConnection(conn)}
                       aria-label="Renommer le serveur"
                       title="Renommer"
-                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
+                      className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-700 hover:bg-sky-50"
                     >
-                      <Pencil className="w-4 h-4" />
+                      <Pencil className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
@@ -10234,9 +10243,9 @@ export default function App() {
                         await refreshData();
                       }}
                       aria-label="Supprimer serveur"
-                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                      className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>

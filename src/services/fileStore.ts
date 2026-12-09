@@ -1054,11 +1054,117 @@ export async function createFolder(name: string, parentId: string): Promise<File
   return folder;
 }
 
+export async function renameAudioEntry(
+  entry: FileEntry,
+  newNameRaw: string
+): Promise<{ entry: FileEntry; needsAllFilesAccess?: boolean }> {
+  const clean = newNameRaw.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean || clean === entry.name) {
+    return { entry };
+  }
+
+  const now = Date.now();
+  let updated: FileEntry = {
+    ...entry,
+    name: clean,
+    modifiedAt: now,
+  };
+
+  const isDesktopSource =
+    (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+    !Capacitor.isNativePlatform() &&
+    Boolean(entry.devicePath);
+
+  const isMobileSource =
+    (entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
+    Capacitor.isNativePlatform() &&
+    Boolean(entry.devicePath || entry.deviceUri);
+
+  if (isDesktopSource && entry.devicePath) {
+    const parentDir = entry.devicePath.replace(/[\\/][^\\/]+$/, '');
+    const nextPath = joinDesktopFsPath(parentDir, clean);
+    const res = await fetch('/__pivot_desktop/fs/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fromPath: entry.devicePath, toPath: nextPath }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      renamed?: boolean;
+      error?: string;
+    };
+    if (!res.ok || json.error) {
+      throw new Error(json.error || 'Impossible de renommer ce fichier sur le PC.');
+    }
+    updated = {
+      ...updated,
+      id: entry.id.startsWith('desktop-fs::') ? `desktop-fs::${nextPath}` : entry.id,
+      devicePath: nextPath,
+    };
+  } else if (isMobileSource) {
+    const res = await PivotDeviceSync.renameDeviceFile({
+      path: entry.devicePath,
+      uri: entry.deviceUri,
+      newName: clean,
+    });
+    if (!res.renamed) {
+      return {
+        entry,
+        needsAllFilesAccess: Boolean(res.needsAllFilesAccess),
+      };
+    }
+    const nextPath = res.newPath || entry.devicePath;
+    const nextUri = res.newUri || entry.deviceUri;
+    updated = {
+      ...updated,
+      id: entry.id.startsWith('mobile-fs::')
+        ? `mobile-fs::${nextPath || nextUri || entry.id.slice('mobile-fs::'.length)}`
+        : entry.id,
+      devicePath: nextPath,
+      deviceUri: nextUri,
+    };
+  } else if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
+    const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
+    if (syncRoot?.handle) {
+      const parts = entry.relativePath.split('/').filter(Boolean);
+      const oldName = parts.pop();
+      let dirHandle: FileSystemDirectoryHandle = syncRoot.handle;
+      for (const seg of parts) {
+        dirHandle = await dirHandle.getDirectoryHandle(seg, { create: false });
+      }
+      if (oldName) {
+        const oldHandle = await dirHandle.getFileHandle(oldName, { create: false });
+        const fileObj = await oldHandle.getFile();
+        const bytes = new Uint8Array(await fileObj.arrayBuffer());
+        const newRelPath = [...parts, clean].join('/');
+        await writeToFolderSyncHandle(syncRoot.handle, newRelPath, bytes);
+        try {
+          await dirHandle.removeEntry(oldName);
+        } catch {
+          // Keep copy if browser refuses removeEntry
+        }
+        updated = {
+          ...updated,
+          relativePath: newRelPath,
+        };
+      }
+    }
+  }
+
+  const existingInIdb = await idbGetOne<FileEntry>('files', entry.id);
+  if (existingInIdb || entry.source === 'local' || !entry.source) {
+    await idbPut('files', updated);
+    schedulePersistentBackup();
+  }
+
+  return { entry: updated };
+}
+
 export async function renameFileEntry(id: string, newName: string): Promise<void> {
   const item = await idbGetOne<FileEntry>('files', id);
   const clean = newName.trim();
   if (!item || !clean) return;
   let nextDevicePath = item.devicePath;
+  let nextDeviceUri = item.deviceUri;
   if (
     item.source === 'desktop-device' &&
     item.devicePath &&
@@ -1075,11 +1181,27 @@ export async function renameFileEntry(id: string, newName: string): Promise<void
       throw new Error('Impossible de renommer ce fichier sur le PC.');
     }
     nextDevicePath = nextPath;
+  } else if (
+    item.source === 'android-device' &&
+    (item.devicePath || item.deviceUri) &&
+    Capacitor.isNativePlatform()
+  ) {
+    const res = await PivotDeviceSync.renameDeviceFile({
+      path: item.devicePath,
+      uri: item.deviceUri,
+      newName: clean,
+    });
+    if (!res.renamed) {
+      throw new Error('Impossible de renommer ce fichier sur le mobile.');
+    }
+    nextDevicePath = res.newPath || item.devicePath;
+    nextDeviceUri = res.newUri || item.deviceUri;
   }
   await idbPut('files', {
     ...item,
     name: clean,
     devicePath: nextDevicePath,
+    deviceUri: nextDeviceUri,
     modifiedAt: Date.now(),
   });
   schedulePersistentBackup();

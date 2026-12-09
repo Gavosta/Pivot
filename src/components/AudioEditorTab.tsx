@@ -5,6 +5,8 @@ import {
   Calendar,
   Captions,
   Check,
+  ClipboardPaste,
+  Copy,
   Disc3,
   Hash,
   ImagePlus,
@@ -29,6 +31,7 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  renameAudioEntry,
   saveAudioMetadataBytesToEntry,
 } from '../services/fileStore';
 import {
@@ -56,7 +59,7 @@ interface AudioEditorTabProps {
   allFilesAccess: boolean;
   onRequestAllFilesAccess: () => Promise<void> | void;
   onImportAudioFiles: (selectedFiles: File[]) => Promise<FileEntry | null>;
-  onEntryUpdated: (updated: FileEntry) => void;
+  onEntryUpdated: (updated: FileEntry, previousId?: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -82,8 +85,57 @@ const CODEC_LABELS: Record<string, string> = {
 };
 
 const MAX_EDITABLE_AUDIO_BYTES = 140 * 1024 * 1024; // 140 MB
+const AUDIO_TEXT_CLIPBOARD_KEY = 'pivot_audio_text_clipboard_v1';
 
-async function normalizeCoverImageBytes(file: File): Promise<{
+const internalAudioClipboard: {
+  coverArt: { mimeType: string; data: Uint8Array } | null;
+  album: string;
+  lyrics: string;
+} = (() => {
+  let album = '';
+  let lyrics = '';
+  try {
+    const raw = window.localStorage.getItem(AUDIO_TEXT_CLIPBOARD_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { album?: string; lyrics?: string };
+      album = typeof parsed.album === 'string' ? parsed.album : '';
+      lyrics = typeof parsed.lyrics === 'string' ? parsed.lyrics : '';
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return { coverArt: null, album, lyrics };
+})();
+
+function persistInternalAudioTextClipboard(): void {
+  try {
+    window.localStorage.setItem(
+      AUDIO_TEXT_CLIPBOARD_KEY,
+      JSON.stringify({
+        album: internalAudioClipboard.album,
+        lyrics: internalAudioClipboard.lyrics,
+      })
+    );
+  } catch {
+    // Ignore storage quota failure
+  }
+}
+
+function buildTargetAudioFileName(currentFileName: string, titleValue: string): string {
+  const cleanTitle = titleValue
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanTitle) return currentFileName;
+  const dot = currentFileName.lastIndexOf('.');
+  const ext = dot > 0 ? currentFileName.slice(dot) : '';
+  if (ext && cleanTitle.toLowerCase().endsWith(ext.toLowerCase())) {
+    return cleanTitle;
+  }
+  return `${cleanTitle}${ext}`;
+}
+
+async function normalizeCoverImageBytes(file: Blob): Promise<{
   data: Uint8Array;
   mimeType: string;
 }> {
@@ -133,6 +185,74 @@ async function normalizeCoverImageBytes(file: File): Promise<{
   return { data: raw, mimeType: detectedMime };
 }
 
+async function writeTextToClipboardSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function readTextFromClipboardSafe(): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (typeof txt === 'string' && txt.length > 0) {
+        return txt;
+      }
+    } catch {
+      // Permission blocked or unsupported; caller falls back to internal clipboard
+    }
+  }
+  return null;
+}
+
+async function coverToPngBlob(data: Uint8Array, mimeType: string): Promise<Blob | null> {
+  const srcBlob = new Blob([new Uint8Array(data)], { type: mimeType || 'image/jpeg' });
+  if (mimeType === 'image/png') return srcBlob;
+  try {
+    const blobUrl = URL.createObjectURL(srcBlob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image invalide'));
+        el.src = blobUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width || 512;
+      canvas.height = img.height || 512;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  } catch {
+    return null;
+  }
+}
+
 function formatAudioSeconds(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
   const total = Math.floor(sec);
@@ -168,6 +288,8 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   const [lyricsExpanded, setLyricsExpanded] = useState(false);
   const [mobileEditingOpen, setMobileEditingOpen] = useState<boolean>(() => Boolean(initialEntry));
+  const [syncFilenameWithTitle, setSyncFilenameWithTitle] = useState(true);
+  const [hasCopiedCover, setHasCopiedCover] = useState(() => Boolean(internalAudioClipboard.coverArt));
 
   // Admin privilege controls
   const [windowsAdmin, setWindowsAdmin] = useState<{
@@ -190,8 +312,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const latestMetaRef = useRef<AudioMetadata>(meta);
   const debounceTimerRef = useRef<number | null>(null);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const titleEditedRef = useRef(false);
   const importAudioInputRef = useRef<HTMLInputElement | null>(null);
   const coverPickerInputRef = useRef<HTMLInputElement | null>(null);
+  const lyricsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const thumbnailRefreshTickRef = useRef(0);
   const [thumbnailBustMap, setThumbnailBustMap] = useState<Record<string, number>>({});
 
@@ -305,6 +429,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
     activeTrackIdRef.current = entry.id;
     rawBytesRef.current = null;
+    titleEditedRef.current = false;
     setSaveError(null);
     setLastSavedAt(null);
     setWasElevatedSave(false);
@@ -379,7 +504,12 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   }, [stopAudioPlayback]);
 
   const performBinarySave = useCallback(
-    async (targetEntry: FileEntry, targetMeta: AudioMetadata, overrideForceAdmin?: boolean) => {
+    async (
+      targetEntry: FileEntry,
+      targetMeta: AudioMetadata,
+      overrideForceAdmin?: boolean,
+      forceRenameFromTitle = false
+    ) => {
       const trackId = targetEntry.id;
       const runSave = async () => {
         if (activeTrackIdRef.current !== trackId || !rawBytesRef.current) return;
@@ -408,23 +538,56 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             return;
           }
 
+          let finalEntry = result.entry;
+          const shouldRename =
+            (syncFilenameWithTitle && titleEditedRef.current) || forceRenameFromTitle;
+          if (shouldRename && targetMeta.title.trim()) {
+            const desiredName = buildTargetAudioFileName(
+              finalEntry.name,
+              targetMeta.title
+            );
+            if (desiredName && desiredName !== finalEntry.name) {
+              try {
+                const renameRes = await renameAudioEntry(finalEntry, desiredName);
+                if (renameRes.needsAllFilesAccess) {
+                  setSaveStatus('permission_required');
+                  setSaveError(
+                    'Autorisation d’accès complet requise sur mobile pour renommer le fichier audio.'
+                  );
+                  return;
+                }
+                finalEntry = renameRes.entry;
+                titleEditedRef.current = false;
+              } catch (renameErr) {
+                onNotify(
+                  renameErr instanceof Error
+                    ? renameErr.message
+                    : 'Tags enregistrés, mais impossible de renommer le fichier.'
+                );
+              }
+            } else {
+              titleEditedRef.current = false;
+            }
+          }
+
           if (activeTrackIdRef.current === trackId) {
+            activeTrackIdRef.current = finalEntry.id;
             rawBytesRef.current = updatedBytes;
-            selectedEntryRef.current = result.entry;
-            setSelectedEntry(result.entry);
+            selectedEntryRef.current = finalEntry;
+            setSelectedEntry(finalEntry);
             setSaveStatus('saved');
             setLastSavedAt(Date.now());
             setWasElevatedSave(Boolean(result.elevated));
           }
 
-          invalidateThumbnailCache(targetEntry.id);
-          if (result.entry.id !== targetEntry.id) {
-            invalidateThumbnailCache(result.entry.id);
+          invalidateThumbnailCache(trackId);
+          if (finalEntry.id !== trackId) {
+            invalidateThumbnailCache(finalEntry.id);
           }
           thumbnailRefreshTickRef.current += 1;
           const nextTick = thumbnailRefreshTickRef.current;
-          setThumbnailBustMap((prev) => ({ ...prev, [result.entry.id]: nextTick }));
-          onEntryUpdated(result.entry);
+          setThumbnailBustMap((prev) => ({ ...prev, [finalEntry.id]: nextTick }));
+          onEntryUpdated(finalEntry, trackId);
         } catch (err) {
           if (activeTrackIdRef.current === trackId) {
             setSaveStatus('error');
@@ -440,7 +603,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       saveChainRef.current = saveChainRef.current.then(runSave, runSave);
       await saveChainRef.current;
     },
-    [forceAdminMode, onEntryUpdated]
+    [forceAdminMode, onEntryUpdated, onNotify, syncFilenameWithTitle]
   );
 
   const scheduleMetaAutoSave = useCallback(
@@ -485,6 +648,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       | 'lyrics',
     value: string
   ) => {
+    if (field === 'title') {
+      titleEditedRef.current = true;
+    }
     const nextMeta: AudioMetadata = {
       ...latestMetaRef.current,
       [field]: value,
@@ -502,12 +668,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     setMobileEditingOpen(true);
   };
 
-  const handleCoverFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const normalized = await normalizeCoverImageBytes(file);
+  const applyCoverImageBlob = useCallback(
+    async (blob: Blob, noticeText = 'Pochette mise à jour et sauvegardée dans le fichier audio.') => {
+      const normalized = await normalizeCoverImageBytes(blob);
       const nextMeta: AudioMetadata = {
         ...latestMetaRef.current,
         coverArt: {
@@ -517,11 +680,172 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         },
       };
       scheduleMetaAutoSave(nextMeta, true);
-      onNotify('Pochette mise à jour et sauvegardée dans le fichier audio.');
+      onNotify(noticeText);
+    },
+    [onNotify, scheduleMetaAutoSave]
+  );
+
+  const handleCoverFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      await applyCoverImageBlob(file);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Impossible de charger cette image.');
     }
   };
+
+  const handleCopyCover = async () => {
+    const cover = latestMetaRef.current.coverArt;
+    if (!cover || cover.data.byteLength === 0) {
+      onNotify('Aucune pochette à copier sur cette piste.');
+      return;
+    }
+    internalAudioClipboard.coverArt = {
+      mimeType: cover.mimeType,
+      data: new Uint8Array(cover.data),
+    };
+    setHasCopiedCover(true);
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard?.write &&
+        typeof ClipboardItem !== 'undefined'
+      ) {
+        const pngBlob = await coverToPngBlob(cover.data, cover.mimeType);
+        if (pngBlob) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+        }
+      }
+    } catch {
+      // Internal clipboard already stores exact image bytes reliably on Android/Windows
+    }
+    onNotify('Pochette copiée — cliquez sur « Coller » sur une autre piste ou utilisez Ctrl+V.');
+  };
+
+  const handlePasteCover = useCallback(async () => {
+    if (!latestMetaRef.current.writable) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.read) {
+        try {
+          const items = await navigator.clipboard.read();
+          for (const clipItem of items) {
+            const imgType = clipItem.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const blob = await clipItem.getType(imgType);
+              await applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
+              return;
+            }
+          }
+        } catch {
+          // Clipboard read permission denied or no OS image -> fallback below
+        }
+      }
+
+      const txt = await readTextFromClipboardSafe();
+      if (txt && txt.trim().startsWith('data:image/')) {
+        const res = await fetch(txt.trim());
+        const blob = await res.blob();
+        await applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
+        return;
+      }
+
+      if (internalAudioClipboard.coverArt && internalAudioClipboard.coverArt.data.byteLength > 0) {
+        const { mimeType, data } = internalAudioClipboard.coverArt;
+        const cloned = new Uint8Array(data);
+        const nextMeta: AudioMetadata = {
+          ...latestMetaRef.current,
+          coverArt: {
+            mimeType,
+            data: cloned,
+            dataUrl: coverBytesToDataUrl(cloned, mimeType),
+          },
+        };
+        scheduleMetaAutoSave(nextMeta, true);
+        onNotify('Pochette collée et sauvegardée.');
+        return;
+      }
+
+      onNotify('Aucune image trouvée dans le presse-papiers. Copiez une image ou une pochette d’abord.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Impossible de coller cette image.');
+    }
+  }, [applyCoverImageBlob, onNotify, scheduleMetaAutoSave]);
+
+  const handleCopyAlbum = async () => {
+    const val = latestMetaRef.current.album || '';
+    if (!val.trim()) {
+      onNotify('Nom de l’album vide.');
+      return;
+    }
+    internalAudioClipboard.album = val;
+    persistInternalAudioTextClipboard();
+    await writeTextToClipboardSafe(val);
+    onNotify(`Album copié : « ${val} »`);
+  };
+
+  const handlePasteAlbum = async () => {
+    if (!latestMetaRef.current.writable) return;
+    const osText = await readTextFromClipboardSafe();
+    const valueToPaste =
+      osText !== null ? osText.replace(/[\r\n]+/g, ' ').trim() : internalAudioClipboard.album;
+    if (!valueToPaste) {
+      onNotify('Presse-papiers vide pour le nom de l’album.');
+      return;
+    }
+    const nextMeta: AudioMetadata = {
+      ...latestMetaRef.current,
+      album: valueToPaste,
+    };
+    scheduleMetaAutoSave(nextMeta, true);
+    onNotify('Nom de l’album collé et sauvegardé.');
+  };
+
+  const handleCopyLyrics = async () => {
+    const val = latestMetaRef.current.lyrics || '';
+    if (!val.trim()) {
+      onNotify('Paroles / Lyrics vides.');
+      return;
+    }
+    internalAudioClipboard.lyrics = val;
+    persistInternalAudioTextClipboard();
+    await writeTextToClipboardSafe(val);
+    onNotify('Paroles copiées dans le presse-papiers.');
+  };
+
+  const handlePasteLyrics = async () => {
+    if (!latestMetaRef.current.writable) return;
+    const osText = await readTextFromClipboardSafe();
+    const valueToPaste = osText !== null ? osText : internalAudioClipboard.lyrics;
+    if (!valueToPaste) {
+      onNotify('Presse-papiers vide pour les paroles.');
+      return;
+    }
+    setLyricsExpanded(true);
+    const nextMeta: AudioMetadata = {
+      ...latestMetaRef.current,
+      lyrics: valueToPaste,
+    };
+    scheduleMetaAutoSave(nextMeta, true);
+    onNotify('Paroles collées et sauvegardées.');
+  };
+
+  const handleWorkspacePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLElement>) => {
+      if (!selectedEntryRef.current || !latestMetaRef.current.writable) return;
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgItem = items.find((item) => item.type.startsWith('image/'));
+      if (imgItem) {
+        const blob = imgItem.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
+        }
+      }
+    },
+    [applyCoverImageBlob]
+  );
 
   const handleRemoveCover = () => {
     const nextMeta: AudioMetadata = {
@@ -581,9 +905,22 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   const codecLabel = CODEC_LABELS[meta.format] || 'AUDIO';
   const showMobileListOnly = !mobileEditingOpen;
+  const targetFileNameFromTitle = selectedEntry
+    ? buildTargetAudioFileName(selectedEntry.name, meta.title)
+    : '';
+  const displayedHeaderFileName =
+    selectedEntry && syncFilenameWithTitle && titleEditedRef.current && meta.title.trim()
+      ? targetFileNameFromTitle
+      : selectedEntry?.name || '';
+  const filenameDiffersFromTitle = Boolean(
+    selectedEntry &&
+      meta.writable &&
+      meta.title.trim() &&
+      targetFileNameFromTitle !== selectedEntry.name
+  );
 
   return (
-    <section className="pt-1 space-y-4">
+    <section className="pt-1 space-y-4" onPaste={handleWorkspacePaste}>
       <input
         ref={importAudioInputRef}
         type="file"
@@ -797,7 +1134,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       {meta.title.trim() || selectedEntry.name.replace(/\.[^.]+$/, '')}
                     </p>
                     <p className="text-[11px] text-slate-300 truncate">
-                      {codecLabel} · {selectedEntry.name}
+                      {codecLabel} · {displayedHeaderFileName}
                     </p>
                   </div>
                 </div>
@@ -821,7 +1158,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   <button
                     type="button"
                     disabled={saveStatus === 'loading' || saveStatus === 'saving' || !meta.writable}
-                    onClick={() => void performBinarySave(selectedEntry, latestMetaRef.current, forceAdminMode)}
+                    onClick={() =>
+                      void performBinarySave(
+                        selectedEntry,
+                        latestMetaRef.current,
+                        forceAdminMode,
+                        syncFilenameWithTitle
+                      )
+                    }
                     className="h-10 px-3 rounded-xl bg-[#0284C7] hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                   >
                     {saveStatus === 'saving' ? (
@@ -956,16 +1300,42 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                           : 'Aucune pochette intégrée — ajoutez une image pour l’afficher sur l’icône audio'}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
                         disabled={!meta.writable}
                         onClick={() => coverPickerInputRef.current?.click()}
-                        className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+                        className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
                       >
                         <ImagePlus className="w-3.5 h-3.5 text-sky-600" />
                         {meta.coverArt ? 'Changer pochette' : 'Ajouter pochette'}
                       </button>
+                      {meta.coverArt && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCover()}
+                          title="Copier la pochette"
+                          className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-slate-600" />
+                          Copier
+                        </button>
+                      )}
+                      {meta.writable && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteCover()}
+                          title="Coller une pochette depuis le presse-papiers"
+                          className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1 ${
+                            hasCopiedCover
+                              ? 'border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-700'
+                              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          <ClipboardPaste className="w-3.5 h-3.5 text-sky-600" />
+                          Coller
+                        </button>
+                      )}
                       {meta.coverArt && (
                         <button
                           type="button"
@@ -984,20 +1354,49 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
               {/* Clean Divider Metadata Form (inspired by Smart MP3 Tagger) */}
               <div className="divide-y divide-slate-200/80 px-4 sm:px-5 pb-4">
-                <label className="flex items-center justify-between gap-3 py-3.5">
-                  <div className="min-w-0 flex-1">
-                    <span className="block text-[11px] font-medium text-slate-400">Title</span>
-                    <input
-                      type="text"
-                      disabled={!meta.writable || saveStatus === 'loading'}
-                      value={meta.title}
-                      onChange={(e) => handleFieldChange('title', e.target.value)}
-                      placeholder="Titre de la piste"
-                      className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
-                    />
+                <div className="py-3.5 space-y-2">
+                  <label className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <span className="block text-[11px] font-medium text-slate-400">Title</span>
+                      <input
+                        type="text"
+                        disabled={!meta.writable || saveStatus === 'loading'}
+                        value={meta.title}
+                        onChange={(e) => handleFieldChange('title', e.target.value)}
+                        placeholder="Titre de la piste"
+                        className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
+                      />
+                    </div>
+                    <Type className="w-4 h-4 text-slate-500 shrink-0" />
+                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <label className="inline-flex items-center gap-1.5 text-slate-500 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={syncFilenameWithTitle}
+                        onChange={(e) => setSyncFilenameWithTitle(e.target.checked)}
+                        className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      Renommer aussi le fichier audio selon le titre
+                    </label>
+                    {filenameDiffersFromTitle && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void performBinarySave(
+                            selectedEntry,
+                            latestMetaRef.current,
+                            forceAdminMode,
+                            true
+                          )
+                        }
+                        className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 hover:bg-sky-100 font-semibold truncate max-w-full"
+                      >
+                        Renommer en « {targetFileNameFromTitle} »
+                      </button>
+                    )}
                   </div>
-                  <Type className="w-4 h-4 text-slate-500 shrink-0" />
-                </label>
+                </div>
 
                 <label className="flex items-center justify-between gap-3 py-3.5">
                   <div className="min-w-0 flex-1">
@@ -1044,10 +1443,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   <Users className="w-4 h-4 text-slate-500 shrink-0" />
                 </label>
 
-                <label className="flex items-center justify-between gap-3 py-3.5">
-                  <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 py-3.5">
+                  <label htmlFor="audio-album-input" className="min-w-0 flex-1">
                     <span className="block text-[11px] font-medium text-slate-400">Album</span>
                     <input
+                      id="audio-album-input"
                       type="text"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.album}
@@ -1055,9 +1455,31 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       placeholder="Nom de l'album"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
+                  </label>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAlbum()}
+                      title="Copier le nom de l'album"
+                      className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      Copier
+                    </button>
+                    {meta.writable && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePasteAlbum()}
+                        title="Coller le nom de l'album"
+                        className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-sky-700 inline-flex items-center gap-1"
+                      >
+                        <ClipboardPaste className="w-3 h-3" />
+                        Coller
+                      </button>
+                    )}
+                    <Disc3 className="w-4 h-4 text-slate-500 ml-1 shrink-0" />
                   </div>
-                  <Disc3 className="w-4 h-4 text-slate-500 shrink-0" />
-                </label>
+                </div>
 
                 <label className="flex items-center justify-between gap-3 py-3.5">
                   <div className="min-w-0 flex-1">
@@ -1109,24 +1531,55 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
                 {/* Lyrics Row (Click to edit) */}
                 <div className="py-3.5 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setLyricsExpanded((v) => !v)}
-                    className="w-full flex items-center justify-between gap-3 text-left"
-                  >
-                    <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLyricsExpanded((v) => {
+                          const next = !v;
+                          if (next) {
+                            window.setTimeout(() => lyricsTextareaRef.current?.focus(), 20);
+                          }
+                          return next;
+                        });
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
                       <span className="block text-[11px] font-medium text-slate-400">Lyrics</span>
-                      <span className="block text-sm sm:text-base font-medium text-slate-800 mt-0.5">
+                      <span className="block text-sm sm:text-base font-medium text-slate-800 mt-0.5 truncate">
                         {meta.lyrics.trim()
                           ? `${meta.lyrics.trim().slice(0, 60)}${meta.lyrics.trim().length > 60 ? '...' : ''}`
                           : 'Click to edit'}
                       </span>
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyLyrics()}
+                        title="Copier les paroles"
+                        className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copier
+                      </button>
+                      {meta.writable && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteLyrics()}
+                          title="Coller les paroles"
+                          className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-sky-700 inline-flex items-center gap-1"
+                        >
+                          <ClipboardPaste className="w-3 h-3" />
+                          Coller
+                        </button>
+                      )}
+                      <Captions className="w-4 h-4 text-slate-500 ml-1 shrink-0" />
                     </div>
-                    <Captions className="w-4 h-4 text-slate-500 shrink-0" />
-                  </button>
+                  </div>
 
                   {lyricsExpanded && (
                     <textarea
+                      ref={lyricsTextareaRef}
                       rows={5}
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.lyrics}

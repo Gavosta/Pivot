@@ -105,7 +105,9 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
     const extBadge = (() => {
       const dot = entry.name.lastIndexOf('.');
       if (dot > 0 && dot < entry.name.length - 1) {
-        return entry.name.slice(dot + 1, dot + 5).toUpperCase();
+        const rawExt = entry.name.slice(dot + 1).toUpperCase();
+        if (rawExt === 'TORRENT') return 'TORRENT';
+        return rawExt.slice(0, 4);
       }
       return '';
     })();
@@ -273,8 +275,10 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
             <div className="flex items-center justify-end pt-0.5">
               <span
                 className={`${
-                  isMiniTile ? 'text-[7px] px-1' : 'text-[8px] px-1 py-0.5'
+                  isMiniTile ? 'text-[7px] px-1' : 'text-[8px] px-1.5 py-0.5'
                 } font-bold uppercase rounded text-white ${
+                  badgeLabel.length > 5 ? 'tracking-normal' : 'tracking-wider'
+                } ${
                   isWord ? 'bg-blue-600' : 'bg-slate-600'
                 }`}
               >
@@ -309,7 +313,7 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
               isWord ? 'bg-blue-600' : 'bg-slate-500'
             }`}
           >
-            {badgeLabel.slice(0, 3)}
+            {badgeLabel === 'TORRENT' ? 'TORRENT' : badgeLabel.slice(0, 3)}
           </span>
         </div>
       );
@@ -328,11 +332,15 @@ export const FileThumbnail: React.FC<FileThumbnailProps> = React.memo(
         <span
           className={`${
             isCardTile
-              ? 'text-[8px] px-1.5 py-0.2 font-bold uppercase rounded text-white'
+              ? `${label.length > 5 ? 'text-[7.5px] px-1.5 tracking-normal' : 'text-[8px] px-1.5'} py-0.5 font-bold uppercase rounded text-white`
               : 'absolute -bottom-0.5 -right-0.5 text-[6px] px-0.5 font-bold uppercase rounded text-white'
           } ${bgClass}`}
         >
-          {isCardTile ? label : label.slice(0, 3)}
+          {isCardTile
+            ? label
+            : label === 'TORRENT'
+            ? 'TORRENT'
+            : label.slice(0, 3)}
         </span>
       ) : null;
 

@@ -447,11 +447,12 @@ export function generateTextSnippet(
       .map((l) => l.trim())
       .filter(Boolean)
       .slice(0, 5);
+    const rawExt = getFileExtensionLower(filename).toUpperCase();
     return {
       kind: 'doc-snippet',
       title: filename,
       lines: lines.length > 0 ? lines : ['Document texte'],
-      formatBadge: getFileExtensionLower(filename).toUpperCase().slice(0, 4) || 'TXT',
+      formatBadge: rawExt === 'TORRENT' ? 'TORRENT' : rawExt.slice(0, 4) || 'TXT',
     };
   } catch {
     return null;
