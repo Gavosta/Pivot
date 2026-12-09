@@ -5,11 +5,11 @@ import {
   Calendar,
   Captions,
   Check,
-  ClipboardPaste,
   Copy,
   Disc3,
   Hash,
   ImagePlus,
+  Layers,
   Loader2,
   Mic,
   Music,
@@ -24,6 +24,7 @@ import {
   Trash2,
   Type,
   Users,
+  X,
 } from 'lucide-react';
 import type { AudioMetadata, FileEntry } from '../types/files';
 import {
@@ -85,41 +86,16 @@ const CODEC_LABELS: Record<string, string> = {
 };
 
 const MAX_EDITABLE_AUDIO_BYTES = 140 * 1024 * 1024; // 140 MB
-const AUDIO_TEXT_CLIPBOARD_KEY = 'pivot_audio_text_clipboard_v1';
 
-const internalAudioClipboard: {
-  coverArt: { mimeType: string; data: Uint8Array } | null;
-  album: string;
-  lyrics: string;
-} = (() => {
-  let album = '';
-  let lyrics = '';
-  try {
-    const raw = window.localStorage.getItem(AUDIO_TEXT_CLIPBOARD_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { album?: string; lyrics?: string };
-      album = typeof parsed.album === 'string' ? parsed.album : '';
-      lyrics = typeof parsed.lyrics === 'string' ? parsed.lyrics : '';
-    }
-  } catch {
-    // Ignore storage read failure
-  }
-  return { coverArt: null, album, lyrics };
-})();
-
-function persistInternalAudioTextClipboard(): void {
-  try {
-    window.localStorage.setItem(
-      AUDIO_TEXT_CLIPBOARD_KEY,
-      JSON.stringify({
-        album: internalAudioClipboard.album,
-        lyrics: internalAudioClipboard.lyrics,
-      })
-    );
-  } catch {
-    // Ignore storage quota failure
-  }
+interface CopiedAudioCover {
+  mimeType: string;
+  data: Uint8Array;
+  dataUrl: string;
+  sourceTrackId: string;
+  sourceName: string;
 }
+
+let sharedCopiedAudioCover: CopiedAudioCover | null = null;
 
 function buildTargetAudioFileName(currentFileName: string, titleValue: string): string {
   const cleanTitle = titleValue
@@ -185,45 +161,6 @@ async function normalizeCoverImageBytes(file: Blob): Promise<{
   return { data: raw, mimeType: detectedMime };
 }
 
-async function writeTextToClipboardSafe(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fallback to execCommand below
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-async function readTextFromClipboardSafe(): Promise<string | null> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-    try {
-      const txt = await navigator.clipboard.readText();
-      if (typeof txt === 'string' && txt.length > 0) {
-        return txt;
-      }
-    } catch {
-      // Permission blocked or unsupported; caller falls back to internal clipboard
-    }
-  }
-  return null;
-}
-
 async function coverToPngBlob(data: Uint8Array, mimeType: string): Promise<Blob | null> {
   const srcBlob = new Blob([new Uint8Array(data)], { type: mimeType || 'image/jpeg' });
   if (mimeType === 'image/png') return srcBlob;
@@ -286,10 +223,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [wasElevatedSave, setWasElevatedSave] = useState(false);
 
-  const [lyricsExpanded, setLyricsExpanded] = useState(false);
   const [mobileEditingOpen, setMobileEditingOpen] = useState<boolean>(() => Boolean(initialEntry));
   const [syncFilenameWithTitle, setSyncFilenameWithTitle] = useState(true);
-  const [hasCopiedCover, setHasCopiedCover] = useState(() => Boolean(internalAudioClipboard.coverArt));
+  const [copiedCover, setCopiedCover] = useState<CopiedAudioCover | null>(
+    () => sharedCopiedAudioCover
+  );
+  const [applyCoverModalOpen, setApplyCoverModalOpen] = useState(false);
+  const [applyCoverSearch, setApplyCoverSearch] = useState('');
+  const [applyCoverTargetIds, setApplyCoverTargetIds] = useState<Set<string>>(() => new Set());
+  const [applyingCoverProgress, setApplyingCoverProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
 
   // Admin privilege controls
   const [windowsAdmin, setWindowsAdmin] = useState<{
@@ -315,7 +260,6 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const titleEditedRef = useRef(false);
   const importAudioInputRef = useRef<HTMLInputElement | null>(null);
   const coverPickerInputRef = useRef<HTMLInputElement | null>(null);
-  const lyricsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const thumbnailRefreshTickRef = useRef(0);
   const [thumbnailBustMap, setThumbnailBustMap] = useState<Record<string, number>>({});
 
@@ -433,7 +377,6 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     setSaveError(null);
     setLastSavedAt(null);
     setWasElevatedSave(false);
-    setLyricsExpanded(false);
     stopAudioPlayback();
 
     let cancelled = false;
@@ -466,9 +409,6 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         const parsed = parseAudioMetadata(bytes, entry.name);
         setMeta(parsed);
         latestMetaRef.current = parsed;
-        if (parsed.lyrics.trim().length > 0) {
-          setLyricsExpanded(true);
-        }
         setSaveStatus(parsed.writable ? 'idle' : 'readonly');
         if (!parsed.writable) {
           setSaveError(
@@ -698,141 +638,170 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   const handleCopyCover = async () => {
     const cover = latestMetaRef.current.coverArt;
-    if (!cover || cover.data.byteLength === 0) {
+    const current = selectedEntryRef.current;
+    if (!cover || cover.data.byteLength === 0 || !current) {
       onNotify('Aucune pochette à copier sur cette piste.');
       return;
     }
-    internalAudioClipboard.coverArt = {
+    const cloned = new Uint8Array(cover.data);
+    const nextCopied: CopiedAudioCover = {
       mimeType: cover.mimeType,
-      data: new Uint8Array(cover.data),
+      data: cloned,
+      dataUrl: coverBytesToDataUrl(cloned, cover.mimeType),
+      sourceTrackId: current.id,
+      sourceName: current.name,
     };
-    setHasCopiedCover(true);
+    sharedCopiedAudioCover = nextCopied;
+    setCopiedCover(nextCopied);
     try {
       if (
         typeof navigator !== 'undefined' &&
         navigator.clipboard?.write &&
         typeof ClipboardItem !== 'undefined'
       ) {
-        const pngBlob = await coverToPngBlob(cover.data, cover.mimeType);
+        const pngBlob = await coverToPngBlob(cloned, cover.mimeType);
         if (pngBlob) {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
         }
       }
     } catch {
-      // Internal clipboard already stores exact image bytes reliably on Android/Windows
+      // Copied cover remains stored in Pivot for cross-track application
     }
-    onNotify('Pochette copiée — cliquez sur « Coller » sur une autre piste ou utilisez Ctrl+V.');
+    onNotify('Pochette copiée — appliquez-la sur une autre piste ou sur plusieurs pistes.');
   };
 
-  const handlePasteCover = useCallback(async () => {
-    if (!latestMetaRef.current.writable) return;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.read) {
-        try {
-          const items = await navigator.clipboard.read();
-          for (const clipItem of items) {
-            const imgType = clipItem.types.find((t) => t.startsWith('image/'));
-            if (imgType) {
-              const blob = await clipItem.getType(imgType);
-              await applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
-              return;
-            }
-          }
-        } catch {
-          // Clipboard read permission denied or no OS image -> fallback below
+  const handleApplyCopiedCoverToCurrent = () => {
+    if (!copiedCover || !latestMetaRef.current.writable) return;
+    const cloned = new Uint8Array(copiedCover.data);
+    const nextMeta: AudioMetadata = {
+      ...latestMetaRef.current,
+      coverArt: {
+        mimeType: copiedCover.mimeType,
+        data: cloned,
+        dataUrl: coverBytesToDataUrl(cloned, copiedCover.mimeType),
+      },
+    };
+    scheduleMetaAutoSave(nextMeta, true);
+    onNotify('Pochette appliquée et enregistrée sur cette piste.');
+  };
+
+  const handleOpenApplyCoverModal = () => {
+    if (!copiedCover) return;
+    setApplyCoverSearch('');
+    setApplyCoverTargetIds(new Set());
+    setApplyCoverModalOpen(true);
+  };
+
+  const handleConfirmApplyCoverToTracks = async () => {
+    if (!copiedCover || applyCoverTargetIds.size === 0 || applyingCoverProgress) return;
+    const targets = allTrackCandidates.filter((t) => applyCoverTargetIds.has(t.id));
+    if (targets.length === 0) return;
+
+    setApplyingCoverProgress({ done: 0, total: targets.length });
+    let appliedCount = 0;
+    let skippedCount = 0;
+    let needsPermission = false;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const track = targets[i];
+      try {
+        if (track.size > MAX_EDITABLE_AUDIO_BYTES) {
+          skippedCount += 1;
+          setApplyingCoverProgress({ done: i + 1, total: targets.length });
+          continue;
         }
-      }
-
-      const txt = await readTextFromClipboardSafe();
-      if (txt && txt.trim().startsWith('data:image/')) {
-        const res = await fetch(txt.trim());
-        const blob = await res.blob();
-        await applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
-        return;
-      }
-
-      if (internalAudioClipboard.coverArt && internalAudioClipboard.coverArt.data.byteLength > 0) {
-        const { mimeType, data } = internalAudioClipboard.coverArt;
-        const cloned = new Uint8Array(data);
-        const nextMeta: AudioMetadata = {
-          ...latestMetaRef.current,
+        const raw =
+          selectedEntryRef.current?.id === track.id && rawBytesRef.current
+            ? rawBytesRef.current
+            : await readTrackBytes(track);
+        if (!raw || raw.byteLength === 0) {
+          skippedCount += 1;
+          setApplyingCoverProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+        const parsed = parseAudioMetadata(raw, track.name);
+        if (!parsed.writable) {
+          skippedCount += 1;
+          setApplyingCoverProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+        const cloned = new Uint8Array(copiedCover.data);
+        const updatedMeta: AudioMetadata = {
+          ...parsed,
           coverArt: {
-            mimeType,
+            mimeType: copiedCover.mimeType,
             data: cloned,
-            dataUrl: coverBytesToDataUrl(cloned, mimeType),
+            dataUrl: coverBytesToDataUrl(cloned, copiedCover.mimeType),
           },
         };
-        scheduleMetaAutoSave(nextMeta, true);
-        onNotify('Pochette collée et sauvegardée.');
-        return;
+        const updatedBytes = writeAudioMetadata(raw, track.name, updatedMeta);
+        const saveRes = await saveAudioMetadataBytesToEntry(track, updatedBytes, {
+          forceAdmin: forceAdminMode,
+        });
+        if (saveRes.needsAllFilesAccess) {
+          needsPermission = true;
+          break;
+        }
+
+        if (selectedEntryRef.current?.id === track.id) {
+          rawBytesRef.current = updatedBytes;
+          setMeta(updatedMeta);
+          latestMetaRef.current = updatedMeta;
+          selectedEntryRef.current = saveRes.entry;
+          setSelectedEntry(saveRes.entry);
+          setSaveStatus('saved');
+          setLastSavedAt(Date.now());
+        }
+
+        invalidateThumbnailCache(track.id);
+        if (saveRes.entry.id !== track.id) {
+          invalidateThumbnailCache(saveRes.entry.id);
+        }
+        thumbnailRefreshTickRef.current += 1;
+        const tick = thumbnailRefreshTickRef.current;
+        setThumbnailBustMap((prev) => ({ ...prev, [saveRes.entry.id]: tick }));
+        onEntryUpdated(saveRes.entry, track.id);
+        appliedCount += 1;
+      } catch {
+        skippedCount += 1;
       }
-
-      onNotify('Aucune image trouvée dans le presse-papiers. Copiez une image ou une pochette d’abord.');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Impossible de coller cette image.');
+      setApplyingCoverProgress({ done: i + 1, total: targets.length });
     }
-  }, [applyCoverImageBlob, onNotify, scheduleMetaAutoSave]);
 
-  const handleCopyAlbum = async () => {
-    const val = latestMetaRef.current.album || '';
-    if (!val.trim()) {
-      onNotify('Nom de l’album vide.');
+    setApplyingCoverProgress(null);
+    setApplyCoverModalOpen(false);
+    if (needsPermission) {
+      onNotify(
+        'Autorisation d’accès complet aux fichiers requise sur mobile pour modifier ces pistes.'
+      );
       return;
     }
-    internalAudioClipboard.album = val;
-    persistInternalAudioTextClipboard();
-    await writeTextToClipboardSafe(val);
-    onNotify(`Album copié : « ${val} »`);
+    if (skippedCount > 0) {
+      onNotify(
+        `Pochette appliquée sur ${appliedCount} piste(s) (${skippedCount} ignorée(s) / lecture seule).`
+      );
+    } else {
+      onNotify(`Pochette appliquée sur ${appliedCount} piste(s) audio.`);
+    }
   };
 
-  const handlePasteAlbum = async () => {
-    if (!latestMetaRef.current.writable) return;
-    const osText = await readTextFromClipboardSafe();
-    const valueToPaste =
-      osText !== null ? osText.replace(/[\r\n]+/g, ' ').trim() : internalAudioClipboard.album;
-    if (!valueToPaste) {
-      onNotify('Presse-papiers vide pour le nom de l’album.');
-      return;
-    }
-    const nextMeta: AudioMetadata = {
-      ...latestMetaRef.current,
-      album: valueToPaste,
-    };
-    scheduleMetaAutoSave(nextMeta, true);
-    onNotify('Nom de l’album collé et sauvegardé.');
-  };
-
-  const handleCopyLyrics = async () => {
-    const val = latestMetaRef.current.lyrics || '';
-    if (!val.trim()) {
-      onNotify('Paroles / Lyrics vides.');
-      return;
-    }
-    internalAudioClipboard.lyrics = val;
-    persistInternalAudioTextClipboard();
-    await writeTextToClipboardSafe(val);
-    onNotify('Paroles copiées dans le presse-papiers.');
-  };
-
-  const handlePasteLyrics = async () => {
-    if (!latestMetaRef.current.writable) return;
-    const osText = await readTextFromClipboardSafe();
-    const valueToPaste = osText !== null ? osText : internalAudioClipboard.lyrics;
-    if (!valueToPaste) {
-      onNotify('Presse-papiers vide pour les paroles.');
-      return;
-    }
-    setLyricsExpanded(true);
-    const nextMeta: AudioMetadata = {
-      ...latestMetaRef.current,
-      lyrics: valueToPaste,
-    };
-    scheduleMetaAutoSave(nextMeta, true);
-    onNotify('Paroles collées et sauvegardées.');
+  const handleClearCopiedCover = () => {
+    sharedCopiedAudioCover = null;
+    setCopiedCover(null);
   };
 
   const handleWorkspacePaste = useCallback(
     (e: React.ClipboardEvent<HTMLElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (!selectedEntryRef.current || !latestMetaRef.current.writable) return;
       const items = Array.from(e.clipboardData?.items || []);
       const imgItem = items.find((item) => item.type.startsWith('image/'));
@@ -902,6 +871,24 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       setMobileEditingOpen(true);
     }
   };
+
+  const allTrackCandidates = useMemo(() => {
+    const map = new Map<string, FileEntry>();
+    if (selectedEntry) map.set(selectedEntry.id, selectedEntry);
+    for (const f of audioFiles) {
+      if (!f.trashed) map.set(f.id, f);
+    }
+    return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
+  }, [audioFiles, selectedEntry]);
+
+  const applyCoverModalTracks = useMemo(() => {
+    const q = applyCoverSearch.trim().toLowerCase();
+    return allTrackCandidates.filter(
+      (t) =>
+        t.id !== copiedCover?.sourceTrackId &&
+        (!q || t.name.toLowerCase().includes(q))
+    );
+  }, [allTrackCandidates, applyCoverSearch, copiedCover?.sourceTrackId]);
 
   const codecLabel = CODEC_LABELS[meta.format] || 'AUDIO';
   const showMobileListOnly = !mobileEditingOpen;
@@ -1314,26 +1301,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleCopyCover()}
-                          title="Copier la pochette"
-                          className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1"
+                          title="Copier cette pochette pour l'appliquer à d'autres pistes"
+                          className="h-8 px-2.5 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-xs font-semibold text-sky-700 flex items-center gap-1"
                         >
-                          <Copy className="w-3.5 h-3.5 text-slate-600" />
-                          Copier
-                        </button>
-                      )}
-                      {meta.writable && (
-                        <button
-                          type="button"
-                          onClick={() => void handlePasteCover()}
-                          title="Coller une pochette depuis le presse-papiers"
-                          className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1 ${
-                            hasCopiedCover
-                              ? 'border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-700'
-                              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          <ClipboardPaste className="w-3.5 h-3.5 text-sky-600" />
-                          Coller
+                          <Copy className="w-3.5 h-3.5" />
+                          Copier pochette
                         </button>
                       )}
                       {meta.coverArt && (
@@ -1350,6 +1322,53 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {copiedCover && (
+                  <div className="rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={copiedCover.dataUrl}
+                        alt={copiedCover.sourceName}
+                        className="w-8 h-8 rounded-lg object-cover border border-sky-200 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold text-sky-950 truncate">
+                          Pochette copiée · prête à appliquer
+                        </p>
+                        <p className="text-[10.5px] text-sky-700 truncate">
+                          Source : {copiedCover.sourceName}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      {meta.writable && selectedEntry.id !== copiedCover.sourceTrackId && (
+                        <button
+                          type="button"
+                          onClick={handleApplyCopiedCoverToCurrent}
+                          className="h-7 px-2.5 rounded-lg bg-[#0284C7] hover:bg-sky-700 text-white text-[11px] font-semibold"
+                        >
+                          Appliquer sur cette piste
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleOpenApplyCoverModal}
+                        className="h-7 px-2.5 rounded-lg border border-sky-300 bg-white hover:bg-sky-100 text-sky-800 text-[11px] font-semibold inline-flex items-center gap-1"
+                      >
+                        <Layers className="w-3 h-3" />
+                        Appliquer à d’autres pistes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearCopiedCover}
+                        aria-label="Effacer la pochette copiée"
+                        className="w-7 h-7 rounded-lg text-slate-500 hover:text-slate-700 hover:bg-sky-100 flex items-center justify-center"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Clean Divider Metadata Form (inspired by Smart MP3 Tagger) */}
@@ -1443,11 +1462,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   <Users className="w-4 h-4 text-slate-500 shrink-0" />
                 </label>
 
-                <div className="flex items-center justify-between gap-2 py-3.5">
-                  <label htmlFor="audio-album-input" className="min-w-0 flex-1">
+                <label className="flex items-center justify-between gap-3 py-3.5">
+                  <div className="min-w-0 flex-1">
                     <span className="block text-[11px] font-medium text-slate-400">Album</span>
                     <input
-                      id="audio-album-input"
                       type="text"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.album}
@@ -1455,31 +1473,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       placeholder="Nom de l'album"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
-                  </label>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyAlbum()}
-                      title="Copier le nom de l'album"
-                      className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
-                    >
-                      <Copy className="w-3 h-3" />
-                      Copier
-                    </button>
-                    {meta.writable && (
-                      <button
-                        type="button"
-                        onClick={() => void handlePasteAlbum()}
-                        title="Coller le nom de l'album"
-                        className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-sky-700 inline-flex items-center gap-1"
-                      >
-                        <ClipboardPaste className="w-3 h-3" />
-                        Coller
-                      </button>
-                    )}
-                    <Disc3 className="w-4 h-4 text-slate-500 ml-1 shrink-0" />
                   </div>
-                </div>
+                  <Disc3 className="w-4 h-4 text-slate-500 shrink-0" />
+                </label>
 
                 <label className="flex items-center justify-between gap-3 py-3.5">
                   <div className="min-w-0 flex-1">
@@ -1529,71 +1525,178 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   </label>
                 </div>
 
-                {/* Lyrics Row (Click to edit) */}
+                {/* Lyrics Row (Always directly editable & pasteable from browser/OS clipboard) */}
                 <div className="py-3.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLyricsExpanded((v) => {
-                          const next = !v;
-                          if (next) {
-                            window.setTimeout(() => lyricsTextareaRef.current?.focus(), 20);
-                          }
-                          return next;
-                        });
-                      }}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <span className="block text-[11px] font-medium text-slate-400">Lyrics</span>
-                      <span className="block text-sm sm:text-base font-medium text-slate-800 mt-0.5 truncate">
-                        {meta.lyrics.trim()
-                          ? `${meta.lyrics.trim().slice(0, 60)}${meta.lyrics.trim().length > 60 ? '...' : ''}`
-                          : 'Click to edit'}
-                      </span>
-                    </button>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyLyrics()}
-                        title="Copier les paroles"
-                        className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
-                      >
-                        <Copy className="w-3 h-3" />
-                        Copier
-                      </button>
-                      {meta.writable && (
-                        <button
-                          type="button"
-                          onClick={() => void handlePasteLyrics()}
-                          title="Coller les paroles"
-                          className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-sky-700 inline-flex items-center gap-1"
-                        >
-                          <ClipboardPaste className="w-3 h-3" />
-                          Coller
-                        </button>
-                      )}
-                      <Captions className="w-4 h-4 text-slate-500 ml-1 shrink-0" />
-                    </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="block text-[11px] font-medium text-slate-400">Lyrics</span>
+                    <Captions className="w-4 h-4 text-slate-500 shrink-0" />
                   </div>
-
-                  {lyricsExpanded && (
-                    <textarea
-                      ref={lyricsTextareaRef}
-                      rows={5}
-                      disabled={!meta.writable || saveStatus === 'loading'}
-                      value={meta.lyrics}
-                      onChange={(e) => handleFieldChange('lyrics', e.target.value)}
-                      placeholder="Paroles / Lyrics de la chanson..."
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white disabled:opacity-60"
-                    />
-                  )}
+                  <textarea
+                    rows={meta.lyrics.trim() ? 6 : 3}
+                    disabled={!meta.writable || saveStatus === 'loading'}
+                    value={meta.lyrics}
+                    onChange={(e) => handleFieldChange('lyrics', e.target.value)}
+                    placeholder="Coller ou saisir les paroles / lyrics de la chanson..."
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white disabled:opacity-60 resize-y"
+                  />
                 </div>
               </div>
             </div>
           )}
         </div>
       </div>
+
+      {/* Multi-Track Cover Art Apply Modal */}
+      {applyCoverModalOpen && copiedCover && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"
+          onClick={() => {
+            if (!applyingCoverProgress) setApplyCoverModalOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-3 bg-slate-50">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src={copiedCover.dataUrl}
+                  alt={copiedCover.sourceName}
+                  className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
+                />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    Appliquer la pochette à d’autres pistes
+                  </h3>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    Copiée depuis : {copiedCover.sourceName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(applyingCoverProgress)}
+                onClick={() => setApplyCoverModalOpen(false)}
+                className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-200/70 flex items-center justify-center shrink-0 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 border-b border-slate-100 space-y-2">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={applyCoverSearch}
+                  onChange={(e) => setApplyCoverSearch(e.target.value)}
+                  placeholder="Filtrer les pistes audio..."
+                  className="w-full h-9 pl-9 pr-3 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white"
+                />
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-500">
+                  {applyCoverTargetIds.size} piste(s) sélectionnée(s)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setApplyCoverTargetIds(new Set(applyCoverModalTracks.map((t) => t.id)))
+                    }
+                    className="text-sky-700 hover:underline font-semibold"
+                  >
+                    Tout sélectionner
+                  </button>
+                  {applyCoverTargetIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setApplyCoverTargetIds(new Set())}
+                      className="text-slate-500 hover:underline font-medium"
+                    >
+                      Désélectionner
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              {applyCoverModalTracks.length === 0 ? (
+                <p className="p-6 text-center text-xs text-slate-500">
+                  Aucune autre piste audio disponible.
+                </p>
+              ) : (
+                applyCoverModalTracks.map((track) => {
+                  const checked = applyCoverTargetIds.has(track.id);
+                  return (
+                    <label
+                      key={track.id}
+                      className={`px-3.5 py-2.5 flex items-center gap-3 cursor-pointer transition-colors ${
+                        checked ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={Boolean(applyingCoverProgress)}
+                        onChange={(e) => {
+                          setApplyCoverTargetIds((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(track.id);
+                            else next.delete(track.id);
+                            return next;
+                          });
+                        }}
+                        className="rounded border-slate-300 text-sky-600 focus:ring-sky-500 shrink-0"
+                      />
+                      <FileThumbnail entry={track} variant="compact" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                          {track.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {formatBytes(track.size)} · {formatDateRelative(track.modifiedAt)}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(applyingCoverProgress)}
+                onClick={() => setApplyCoverModalOpen(false)}
+                className="h-9 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 text-xs font-semibold disabled:opacity-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={applyCoverTargetIds.size === 0 || Boolean(applyingCoverProgress)}
+                onClick={() => void handleConfirmApplyCoverToTracks()}
+                className="h-9 px-4 rounded-xl bg-[#0284C7] hover:bg-sky-700 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {applyingCoverProgress ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Application {applyingCoverProgress.done}/{applyingCoverProgress.total}...
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    Appliquer ({applyCoverTargetIds.size})
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

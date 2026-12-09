@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -328,6 +328,25 @@ async function createWindow() {
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
+    }
+  });
+
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const template = [];
+    if (params.isEditable) {
+      template.push(
+        { label: 'Couper', role: 'cut', enabled: Boolean(params.editFlags?.canCut) },
+        { label: 'Copier', role: 'copy', enabled: Boolean(params.editFlags?.canCopy) },
+        { label: 'Coller', role: 'paste', enabled: Boolean(params.editFlags?.canPaste) },
+        { type: 'separator' },
+        { label: 'Tout sélectionner', role: 'selectAll', enabled: Boolean(params.editFlags?.canSelectAll) }
+      );
+    } else if (params.selectionText && params.selectionText.trim().length > 0) {
+      template.push({ label: 'Copier', role: 'copy' });
+    }
+    if (template.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
+      const ctxMenu = Menu.buildFromTemplate(template);
+      ctxMenu.popup({ window: mainWindow });
     }
   });
 
