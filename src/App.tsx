@@ -114,6 +114,7 @@ import {
   readMobileFileBytes,
   renameDesktopPath,
   renameMobilePath,
+  statDesktopPaths,
   subscribeToDeviceChanges,
   syncAndroidDevice,
   syncLinkedWebFolders,
@@ -243,6 +244,31 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ExplorerTab>('local');
   const [browseView, setBrowseView] = useState<BrowseView>({ kind: 'home' });
   const [editingAudioEntry, setEditingAudioEntry] = useState<FileEntry | null>(null);
+  const [importedDesktopAudio, setImportedDesktopAudio] = useState<FileEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem('pivot_imported_desktop_audio_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter(
+            (item): item is FileEntry =>
+              Boolean(item && typeof item.id === 'string' && typeof item.name === 'string')
+          )
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'pivot_imported_desktop_audio_v1',
+        JSON.stringify(importedDesktopAudio)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [importedDesktopAudio]);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [signatures, setSignatures] = useState<SavedSignature[]>([]);
   const [networks, setNetworks] = useState<NetworkConnection[]>([]);
@@ -2945,6 +2971,8 @@ export default function App() {
           createdAt: item.modifiedAt || nowTs,
           modifiedAt: item.modifiedAt || nowTs,
           trashed: false,
+          source: 'desktop-device',
+          devicePath: item.path,
         };
         setDesktopEditSession({
           syntheticId,
@@ -9759,9 +9787,26 @@ export default function App() {
         ) : activeTab === 'audio_edit' ? (
           /* AUDIO EDIT TAB */
           <AudioEditorTab
-            audioFiles={files.filter(
-              (f) => !f.trashed && f.kind === 'audio' && !isCrucialDeviceOrSystemFile(f)
-            )}
+            audioFiles={(() => {
+              const baseAudio = files.filter(
+                (f) => !f.trashed && f.kind === 'audio' && !isCrucialDeviceOrSystemFile(f)
+              );
+              if (importedDesktopAudio.length === 0) return baseAudio;
+              const seenIds = new Set(baseAudio.map((f) => f.id));
+              const seenPaths = new Set(
+                baseAudio
+                  .map((f) => f.devicePath?.replace(/\\/g, '/').toLowerCase())
+                  .filter((p): p is string => Boolean(p))
+              );
+              const extras = importedDesktopAudio.filter((f) => {
+                if (f.trashed || isCrucialDeviceOrSystemFile(f)) return false;
+                if (seenIds.has(f.id)) return false;
+                const normPath = f.devicePath?.replace(/\\/g, '/').toLowerCase();
+                if (normPath && seenPaths.has(normPath)) return false;
+                return true;
+              });
+              return [...extras, ...baseAudio];
+            })()}
             initialEntry={editingAudioEntry}
             onClearInitialEntry={() => setEditingAudioEntry(null)}
             isDesktopApp={isElectronDesktop()}
@@ -9776,17 +9821,134 @@ export default function App() {
             }}
             onImportAudioFiles={async (selectedFiles) => {
               let lastSaved: FileEntry | null = null;
+              const isDesktop =
+                isElectronDesktop() || (await probeDesktopBridgeAvailability());
+              const importedDesktopBatch: FileEntry[] = [];
+              let savedToIdb = false;
+
               for (const file of selectedFiles) {
+                if (isDesktop) {
+                  const nativePath =
+                    typeof window !== 'undefined'
+                      ? window.pivotDesktop?.getPathForFile?.(file) || ''
+                      : '';
+                  if (nativePath) {
+                    const normNative = nativePath.replace(/\\/g, '/').toLowerCase();
+                    const existingIndexed = filesRef.current.find(
+                      (f) =>
+                        !f.trashed &&
+                        f.devicePath &&
+                        f.devicePath.replace(/\\/g, '/').toLowerCase() === normNative
+                    );
+                    if (existingIndexed) {
+                      lastSaved =
+                        existingIndexed.kind === 'audio'
+                          ? existingIndexed
+                          : { ...existingIndexed, kind: 'audio' };
+                      importedDesktopBatch.push(lastSaved);
+                      continue;
+                    }
+
+                    const statted = await statDesktopPaths([nativePath]).catch(() => []);
+                    const info = statted[0];
+                    const nowTs = Date.now();
+                    const parentDir = nativePath.replace(/[\\/][^\\/]+$/, '');
+                    const parentFolderName =
+                      parentDir.split(/[\\/]/).filter(Boolean).pop() || parentDir;
+                    const desktopEntry: FileEntry = {
+                      id: `desktop-fs::${nativePath}`,
+                      name: info?.name || file.name,
+                      parentId: ROOT_IDS.MUSIC,
+                      kind: 'audio',
+                      size: info?.size ?? file.size,
+                      mimeType: info?.mimeType || file.type || 'audio/mpeg',
+                      createdAt: info?.modifiedAt || file.lastModified || nowTs,
+                      modifiedAt: info?.modifiedAt || file.lastModified || nowTs,
+                      trashed: false,
+                      source: 'desktop-device',
+                      devicePath: nativePath,
+                      parentFolderName,
+                    };
+                    importedDesktopBatch.push(desktopEntry);
+                    lastSaved = desktopEntry;
+                    continue;
+                  }
+
+                  const buf = new Uint8Array(await file.arrayBuffer());
+                  const musicFolder =
+                    desktopUserFolders.find((uf) => uf.key === 'music') ||
+                    desktopUserFolders[0];
+                  if (musicFolder?.path) {
+                    const destPath = joinDesktopFsPath(musicFolder.path, file.name);
+                    await writeDesktopFileBytes(destPath, buf);
+                    const nowTs = Date.now();
+                    const desktopEntry: FileEntry = {
+                      id: `desktop-fs::${destPath}`,
+                      name: file.name,
+                      parentId: ROOT_IDS.MUSIC,
+                      kind: 'audio',
+                      size: buf.byteLength,
+                      mimeType: file.type || 'audio/mpeg',
+                      createdAt: file.lastModified || nowTs,
+                      modifiedAt: nowTs,
+                      trashed: false,
+                      source: 'desktop-device',
+                      devicePath: destPath,
+                      parentFolderName: musicFolder.label || 'Musique',
+                    };
+                    importedDesktopBatch.push(desktopEntry);
+                    lastSaved = desktopEntry;
+                    continue;
+                  }
+
+                  lastSaved = await saveNewFile({
+                    name: file.name,
+                    parentId: ROOT_IDS.MUSIC,
+                    mimeType: file.type,
+                    kind: 'audio',
+                    data: buf,
+                  });
+                  savedToIdb = true;
+                  continue;
+                }
+
                 const buf = new Uint8Array(await file.arrayBuffer());
                 lastSaved = await saveNewFile({
                   name: file.name,
-                  parentId: ROOT_IDS.PRIMARY,
+                  parentId: ROOT_IDS.MUSIC,
                   mimeType: file.type,
                   kind: 'audio',
                   data: buf,
                 });
+                savedToIdb = true;
               }
-              await refreshData();
+
+              if (importedDesktopBatch.length > 0) {
+                setImportedDesktopAudio((prev) => {
+                  const next = [...prev];
+                  for (const item of importedDesktopBatch) {
+                    const normPath = item.devicePath?.replace(/\\/g, '/').toLowerCase();
+                    const idx = next.findIndex(
+                      (existing) =>
+                        existing.id === item.id ||
+                        (normPath &&
+                          existing.devicePath?.replace(/\\/g, '/').toLowerCase() ===
+                            normPath)
+                    );
+                    if (idx >= 0) {
+                      next[idx] = item;
+                    } else {
+                      next.unshift(item);
+                    }
+                  }
+                  return next;
+                });
+              }
+
+              if (savedToIdb) {
+                await refreshData();
+              }
+
               if (lastSaved) {
                 notify(
                   selectedFiles.length > 1
@@ -9798,6 +9960,12 @@ export default function App() {
             }}
             onEntryUpdated={(updated, previousId) => {
               const targetId = previousId || updated.id;
+              const oldDesktopPath = targetId.startsWith('desktop-fs::')
+                ? targetId.slice('desktop-fs::'.length)
+                : updated.devicePath;
+              const normOldPath = oldDesktopPath?.replace(/\\/g, '/').toLowerCase();
+              const normNewPath = updated.devicePath?.replace(/\\/g, '/').toLowerCase();
+
               setFiles((prev) => {
                 const exists = prev.some(
                   (f) => f.id === targetId || f.id === updated.id
@@ -9807,15 +9975,29 @@ export default function App() {
                   f.id === targetId || f.id === updated.id ? updated : f
                 );
               });
+              setImportedDesktopAudio((prev) => {
+                let changed = false;
+                const next = prev.map((f) => {
+                  const normFPath = f.devicePath?.replace(/\\/g, '/').toLowerCase();
+                  if (
+                    f.id === targetId ||
+                    f.id === updated.id ||
+                    (normOldPath && normFPath === normOldPath) ||
+                    (normNewPath && normFPath === normNewPath)
+                  ) {
+                    changed = true;
+                    return updated;
+                  }
+                  return f;
+                });
+                return changed ? next : prev;
+              });
               setDesktopDriveState((prev) => {
                 if (!prev) return prev;
-                const oldPath = targetId.startsWith('desktop-fs::')
-                  ? targetId.slice('desktop-fs::'.length)
-                  : updated.devicePath;
-                if (!oldPath) return prev;
+                if (!oldDesktopPath) return prev;
                 let changed = false;
                 const nextItems = prev.items.map((it) => {
-                  if (it.path === oldPath || it.path === updated.devicePath) {
+                  if (it.path === oldDesktopPath || it.path === updated.devicePath) {
                     changed = true;
                     return {
                       ...it,

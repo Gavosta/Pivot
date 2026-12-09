@@ -182,7 +182,7 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
     return 'image';
   }
   if (
-    /\.(mp3|wav|ogg|opus|m4a|flac|aac|wma|aiff|midi?|amr)$/.test(lower) ||
+    /\.(mp3|wav|wave|ogg|oga|opus|m4a|m4b|flac|aac|wma|aiff?|midi?|amr)$/.test(lower) ||
     mimeType.startsWith('audio/')
   ) {
     return 'audio';

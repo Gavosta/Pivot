@@ -52,11 +52,17 @@ const MIME_TYPES = {
   '.webm': 'video/webm',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
+  '.wave': 'audio/wav',
   '.flac': 'audio/flac',
   '.m4a': 'audio/mp4',
+  '.m4b': 'audio/mp4',
   '.aac': 'audio/aac',
   '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
   '.opus': 'audio/opus',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.wma': 'audio/x-ms-wma',
   '.zip': 'application/zip',
   '.rar': 'application/vnd.rar',
   '.7z': 'application/x-7z-compressed',
@@ -693,7 +699,7 @@ function classifyExtKind(fileName) {
   const ext = path.extname(fileName).toLowerCase();
   if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic'].includes(ext)) return 'image';
   if (['.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v'].includes(ext)) return 'video';
-  if (['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg'].includes(ext)) return 'audio';
+  if (['.mp3', '.wav', '.wave', '.flac', '.m4a', '.m4b', '.aac', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.wma', '.mid', '.midi', '.amr'].includes(ext)) return 'audio';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.doc' || ext === '.docx') return 'word';
   if (['.zip', '.rar', '.7z', '.tar', '.gz'].includes(ext)) return 'archive';
@@ -7416,12 +7422,18 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       }
       return true;
     }
-    await fs.promises.rename(
-      normalizeDesktopPath(payload.fromPath),
-      normalizeDesktopPath(payload.toPath)
-    );
-    invalidateDesktopLibraryCache();
-    sendJson(res, 200, { renamed: true });
+    try {
+      const result = await renameDesktopFileWithPrivilegeFallback(
+        normalizeDesktopPath(payload.fromPath),
+        normalizeDesktopPath(payload.toPath)
+      );
+      invalidateDesktopLibraryCache();
+      sendJson(res, 200, { renamed: true, elevated: Boolean(result.elevated) });
+    } catch (err) {
+      sendJson(res, 403, {
+        error: err instanceof Error ? err.message : 'Renommage impossible sur ce disque.',
+      });
+    }
     return true;
   }
 
@@ -7749,6 +7761,42 @@ async function writeDesktopFileWithPrivilegeFallback(targetPath, buffer, options
     return { elevated: true };
   } finally {
     fs.promises.rm(stagePath, { force: true }).catch(() => {});
+  }
+}
+
+async function renameDesktopFileWithPrivilegeFallback(fromPath, toPath) {
+  await fs.promises.mkdir(path.dirname(toPath), { recursive: true });
+  try {
+    await fs.promises.rename(fromPath, toPath);
+    return { elevated: false };
+  } catch (err) {
+    const code = err && err.code ? String(err.code) : '';
+    if (process.platform !== 'win32' || (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS')) {
+      throw err;
+    }
+    try {
+      await fs.promises.chmod(fromPath, 0o666).catch(() => {});
+      await execPowerShellEncoded(
+        `Set-ItemProperty -LiteralPath '${escapePsSingleQuoted(fromPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue`,
+        4000
+      ).catch(() => {});
+      await fs.promises.rename(fromPath, toPath);
+      return { elevated: false };
+    } catch {
+      const innerCmd = [
+        `$src = '${escapePsSingleQuoted(fromPath)}'`,
+        `$dst = '${escapePsSingleQuoted(toPath)}'`,
+        'if (Test-Path -LiteralPath $src) { attrib -R -S -H "$src" 2>$null }',
+        'Move-Item -LiteralPath $src -Destination $dst -Force',
+      ].join('; ');
+      const innerEncoded = Buffer.from(innerCmd, 'utf16le').toString('base64');
+      await execPowerShellEncoded(
+        `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${innerEncoded}'); if (-not $p -or $p.ExitCode -ne 0) { throw 'Autorisation administrateur refusée pour renommer le fichier.' }`,
+        45000
+      );
+      cachedWinAdminAt = 0;
+      return { elevated: true };
+    }
   }
 }
 

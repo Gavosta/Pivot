@@ -265,6 +265,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const lyricsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const thumbnailRefreshTickRef = useRef(0);
   const [thumbnailBustMap, setThumbnailBustMap] = useState<Record<string, number>>({});
+  const [isImportingAudio, setIsImportingAudio] = useState(false);
+  const [isDragOverAudio, setIsDragOverAudio] = useState(false);
+  const dragOverDepthRef = useRef(0);
 
   useEffect(() => {
     selectedEntryRef.current = selectedEntry;
@@ -456,6 +459,13 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         setSaveStatus('saving');
         setSaveError(null);
         try {
+          if (
+            isDesktopApp &&
+            audioRef.current?.src &&
+            !audioRef.current.src.startsWith('blob:')
+          ) {
+            stopAudioPlayback();
+          }
           const updatedBytes = writeAudioMetadata(
             rawBytesRef.current,
             targetEntry.name,
@@ -554,7 +564,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         void performBinarySave(queuedEntry, queuedMeta, overrideForceAdmin, false, false);
       }
     },
-    [forceAdminMode, onEntryUpdated, onNotify, syncFilenameWithTitle]
+    [forceAdminMode, isDesktopApp, onEntryUpdated, onNotify, stopAudioPlayback, syncFilenameWithTitle]
   );
 
   // Flush any pending debounced edits if component unmounts (e.g. tab switch)
@@ -935,10 +945,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
     try {
       if (!el.src || el.src === window.location.href) {
-        const nativeUrl = getNativeMediaUrl(entry);
-        if (nativeUrl) {
-          el.src = nativeUrl;
-        } else if (rawBytesRef.current) {
+        if (rawBytesRef.current) {
           const blob = new Blob([new Uint8Array(rawBytesRef.current)], {
             type: entry.mimeType || 'audio/mpeg',
           });
@@ -946,8 +953,13 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           audioBlobUrlRef.current = url;
           el.src = url;
         } else {
-          onNotify('Source audio introuvable.');
-          return;
+          const nativeUrl = getNativeMediaUrl(entry);
+          if (nativeUrl) {
+            el.src = nativeUrl;
+          } else {
+            onNotify('Source audio introuvable.');
+            return;
+          }
         }
       }
       await el.play();
@@ -958,15 +970,88 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
   };
 
+  const importSelectedAudioFiles = useCallback(
+    async (pickedFiles: File[]) => {
+      if (pickedFiles.length === 0) return;
+      setIsImportingAudio(true);
+      try {
+        const imported = await onImportAudioFiles(pickedFiles);
+        if (imported) {
+          if (selectedEntryRef.current?.id === imported.id && saveStatus === 'error') {
+            activeTrackIdRef.current = null;
+          }
+          setSelectedEntry(imported);
+          setMobileEditingOpen(true);
+        }
+      } catch (err) {
+        onNotify(
+          err instanceof Error
+            ? err.message
+            : 'Impossible d’importer cette piste audio.'
+        );
+      } finally {
+        setIsImportingAudio(false);
+      }
+    },
+    [onImportAudioFiles, onNotify, saveStatus]
+  );
+
   const handleImportAudioPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = e.target.files;
+    const pickedFiles = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!selected || selected.length === 0) return;
-    const imported = await onImportAudioFiles(Array.from(selected));
-    if (imported) {
-      setSelectedEntry(imported);
-      setMobileEditingOpen(true);
+    if (pickedFiles.length === 0) return;
+    await importSelectedAudioFiles(pickedFiles);
+  };
+
+  const isSupportedAudioFile = (file: File): boolean => {
+    if (file.type && file.type.startsWith('audio/')) return true;
+    return /\.(mp3|wav|wave|flac|m4a|m4b|aac|ogg|oga|opus|aiff?|wma|midi?|amr)$/i.test(
+      file.name || ''
+    );
+  };
+
+  const handleAudioWorkspaceDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    dragOverDepthRef.current += 1;
+    setIsDragOverAudio(true);
+  };
+
+  const handleAudioWorkspaceDragOver = (e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
     }
+    setIsDragOverAudio(true);
+  };
+
+  const handleAudioWorkspaceDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (!types.includes('Files')) return;
+    dragOverDepthRef.current = Math.max(0, dragOverDepthRef.current - 1);
+    if (dragOverDepthRef.current === 0) {
+      setIsDragOverAudio(false);
+    }
+  };
+
+  const handleAudioWorkspaceDrop = (e: React.DragEvent<HTMLElement>) => {
+    dragOverDepthRef.current = 0;
+    setIsDragOverAudio(false);
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const audioOnly = dropped.filter(isSupportedAudioFile);
+    if (audioOnly.length === 0) {
+      onNotify(
+        'Aucun fichier audio compatible dans les éléments déposés (MP3, WAV, FLAC, M4A, AAC, OGG, OPUS, AIFF).'
+      );
+      return;
+    }
+    void importSelectedAudioFiles(audioOnly);
   };
 
   const allTrackCandidates = useMemo(() => {
@@ -1004,12 +1089,21 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   );
 
   return (
-    <section className="pt-1 space-y-4" onPaste={handleWorkspacePaste}>
+    <section
+      className={`pt-1 space-y-4 rounded-2xl transition-colors ${
+        isDragOverAudio ? 'ring-2 ring-sky-400 bg-sky-50/40' : ''
+      }`}
+      onPaste={handleWorkspacePaste}
+      onDragEnter={handleAudioWorkspaceDragEnter}
+      onDragOver={handleAudioWorkspaceDragOver}
+      onDragLeave={handleAudioWorkspaceDragLeave}
+      onDrop={handleAudioWorkspaceDrop}
+    >
       <input
         ref={importAudioInputRef}
         type="file"
         multiple
-        accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus,.aiff,.aif"
+        accept="audio/*,.mp3,.wav,.wave,.flac,.m4a,.m4b,.aac,.ogg,.oga,.opus,.aiff,.aif,.wma"
         onChange={(e) => void handleImportAudioPicked(e)}
         className="hidden"
       />
@@ -1087,14 +1181,26 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           )}
           <button
             type="button"
+            disabled={isImportingAudio}
             onClick={() => importAudioInputRef.current?.click()}
-            className="h-9 px-3.5 rounded-xl bg-[#0284C7] text-white hover:bg-sky-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+            className="h-9 px-3.5 rounded-xl bg-[#0284C7] text-white hover:bg-sky-700 disabled:opacity-60 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
           >
-            <Plus className="w-4 h-4" />
-            Importer audio
+            {isImportingAudio ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Plus className="w-4 h-4" />
+            )}
+            {isImportingAudio ? 'Importation...' : 'Importer audio'}
           </button>
         </div>
       </div>
+
+      {isDragOverAudio && (
+        <div className="p-4 rounded-2xl border-2 border-dashed border-sky-400 bg-sky-50 text-sky-900 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2">
+          <Music className="w-4 h-4 text-sky-600" />
+          Déposez vos pistes audio ici pour les importer et les éditer
+        </div>
+      )}
 
       {/* Responsive Split Workspace: Track List + Metadata Editor */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -1140,11 +1246,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               </div>
               <button
                 type="button"
+                disabled={isImportingAudio}
                 onClick={() => importAudioInputRef.current?.click()}
-                className="h-9 px-4 rounded-xl bg-teal-600 text-white hover:bg-teal-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                className="h-9 px-4 rounded-xl bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-60 text-xs font-semibold inline-flex items-center gap-1.5"
               >
-                <Plus className="w-4 h-4" />
-                Choisir un fichier audio
+                {isImportingAudio ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Plus className="w-4 h-4" />
+                )}
+                {isImportingAudio ? 'Importation...' : 'Choisir un fichier audio'}
               </button>
             </div>
           ) : (
