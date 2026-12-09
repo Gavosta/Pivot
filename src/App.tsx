@@ -3830,6 +3830,7 @@ export default function App() {
       createdAt: item.modifiedAt,
       modifiedAt: item.modifiedAt,
       trashed: false,
+      source: 'desktop-device',
       devicePath: item.path,
     };
   }, []);
@@ -9805,6 +9806,28 @@ export default function App() {
                 return prev.map((f) =>
                   f.id === targetId || f.id === updated.id ? updated : f
                 );
+              });
+              setDesktopDriveState((prev) => {
+                if (!prev) return prev;
+                const oldPath = targetId.startsWith('desktop-fs::')
+                  ? targetId.slice('desktop-fs::'.length)
+                  : updated.devicePath;
+                if (!oldPath) return prev;
+                let changed = false;
+                const nextItems = prev.items.map((it) => {
+                  if (it.path === oldPath || it.path === updated.devicePath) {
+                    changed = true;
+                    return {
+                      ...it,
+                      name: updated.name,
+                      path: updated.devicePath || it.path,
+                      size: updated.size,
+                      modifiedAt: updated.modifiedAt,
+                    };
+                  }
+                  return it;
+                });
+                return changed ? { ...prev, items: nextItems } : prev;
               });
               setEditingAudioEntry((prev) =>
                 prev && (prev.id === targetId || prev.id === updated.id)

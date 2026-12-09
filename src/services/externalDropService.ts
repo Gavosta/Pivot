@@ -33,6 +33,7 @@ declare global {
     pivotDesktop?: {
       platform?: string;
       isElectron?: boolean;
+      readClipboardText?: () => string;
       getPathForFile?: (file: File) => string;
       getPathsForFiles?: (files: FileList | File[]) => string[];
       startNativeDrag?: (paths: string[]) => boolean;

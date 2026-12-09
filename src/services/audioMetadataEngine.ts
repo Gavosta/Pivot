@@ -390,7 +390,8 @@ function parseId3v2TagInto(
       : readU32BE(body, pos + 4);
     const frameFlags = isV22 ? 0 : body[pos + 9];
     pos += headerLen;
-    if (frameSize <= 0 || pos + frameSize > body.length) break;
+    if (frameSize < 0 || pos + frameSize > body.length) break;
+    if (frameSize === 0) continue;
     let frameData = body.subarray(pos, pos + frameSize);
     pos += frameSize;
 
@@ -1225,9 +1226,14 @@ function parseM4aMetadata(buf: Uint8Array, meta: AudioMetadata): void {
   if (!moov) return;
   const moovChildren = iterMp4Atoms(buf, moov.start + moov.headerSize, moov.end);
   const udta = moovChildren.find((a) => a.type === 'udta');
-  if (!udta) return;
-  const udtaChildren = iterMp4Atoms(buf, udta.start + udta.headerSize, udta.end);
-  const metaAtom = udtaChildren.find((a) => a.type === 'meta');
+  let metaAtom: Mp4Atom | undefined;
+  if (udta) {
+    const udtaChildren = iterMp4Atoms(buf, udta.start + udta.headerSize, udta.end);
+    metaAtom = udtaChildren.find((a) => a.type === 'meta');
+  }
+  if (!metaAtom) {
+    metaAtom = moovChildren.find((a) => a.type === 'meta');
+  }
   if (!metaAtom || metaAtom.end - (metaAtom.start + metaAtom.headerSize) < 4) return;
   // meta box has 4-byte FullBox version+flags header
   const metaChildren = iterMp4Atoms(buf, metaAtom.start + metaAtom.headerSize + 4, metaAtom.end);
@@ -1495,11 +1501,19 @@ export function writeAudioMetadata(
   const format = detectAudioCodec(filename, bytes);
   if (format === 'mp3' || (format === 'm4a' && asciiAt(bytes, 4, 4) !== 'ftyp')) {
     let audioStart = 0;
-    if (bytes.length >= 10 && asciiAt(bytes, 0, 3) === 'ID3') {
-      const size = readSyncSafe32(bytes, 6);
-      audioStart = Math.min(bytes.length, 10 + size);
+    while (audioStart + 10 <= bytes.length && asciiAt(bytes, audioStart, 3) === 'ID3') {
+      const tagFlags = bytes[audioStart + 5];
+      const size = readSyncSafe32(bytes, audioStart + 6);
+      const footerLen = (tagFlags & 0x10) !== 0 ? 10 : 0;
+      const nextOffset = Math.min(bytes.length, audioStart + 10 + size + footerLen);
+      if (nextOffset <= audioStart) break;
+      audioStart = nextOffset;
     }
-    const audioPayload = bytes.subarray(audioStart);
+    let audioEnd = bytes.length;
+    if (audioEnd - audioStart >= 128 && asciiAt(bytes, audioEnd - 128, 3) === 'TAG') {
+      audioEnd -= 128;
+    }
+    const audioPayload = bytes.subarray(audioStart, audioEnd);
     const id3Tag = buildId3v23Tag(meta);
     return concatBytes([id3Tag, audioPayload]);
   }

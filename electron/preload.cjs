@@ -1,8 +1,15 @@
-const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const { clipboard, contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('pivotDesktop', {
   platform: process.platform,
   isElectron: true,
+  readClipboardText: () => {
+    try {
+      return String(clipboard.readText() || '');
+    } catch {
+      return '';
+    }
+  },
   getPathForFile: (file) => {
     try {
       if (!file || !webUtils || typeof webUtils.getPathForFile !== 'function') {

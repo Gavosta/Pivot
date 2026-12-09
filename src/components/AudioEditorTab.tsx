@@ -5,6 +5,7 @@ import {
   Calendar,
   Captions,
   Check,
+  ClipboardPaste,
   Copy,
   Disc3,
   Hash,
@@ -67,6 +68,7 @@ interface AudioEditorTabProps {
 type SaveStatus =
   | 'idle'
   | 'loading'
+  | 'dirty'
   | 'saving'
   | 'saved'
   | 'error'
@@ -236,12 +238,12 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     total: number;
   } | null>(null);
 
-  // Admin privilege controls
+  // Admin privilege controls (off by default: direct fast write first, automatic UAC fallback only on EACCES/EPERM)
   const [windowsAdmin, setWindowsAdmin] = useState<{
     isElevated: boolean;
     canElevate: boolean;
   }>({ isElevated: false, canElevate: false });
-  const [forceAdminMode, setForceAdminMode] = useState(true);
+  const [forceAdminMode, setForceAdminMode] = useState(false);
 
   // Audio player state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -260,6 +262,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const titleEditedRef = useRef(false);
   const importAudioInputRef = useRef<HTMLInputElement | null>(null);
   const coverPickerInputRef = useRef<HTMLInputElement | null>(null);
+  const lyricsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const thumbnailRefreshTickRef = useRef(0);
   const [thumbnailBustMap, setThumbnailBustMap] = useState<Record<string, number>>({});
 
@@ -433,24 +436,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     };
   }, [readTrackBytes, selectedEntry, stopAudioPlayback]);
 
-  // Cleanup audio & timers on unmount
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      stopAudioPlayback();
-    };
-  }, [stopAudioPlayback]);
-
   const performBinarySave = useCallback(
     async (
       targetEntry: FileEntry,
       targetMeta: AudioMetadata,
       overrideForceAdmin?: boolean,
-      forceRenameFromTitle = false
+      forceRenameFromTitle = false,
+      notifyOnSuccess = false
     ) => {
       const trackId = targetEntry.id;
+      let savedTrackId = trackId;
       const runSave = async () => {
         if (activeTrackIdRef.current !== trackId || !rawBytesRef.current) return;
         if (!targetMeta.writable) {
@@ -511,6 +506,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           }
 
           if (activeTrackIdRef.current === trackId) {
+            savedTrackId = finalEntry.id;
             activeTrackIdRef.current = finalEntry.id;
             rawBytesRef.current = updatedBytes;
             selectedEntryRef.current = finalEntry;
@@ -528,6 +524,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           const nextTick = thumbnailRefreshTickRef.current;
           setThumbnailBustMap((prev) => ({ ...prev, [finalEntry.id]: nextTick }));
           onEntryUpdated(finalEntry, trackId);
+          if (notifyOnSuccess) {
+            onNotify('Métadonnées audio enregistrées dans le fichier.');
+          }
         } catch (err) {
           if (activeTrackIdRef.current === trackId) {
             setSaveStatus('error');
@@ -542,9 +541,39 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
       saveChainRef.current = saveChainRef.current.then(runSave, runSave);
       await saveChainRef.current;
+
+      if (
+        activeTrackIdRef.current === savedTrackId &&
+        latestMetaRef.current !== targetMeta &&
+        debounceTimerRef.current === null &&
+        selectedEntryRef.current &&
+        rawBytesRef.current
+      ) {
+        const queuedMeta = latestMetaRef.current;
+        const queuedEntry = selectedEntryRef.current;
+        void performBinarySave(queuedEntry, queuedMeta, overrideForceAdmin, false, false);
+      }
     },
     [forceAdminMode, onEntryUpdated, onNotify, syncFilenameWithTitle]
   );
+
+  // Flush any pending debounced edits if component unmounts (e.g. tab switch)
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+        if (
+          selectedEntryRef.current &&
+          rawBytesRef.current &&
+          latestMetaRef.current.writable
+        ) {
+          void performBinarySave(selectedEntryRef.current, latestMetaRef.current);
+        }
+      }
+      stopAudioPlayback();
+    };
+  }, [performBinarySave, stopAudioPlayback]);
 
   const scheduleMetaAutoSave = useCallback(
     (nextMeta: AudioMetadata, immediate = false) => {
@@ -564,16 +593,26 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         return;
       }
 
-      setSaveStatus('saving');
+      setSaveStatus('dirty');
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
         const active = selectedEntryRef.current;
         if (!active) return;
         void performBinarySave(active, latestMetaRef.current);
-      }, 550);
+      }, 450);
     },
     [performBinarySave]
   );
+
+  const handleManualSave = useCallback(async () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const entry = selectedEntryRef.current;
+    if (!entry) return;
+    await performBinarySave(entry, latestMetaRef.current, forceAdminMode, false, true);
+  }, [forceAdminMode, performBinarySave]);
 
   const handleFieldChange = (
     field:
@@ -597,6 +636,64 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     };
     scheduleMetaAutoSave(nextMeta, false);
   };
+
+  const handlePasteLyricsFromClipboard = useCallback(async () => {
+    if (!latestMetaRef.current.writable || saveStatus === 'loading') return;
+    let clipText = '';
+    try {
+      const electronText = window.pivotDesktop?.readClipboardText?.();
+      if (typeof electronText === 'string' && electronText.length > 0) {
+        clipText = electronText;
+      }
+    } catch {
+      // Ignore Electron clipboard fallback error
+    }
+    if (!clipText && typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      try {
+        clipText = await navigator.clipboard.readText();
+      } catch {
+        clipText = '';
+      }
+    }
+    if (!clipText) {
+      lyricsTextareaRef.current?.focus();
+      onNotify(
+        'Presse-papiers vide ou accès bloqué — faites un appui long ou Ctrl+V dans la zone Lyrics.'
+      );
+      return;
+    }
+
+    const ta = lyricsTextareaRef.current;
+    const currentVal = latestMetaRef.current.lyrics || '';
+    let nextVal = clipText;
+    let nextCursor = clipText.length;
+    if (ta && document.activeElement === ta && typeof ta.selectionStart === 'number') {
+      const start = ta.selectionStart;
+      const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
+      nextVal = currentVal.slice(0, start) + clipText + currentVal.slice(end);
+      nextCursor = start + clipText.length;
+    } else if (currentVal.trim().length > 0) {
+      nextVal = `${currentVal.replace(/\s+$/, '')}\n${clipText}`;
+      nextCursor = nextVal.length;
+    }
+
+    const nextMeta: AudioMetadata = {
+      ...latestMetaRef.current,
+      lyrics: nextVal,
+    };
+    scheduleMetaAutoSave(nextMeta, false);
+    window.requestAnimationFrame(() => {
+      if (lyricsTextareaRef.current) {
+        lyricsTextareaRef.current.focus();
+        try {
+          lyricsTextareaRef.current.setSelectionRange(nextCursor, nextCursor);
+        } catch {
+          // Ignore selection error
+        }
+      }
+    });
+    onNotify('Paroles (Lyrics) collées.');
+  }, [onNotify, saveStatus, scheduleMetaAutoSave]);
 
   const handleSelectTrack = async (track: FileEntry) => {
     if (selectedEntry && selectedEntry.id !== track.id && debounceTimerRef.current !== null) {
@@ -1145,14 +1242,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   <button
                     type="button"
                     disabled={saveStatus === 'loading' || saveStatus === 'saving' || !meta.writable}
-                    onClick={() =>
-                      void performBinarySave(
-                        selectedEntry,
-                        latestMetaRef.current,
-                        forceAdminMode,
-                        syncFilenameWithTitle
-                      )
-                    }
+                    onClick={() => void handleManualSave()}
                     className="h-10 px-3 rounded-xl bg-[#0284C7] hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                   >
                     {saveStatus === 'saving' ? (
@@ -1160,7 +1250,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     ) : (
                       <Save className="w-3.5 h-3.5" />
                     )}
-                    <span className="hidden sm:inline">Sauver</span>
+                    <span>{saveStatus === 'dirty' ? 'Enregistrer' : 'Sauver'}</span>
                   </button>
                 </div>
               </div>
@@ -1198,16 +1288,22 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                         Lecture des métadonnées binaires...
                       </span>
                     )}
+                    {saveStatus === 'dirty' && (
+                      <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Modifications en attente d’enregistrement...
+                      </span>
+                    )}
                     {saveStatus === 'saving' && (
                       <span className="inline-flex items-center gap-1.5 text-sky-700 font-semibold">
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Sauvegarde automatique dans le fichier...
+                        Sauvegarde dans le fichier...
                       </span>
                     )}
                     {saveStatus === 'saved' && (
                       <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
                         <Check className="w-3.5 h-3.5" />
-                        Enregistré automatiquement
+                        Enregistré
                         {lastSavedAt ? ` à ${new Date(lastSavedAt).toLocaleTimeString('fr-FR')}` : ''}
                         {wasElevatedSave ? ' · Admin UAC' : ''}
                       </span>
@@ -1527,17 +1623,56 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
                 {/* Lyrics Row (Always directly editable & pasteable from browser/OS clipboard) */}
                 <div className="py-3.5 space-y-2">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="block text-[11px] font-medium text-slate-400">Lyrics</span>
-                    <Captions className="w-4 h-4 text-slate-500 shrink-0" />
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <Captions className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span className="text-[11px] font-medium text-slate-500">Lyrics / Paroles</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!meta.writable || saveStatus === 'loading'}
+                        onClick={() => void handlePasteLyricsFromClipboard()}
+                        className="h-7 px-2.5 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-[11px] font-semibold text-sky-700 inline-flex items-center gap-1"
+                      >
+                        <ClipboardPaste className="w-3 h-3" />
+                        Coller
+                      </button>
+                      {meta.lyrics.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(meta.lyrics).catch(() => {});
+                              onNotify('Paroles copiées.');
+                            }}
+                            className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Copier
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!meta.writable || saveStatus === 'loading'}
+                            onClick={() => handleFieldChange('lyrics', '')}
+                            className="h-7 px-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-[11px] font-semibold text-rose-700 inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Effacer
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                   <textarea
-                    rows={meta.lyrics.trim() ? 6 : 3}
+                    ref={lyricsTextareaRef}
+                    rows={6}
                     disabled={!meta.writable || saveStatus === 'loading'}
                     value={meta.lyrics}
                     onChange={(e) => handleFieldChange('lyrics', e.target.value)}
+                    onPaste={(e) => e.stopPropagation()}
                     placeholder="Coller ou saisir les paroles / lyrics de la chanson..."
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white disabled:opacity-60 resize-y"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white disabled:opacity-60 resize-y select-text"
                   />
                 </div>
               </div>

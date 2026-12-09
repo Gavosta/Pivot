@@ -1024,10 +1024,16 @@ export async function saveAudioMetadataBytesToEntry(
   }
 
   const existingInIdb = await idbGetOne<FileEntry>('files', entry.id);
-  if (existingInIdb || entry.source === 'local' || !entry.source) {
+  const isLocalOnly = !isMobileSource && !isDesktopSource && entry.source !== 'folder-sync';
+  const isSyntheticFsId =
+    entry.id.startsWith('desktop-fs::') || entry.id.startsWith('mobile-fs::');
+
+  if (existingInIdb || entry.source === 'local' || (!entry.source && !isSyntheticFsId)) {
     await idbPut('files', updated);
-    if (data.byteLength <= 16 * 1024 * 1024) {
+    if (isLocalOnly || data.byteLength <= 16 * 1024 * 1024) {
       await idbPut('blobs', data, entry.id).catch(() => {});
+    } else if (existingInIdb) {
+      await idbDelete('blobs', entry.id).catch(() => {});
     }
     schedulePersistentBackup();
   }
@@ -1151,7 +1157,12 @@ export async function renameAudioEntry(
   }
 
   const existingInIdb = await idbGetOne<FileEntry>('files', entry.id);
-  if (existingInIdb || entry.source === 'local' || !entry.source) {
+  const isSyntheticFsId =
+    entry.id.startsWith('desktop-fs::') || entry.id.startsWith('mobile-fs::');
+  if (existingInIdb || entry.source === 'local' || (!entry.source && !isSyntheticFsId)) {
+    if (updated.id !== entry.id && existingInIdb) {
+      await idbDelete('files', entry.id).catch(() => {});
+    }
     await idbPut('files', updated);
     schedulePersistentBackup();
   }
