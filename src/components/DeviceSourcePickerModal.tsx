@@ -35,7 +35,7 @@ import {
   PivotDeviceSync,
   type SafTreeRoot,
 } from '../services/pivotDevicePlugin';
-import { detectKindFromFilename, formatBytes } from '../services/fileStore';
+import { detectKindFromFilename, formatBytes, isHiddenIniFilename } from '../services/fileStore';
 import { isElectronDesktop } from '../services/lanWifiService';
 import { FileThumbnail } from './FileThumbnail';
 
@@ -297,9 +297,12 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
 
   const filteredDesktopItems = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const visible = desktopItems.filter(
+      (item) => item.isDirectory || !isHiddenIniFilename(item.name)
+    );
     const list = q
-      ? desktopItems.filter((item) => item.name.toLowerCase().includes(q))
-      : desktopItems;
+      ? visible.filter((item) => item.name.toLowerCase().includes(q))
+      : visible;
     return [...list].sort((a, b) => {
       if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
       return a.name.localeCompare(b.name, 'fr');
@@ -330,7 +333,7 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   const mobileFileEntries = useMemo<FileEntry[]>(() => {
     const q = query.trim().toLowerCase();
     return mobileFiles
-      .filter((f) => !q || f.name.toLowerCase().includes(q))
+      .filter((f) => !isHiddenIniFilename(f.name) && (!q || f.name.toLowerCase().includes(q)))
       .map((f) => ({
         id: `mobile-fs::${f.path || f.uri}`,
         name: f.name,
@@ -350,7 +353,12 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
   const pivotCandidates = useMemo(() => {
     const q = query.trim().toLowerCase();
     return allMobileFiles
-      .filter((f) => !f.trashed && !f.isSystem)
+      .filter(
+        (f) =>
+          !f.trashed &&
+          !f.isSystem &&
+          (f.kind === 'folder' || !isHiddenIniFilename(f.name))
+      )
       .filter((f) => !q || f.name.toLowerCase().includes(q))
       .sort((a, b) => {
         if (a.kind === 'folder' && b.kind !== 'folder') return -1;
@@ -531,59 +539,100 @@ export const DeviceSourcePickerModal: React.FC<DeviceSourcePickerModalProps> = (
         <div className="px-4 py-2.5 border-b border-slate-100 space-y-2 bg-slate-50/70">
           {sourceTab === 'desktop' && isDesktop && (
             <>
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {userFolders.map((uf) => {
-                  const active = currentPath.toLowerCase() === uf.path.toLowerCase();
-                  return (
-                    <button
-                      key={uf.key}
-                      type="button"
-                      onClick={() => void loadDesktopPath(uf.path)}
-                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Folder className="w-3 h-3 text-amber-500" />
-                      {uf.label}
-                    </button>
-                  );
-                })}
-                {drives.map((drv) => {
-                  const isMtpDrive = Boolean(
-                    drv.isMtp || drv.driveType === 'mobile-usb'
-                  );
-                  const active = currentPath
-                    .toLowerCase()
-                    .startsWith(drv.rootPath.toLowerCase());
-                  return (
-                    <button
-                      key={drv.rootPath}
-                      type="button"
-                      onClick={() => void loadDesktopPath(drv.rootPath)}
-                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                        active
-                          ? isMtpDrive
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
-                            : 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
-                          : isMtpDrive
-                          ? 'bg-emerald-50/40 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      {isMtpDrive ? (
-                        <Smartphone className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <HardDrive className="w-3 h-3 text-sky-600" />
-                      )}
-                      {isMtpDrive
-                        ? drv.label
-                        : `${drv.letter} ${drv.label ? `(${drv.label})` : ''}`}
-                    </button>
-                  );
-                })}
-              </div>
+              {(() => {
+                const mtpDrives = drives.filter((d) =>
+                  Boolean(d.isMtp || d.driveType === 'mobile-usb')
+                );
+                const standardDrives = drives.filter(
+                  (d) => !d.isMtp && d.driveType !== 'mobile-usb'
+                );
+                return (
+                  <>
+                    {mtpDrives.length > 0 ? (
+                      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                        {mtpDrives.map((drv) => {
+                          const active = currentPath
+                            .toLowerCase()
+                            .startsWith(drv.rootPath.toLowerCase());
+                          return (
+                            <button
+                              key={drv.rootPath}
+                              type="button"
+                              onClick={() => void loadDesktopPath(drv.rootPath)}
+                              className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                                active
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'bg-emerald-50 border-emerald-200 text-emerald-950 hover:bg-emerald-100'
+                              }`}
+                            >
+                              <Smartphone
+                                className={`w-3.5 h-3.5 ${
+                                  active ? 'text-white' : 'text-emerald-600'
+                                }`}
+                              />
+                              <span>{drv.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200">
+                        <span className="text-[11px] text-slate-600 truncate">
+                          Mobile USB non détecté — activez « Transfert de fichiers (MTP) »
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void refreshDesktopDrives()}
+                          className="h-6 px-2 rounded-md bg-slate-100 hover:bg-slate-200 text-[10.5px] font-semibold text-slate-700 shrink-0"
+                        >
+                          Détecter USB
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                      {standardDrives.map((drv) => {
+                        const active = currentPath
+                          .toLowerCase()
+                          .startsWith(drv.rootPath.toLowerCase());
+                        return (
+                          <button
+                            key={drv.rootPath}
+                            type="button"
+                            onClick={() => void loadDesktopPath(drv.rootPath)}
+                            className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <HardDrive className="w-3 h-3 text-sky-600" />
+                            {`${drv.letter} ${drv.label ? `(${drv.label})` : ''}`}
+                          </button>
+                        );
+                      })}
+                      {userFolders.map((uf) => {
+                        const active = currentPath.toLowerCase() === uf.path.toLowerCase();
+                        return (
+                          <button
+                            key={uf.key}
+                            type="button"
+                            onClick={() => void loadDesktopPath(uf.path)}
+                            className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <Folder className="w-3 h-3 text-amber-500" />
+                            {uf.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()}
 
               <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5">
                 {parentPath && (

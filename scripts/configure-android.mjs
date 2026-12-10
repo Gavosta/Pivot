@@ -930,7 +930,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if ((name == null || name.isEmpty()) && path != null) {
                     name = new File(path).getName();
                 }
-                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                if (name == null || name.isEmpty() || name.startsWith(".") || name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
 
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
                 String mimeLower = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
@@ -1019,6 +1019,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 }
                 walkDirectory(child, out, seenKeys, depth + 1, limit);
             } else if (child.isFile()) {
+                if (fname.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                 String path = child.getAbsolutePath();
                 String kind = detectKind(fname, "");
                 long size = child.length();
@@ -1089,6 +1090,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     walkSafTree(resolver, treeUri, docId, name, out, seenKeys, depth + 1, limit);
                     continue;
                 }
+                if (name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
 
                 String kind = detectKind(name, mime);
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
@@ -1903,7 +1905,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     if ((name == null || name.isEmpty()) && dataPath != null) {
                         name = new File(dataPath).getName();
                     }
-                    if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                    if (name == null || name.isEmpty() || name.startsWith(".") || name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
 
                     long id = idCol >= 0 ? cursor.getLong(idCol) : 0L;
                     long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
@@ -1986,6 +1988,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                     dObj.put("fileCount", 0);
                                     dirArr.put(dObj);
                                 } else {
+                                    if (name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                                     long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
                                     long modifiedAt = modCol >= 0 ? cursor.getLong(modCol) : System.currentTimeMillis();
                                     JSObject fObj = new JSObject();
@@ -2045,6 +2048,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             dirs.add(child);
                             seenDirNames.add(name.toLowerCase(Locale.ROOT));
                         } else if (child.isFile()) {
+                            if (name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                             fileList.add(child);
                             seenFileKeys.add(child.getAbsolutePath());
                             seenFileKeys.add(name.toLowerCase(Locale.ROOT));
@@ -2084,7 +2088,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             String sn = s.getName();
                             if (sn == null || sn.equals(".") || sn.equals("..") || sn.startsWith(".")) continue;
                             if (s.isDirectory()) childDirCount++;
-                            else fileCount++;
+                            else if (!sn.toLowerCase(Locale.ROOT).endsWith(".ini")) fileCount++;
                         }
                     } else {
                         int[] mCounts = mediaSubCounts.get(d.getName());
@@ -2256,7 +2260,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             String sn = s.getName();
                             if (sn == null || sn.equals(".") || sn.equals("..") || sn.startsWith(".")) continue;
                             if (s.isDirectory()) childDirCount++;
-                            else fileCount++;
+                            else if (!sn.toLowerCase(Locale.ROOT).endsWith(".ini")) fileCount++;
                         }
                     } else {
                         int[] mCounts = mediaSubCounts.get(d.getName());
@@ -6896,6 +6900,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                     depthQueue.add(depth + 1);
                                 }
                             } else if (ch.isFile()) {
+                                if (lower.endsWith(".ini")) continue;
                                 long size = Math.max(0L, ch.length());
                                 long lm = ch.lastModified();
                                 if (size == 0L) {
@@ -7963,7 +7968,7 @@ public class PivotWifiShareService extends Service {
                 String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
                 if ((name == null || name.isEmpty()) && path != null) name = new File(path).getName();
-                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                if (name == null || name.isEmpty() || name.startsWith(".") || name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                 String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
                 String mimeLower = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
                 if (mimeLower.equals("vnd.android.document/directory") || mimeLower.equals("inode/directory") || mimeLower.endsWith("/directory")) continue;
@@ -8035,6 +8040,7 @@ public class PivotWifiShareService extends Service {
                 }
                 walkDirectory(child, out, seenKeys, depth + 1, limit);
             } else if (child.isFile()) {
+                if (fname.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                 String path = child.getAbsolutePath();
                 long size = child.length();
                 String parentName = dir.getName();
@@ -8077,6 +8083,7 @@ public class PivotWifiShareService extends Service {
                     walkSafTree(resolver, treeUri, docId, name, out, seenKeys, depth + 1, limit);
                     continue;
                 }
+                if (name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                 long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
                 long modifiedAt = modCol >= 0 ? cursor.getLong(modCol) : System.currentTimeMillis();
                 Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
@@ -8166,7 +8173,7 @@ public class PivotWifiShareService extends Service {
                     if (outExtraFiles == null) continue;
                     String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
                     if ((name == null || name.isEmpty()) && dataPath != null) name = new File(dataPath).getName();
-                    if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                    if (name == null || name.isEmpty() || name.startsWith(".") || name.toLowerCase(Locale.ROOT).endsWith(".ini")) continue;
                     long id = idCol >= 0 ? cursor.getLong(idCol) : 0L;
                     long size = sizeCol >= 0 ? cursor.getLong(sizeCol) : 0L;
                     long modSec = modCol >= 0 ? cursor.getLong(modCol) : 0L;
@@ -8642,7 +8649,7 @@ public class PivotWifiShareService extends Service {
                         String nm = child.getName();
                         if (nm == null || nm.equals(".") || nm.equals("..") || nm.startsWith(".")) continue;
                         if (child.isDirectory()) { dirs.add(child); seenDirNames.add(nm.toLowerCase(Locale.ROOT)); }
-                        else if (child.isFile()) { fileList.add(child); seenFileKeys.add(child.getAbsolutePath()); seenFileKeys.add(nm.toLowerCase(Locale.ROOT)); }
+                        else if (child.isFile() && !nm.toLowerCase(Locale.ROOT).endsWith(".ini")) { fileList.add(child); seenFileKeys.add(child.getAbsolutePath()); seenFileKeys.add(nm.toLowerCase(Locale.ROOT)); }
                     }
                 } else if (targetDir.getAbsolutePath().equals(rootVol.getAbsolutePath())) {
                     String[] known = new String[] { "Download", "Documents", "DCIM", "Pictures", "Movies", "Music", "Recordings" };

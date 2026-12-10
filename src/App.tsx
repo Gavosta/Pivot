@@ -69,6 +69,7 @@ import {
   getFileBlob,
   getNativeMediaUrl,
   isCrucialDeviceOrSystemFile,
+  isHiddenIniFilename,
   joinDesktopFsPath,
   type MoveDestination,
   listAllFiles,
@@ -997,10 +998,14 @@ export default function App() {
             notify(summary.message);
           }
         } else if (isElectronDesktop()) {
-          const [summary, winApps] = await Promise.all([
+          const [summary, winApps, refreshedDrives] = await Promise.all([
             syncAndroidDevice(),
             listInstalledDesktopApps().catch(() => [] as InstalledAppEntry[]),
+            listDesktopDrives(true).catch(() => null as DesktopDriveInfo[] | null),
           ]);
+          if (refreshedDrives) {
+            setDesktopDrives(refreshedDrives);
+          }
           if (winApps.length > 0) {
             setInstalledApps(winApps);
           }
@@ -1308,9 +1313,23 @@ export default function App() {
     if (isNativeAndroidDevice() || isElectronDesktop()) {
       void startWifiShareServer(8765).catch(() => {});
     }
+    return () => {
+      lanScanAbortRef.current?.abort();
+    };
   }, []);
 
   const lastAutoLanScanAtRef = useRef(0);
+  useEffect(() => {
+    if (!isElectronDesktop()) return;
+    const timer = window.setTimeout(() => {
+      if (lastAutoLanScanAtRef.current === 0) {
+        lastAutoLanScanAtRef.current = Date.now();
+        void runLocalWifiScan();
+      }
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [runLocalWifiScan]);
+
   useEffect(() => {
     if (activeTab === 'network' && browseView.kind === 'home') {
       if (isNativeAndroidDevice() || isElectronDesktop()) {
@@ -1321,13 +1340,7 @@ export default function App() {
         lastAutoLanScanAtRef.current = nowTs;
         void runLocalWifiScan();
       }
-    } else {
-      lanScanAbortRef.current?.abort();
-      setLanScanning(false);
     }
-    return () => {
-      lanScanAbortRef.current?.abort();
-    };
   }, [activeTab, browseView.kind, runLocalWifiScan]);
 
   useEffect(() => {
@@ -1900,11 +1913,24 @@ export default function App() {
     ) => {
       const movable = items.filter((item) => !item.isSystem && !item.trashed);
       if (movable.length === 0) return;
+      if (isElectronDesktop()) {
+        void listDesktopDrives(true)
+          .then((drv) => setDesktopDrives(drv))
+          .catch(() => {});
+        const nowTs = Date.now();
+        if (
+          !lanScanning &&
+          (discoveredLanHosts.length === 0 || nowTs - lastAutoLanScanAtRef.current >= 25_000)
+        ) {
+          lastAutoLanScanAtRef.current = nowTs;
+          void runLocalWifiScan();
+        }
+      }
       setMoveModalDefaultTab(preferredTab);
       setMoveModalDefaultMode(preferredMode);
       setMoveModalItems(movable);
     },
-    []
+    [discoveredLanHosts.length, lanScanning, runLocalWifiScan]
   );
 
   const handleConfirmMove = useCallback(
@@ -2762,6 +2788,9 @@ export default function App() {
                         directories: updatedListing.directories.filter(
                           (d) => !d.name.startsWith('.')
                         ),
+                        files: (updatedListing.files || []).filter(
+                          (f) => !isHiddenIniFilename(f.name)
+                        ),
                       },
                     }
                   : null
@@ -3267,6 +3296,7 @@ export default function App() {
           listing: {
             ...listing,
             directories: listing.directories.filter((d) => !d.name.startsWith('.')),
+            files: (listing.files || []).filter((f) => !isHiddenIniFilename(f.name)),
           },
           loading: false,
           error: null,
@@ -3618,6 +3648,7 @@ export default function App() {
     const previewCandidates: FileEntry[] = [];
 
     for (const f of files) {
+      if (f.kind !== 'folder' && isHiddenIniFilename(f.name)) continue;
       if (f.trashed) {
         stats.trashCount += 1;
         stats.trashBytes += f.size;
@@ -3699,14 +3730,24 @@ export default function App() {
 
     if (q) {
       list = files.filter(
-        (f) => !f.trashed && f.name.toLowerCase().includes(q) && (f.kind === 'folder' || !isCrucialDeviceOrSystemFile(f))
+        (f) =>
+          !f.trashed &&
+          f.name.toLowerCase().includes(q) &&
+          (f.kind === 'folder' || (!isCrucialDeviceOrSystemFile(f) && !isHiddenIniFilename(f.name)))
       );
     } else if (browseView.kind === 'folder') {
-      list = files.filter((f) => !f.trashed && f.parentId === browseView.folderId);
+      list = files.filter(
+        (f) =>
+          !f.trashed &&
+          f.parentId === browseView.folderId &&
+          (f.kind === 'folder' || !isHiddenIniFilename(f.name))
+      );
     } else if (browseView.kind === 'category') {
       const cat = browseView.category;
       if (cat === 'trash') {
-        list = files.filter((f) => f.trashed);
+        list = files.filter(
+          (f) => f.trashed && (f.kind === 'folder' || !isHiddenIniFilename(f.name))
+        );
       } else if (cat === 'images') {
         const activePhotoFilter =
           photoFolderFilter !== 'ALL' &&
@@ -3837,12 +3878,14 @@ export default function App() {
   const sortedDesktopItems = useMemo(() => {
     if (!desktopDriveState) return [];
     const factor = sortDir === 'asc' ? 1 : -1;
-    return [...desktopDriveState.items].sort((a, b) => {
-      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-      if (sortField === 'name') return a.name.localeCompare(b.name, 'fr') * factor;
-      if (sortField === 'size') return (a.size - b.size) * factor;
-      return (a.modifiedAt - b.modifiedAt) * factor;
-    });
+    return desktopDriveState.items
+      .filter((item) => item.isDirectory || !isHiddenIniFilename(item.name))
+      .sort((a, b) => {
+        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+        if (sortField === 'name') return a.name.localeCompare(b.name, 'fr') * factor;
+        if (sortField === 'size') return (a.size - b.size) * factor;
+        return (a.modifiedAt - b.modifiedAt) * factor;
+      });
   }, [desktopDriveState, sortField, sortDir]);
 
   const desktopItemToEntry = useCallback((item: DesktopFsItem): FileEntry => {
@@ -9309,6 +9352,121 @@ export default function App() {
                 </div>
               ) : isElectronDesktop() ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                  {desktopDrives
+                    .filter((drive) => Boolean(drive.isMtp || drive.driveType === 'mobile-usb'))
+                    .map((drive) => {
+                      const libDrvDropKey = `lib-drv::${drive.rootPath}`;
+                      const driveTitle = drive.label;
+                      return (
+                        <button
+                          key={drive.rootPath}
+                          type="button"
+                          onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                          onDragOver={(e) => {
+                            const activeDrag = dragPayloadRef.current ?? dragPayload;
+                            if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'copy';
+                              setDropTargetKey(libDrvDropKey);
+                              return;
+                            }
+                            if (activeDrag?.sourceKind === 'pivot') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect =
+                                e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                              setDropTargetKey(libDrvDropKey);
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (
+                              dropTargetKey === libDrvDropKey &&
+                              !e.currentTarget.contains(e.relatedTarget as Node | null)
+                            ) {
+                              setDropTargetKey(null);
+                            }
+                          }}
+                          onDrop={(e) => {
+                            const activeDrag = dragPayloadRef.current ?? dragPayload;
+                            if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                              void handleExternalDropToDesktopDir(
+                                e,
+                                drive.rootPath,
+                                driveTitle
+                              );
+                              return;
+                            }
+                            if (activeDrag?.sourceKind === 'pivot') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handlePivotDropToDesktopTarget(
+                                drive.rootPath,
+                                e.ctrlKey || e.metaKey || e.altKey,
+                                driveTitle
+                              );
+                            }
+                          }}
+                          className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
+                            dropTargetKey === libDrvDropKey
+                              ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
+                              : 'bg-emerald-50/60 border-emerald-300 hover:border-emerald-500 hover:shadow-xs'
+                          }`}
+                        >
+                          <Smartphone className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                              {driveTitle}
+                            </p>
+                            <p className="text-[11px] font-mono text-emerald-800/80 truncate">
+                              {drive.note || 'Mobile USB (MTP)'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  {discoveredLanHosts
+                    .filter(
+                      (item) =>
+                        item.shareAvailable !== false &&
+                        (item.deviceType === 'mobile' || item.protocol === 'Wi-Fi (LAN)')
+                    )
+                    .map((item) => {
+                      const savedMatch = networks.find(
+                        (n) =>
+                          n.host.toLowerCase() === item.host.toLowerCase() &&
+                          n.port === item.port
+                      );
+                      const conn: NetworkConnection = savedMatch || {
+                        id: `discovered-${item.id}`,
+                        name: item.name,
+                        protocol: item.protocol,
+                        host: item.host,
+                        port: item.port,
+                        username: 'anonymous',
+                        anonymous: true,
+                        connected: true,
+                        lastSyncedAt: Date.now(),
+                      };
+                      return (
+                        <button
+                          key={`lib-wifi-${item.id}`}
+                          type="button"
+                          onClick={() => setActiveLanBrowser(conn)}
+                          className="rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:shadow-xs"
+                        >
+                          <Wifi className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                              {conn.name}
+                            </p>
+                            <p className="text-[11px] font-mono text-emerald-800/80 truncate">
+                              Mobile Wi-Fi · {item.host}:{item.port}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
                   {desktopUserFolders.map((uf) => {
                     const targetDrive =
                       desktopDrives.find((d) =>
@@ -9390,90 +9548,79 @@ export default function App() {
                       </button>
                     );
                   })}
-                  {desktopDrives.map((drive) => {
-                    const isMtpDrive = Boolean(
-                      drive.isMtp || drive.driveType === 'mobile-usb'
-                    );
-                    const libDrvDropKey = `lib-drv::${drive.rootPath}`;
-                    const driveTitle = isMtpDrive
-                      ? drive.label
-                      : `${drive.label} (${drive.letter})`;
-                    return (
-                      <button
-                        key={drive.rootPath}
-                        type="button"
-                        onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
-                        onDragOver={(e) => {
-                          const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            e.dataTransfer.dropEffect = 'copy';
-                            setDropTargetKey(libDrvDropKey);
-                            return;
-                          }
-                          if (activeDrag?.sourceKind === 'pivot') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            e.dataTransfer.dropEffect =
-                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                            setDropTargetKey(libDrvDropKey);
-                          }
-                        }}
-                        onDragLeave={(e) => {
-                          if (
-                            dropTargetKey === libDrvDropKey &&
-                            !e.currentTarget.contains(e.relatedTarget as Node | null)
-                          ) {
-                            setDropTargetKey(null);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          const activeDrag = dragPayloadRef.current ?? dragPayload;
-                          if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                            void handleExternalDropToDesktopDir(
-                              e,
-                              drive.rootPath,
-                              driveTitle
-                            );
-                            return;
-                          }
-                          if (activeDrag?.sourceKind === 'pivot') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handlePivotDropToDesktopTarget(
-                              drive.rootPath,
-                              e.ctrlKey || e.metaKey || e.altKey,
-                              driveTitle
-                            );
-                          }
-                        }}
-                        className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
-                          dropTargetKey === libDrvDropKey
-                            ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
-                            : isMtpDrive
-                            ? 'bg-emerald-50/40 border-emerald-200 hover:border-emerald-400 hover:shadow-xs'
-                            : 'bg-white border-sky-200 hover:border-sky-400 hover:shadow-xs'
-                        }`}
-                      >
-                        {isMtpDrive ? (
-                          <Smartphone className="w-5 h-5 text-emerald-600 shrink-0" />
-                        ) : (
+                  {desktopDrives
+                    .filter((drive) => !drive.isMtp && drive.driveType !== 'mobile-usb')
+                    .map((drive) => {
+                      const libDrvDropKey = `lib-drv::${drive.rootPath}`;
+                      const driveTitle = `${drive.label} (${drive.letter})`;
+                      return (
+                        <button
+                          key={drive.rootPath}
+                          type="button"
+                          onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                          onDragOver={(e) => {
+                            const activeDrag = dragPayloadRef.current ?? dragPayload;
+                            if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'copy';
+                              setDropTargetKey(libDrvDropKey);
+                              return;
+                            }
+                            if (activeDrag?.sourceKind === 'pivot') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect =
+                                e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                              setDropTargetKey(libDrvDropKey);
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (
+                              dropTargetKey === libDrvDropKey &&
+                              !e.currentTarget.contains(e.relatedTarget as Node | null)
+                            ) {
+                              setDropTargetKey(null);
+                            }
+                          }}
+                          onDrop={(e) => {
+                            const activeDrag = dragPayloadRef.current ?? dragPayload;
+                            if (isExternalFileDrag(e, Boolean(activeDrag))) {
+                              void handleExternalDropToDesktopDir(
+                                e,
+                                drive.rootPath,
+                                driveTitle
+                              );
+                              return;
+                            }
+                            if (activeDrag?.sourceKind === 'pivot') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handlePivotDropToDesktopTarget(
+                                drive.rootPath,
+                                e.ctrlKey || e.metaKey || e.altKey,
+                                driveTitle
+                              );
+                            }
+                          }}
+                          className={`rounded-xl border p-3 text-left flex items-center gap-2.5 transition-all ${
+                            dropTargetKey === libDrvDropKey
+                              ? 'bg-sky-50 border-sky-500 ring-2 ring-sky-400'
+                              : 'bg-white border-sky-200 hover:border-sky-400 hover:shadow-xs'
+                          }`}
+                        >
                           <HardDrive className="w-5 h-5 text-sky-600 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                            {driveTitle}
-                          </p>
-                          <p className="text-[11px] font-mono text-slate-500 truncate">
-                            {isMtpDrive
-                              ? drive.note || 'Mobile USB (MTP)'
-                              : `${drive.rootPath} · ${formatBytes(drive.freeBytes)} libre`}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                              {driveTitle}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500 truncate">
+                              {`${drive.rootPath} · ${formatBytes(drive.freeBytes)} libre`}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
                   <button
                     type="button"
                     onClick={() =>
@@ -10587,6 +10734,12 @@ export default function App() {
           connection={activeLanBrowser}
           allMobileFiles={files}
           allConnections={networks}
+          discoveredLanHosts={discoveredLanHosts}
+          lanScanning={lanScanning}
+          onRefreshLanDiscovery={() => {
+            lastAutoLanScanAtRef.current = Date.now();
+            void runLocalWifiScan();
+          }}
           cloudAccounts={cloudAccounts}
           onCloudAccountUpdated={(updated) => {
             const next = saveCloudAccount(updated);
@@ -11197,6 +11350,12 @@ export default function App() {
           itemsToMove={moveModalItems}
           allFiles={files}
           networks={networks}
+          discoveredLanHosts={discoveredLanHosts}
+          lanScanning={lanScanning}
+          onRefreshLanDiscovery={() => {
+            lastAutoLanScanAtRef.current = Date.now();
+            void runLocalWifiScan();
+          }}
           cloudAccounts={cloudAccounts}
           defaultTab={moveModalDefaultTab}
           defaultMode={moveModalDefaultMode}

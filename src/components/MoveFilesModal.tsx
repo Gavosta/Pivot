@@ -53,12 +53,14 @@ import {
   PivotDeviceSync,
 } from '../services/pivotDevicePlugin';
 import {
+  type DiscoveredLanHost,
   type LanRemoteItem,
   browseFtpShare,
   browseSmbShare,
   browseWifiLanShare,
   createRemoteFolder,
   isElectronDesktop,
+  probeLanEndpoint,
 } from '../services/lanWifiService';
 import {
   createCloudFolder,
@@ -81,6 +83,9 @@ interface MoveFilesModalProps {
   customSubtitle?: string;
   confirmVerb?: string;
   networks?: NetworkConnection[];
+  discoveredLanHosts?: DiscoveredLanHost[];
+  lanScanning?: boolean;
+  onRefreshLanDiscovery?: () => void;
   cloudAccounts?: CloudAccount[];
   excludeServerId?: string;
   onCloudAccountUpdated?: (updated: CloudAccount) => void;
@@ -169,6 +174,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   customSubtitle,
   confirmVerb = 'Déplacer',
   networks = [],
+  discoveredLanHosts = [],
+  lanScanning = false,
+  onRefreshLanDiscovery,
   cloudAccounts = [],
   excludeServerId,
   onCloudAccountUpdated,
@@ -227,6 +235,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [serverTrail, setServerTrail] = useState<Array<{ path: string; label: string }>>([]);
   const [loadingServerFolders, setLoadingServerFolders] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [probingHostKey, setProbingHostKey] = useState<string | null>(null);
+  const [probedHostOverrides, setProbedHostOverrides] = useState<
+    Record<string, DiscoveredLanHost>
+  >({});
 
   // Create subfolder inline input
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -263,7 +275,90 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     [cloudAccounts, excludeServerId]
   );
 
-  const totalServerCount = visibleNetworks.length + visibleCloudAccounts.length;
+  const mtpDesktopDrives = useMemo(
+    () => desktopDrives.filter((d) => Boolean(d.isMtp || d.driveType === 'mobile-usb')),
+    [desktopDrives]
+  );
+
+  const standardDesktopDrives = useMemo(
+    () => desktopDrives.filter((d) => !d.isMtp && d.driveType !== 'mobile-usb'),
+    [desktopDrives]
+  );
+
+  const extraDiscoveredHosts = useMemo(() => {
+    const merged = new Map<string, DiscoveredLanHost>();
+    for (const host of discoveredLanHosts) {
+      const effective = probedHostOverrides[host.host] || host;
+      const dedupeKey = `${effective.host.toLowerCase()}:${effective.port}`;
+      if (!merged.has(dedupeKey)) {
+        merged.set(dedupeKey, effective);
+      }
+    }
+    for (const override of Object.values(probedHostOverrides)) {
+      const dedupeKey = `${override.host.toLowerCase()}:${override.port}`;
+      merged.set(dedupeKey, override);
+    }
+
+    const filtered: DiscoveredLanHost[] = [];
+    for (const item of merged.values()) {
+      const isPassive = item.shareAvailable === false;
+      if (`discovered-${item.id}` === excludeServerId) continue;
+      if (
+        !isPassive &&
+        Array.from(merged.values()).some(
+          (x) => x.host.toLowerCase() === item.host.toLowerCase() && x.shareAvailable !== false && x.id !== item.id
+        )
+      ) {
+        // Keep distinct active ports on same host
+      } else if (
+        isPassive &&
+        Array.from(merged.values()).some(
+          (x) => x.host.toLowerCase() === item.host.toLowerCase() && x.shareAvailable !== false
+        )
+      ) {
+        continue;
+      }
+      const alreadySaved = networks.some(
+        (n) =>
+          n.host.toLowerCase() === item.host.toLowerCase() &&
+          (isPassive || n.port === item.port)
+      );
+      if (alreadySaved) continue;
+      filtered.push(item);
+    }
+
+    return filtered.sort((a, b) => {
+      const aActive = a.shareAvailable !== false ? 0 : 1;
+      const bActive = b.shareAvailable !== false ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aMob = a.deviceType === 'mobile' ? 0 : 1;
+      const bMob = b.deviceType === 'mobile' ? 0 : 1;
+      if (aMob !== bMob) return aMob - bMob;
+      return a.latencyMs - b.latencyMs;
+    });
+  }, [discoveredLanHosts, excludeServerId, networks, probedHostOverrides]);
+
+  const discoveredToTempConn = useCallback(
+    (item: DiscoveredLanHost): NetworkConnection => {
+      const isPassive = item.shareAvailable === false;
+      const isMobileDevice = item.deviceType === 'mobile';
+      return {
+        id: `discovered-${item.id}`,
+        name: item.name,
+        protocol: isPassive ? (isMobileDevice ? 'Wi-Fi (LAN)' : 'SMB') : item.protocol,
+        host: item.host,
+        port: isPassive ? (isMobileDevice ? 8765 : 445) : item.port,
+        username: 'anonymous',
+        anonymous: true,
+        connected: true,
+        lastSyncedAt: Date.now(),
+      };
+    },
+    []
+  );
+
+  const totalServerCount =
+    visibleNetworks.length + visibleCloudAccounts.length + extraDiscoveredHosts.length;
 
   const movingFolderIds = useMemo(
     () => new Set(itemsToMove.filter((i) => i.kind === 'folder').map((i) => i.id)),
@@ -439,6 +534,74 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       }
     },
     [onCloudAccountUpdated]
+  );
+
+  const handleOpenDiscoveredHost = useCallback(
+    async (item: DiscoveredLanHost) => {
+      const isPassive = item.shareAvailable === false;
+      if (!isPassive) {
+        const tempConn = discoveredToTempConn(item);
+        const startPath =
+          tempConn.protocol === 'SMB' && tempConn.shareName
+            ? tempConn.shareName.replace(/^\/+|\/+$/g, '')
+            : '';
+        setBrowseTab('servers');
+        void loadServerDirectory({ kind: 'lan', conn: tempConn }, startPath, []);
+        return;
+      }
+
+      setProbingHostKey(item.id);
+      setServerError(null);
+      try {
+        const candidatePorts: Array<{
+          port: number;
+          protocol: NetworkConnection['protocol'];
+        }> = [
+          { port: 8765, protocol: 'Wi-Fi (LAN)' },
+          { port: 445, protocol: 'SMB' },
+          { port: 21, protocol: 'FTP' },
+          { port: 2121, protocol: 'FTP' },
+          { port: 5005, protocol: 'WebDAV' },
+          { port: 80, protocol: 'Wi-Fi (LAN)' },
+          { port: 8080, protocol: 'Wi-Fi (LAN)' },
+        ];
+        let firstHit: DiscoveredLanHost | null = null;
+        for (const c of candidatePorts) {
+          const hit = await probeLanEndpoint(
+            item.host,
+            c.port,
+            1000,
+            undefined,
+            c.protocol
+          );
+          if (hit) {
+            firstHit = hit;
+            break;
+          }
+        }
+        if (firstHit) {
+          const resolvedHit: DiscoveredLanHost = {
+            ...firstHit,
+            name: item.name && item.name !== item.host ? item.name : firstHit.name,
+            deviceType: firstHit.deviceType || item.deviceType,
+          };
+          setProbedHostOverrides((prev) => ({
+            ...prev,
+            [item.host]: resolvedHit,
+          }));
+          const tempConn = discoveredToTempConn(resolvedHit);
+          setBrowseTab('servers');
+          void loadServerDirectory({ kind: 'lan', conn: tempConn }, '', []);
+        } else {
+          setServerError(
+            `Aucun partage ouvert détecté sur ${item.host}. Ouvrez Pivot sur le mobile (ou activez le partage SMB/FTP).`
+          );
+        }
+      } finally {
+        setProbingHostKey(null);
+      }
+    },
+    [discoveredToTempConn, loadServerDirectory]
   );
 
   const androidQuickShortcuts = useMemo(
@@ -1071,8 +1234,124 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             </>
           ) : browseTab === 'desktop' && isDesktop ? (
             <>
-              {(desktopUserFolders.length > 0 || desktopDrives.length > 0) && (
+              {/* Mobiles détectés (USB MTP & Wi-Fi) — toujours visibles en haut */}
+              {mtpDesktopDrives.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
+                      Mobile USB détecté ({mtpDesktopDrives.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void loadDesktopDrivesAndDir(desktopPath || undefined, true)}
+                      className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingDesktop ? 'animate-spin' : ''}`} />
+                      Actualiser
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {mtpDesktopDrives.map((drive) => {
+                      const active = desktopPath
+                        .toLowerCase()
+                        .startsWith(drive.rootPath.toLowerCase());
+                      return (
+                        <button
+                          key={drive.rootPath}
+                          type="button"
+                          onClick={() => void loadDesktopDrivesAndDir(drive.rootPath)}
+                          className={`w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                            active
+                              ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                              : 'bg-emerald-50/70 border-emerald-200 text-emerald-950 hover:bg-emerald-100/70'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Smartphone
+                              className={`w-4 h-4 shrink-0 ${
+                                active ? 'text-white' : 'text-emerald-600'
+                              }`}
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold truncate">{drive.label}</p>
+                              <p
+                                className={`text-[11px] truncate ${
+                                  active ? 'text-emerald-100' : 'text-emerald-800/80'
+                                }`}
+                              >
+                                {drive.note || 'Mobile USB (MTP)'}
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight
+                            className={`w-4 h-4 shrink-0 ${
+                              active ? 'text-white' : 'text-emerald-600'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Smartphone className="w-4 h-4 text-slate-500 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-slate-700 truncate">
+                        Aucun mobile USB détecté
+                      </p>
+                      <p className="text-[10px] text-slate-500 truncate">
+                        Branchez en « Transfert de fichiers (MTP) » ou choisissez l’onglet Serveurs (Wi-Fi).
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {extraDiscoveredHosts.some(
+                      (h) => h.deviceType === 'mobile' || h.shareAvailable !== false
+                    ) && (
+                      <button
+                        type="button"
+                        onClick={() => setBrowseTab('servers')}
+                        className="h-7 px-2 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700"
+                      >
+                        Wi-Fi ({extraDiscoveredHosts.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void loadDesktopDrivesAndDir(desktopPath || undefined, true)}
+                      className="h-7 px-2 rounded-lg bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingDesktop ? 'animate-spin' : ''}`} />
+                      USB
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(desktopUserFolders.length > 0 || standardDesktopDrives.length > 0) && (
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {standardDesktopDrives.map((drive) => {
+                    const active = desktopPath
+                      .toLowerCase()
+                      .startsWith(drive.rootPath.toLowerCase());
+                    return (
+                      <button
+                        key={drive.rootPath}
+                        type="button"
+                        onClick={() => void loadDesktopDrivesAndDir(drive.rootPath)}
+                        className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                          active
+                            ? 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <HardDrive className="w-3.5 h-3.5" />
+                        {`${drive.letter} ${drive.label ? `(${drive.label})` : ''}`}
+                      </button>
+                    );
+                  })}
                   {desktopUserFolders.map((uf) => {
                     const active =
                       desktopPath.toLowerCase() === uf.path.toLowerCase();
@@ -1089,39 +1368,6 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                       >
                         <Folder className="w-3.5 h-3.5 text-amber-500" />
                         {uf.label}
-                      </button>
-                    );
-                  })}
-                  {desktopDrives.map((drive) => {
-                    const isMtpDrive = Boolean(
-                      drive.isMtp || drive.driveType === 'mobile-usb'
-                    );
-                    const active = desktopPath
-                      .toLowerCase()
-                      .startsWith(drive.rootPath.toLowerCase());
-                    return (
-                      <button
-                        key={drive.rootPath}
-                        type="button"
-                        onClick={() => void loadDesktopDrivesAndDir(drive.rootPath)}
-                        className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                          active
-                            ? isMtpDrive
-                              ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-semibold'
-                              : 'bg-sky-50 border-sky-300 text-sky-800 font-semibold'
-                            : isMtpDrive
-                            ? 'bg-emerald-50/40 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
-                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {isMtpDrive ? (
-                          <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
-                        ) : (
-                          <HardDrive className="w-3.5 h-3.5" />
-                        )}
-                        {isMtpDrive
-                          ? drive.label
-                          : `${drive.letter} ${drive.label ? `(${drive.label})` : ''}`}
                       </button>
                     );
                   })}
@@ -1228,86 +1474,187 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
           ) : browseTab === 'servers' ? (
             <>
               {!selectedServer ? (
-                totalServerCount === 0 ? (
-                  <div className="py-10 px-4 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100 space-y-1.5">
-                    <p className="font-semibold text-slate-700">
-                      Aucun serveur ou compte Cloud enregistré
-                    </p>
-                    <p>
-                      Ajoutez un partage réseau Wi-Fi / SMB / FTP / WebDAV ou un compte Cloud depuis l’onglet « Réseau » pour transférer ici directement.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {visibleNetworks.map((conn) => (
+                <div className="space-y-2.5">
+                  {onRefreshLanDiscovery && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50/70 border border-sky-100">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Wifi className="w-4 h-4 text-sky-600 shrink-0" />
+                        <p className="text-xs font-medium text-slate-700 truncate">
+                          {lanScanning
+                            ? 'Recherche des mobiles et serveurs Wi-Fi...'
+                            : extraDiscoveredHosts.length > 0
+                            ? `${extraDiscoveredHosts.length} appareil(s) détecté(s) sur le Wi-Fi`
+                            : 'Appareils et serveurs sur votre réseau Wi-Fi'}
+                        </p>
+                      </div>
                       <button
-                        key={conn.id}
                         type="button"
-                        onClick={() => {
-                          const startPath =
-                            conn.protocol === 'SMB' && conn.shareName
-                              ? conn.shareName.replace(/^\/+|\/+$/g, '')
-                              : '';
-                          void loadServerDirectory({ kind: 'lan', conn }, startPath, []);
-                        }}
-                        className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left transition-colors"
+                        disabled={lanScanning}
+                        onClick={onRefreshLanDiscovery}
+                        className="h-7 px-2.5 rounded-lg bg-white border border-sky-200 text-[11px] font-semibold text-sky-700 hover:bg-sky-50 disabled:opacity-60 flex items-center gap-1 shrink-0"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="w-9 h-9 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
-                            {conn.protocol === 'Wi-Fi (LAN)' ? (
-                              <Wifi className="w-4 h-4" />
-                            ) : (
-                              <Server className="w-4 h-4" />
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {conn.name}
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-500 truncate">
-                              {conn.protocol} · {conn.host}:{conn.port}
-                              {conn.anonymous ? ' · Anonyme' : ''}
-                            </p>
-                          </div>
-                        </div>
-                        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        <RefreshCw className={`w-3 h-3 ${lanScanning ? 'animate-spin' : ''}`} />
+                        {lanScanning ? 'Scan...' : 'Scanner Wi-Fi'}
                       </button>
-                    ))}
+                    </div>
+                  )}
 
-                    {visibleCloudAccounts.map((acc) => {
-                      const accMeta = getCloudProviderMeta(acc.provider);
-                      return (
+                  {serverError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                      {serverError}
+                    </div>
+                  )}
+
+                  {totalServerCount === 0 ? (
+                    <div className="py-8 px-4 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100 space-y-2">
+                      <p className="font-semibold text-slate-700">
+                        Aucun mobile Wi-Fi ou serveur détecté
+                      </p>
+                      <p>
+                        Ouvrez Pivot sur votre téléphone (sur le même Wi-Fi ou partage de connexion) ou ajoutez un serveur SMB / FTP dans l’onglet « Réseau ».
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {extraDiscoveredHosts.map((item) => {
+                        const isPassive = item.shareAvailable === false;
+                        const isMobileDevice = item.deviceType === 'mobile';
+                        const isProbing = probingHostKey === item.id;
+                        return (
+                          <button
+                            key={`disc-${item.id}`}
+                            type="button"
+                            disabled={isProbing}
+                            onClick={() => void handleOpenDiscoveredHost(item)}
+                            className={`w-full p-3 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-colors ${
+                              isMobileDevice
+                                ? 'border-emerald-200 bg-emerald-50/40 hover:border-emerald-300 hover:bg-emerald-50'
+                                : 'border-sky-200 bg-sky-50/30 hover:border-sky-300 hover:bg-sky-50/60'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div
+                                className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                                  isMobileDevice
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-sky-100 text-sky-700'
+                                }`}
+                              >
+                                {isMobileDevice ? (
+                                  <Smartphone className="w-4 h-4" />
+                                ) : (
+                                  <Wifi className="w-4 h-4" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="text-sm font-semibold text-slate-900 truncate">
+                                    {item.name}
+                                  </p>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                                      isPassive
+                                        ? 'bg-slate-200/80 text-slate-700'
+                                        : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                  >
+                                    {isPassive
+                                      ? isMobileDevice
+                                        ? 'Mobile Wi-Fi'
+                                        : 'Détecté'
+                                      : 'Prêt Wi-Fi'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] font-mono text-slate-500 truncate">
+                                  {isPassive
+                                    ? `${item.host}${item.hint ? ` · ${item.hint}` : ''}`
+                                    : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="text-xs font-semibold text-sky-700 shrink-0 flex items-center gap-1">
+                              {isProbing ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : isPassive ? (
+                                'Tester'
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-slate-400" />
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+
+                      {visibleNetworks.map((conn) => (
                         <button
-                          key={acc.id}
+                          key={conn.id}
                           type="button"
-                          onClick={() =>
-                            void loadServerDirectory({ kind: 'cloud', account: acc }, '', [])
-                          }
-                          className="w-full p-3 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 flex items-center justify-between gap-2.5 text-left transition-colors"
+                          onClick={() => {
+                            const startPath =
+                              conn.protocol === 'SMB' && conn.shareName
+                                ? conn.shareName.replace(/^\/+|\/+$/g, '')
+                                : '';
+                            void loadServerDirectory({ kind: 'lan', conn }, startPath, []);
+                          }}
+                          className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left transition-colors"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <div
-                              className="w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0"
-                              style={{ backgroundColor: accMeta.color }}
-                            >
-                              <Cloud className="w-4 h-4" />
+                            <div className="w-9 h-9 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                              {conn.protocol === 'Wi-Fi (LAN)' ? (
+                                <Wifi className="w-4 h-4" />
+                              ) : (
+                                <Server className="w-4 h-4" />
+                              )}
                             </div>
                             <div className="min-w-0">
                               <p className="text-sm font-semibold text-slate-900 truncate">
-                                {acc.name}
+                                {conn.name}
                               </p>
-                              <p className="text-[11px] text-slate-500 truncate">
-                                {accMeta.label}
-                                {acc.email ? ` · ${acc.email}` : ''}
+                              <p className="text-[11px] font-mono text-slate-500 truncate">
+                                {conn.protocol} · {conn.host}:{conn.port}
+                                {conn.anonymous ? ' · Anonyme' : ''}
                               </p>
                             </div>
                           </div>
                           <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                         </button>
-                      );
-                    })}
-                  </div>
-                )
+                      ))}
+
+                      {visibleCloudAccounts.map((acc) => {
+                        const accMeta = getCloudProviderMeta(acc.provider);
+                        return (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() =>
+                              void loadServerDirectory({ kind: 'cloud', account: acc }, '', [])
+                            }
+                            className="w-full p-3 rounded-xl border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 flex items-center justify-between gap-2.5 text-left transition-colors"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div
+                                className="w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0"
+                                style={{ backgroundColor: accMeta.color }}
+                              >
+                                <Cloud className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-slate-900 truncate">
+                                  {acc.name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 truncate">
+                                  {accMeta.label}
+                                  {acc.email ? ` · ${acc.email}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               ) : (
                 <>
                   <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2">

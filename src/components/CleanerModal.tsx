@@ -32,7 +32,7 @@ import {
   executeDeepStorageClean,
   scanDeepStorageJunk,
 } from '../services/deviceSyncService';
-import { formatBytes } from '../services/fileStore';
+import { formatBytes, isHiddenIniFilename } from '../services/fileStore';
 
 interface CleanerModalProps {
   files: FileEntry[];
@@ -85,9 +85,38 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
     setCleanResult(null);
     try {
       const res = await scanDeepStorageJunk(files);
-      setScanResult(res);
+      const filteredCategories = res.categories
+        .map((cat) => {
+          const items = cat.items.filter(
+            (it) => it.isDirectory || !isHiddenIniFilename(it.name)
+          );
+          const totalBytes = items.reduce((sum, it) => sum + (it.size || 0), 0);
+          return {
+            ...cat,
+            items,
+            itemCount: items.length,
+            totalBytes,
+          };
+        })
+        .filter((cat) => cat.itemCount > 0);
+      const filteredRes: DeepCleanScanResult = {
+        ...res,
+        categories: filteredCategories,
+        totalItems: filteredCategories.reduce((sum, c) => sum + c.itemCount, 0),
+        totalReclaimableBytes: filteredCategories.reduce((sum, c) => sum + c.totalBytes, 0),
+        recommendedBytes: filteredCategories.reduce(
+          (sum, c) =>
+            sum +
+            c.items.reduce(
+              (acc, it) => acc + (it.defaultSelected ? it.size || 0 : 0),
+              0
+            ),
+          0
+        ),
+      };
+      setScanResult(filteredRes);
       const initialSelected = new Set<string>();
-      for (const cat of res.categories) {
+      for (const cat of filteredRes.categories) {
         for (const item of cat.items) {
           if (item.defaultSelected) {
             initialSelected.add(item.id);
@@ -95,8 +124,8 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
         }
       }
       setSelectedIds(initialSelected);
-      if (res.categories.length > 0) {
-        setExpandedCats(new Set([res.categories[0].id]));
+      if (filteredRes.categories.length > 0) {
+        setExpandedCats(new Set([filteredRes.categories[0].id]));
       } else {
         setExpandedCats(new Set());
       }

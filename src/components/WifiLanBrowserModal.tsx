@@ -43,6 +43,7 @@ import type {
   NetworkConnection,
 } from '../types/files';
 import {
+  type DiscoveredLanHost,
   type LanRemoteItem,
   browseFtpShare,
   browseSmbShare,
@@ -72,6 +73,7 @@ import {
   createFolder,
   detectKindFromFilename,
   formatBytes,
+  isHiddenIniFilename,
   joinDesktopFsPath,
   permanentlyDeleteMultipleFiles,
   saveBytesToDestination,
@@ -120,6 +122,9 @@ interface WifiLanBrowserModalProps {
   connection: NetworkConnection;
   allMobileFiles: FileEntry[];
   allConnections?: NetworkConnection[];
+  discoveredLanHosts?: DiscoveredLanHost[];
+  lanScanning?: boolean;
+  onRefreshLanDiscovery?: () => void;
   cloudAccounts?: CloudAccount[];
   onCloudAccountUpdated?: (updated: CloudAccount) => void;
   onClose: () => void;
@@ -633,6 +638,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   connection,
   allMobileFiles,
   allConnections = [],
+  discoveredLanHosts = [],
+  lanScanning = false,
+  onRefreshLanDiscovery,
   cloudAccounts = [],
   onCloudAccountUpdated,
   onClose,
@@ -804,11 +812,20 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     ): Promise<{ items: LanRemoteItem[]; warning?: string }> => {
       if (targetConn.protocol === 'SMB') {
         const res = await browseSmbShare(targetConn, pathToLoad);
-        return { items: res.items, warning: res.shareListingWarning };
+        return {
+          items: (res.items || []).filter(
+            (item) => item.isDirectory || !isHiddenIniFilename(item.name)
+          ),
+          warning: res.shareListingWarning,
+        };
       }
       if (targetConn.protocol === 'FTP') {
         const res = await browseFtpShare(targetConn, pathToLoad);
-        return { items: res };
+        return {
+          items: (res || []).filter(
+            (item) => item.isDirectory || !isHiddenIniFilename(item.name)
+          ),
+        };
       }
       const res = await browseWifiLanShare(
         targetConn.host,
@@ -818,7 +835,11 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
         targetConn.password,
         targetConn.anonymous
       );
-      return { items: res };
+      return {
+        items: (res || []).filter(
+          (item) => item.isDirectory || !isHiddenIniFilename(item.name)
+        ),
+      };
     },
     []
   );
@@ -3248,50 +3269,76 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
 
               <div className="p-3.5 overflow-y-auto flex-1 space-y-2.5">
                 {!transferTarget ? (
-                  <>
-                    {allConnections.filter((c) => c.id !== activeConn.id).length === 0 &&
-                    cloudAccounts.length === 0 ? (
-                      <p className="py-8 text-center text-xs text-slate-500">
-                        Ajoutez un autre appareil réseau (SMB / FTP / Wi-Fi / WebDAV) ou un compte Cloud dans l’onglet Réseau pour transférer entre serveurs.
-                      </p>
-                    ) : (
+                  (() => {
+                    const readyDiscovered: NetworkConnection[] = discoveredLanHosts
+                      .filter(
+                        (item) =>
+                          item.shareAvailable !== false &&
+                          item.host.toLowerCase() !== activeConn.host.toLowerCase() &&
+                          !allConnections.some(
+                            (n) =>
+                              n.host.toLowerCase() === item.host.toLowerCase() &&
+                              n.port === item.port
+                          )
+                      )
+                      .map((item): NetworkConnection => ({
+                        id: `discovered-${item.id}`,
+                        name: item.name,
+                        protocol: item.protocol,
+                        host: item.host,
+                        port: item.port,
+                        username: 'anonymous',
+                        anonymous: true,
+                        connected: true,
+                        lastSyncedAt: Date.now(),
+                      }));
+                    const targetLanList = [
+                      ...readyDiscovered,
+                      ...allConnections.filter((c) => c.id !== activeConn.id),
+                    ];
+                    if (targetLanList.length === 0 && cloudAccounts.length === 0) {
+                      return (
+                        <p className="py-8 text-center text-xs text-slate-500">
+                          Ajoutez un autre appareil réseau (SMB / FTP / Wi-Fi / WebDAV) ou ouvrez Pivot sur votre mobile sur le même Wi-Fi pour transférer directement.
+                        </p>
+                      );
+                    }
+                    return (
                       <div className="space-y-2">
-                        {allConnections
-                          .filter((c) => c.id !== activeConn.id)
-                          .map((conn) => (
-                            <button
-                              key={conn.id}
-                              type="button"
-                              onClick={() =>
-                                void loadTransferDestinationFolders(
-                                  { kind: 'lan', conn },
-                                  conn.protocol === 'SMB' && conn.shareName
-                                    ? conn.shareName.replace(/^\/+|\/+$/g, '')
-                                    : ''
-                                )
-                              }
-                              className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left"
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
-                                  {conn.protocol === 'Wi-Fi (LAN)' ? (
-                                    <Wifi className="w-4 h-4" />
-                                  ) : (
-                                    <Server className="w-4 h-4" />
-                                  )}
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                                    {conn.name}
-                                  </p>
-                                  <p className="text-[11px] font-mono text-slate-500 truncate">
-                                    {conn.protocol} · {conn.host}:{conn.port}
-                                  </p>
-                                </div>
+                        {targetLanList.map((conn) => (
+                          <button
+                            key={conn.id}
+                            type="button"
+                            onClick={() =>
+                              void loadTransferDestinationFolders(
+                                { kind: 'lan', conn },
+                                conn.protocol === 'SMB' && conn.shareName
+                                  ? conn.shareName.replace(/^\/+|\/+$/g, '')
+                                  : ''
+                              )
+                            }
+                            className="w-full p-3 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/40 flex items-center justify-between gap-2.5 text-left"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                                {conn.protocol === 'Wi-Fi (LAN)' ? (
+                                  <Wifi className="w-4 h-4" />
+                                ) : (
+                                  <Server className="w-4 h-4" />
+                                )}
                               </div>
-                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                            </button>
-                          ))}
+                              <div className="min-w-0">
+                                <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                  {conn.name}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500 truncate">
+                                  {conn.protocol} · {conn.host}:{conn.port}
+                                </p>
+                              </div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                          </button>
+                        ))}
 
                         {cloudAccounts.map((acc) => {
                           const accMeta = getCloudProviderMeta(acc.provider);
@@ -3328,8 +3375,8 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                           );
                         })}
                       </div>
-                    )}
-                  </>
+                    );
+                  })()
                 ) : (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
@@ -3465,6 +3512,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           itemsToMove={pseudoFileEntriesForMoveModal}
           allFiles={allMobileFiles}
           networks={allConnections}
+          discoveredLanHosts={discoveredLanHosts}
+          lanScanning={lanScanning}
+          onRefreshLanDiscovery={onRefreshLanDiscovery}
           cloudAccounts={cloudAccounts}
           excludeServerId={activeConn.id}
           onCloudAccountUpdated={onCloudAccountUpdated}

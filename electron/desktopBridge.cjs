@@ -78,9 +78,11 @@ let cachedDrivesResult = null;
 let cachedDrivesTimestamp = 0;
 const DRIVES_CACHE_TTL_MS = 12000;
 
+let mtpDrivesInFlightPromise = null;
 let cachedMtpDrivesResult = null;
 let cachedMtpDrivesTimestamp = 0;
 const MTP_DRIVES_CACHE_TTL_MS = 5000;
+const MTP_EMPTY_CACHE_TTL_MS = 1000;
 const mtpReadTempCache = new Map();
 
 let libraryScanInFlightPromise = null;
@@ -723,7 +725,12 @@ function refreshWindowsSharedIndex() {
     }
     for (const ent of entries) {
       if (count >= maxFiles) break;
-      if (ent.name.startsWith('.') || ent.name.toLowerCase() === 'desktop.ini') continue;
+      if (
+        ent.name.startsWith('.') ||
+        (!ent.isDirectory() && ent.name.toLowerCase().endsWith('.ini'))
+      ) {
+        continue;
+      }
       const fullPath = path.join(dirPath, ent.name);
       if (ent.isDirectory()) {
         walk(fullPath, depth + 1);
@@ -831,7 +838,7 @@ async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
         const lower = name.toLowerCase();
         if (
           name.startsWith('.') ||
-          lower === 'desktop.ini' ||
+          (!ent.isDirectory() && lower.endsWith('.ini')) ||
           lower === 'thumbs.db'
         ) {
           continue;
@@ -1756,6 +1763,7 @@ async function handleDesktopSmbRequest(body) {
       const items = [];
       for (const d of dirents) {
         if (d.name.startsWith('.')) continue;
+        if (!d.isDirectory() && d.name.toLowerCase().endsWith('.ini')) continue;
         const rel = `${effectivePath.replace(/\/+$/, '')}/${d.name}`;
         let size = 0;
         if (!d.isDirectory()) {
@@ -1985,6 +1993,11 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     }
     for (const iface of activeIfaces) {
       if (!activeSubnets.includes(iface.subnet)) {
+        activeSubnets.push(iface.subnet);
+      }
+    }
+    for (const iface of ifaces) {
+      if (isMobileHotspotSubnet(iface.ip) && !activeSubnets.includes(iface.subnet)) {
         activeSubnets.push(iface.subnet);
       }
     }
@@ -2300,7 +2313,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
 
   for (const arpIfaceIp of arpData.interfaceIps) {
     const sub = arpIfaceIp.split('.').slice(0, 3).join('.');
-    if (!activeSubnets.includes(sub) && !isMobileHotspotSubnet(arpIfaceIp)) {
+    if (!activeSubnets.includes(sub)) {
       activeSubnets.push(sub);
     }
   }
@@ -2320,7 +2333,8 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
 
   const finalLocalIp = displayLocalIp || arpData.interfaceIps[0] || null;
   const finalSubnet = activeSubnets[0] || displaySubnet;
-  const targetSubnets = activeSubnets.slice(0, 2);
+  const hasHotspotSubnet = activeSubnets.some((s) => s === '192.168.137');
+  const targetSubnets = activeSubnets.slice(0, hasHotspotSubnet ? 3 : 2);
 
   // Stage 1: Priority live neighbors (ARP/Get-NetNeighbor + mDNS/SSDP/NetBIOS + gateways)
   const priorityIps = [];
@@ -3892,11 +3906,11 @@ const WIN_MTP_PS_HELPERS = [
   '  if ($null -eq $item -or -not $item.IsFolder) { return $false }',
   '  $p = [string]$item.Path',
   "  if ($p -match '^[A-Za-z]:[\\\\/]?$' -or $p -match '^[A-Za-z]:\\\\') { return $false }",
-  "  if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668)') { return $false }",
+  "  if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668|031E4825|B4BFCC3A|F874310E|E88865EA|B2B4A4D1)') { return $false }",
   "  $pl = $p.ToLowerInvariant()",
-  "  if ($pl.Contains('wpdbusenum') -or $pl.Contains('usb#vid_') -or $pl.Contains('wudfwpd')) { return $true }",
+  "  if ($pl.Contains('\\\\?\\') -or $pl.Contains('wpdbusenum') -or $pl.Contains('usb#vid_') -or $pl.Contains('wudfwpd') -or $pl.Contains('#mtp')) { return $true }",
   "  $t = ([string]$item.Type).ToLowerInvariant()",
-  "  if ($t -match 'portable|mobile|phone|t[eé]l[eé]phone|smartphone|tablet|appareil mobile|p[eé]riph[eé]rique mobile|appareil photo|digital camera|mtp|wpd|media player|lecteur multim') { return $true }",
+  "  if ($t -match 'portable|mobile|phone|t[eé]l[eé]phone|smartphone|tablet|appareil mobile|p[eé]riph[eé]rique mobile|appareil photo|digital camera|mtp|wpd|media player|lecteur multim|android|samsung|galaxy|pixel|xiaomi|redmi|poco|oppo|oneplus|vivo|realme|huawei|honor|motorola|iphone|ipad') { return $true }",
   '  return $false',
   '}',
   'function Find-PivotMtpChild($folder, [string]$targetName) {',
@@ -3916,10 +3930,24 @@ const WIN_MTP_PS_HELPERS = [
   '  $pc = $shell.NameSpace(17)',
   '  if ($null -eq $pc) { throw "Shell This PC indisponible." }',
   '  $devName = $segments[0]',
+  '  $targetDevLower = $devName.Trim().ToLowerInvariant()',
   '  $devItem = $null',
-  '  foreach ($c in @($pc.Items())) {',
+  '  $pcItems = @($pc.Items())',
+  '  foreach ($c in $pcItems) {',
   '    if (Test-PivotIsMtpShellItem $c) {',
-  '      if (([string]$c.Name).Trim().ToLowerInvariant() -eq $devName.Trim().ToLowerInvariant()) {',
+  '      if (([string]$c.Name).Trim().ToLowerInvariant() -eq $targetDevLower) {',
+  '        $devItem = $c',
+  '        break',
+  '      }',
+  '    }',
+  '  }',
+  '  if ($null -eq $devItem) {',
+  '    foreach ($c in $pcItems) {',
+  '      if ($null -eq $c -or -not $c.IsFolder) { continue }',
+  '      $cp = [string]$c.Path',
+  "      if ($cp -match '^[A-Za-z]:[\\\\/]?$' -or $cp -match '^[A-Za-z]:\\\\') { continue }",
+  "      if ($cp -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668|031E4825|B4BFCC3A|F874310E|E88865EA|B2B4A4D1)') { continue }",
+  '      if (([string]$c.Name).Trim().ToLowerInvariant() -eq $targetDevLower) {',
   '        $devItem = $c',
   '        break',
   '      }',
@@ -4032,6 +4060,7 @@ async function runMtpPowerShellAction(actionPayload, timeoutMs = 45000) {
     '      $nm = [string]$c.Name',
     '      if ([string]::IsNullOrWhiteSpace($nm) -or $nm.StartsWith(".")) { continue }',
     '      $isDir = [bool]$c.IsFolder',
+    '      if (-not $isDir -and $nm.ToLowerInvariant().EndsWith(".ini")) { continue }',
     '      $sz = if ($isDir) { 0 } else { Get-PivotMtpItemSize $c }',
     '      $mod = Get-PivotMtpItemModifiedMs $c',
     '      $out += [PSCustomObject]@{ name = $nm; isDirectory = $isDir; size = $sz; modifiedAt = $mod }',
@@ -4158,7 +4187,8 @@ async function getDesktopMtpDrivesUncached() {
     WIN_MTP_PS_HELPERS,
     '$wpdNames = @{}',
     'try {',
-    "  foreach ($pnp in @(Get-CimInstance Win32_PnPEntity | Where-Object { ($_.PNPClass -eq 'WPD' -or $_.PNPClass -eq 'MTP' -or $_.Service -eq 'WUDFWpdMtp' -or $_.DeviceID -match '^SWD\\\\WPDBUSENUM') -and $_.Status -eq 'OK' })) {",
+    "  foreach ($pnp in @(Get-CimInstance Win32_PnPEntity -Filter \"PNPClass='WPD' OR PNPClass='MTP' OR Service='WUDFWpdMtp' OR Service='WUDFWpdFs'\")) {",
+    "    if ($pnp.Status -and $pnp.Status -ne 'OK') { continue }",
     '    if ($pnp.Name) { $wpdNames[([string]$pnp.Name).Trim().ToLowerInvariant()] = $true }',
     '    if ($pnp.FriendlyName) { $wpdNames[([string]$pnp.FriendlyName).Trim().ToLowerInvariant()] = $true }',
     '  }',
@@ -4171,19 +4201,23 @@ async function getDesktopMtpDrivesUncached() {
     '    if ($null -eq $item -or -not $item.IsFolder) { continue }',
     '    $p = [string]$item.Path',
     "    if ($p -match '^[A-Za-z]:[\\\\/]?$' -or $p -match '^[A-Za-z]:\\\\') { continue }",
-    "    if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668)') { continue }",
+    "    if ($p -match '::\\{(?:21EC2020|F02C1A0D|645FF040|D20EA4E1|26EE0668|031E4825|B4BFCC3A|F874310E|E88865EA|B2B4A4D1)') { continue }",
     '    $nm = ([string]$item.Name).Trim()',
     '    if ([string]::IsNullOrWhiteSpace($nm)) { continue }',
     '    $isWpd = (Test-PivotIsMtpShellItem $item) -or $wpdNames.ContainsKey($nm.ToLowerInvariant())',
-    '    if (-not $isWpd) { continue }',
     '    $total = 0.0',
     '    $free = 0.0',
     '    $volNames = New-Object System.Collections.ArrayList',
+    '    $looksLikeStorageChild = $false',
     '    try {',
     '      $devFolder = $item.GetFolder',
     '      if ($null -ne $devFolder) {',
     '        foreach ($vol in @($devFolder.Items())) {',
-    '          if ($vol.Name) { [void]$volNames.Add([string]$vol.Name) }',
+    '          if ($vol.Name) {',
+    '            $vn = [string]$vol.Name',
+    '            [void]$volNames.Add($vn)',
+    "            if ($vn.ToLowerInvariant() -match 'interne|internal|stockage|storage|carte sd|sd card|dcim') { $looksLikeStorageChild = $true }",
+    '          }',
     '          try {',
     '            $cap = $vol.ExtendedProperty("System.Capacity")',
     '            if ($null -ne $cap -and [double]$cap -gt 0) { $total += [double]$cap }',
@@ -4195,6 +4229,8 @@ async function getDesktopMtpDrivesUncached() {
     '        }',
     '      }',
     '    } catch {}',
+    '    if (-not $isWpd -and $looksLikeStorageChild) { $isWpd = $true }',
+    '    if (-not $isWpd) { continue }',
     '    $out += [PSCustomObject]@{ name = $nm; totalBytes = $total; freeBytes = $free; storages = @($volNames) }',
     '  }',
     '}',
@@ -4202,7 +4238,7 @@ async function getDesktopMtpDrivesUncached() {
   ].join('\n');
 
   try {
-    const { stdout } = await runPowerShellStaScript(psScript, 9000);
+    const { stdout } = await runPowerShellStaScript(psScript, 15000);
     const parsed = parseJsonFromStdout(stdout);
     const arr = Array.isArray(parsed) ? parsed : parsed && parsed.name ? [parsed] : [];
     const seen = new Set();
@@ -4241,17 +4277,26 @@ async function getDesktopMtpDrivesUncached() {
 
 async function getDesktopMtpDrives(forceRefresh = false) {
   const now = Date.now();
-  if (
-    !forceRefresh &&
-    cachedMtpDrivesResult &&
-    now - cachedMtpDrivesTimestamp < MTP_DRIVES_CACHE_TTL_MS
-  ) {
-    return cachedMtpDrivesResult;
+  if (!forceRefresh && cachedMtpDrivesResult) {
+    const ttl =
+      cachedMtpDrivesResult.length > 0 ? MTP_DRIVES_CACHE_TTL_MS : MTP_EMPTY_CACHE_TTL_MS;
+    if (now - cachedMtpDrivesTimestamp < ttl) {
+      return cachedMtpDrivesResult;
+    }
   }
-  const mtp = await getDesktopMtpDrivesUncached();
-  cachedMtpDrivesResult = mtp;
-  cachedMtpDrivesTimestamp = Date.now();
-  return mtp;
+  if (mtpDrivesInFlightPromise && !forceRefresh) {
+    return mtpDrivesInFlightPromise;
+  }
+  mtpDrivesInFlightPromise = getDesktopMtpDrivesUncached()
+    .then((mtp) => {
+      cachedMtpDrivesResult = mtp;
+      cachedMtpDrivesTimestamp = Date.now();
+      return mtp;
+    })
+    .finally(() => {
+      mtpDrivesInFlightPromise = null;
+    });
+  return mtpDrivesInFlightPromise;
 }
 
 async function listMtpDirectory(mtpPath) {
@@ -4265,19 +4310,22 @@ async function listMtpDirectory(mtpPath) {
     segments: decoded,
   });
   const list = Array.isArray(raw) ? raw : raw && raw.name ? [raw] : [];
-  const items = list.map((ent) => {
-    const name = String(ent.name || '').trim();
-    const isDirectory = Boolean(ent.isDirectory);
-    const ext = path.extname(name).toLowerCase();
-    return {
-      name,
-      path: joinMtpPath(normalized, name),
-      isDirectory,
-      size: isDirectory ? 0 : Math.max(0, Number(ent.size) || 0),
-      modifiedAt: Number(ent.modifiedAt) || Date.now(),
-      mimeType: isDirectory ? 'inode/directory' : MIME_TYPES[ext] || 'application/octet-stream',
-    };
-  });
+  const items = list
+    .map((ent) => {
+      const name = String(ent.name || '').trim();
+      const isDirectory = Boolean(ent.isDirectory);
+      if (!name || (!isDirectory && name.toLowerCase().endsWith('.ini'))) return null;
+      const ext = path.extname(name).toLowerCase();
+      return {
+        name,
+        path: joinMtpPath(normalized, name),
+        isDirectory,
+        size: isDirectory ? 0 : Math.max(0, Number(ent.size) || 0),
+        modifiedAt: Number(ent.modifiedAt) || Date.now(),
+        mimeType: isDirectory ? 'inode/directory' : MIME_TYPES[ext] || 'application/octet-stream',
+      };
+    })
+    .filter(Boolean);
   items.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
     return a.name.localeCompare(b.name, 'fr');
@@ -4524,14 +4572,17 @@ async function listDesktopDirectory(targetPath) {
   }
   const resolved = normalizeDesktopPath(targetPath);
   const dirents = await fs.promises.readdir(resolved, { withFileTypes: true });
-  const visibleEntries = dirents.filter(
-    (ent) =>
+  const visibleEntries = dirents.filter((ent) => {
+    const lower = ent.name.toLowerCase();
+    if (!ent.isDirectory() && lower.endsWith('.ini')) return false;
+    return (
       ent.name !== '$Recycle.Bin' &&
       ent.name !== 'System Volume Information' &&
       ent.name !== 'pagefile.sys' &&
       ent.name !== 'hiberfil.sys' &&
       ent.name !== 'swapfile.sys'
-  );
+    );
+  });
 
   const mapped = await mapWithConcurrency(visibleEntries, 32, async (ent) => {
     const fullPath = path.join(resolved, ent.name);
@@ -4546,6 +4597,7 @@ async function listDesktopDirectory(targetPath) {
     } catch {
       if (ent.isSymbolicLink()) return null;
     }
+    if (!isDirectory && ent.name.toLowerCase().endsWith('.ini')) return null;
     const ext = path.extname(ent.name).toLowerCase();
     return {
       name: ent.name,
@@ -4930,7 +4982,9 @@ async function handleDesktopFtpRequest(payload) {
       const items = [];
       for (const l of lines) {
         const parsed = parseFtpListLine(l, cleanPath);
-        if (parsed) items.push(parsed);
+        if (parsed && (parsed.isDirectory || !parsed.name.toLowerCase().endsWith('.ini'))) {
+          items.push(parsed);
+        }
       }
       items.sort((a, b) => {
         if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
@@ -6549,6 +6603,7 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             });
           }
         } else if (ent.isFile()) {
+          if (lowerName.endsWith('.ini')) continue;
           const st = await fs.promises.stat(full);
           const targetBucket =
             lowerName.endsWith('.log') || lowerName.endsWith('.dmp') || lowerName.endsWith('.wer')
@@ -6601,6 +6656,7 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             defaultSelected: true,
           });
         } else if (ent.isFile()) {
+          if (ent.name.toLowerCase().endsWith('.ini')) continue;
           const st = await fs.promises.stat(full);
           pushItem('logs_dumps', {
             id: `win-dump-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
@@ -6721,7 +6777,7 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
         }
         continue;
       }
-      if (!ent.isFile()) continue;
+      if (!ent.isFile() || lower.endsWith('.ini')) continue;
       try {
         const st = await fs.promises.stat(full);
         const ext = path.extname(lower);
