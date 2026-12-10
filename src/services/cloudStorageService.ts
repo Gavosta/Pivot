@@ -2,6 +2,7 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import type { CloudAccount, CloudProviderId, CloudRemoteItem } from '../types/files';
 import { PivotDeviceSync } from './pivotDevicePlugin';
 import { schedulePersistentBackup } from './persistenceBackupService';
+import { isHiddenIniFilename } from './fileStore';
 
 const CLOUD_ACCOUNTS_KEY = 'pivot_cloud_accounts_v1';
 
@@ -1379,7 +1380,7 @@ function parseWebDavPropfind(xmlText: string, requestUrl: string, baseRootUrl: s
 
     const segments = resolvedPathname.split('/').filter(Boolean);
     const name = segments[segments.length - 1] || href;
-    if (!name) continue;
+    if (!name || (!isDirectory && isHiddenIniFilename(name))) continue;
 
     let relPath = resolvedPathname;
     if (relPath.toLowerCase().startsWith(rootPathname.toLowerCase())) {
@@ -1516,16 +1517,22 @@ export async function listCloudFolder(
         webViewLink?: string;
       }>;
     };
-    return (data.files || []).map((f) => ({
-      id: f.id,
-      name: f.name,
-      path: f.id,
-      isDirectory: f.mimeType === 'application/vnd.google-apps.folder',
-      size: f.size ? Number.parseInt(f.size, 10) : undefined,
-      mimeType: f.mimeType,
-      modifiedTime: f.modifiedTime,
-      webUrl: f.webViewLink,
-    }));
+    return (data.files || [])
+      .filter(
+        (f) =>
+          f.mimeType === 'application/vnd.google-apps.folder' ||
+          !isHiddenIniFilename(f.name)
+      )
+      .map((f) => ({
+        id: f.id,
+        name: f.name,
+        path: f.id,
+        isDirectory: f.mimeType === 'application/vnd.google-apps.folder',
+        size: f.size ? Number.parseInt(f.size, 10) : undefined,
+        mimeType: f.mimeType,
+        modifiedTime: f.modifiedTime,
+        webUrl: f.webViewLink,
+      }));
   }
 
   if (account.provider === 'onedrive') {
@@ -1567,6 +1574,7 @@ export async function listCloudFolder(
       }>;
     };
     return (json.value || [])
+      .filter((item) => Boolean(item.folder) || !isHiddenIniFilename(item.name))
       .map((item) => ({
         id: item.id,
         name: item.name,
@@ -1625,7 +1633,11 @@ export async function listCloudFolder(
       }>;
     };
     return (data.entries || [])
-      .filter((e) => e['.tag'] !== 'deleted')
+      .filter(
+        (e) =>
+          e['.tag'] !== 'deleted' &&
+          (e['.tag'] === 'folder' || !isHiddenIniFilename(e.name))
+      )
       .map((e) => ({
         id: e.id,
         name: e.name,

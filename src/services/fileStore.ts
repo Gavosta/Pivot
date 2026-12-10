@@ -427,9 +427,16 @@ export async function ensureSystemFolders(): Promise<void> {
   localStorage.setItem(FOLDERS_INIT_KEY, '1');
 }
 
+export function isHiddenIniFilename(name?: string | null): boolean {
+  if (!name) return false;
+  const trimmed = String(name).trim().toLowerCase();
+  return trimmed.endsWith('.ini');
+}
+
 export async function listAllFiles(): Promise<FileEntry[]> {
   await ensureSystemFolders();
-  return idbGetAll<FileEntry>('files');
+  const entries = await idbGetAll<FileEntry>('files');
+  return entries.filter((entry) => entry.kind === 'folder' || !isHiddenIniFilename(entry.name));
 }
 
 export async function getFileBlob(id: string): Promise<Uint8Array | null> {
@@ -721,6 +728,7 @@ export function isCrucialDeviceOrSystemFile(entry: FileEntry): boolean {
 
   const lowerName = (entry.name || '').trim().toLowerCase();
   if (!lowerName) return true;
+  if (isHiddenIniFilename(lowerName)) return true;
 
   const lowerMime = (entry.mimeType || '').trim().toLowerCase();
   if (

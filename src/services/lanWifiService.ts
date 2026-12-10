@@ -13,7 +13,7 @@ import {
   listCloudFolder,
   uploadCloudFile,
 } from './cloudStorageService';
-import { base64ToUint8, getFileBlob, uint8ToBase64 } from './fileStore';
+import { base64ToUint8, getFileBlob, isHiddenIniFilename, uint8ToBase64 } from './fileStore';
 import {
   PivotDeviceSync,
   type RemoteTransferEndpoint,
@@ -1373,6 +1373,7 @@ function parseWebDavXml(xmlText: string, targetUrl: string): LanRemoteItem[] | n
       resp.getElementsByTagNameNS('*', 'getcontentlength')[0]?.textContent;
     const segments = resolved.pathname.split('/').filter(Boolean);
     const name = decodeURIComponent(segments[segments.length - 1] || href);
+    if (!isDir && isHiddenIniFilename(name)) continue;
 
     items.push({
       name,
@@ -1400,7 +1401,7 @@ function parseDirectoryListing(
       }>;
       if (Array.isArray(json)) {
         return json
-          .filter((x) => x.name)
+          .filter((x) => x.name && (Boolean(x.isDirectory) || !isHiddenIniFilename(x.name)))
           .map((x) => ({
             name: String(x.name),
             url: x.url ? new URL(x.url, targetUrl).toString() : `${targetUrl}${x.name}`,
@@ -1423,10 +1424,13 @@ function parseDirectoryListing(
     if (!href || href === '../' || href === '/' || href.startsWith('?')) continue;
     const resolved = new URL(href, targetUrl);
     const label = a.textContent?.trim() || href;
+    const cleanName = label.replace(/\/$/, '');
+    const isDir = href.endsWith('/');
+    if (!isDir && isHiddenIniFilename(cleanName)) continue;
     items.push({
-      name: label.replace(/\/$/, ''),
+      name: cleanName,
       url: resolved.toString(),
-      isDirectory: href.endsWith('/'),
+      isDirectory: isDir,
     });
   }
 
@@ -1599,13 +1603,15 @@ export async function browseFtpShare(
         anonymous: isAnon,
         path: ftpPath,
       });
-      return (res.items || []).map((item) => ({
-        name: item.name,
-        url: `ftp://${targetHost}:${targetPort}${item.path}`,
-        isDirectory: item.isDirectory,
-        size: item.size,
-        ftpPath: item.path,
-      }));
+      return (res.items || [])
+        .filter((item) => item.isDirectory || !isHiddenIniFilename(item.name))
+        .map((item) => ({
+          name: item.name,
+          url: `ftp://${targetHost}:${targetPort}${item.path}`,
+          isDirectory: item.isDirectory,
+          size: item.size,
+          ftpPath: item.path,
+        }));
     } catch (err) {
       throw new Error(formatLanConnectionErrorMessage(err, targetHost));
     }
@@ -1622,13 +1628,15 @@ export async function browseFtpShare(
       anonymous: isAnon,
       path: ftpPath,
     });
-    return (res.items || []).map((item) => ({
-      name: item.name,
-      url: `ftp://${targetHost}:${targetPort}${item.path}`,
-      isDirectory: item.isDirectory,
-      size: item.size,
-      ftpPath: item.path,
-    }));
+    return (res.items || [])
+      .filter((item) => item.isDirectory || !isHiddenIniFilename(item.name))
+      .map((item) => ({
+        name: item.name,
+        url: `ftp://${targetHost}:${targetPort}${item.path}`,
+        isDirectory: item.isDirectory,
+        size: item.size,
+        ftpPath: item.path,
+      }));
   } catch (err) {
     throw new Error(formatLanConnectionErrorMessage(err, targetHost));
   }
@@ -1720,14 +1728,16 @@ export async function browseSmbShare(
         shareName: effectiveShare,
       });
       return {
-        items: (res.items || []).map((item) => ({
-          name: item.name,
-          url: `smb://${targetHost}:${targetPort}${item.path}`,
-          isDirectory: item.isDirectory,
-          size: item.size,
-          smbPath: item.path,
-          isShare: item.isShare,
-        })),
+        items: (res.items || [])
+          .filter((item) => item.isDirectory || !isHiddenIniFilename(item.name))
+          .map((item) => ({
+            name: item.name,
+            url: `smb://${targetHost}:${targetPort}${item.path}`,
+            isDirectory: item.isDirectory,
+            size: item.size,
+            smbPath: item.path,
+            isShare: item.isShare,
+          })),
         shareListingWarning: res.shareListingWarning,
       };
     } catch (err) {
@@ -1751,14 +1761,16 @@ export async function browseSmbShare(
       shareName: effectiveShare,
     });
     return {
-      items: (res.items || []).map((item) => ({
-        name: item.name,
-        url: `smb://${targetHost}:${targetPort}${item.path}`,
-        isDirectory: item.isDirectory,
-        size: item.size,
-        smbPath: item.path,
-        isShare: item.isShare,
-      })),
+      items: (res.items || [])
+        .filter((item) => item.isDirectory || !isHiddenIniFilename(item.name))
+        .map((item) => ({
+          name: item.name,
+          url: `smb://${targetHost}:${targetPort}${item.path}`,
+          isDirectory: item.isDirectory,
+          size: item.size,
+          smbPath: item.path,
+          isShare: item.isShare,
+        })),
       shareListingWarning: res.shareListingWarning,
     };
   } catch (err) {

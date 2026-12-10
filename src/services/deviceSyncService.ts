@@ -18,6 +18,7 @@ import {
   deleteSyncRoot,
   detectKindFromFilename,
   isCrucialDeviceOrSystemFile,
+  isHiddenIniFilename,
   listSyncRoots,
   permanentlyDeleteMultipleFiles,
   saveSyncRoot,
@@ -208,20 +209,22 @@ export async function syncDesktopLibrary(): Promise<{
     }>;
   };
   const now = Date.now();
-  const mappedEntries: FileEntry[] = (json.files || []).map((item) => ({
-    id: item.id,
-    name: item.name,
-    parentId: mapDesktopFileToParentId(item.kind, item.rootKey),
-    kind: item.kind,
-    size: item.size || 0,
-    mimeType: item.mimeType || 'application/octet-stream',
-    createdAt: item.modifiedAt || now,
-    modifiedAt: item.modifiedAt || now,
-    trashed: false,
-    source: 'desktop-device',
-    devicePath: item.path,
-    parentFolderName: item.parentFolder || 'PC',
-  }));
+  const mappedEntries: FileEntry[] = (json.files || [])
+    .filter((item) => !isHiddenIniFilename(item.name))
+    .map((item) => ({
+      id: item.id,
+      name: item.name,
+      parentId: mapDesktopFileToParentId(item.kind, item.rootKey),
+      kind: item.kind,
+      size: item.size || 0,
+      mimeType: item.mimeType || 'application/octet-stream',
+      createdAt: item.modifiedAt || now,
+      modifiedAt: item.modifiedAt || now,
+      trashed: false,
+      source: 'desktop-device',
+      devicePath: item.path,
+      parentFolderName: item.parentFolder || 'PC',
+    }));
   await upsertSyncedEntries(mappedEntries, undefined, 'desktop-device');
   return {
     filesSynced: mappedEntries.length,
@@ -390,8 +393,10 @@ async function collectFilesFromDirectoryHandle(
       );
       results.push(...nested);
     } else if (handle.kind === 'file') {
+      if (isHiddenIniFilename(name)) continue;
       try {
         const file = await (handle as FileSystemFileHandle).getFile();
+        if (isHiddenIniFilename(file.name)) continue;
         const kind = detectKindFromFilename(file.name, file.type);
         const entryId = `foldersync-${syncRootId}-${relPath}`;
         let smallBlob: Uint8Array | undefined;
@@ -620,7 +625,9 @@ export async function listDesktopDirectory(dirPath: string): Promise<{
   return {
     path: json.path || dirPath,
     parentPath: json.parentPath ?? null,
-    items: Array.isArray(json.items) ? json.items : [],
+    items: (Array.isArray(json.items) ? json.items : []).filter(
+      (item) => item.isDirectory || !isHiddenIniFilename(item.name)
+    ),
   };
 }
 
@@ -950,7 +957,11 @@ export async function listMobileDirectoryContents(options?: {
       files: [],
     };
   }
-  return PivotDeviceSync.listDeviceDirectoryContents(options);
+  const listing = await PivotDeviceSync.listDeviceDirectoryContents(options);
+  return {
+    ...listing,
+    files: (listing.files || []).filter((f) => !isHiddenIniFilename(f.name)),
+  };
 }
 
 export async function renameMobilePath(options: {
@@ -1245,9 +1256,9 @@ export async function scanDeepStorageJunk(
   // Normalize sorting: items descending by size, categories descending by totalBytes
   const normalizedCategories = categories
     .map((cat) => {
-      const sortedItems = [...(cat.items || [])].sort(
-        (a, b) => (b.size || 0) - (a.size || 0)
-      );
+      const sortedItems = [...(cat.items || [])]
+        .filter((it) => it.isDirectory || !isHiddenIniFilename(it.name))
+        .sort((a, b) => (b.size || 0) - (a.size || 0));
       const totalBytes = sortedItems.reduce((acc, it) => acc + (it.size || 0), 0);
       return {
         ...cat,
