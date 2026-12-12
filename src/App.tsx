@@ -3919,48 +3919,6 @@ export default function App() {
     return { cards, recent, totalFiles: activeFiles.length };
   }, [files]);
 
-  const recentPreviewGroups = useMemo(() => {
-    const foldersById = new Map(
-      files.filter((entry) => entry.kind === 'folder').map((entry) => [entry.id, entry])
-    );
-    const groups = new Map<string, { path: string; items: FileEntry[] }>();
-    for (const item of recentPreviewItems) {
-      const ancestors: string[] = [];
-      const seen = new Set<string>();
-      let parentId = item.parentId;
-      while (parentId && !seen.has(parentId)) {
-        seen.add(parentId);
-        const parent = foldersById.get(parentId);
-        if (!parent) break;
-        if (!parent.isSystem) ancestors.unshift(parent.name);
-        parentId = parent.parentId;
-      }
-
-      let path = ancestors.join(' / ');
-      if (!path && item.devicePath) {
-        const parts = item.devicePath.split(/[\\/]/).filter(Boolean);
-        if (parts.length > 1) path = parts.slice(-3, -1).join(' / ');
-      }
-      if (!path) {
-        path =
-          item.parentFolderName ||
-          (item.parentId === ROOT_IDS.DOWNLOADS
-            ? 'Téléchargements'
-            : item.parentId === ROOT_IDS.DCIM
-              ? 'Images'
-              : item.parentId === ROOT_IDS.MUSIC
-                ? 'Musique'
-                : 'Dossier principal');
-      }
-
-      const key = path.toLocaleLowerCase();
-      const group = groups.get(key) || { path, items: [] };
-      group.items.push(item);
-      groups.set(key, group);
-    }
-    return Array.from(groups.values()).sort((a, b) => a.path.localeCompare(b.path));
-  }, [files, recentPreviewItems]);
-
   const { photoFolderCounts, folderNameById } = useMemo(() => {
     const idNameMap = new Map<string, string>();
     for (const f of files) {
@@ -5593,7 +5551,9 @@ export default function App() {
       {/* Primary navigation */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
-          className={`mx-auto grid grid-cols-3 md:grid-cols-6 ${
+          className={`mx-auto grid ${
+            isElectronDesktop() ? 'grid-cols-5' : 'grid-cols-3 md:grid-cols-6'
+          } ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
         >
@@ -5606,7 +5566,9 @@ export default function App() {
               { id: 'network', label: 'Réseau', icon: Wifi },
               { id: 'tailscale', label: 'Tailscale', icon: Cloud },
             ] as const
-          ).map((tab) => {
+          )
+            .filter((tab) => !(isElectronDesktop() && tab.id === 'library'))
+            .map((tab) => {
             const active = activeTab === tab.id;
             const Icon = tab.icon;
             return (
@@ -9532,28 +9494,9 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div className="space-y-4">
-                  {recentPreviewGroups.map((group) => (
-                    <section
-                      key={group.path}
-                      className="rounded-2xl border border-slate-200 bg-white p-3 space-y-3"
-                    >
-                      <div className="flex items-center gap-2 border-b border-slate-100 pb-2">
-                        <FolderOpen className="w-4 h-4 text-sky-600 shrink-0" />
-                        <div className="min-w-0">
-                          <h3 className="text-xs font-semibold text-slate-900 truncate">
-                            {group.path.split(/[\\/]/).filter(Boolean).slice(-1)[0] || group.path}
-                          </h3>
-                          {group.path.includes('/') && (
-                            <p className="text-[10px] text-slate-500 truncate">{group.path}</p>
-                          )}
-                        </div>
-                        <span className="ml-auto text-[10px] text-slate-500 shrink-0">
-                          {group.items.length} fichier{group.items.length > 1 ? 's' : ''}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
-                        {group.items.map((docItem) => {
+                <div className="rounded-2xl border border-slate-200 bg-white p-3">
+                  <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
+                    {recentPreviewItems.map((docItem) => {
                     const idx = recentPreviewItems.findIndex((entry) => entry.id === docItem.id);
                     const isSelected = selectedIds.has(docItem.id);
                     const orderedRecentIds = recentPreviewItems.map((r) => r.id);
@@ -9658,9 +9601,7 @@ export default function App() {
                       </div>
                     );
                   })}
-                      </div>
-                    </section>
-                  ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -10770,78 +10711,82 @@ export default function App() {
                 </div>
               )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-              {syncOverview.cards.map((card) => {
-                const Icon = card.icon;
-                const bytes = card.entries.reduce((total, entry) => total + entry.size, 0);
-                return (
-                  <button
-                    key={card.title}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('library');
-                      setBrowseView({
-                        kind: 'category',
-                        category: card.category,
-                        title: card.title,
-                      });
-                      setSearchQuery('');
-                    }}
-                    className="rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <span className={`w-10 h-10 rounded-xl border flex items-center justify-center ${card.color}`}>
-                        <Icon className="w-5 h-5" />
-                      </span>
-                      <ChevronRight className="w-4 h-4 text-slate-300 mt-1" />
-                    </div>
-                    <p className="mt-3 text-sm font-semibold text-slate-900">{card.title}</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {card.entries.length} fichier{card.entries.length === 1 ? '' : 's'} · {formatBytes(bytes)}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">Fichiers récemment détectés</h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Les ajouts et modifications apparaissent ici après la prochaine vérification.
-                  </p>
-                </div>
-                <span className="text-xs text-slate-400">{syncOverview.recent.length}</span>
-              </div>
-              {syncOverview.recent.length === 0 ? (
-                <p className="px-4 py-8 text-center text-sm text-slate-500">
-                  Aucun fichier synchronisé pour le moment.
-                </p>
-              ) : (
-                <div className="divide-y divide-slate-100">
-                  {syncOverview.recent.map((entry) => (
-                    <div key={entry.id} className="flex items-center gap-3 px-4 py-3">
-                      <FileThumbnail entry={entry} variant="compact" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-slate-800">{entry.name}</p>
-                        <p className="truncate text-xs text-slate-500">
-                          {entry.parentFolderName || 'Bibliothèque Pivot'} · {formatBytes(entry.size)}
+            {!isNativeAndroidDevice() && !isElectronDesktop() && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {syncOverview.cards.map((card) => {
+                    const Icon = card.icon;
+                    const bytes = card.entries.reduce((total, entry) => total + entry.size, 0);
+                    return (
+                      <button
+                        key={card.title}
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('library');
+                          setBrowseView({
+                            kind: 'category',
+                            category: card.category,
+                            title: card.title,
+                          });
+                          setSearchQuery('');
+                        }}
+                        className="rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <span className={`w-10 h-10 rounded-xl border flex items-center justify-center ${card.color}`}>
+                            <Icon className="w-5 h-5" />
+                          </span>
+                          <ChevronRight className="w-4 h-4 text-slate-300 mt-1" />
+                        </div>
+                        <p className="mt-3 text-sm font-semibold text-slate-900">{card.title}</p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {card.entries.length} fichier{card.entries.length === 1 ? '' : 's'} · {formatBytes(bytes)}
                         </p>
-                      </div>
-                      <span className="shrink-0 text-[11px] text-slate-400">
-                        {formatDateRelative(entry.modifiedAt)}
-                      </span>
-                    </div>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
-            </div>
 
-            <p className="text-xs text-slate-500">
-              Pivot détecte les changements pendant l’utilisation et à la reprise de l’application.
-              Les fichiers supprimés de la source sont retirés de la bibliothèque lors de la synchronisation.
-            </p>
+                <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900">Fichiers récemment détectés</h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Les ajouts et modifications apparaissent ici après la prochaine vérification.
+                      </p>
+                    </div>
+                    <span className="text-xs text-slate-400">{syncOverview.recent.length}</span>
+                  </div>
+                  {syncOverview.recent.length === 0 ? (
+                    <p className="px-4 py-8 text-center text-sm text-slate-500">
+                      Aucun fichier synchronisé pour le moment.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-100">
+                      {syncOverview.recent.map((entry) => (
+                        <div key={entry.id} className="flex items-center gap-3 px-4 py-3">
+                          <FileThumbnail entry={entry} variant="compact" />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-slate-800">{entry.name}</p>
+                            <p className="truncate text-xs text-slate-500">
+                              {entry.parentFolderName || 'Bibliothèque Pivot'} · {formatBytes(entry.size)}
+                            </p>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-slate-400">
+                            {formatDateRelative(entry.modifiedAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-xs text-slate-500">
+                  Pivot détecte les changements pendant l’utilisation et à la reprise de l’application.
+                  Les fichiers supprimés de la source sont retirés de la bibliothèque lors de la synchronisation.
+                </p>
+              </>
+            )}
           </section>
         ) : activeTab === 'network' ? (
           /* RÉSEAU TAB */

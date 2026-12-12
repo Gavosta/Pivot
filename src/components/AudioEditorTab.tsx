@@ -35,6 +35,7 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  ROOT_IDS,
   renameAudioEntry,
   saveFileBytesToEntry,
 } from '../services/fileStore';
@@ -100,6 +101,22 @@ const CODEC_LABELS: Record<string, string> = {
 };
 
 const MAX_EDITABLE_AUDIO_BYTES = 140 * 1024 * 1024; // 140 MB
+const ANDROID_AUDIO_FOLDER_PREFIX = 'android-audio-folder::';
+
+function getAndroidStorageRoot(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  const emulatedRoot = normalized.match(/^\/storage\/emulated\/[^/]+/i)?.[0];
+  if (emulatedRoot) return emulatedRoot;
+  const volumeRoot = normalized.match(/^\/storage\/[^/]+/i)?.[0];
+  if (volumeRoot) return volumeRoot;
+  return normalized.match(/^\/sdcard/i)?.[0] || '';
+}
+
+function getDevicePathParent(path?: string): string {
+  const normalized = path?.replace(/\\/g, '/').replace(/\/+$/, '') || '';
+  const separator = normalized.lastIndexOf('/');
+  return separator > 0 ? normalized.slice(0, separator) : '';
+}
 
 interface CopiedAudioCover {
   mimeType: string;
@@ -248,6 +265,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   onNotify,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<string>>(() => new Set());
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(
     () => initialEntry || audioFiles[0] || null
@@ -364,6 +382,47 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
   }, [meta.coverArt]);
 
+  const androidAudioFolders = useMemo(() => {
+    if (!isNativeAndroid) return [];
+    const folders = new Map<string, FileEntry>();
+    for (const track of audioFiles) {
+      if (track.source !== 'android-device' || !track.devicePath) continue;
+      const rootPath = getAndroidStorageRoot(track.devicePath);
+      const directoryPath = getDevicePathParent(track.devicePath);
+      if (!rootPath || !directoryPath.startsWith(`${rootPath}/`)) continue;
+
+      const relativePath = directoryPath.slice(rootPath.length).replace(/^\/+/, '');
+      const segments = relativePath.split('/').filter(Boolean);
+      let parentId: string = ROOT_IDS.MUSIC;
+      let folderPath = rootPath;
+      for (const segment of segments) {
+        folderPath = `${folderPath}/${segment}`;
+        const id = `${ANDROID_AUDIO_FOLDER_PREFIX}${folderPath}`;
+        const existing = folders.get(id);
+        if (existing) {
+          existing.modifiedAt = Math.max(existing.modifiedAt, track.modifiedAt);
+        } else {
+          folders.set(id, {
+            id,
+            name: segment,
+            parentId,
+            kind: 'folder',
+            size: 0,
+            mimeType: 'inode/directory',
+            createdAt: track.createdAt,
+            modifiedAt: track.modifiedAt,
+            trashed: false,
+            source: 'android-device',
+            devicePath: folderPath,
+            parentFolderName: folderPath.slice(0, folderPath.lastIndexOf('/')).split('/').pop(),
+          });
+        }
+        parentId = id;
+      }
+    }
+    return Array.from(folders.values());
+  }, [audioFiles, isNativeAndroid]);
+
   const allSelectableEntries = useMemo(() => {
     const map = new Map<string, FileEntry>();
     if (selectedEntry && isEntryInSharedDesktopFolder(selectedEntry, sharedFolders)) {
@@ -377,23 +436,95 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     for (const folder of audioFolders) {
       if (!folder.trashed) map.set(folder.id, folder);
     }
+    for (const folder of androidAudioFolders) {
+      map.set(folder.id, folder);
+    }
     return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [audioFiles, audioFolders, selectedEntry, sharedFolders]);
+  }, [audioFiles, audioFolders, androidAudioFolders, selectedEntry, sharedFolders]);
 
   const combinedTrackList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return allSelectableEntries.filter(
-      (f) => !q || f.name.toLowerCase().includes(q)
-    );
-  }, [allSelectableEntries, searchQuery]);
+    const currentFolder = currentFolderId
+      ? allSelectableEntries.find((entry) => entry.id === currentFolderId)
+      : null;
+    return allSelectableEntries.filter((entry) => {
+      if (q && !entry.name.toLowerCase().includes(q)) return false;
+      if (!currentFolder) {
+        if (entry.kind === 'folder') return entry.parentId === ROOT_IDS.MUSIC;
+        if (entry.source === 'android-device' && entry.devicePath) {
+          return getDevicePathParent(entry.devicePath) === getAndroidStorageRoot(entry.devicePath);
+        }
+        return entry.parentId === ROOT_IDS.MUSIC;
+      }
+      if (currentFolder.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX)) {
+        if (entry.kind === 'folder') return entry.parentId === currentFolder.id;
+        if (entry.source === 'android-device' && entry.devicePath) {
+          return getDevicePathParent(entry.devicePath) === currentFolder.devicePath;
+        }
+        return entry.parentId === currentFolder.id;
+      }
+      return entry.parentId === currentFolder.id;
+    });
+  }, [allSelectableEntries, searchQuery, currentFolderId]);
 
-  const selectedEntries = useMemo(
-    () => allSelectableEntries.filter((entry) => selectedTrackIds.has(entry.id)),
+  const selectedFolderPaths = useMemo(
+    () =>
+      allSelectableEntries
+        .filter(
+          (entry) =>
+            entry.kind === 'folder' &&
+            entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX) &&
+            selectedTrackIds.has(entry.id) &&
+            Boolean(entry.devicePath)
+        )
+        .map((entry) => entry.devicePath!.replace(/\/+$/, '')),
     [allSelectableEntries, selectedTrackIds]
   );
-  const visibleSelectedCount = combinedTrackList.filter((entry) =>
-    selectedTrackIds.has(entry.id)
-  ).length;
+  const isEntrySelected = useCallback(
+    (entry: FileEntry) =>
+      selectedTrackIds.has(entry.id) ||
+      (entry.source === 'android-device' &&
+        Boolean(entry.devicePath) &&
+        selectedFolderPaths.some((path) => entry.devicePath!.startsWith(`${path}/`))),
+    [selectedTrackIds, selectedFolderPaths]
+  );
+  const selectedEntries = useMemo(() => {
+    const selected = new Map<string, FileEntry>();
+    for (const entry of allSelectableEntries) {
+      if (
+        selectedTrackIds.has(entry.id) &&
+        !entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX)
+      ) {
+        selected.set(entry.id, entry);
+      }
+    }
+    for (const entry of audioFiles) {
+      if (selectedFolderPaths.some((path) => entry.devicePath?.startsWith(`${path}/`))) {
+        selected.set(entry.id, entry);
+      }
+    }
+    return Array.from(selected.values());
+  }, [allSelectableEntries, audioFiles, selectedFolderPaths, selectedTrackIds]);
+  const visibleSelectedCount = combinedTrackList.filter(isEntrySelected).length;
+  const currentFolder = currentFolderId
+    ? allSelectableEntries.find((entry) => entry.id === currentFolderId) || null
+    : null;
+  const folderBreadcrumbs = useMemo(() => {
+    const foldersById = new Map(
+      allSelectableEntries
+        .filter((entry) => entry.kind === 'folder')
+        .map((entry) => [entry.id, entry])
+    );
+    const breadcrumbs: FileEntry[] = [];
+    const seen = new Set<string>();
+    let folder = currentFolder;
+    while (folder && !seen.has(folder.id)) {
+      seen.add(folder.id);
+      breadcrumbs.unshift(folder);
+      folder = folder.parentId ? foldersById.get(folder.parentId) || null : null;
+    }
+    return breadcrumbs;
+  }, [allSelectableEntries, currentFolder]);
 
   useEffect(() => {
     const availableIds = new Set(allSelectableEntries.map((entry) => entry.id));
@@ -816,7 +947,12 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     track: FileEntry,
     event: React.MouseEvent<HTMLButtonElement>
   ) => {
-    if (track.kind === 'audio') void handleSelectTrack(track);
+    if (track.kind === 'folder') {
+      setCurrentFolderId(track.id);
+      setSearchQuery('');
+      return;
+    }
+    void handleSelectTrack(track);
     if (event.shiftKey) {
       const anchorIndex = combinedTrackList.findIndex(
         (item) => item.id === trackSelectionAnchorRef.current
@@ -851,8 +987,67 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const toggleTrackSelection = (track: FileEntry) => {
     setSelectedTrackIds((previous) => {
       const next = new Set(previous);
-      if (next.has(track.id)) next.delete(track.id);
-      else next.add(track.id);
+      const virtualFolder = track.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX);
+      const folderPath = track.devicePath?.replace(/\/+$/, '');
+      const selectedAncestors = virtualFolder && folderPath
+        ? selectedFolderPaths.filter((path) => folderPath.startsWith(`${path}/`))
+        : [];
+
+      if (virtualFolder && selectedAncestors.length > 0 && !next.has(track.id)) {
+        for (const ancestorPath of selectedAncestors) {
+          const ancestor = allSelectableEntries.find(
+            (entry) => entry.devicePath?.replace(/\/+$/, '') === ancestorPath
+          );
+          if (ancestor) next.delete(ancestor.id);
+          for (const entry of audioFiles) {
+            const path = entry.devicePath || '';
+            if (
+              path.startsWith(`${ancestorPath}/`) &&
+              !path.startsWith(`${folderPath}/`)
+            ) {
+              next.add(entry.id);
+            }
+          }
+        }
+      } else if (next.has(track.id)) {
+        next.delete(track.id);
+      } else if (virtualFolder && folderPath) {
+        next.add(track.id);
+        for (const entry of allSelectableEntries) {
+          if (
+            entry.kind === 'folder' &&
+            entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX) &&
+            entry.devicePath?.startsWith(`${folderPath}/`)
+          ) {
+            next.delete(entry.id);
+          }
+        }
+        for (const entry of audioFiles) {
+          if (entry.devicePath?.startsWith(`${folderPath}/`)) next.delete(entry.id);
+        }
+      } else {
+        const selectedAncestorsForTrack = selectedFolderPaths.filter((path) =>
+          track.devicePath?.startsWith(`${path}/`)
+        );
+        if (selectedAncestorsForTrack.length > 0) {
+          for (const ancestorPath of selectedAncestorsForTrack) {
+            const ancestor = allSelectableEntries.find(
+              (entry) => entry.devicePath?.replace(/\/+$/, '') === ancestorPath
+            );
+            if (ancestor) next.delete(ancestor.id);
+            for (const entry of audioFiles) {
+              if (entry.devicePath?.startsWith(`${ancestorPath}/`) && entry.id !== track.id) {
+                next.add(entry.id);
+              }
+            }
+          }
+          next.delete(track.id);
+        } else if (next.has(track.id)) {
+          next.delete(track.id);
+        } else {
+          next.add(track.id);
+        }
+      }
       return next;
     });
     trackSelectionAnchorRef.current = track.id;
@@ -862,6 +1057,34 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     const shouldDeselect = visibleSelectedCount === combinedTrackList.length;
     setSelectedTrackIds((previous) => {
       const next = new Set(previous);
+      if (shouldDeselect) {
+        const currentFolder = currentFolderId
+          ? allSelectableEntries.find((entry) => entry.id === currentFolderId)
+          : null;
+        const folderPath = currentFolder?.devicePath?.replace(/\/+$/, '');
+        if (folderPath) {
+          for (const path of selectedFolderPaths) {
+            if (path === folderPath || folderPath.startsWith(`${path}/`)) {
+              const ancestor = allSelectableEntries.find(
+                (entry) => entry.devicePath?.replace(/\/+$/, '') === path
+              );
+              if (ancestor) next.delete(ancestor.id);
+              if (path !== folderPath) {
+                for (const entry of audioFiles) {
+                  if (
+                    entry.devicePath?.startsWith(`${path}/`) &&
+                    !entry.devicePath.startsWith(`${folderPath}/`)
+                  ) {
+                    next.add(entry.id);
+                  }
+                }
+              }
+            }
+          }
+        } else if (!searchQuery.trim()) {
+          next.clear();
+        }
+      }
       for (const entry of combinedTrackList) {
         if (shouldDeselect) next.delete(entry.id);
         else next.add(entry.id);
@@ -1464,6 +1687,37 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 </span>
               </div>
             )}
+            {currentFolder && (
+              <nav
+                aria-label="Emplacement dans Musique"
+                className="flex items-center gap-1 overflow-x-auto text-[11px] text-slate-500"
+              >
+                <button
+                  type="button"
+                  onClick={() => setCurrentFolderId(null)}
+                  className="shrink-0 font-semibold text-sky-700 hover:text-sky-900"
+                >
+                  Musique
+                </button>
+                {folderBreadcrumbs.map((folder) => (
+                  <React.Fragment key={folder.id}>
+                    <span aria-hidden="true">/</span>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentFolderId(folder.id)}
+                      className={`shrink-0 ${
+                        folder.id === currentFolder.id
+                          ? 'font-semibold text-slate-800'
+                          : 'text-sky-700 hover:text-sky-900'
+                      }`}
+                      aria-current={folder.id === currentFolder.id ? 'page' : undefined}
+                    >
+                      {folder.name}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </nav>
+            )}
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -1483,12 +1737,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-slate-900">
-                  Aucune piste audio détectée
+                  {currentFolder ? 'Aucune piste audio dans ce dossier' : 'Aucune piste audio détectée'}
                 </p>
                 <p className="text-xs text-slate-500 max-w-xs mx-auto">
-                  {isDesktopApp
-                    ? 'Ouvrez « Dossiers partagés » pour rechercher les pistes dans les dossiers Windows activés pour le partage.'
-                    : 'Importez un fichier MP3, WAV, FLAC, M4A, OGG ou OPUS, ou synchronisez vos dossiers Musique / Téléchargements.'}
+                  {currentFolder
+                    ? 'Choisissez un autre dossier ou ajoutez des pistes audio.'
+                    : isDesktopApp
+                      ? 'Ouvrez « Dossiers partagés » pour rechercher les pistes dans les dossiers Windows activés pour le partage.'
+                      : 'Importez un fichier MP3, WAV, FLAC, M4A, OGG ou OPUS, ou synchronisez vos dossiers Musique / Téléchargements.'}
                 </p>
               </div>
               <button
@@ -1518,7 +1774,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               {combinedTrackList.map((track) => {
                 const isFolder = track.kind === 'folder';
                 const isSelected = !isFolder && selectedEntry?.id === track.id;
-                const isTrackChecked = selectedTrackIds.has(track.id);
+                const isTrackChecked = isEntrySelected(track);
                 const ext = (track.name.split('.').pop() || 'AUDIO').toUpperCase();
                 const bustKey = thumbnailBustMap[track.id] || 0;
                 return (
