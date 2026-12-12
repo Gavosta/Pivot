@@ -228,6 +228,7 @@ type BrowseView =
         | 'audio'
         | 'videos'
         | 'documents'
+        | 'downloads'
         | 'recent'
         | 'apps'
         | 'trash'
@@ -380,6 +381,7 @@ export default function App() {
   const [installedApps, setInstalledApps] = useState<InstalledAppEntry[]>([]);
   const [showSystemApps, setShowSystemApps] = useState(false);
   const [isSyncingDevice, setIsSyncingDevice] = useState(false);
+  const [lastDeviceSyncAt, setLastDeviceSyncAt] = useState<number | null>(null);
   const syncInFlightRef = useRef(false);
   const lastSilentSyncAtRef = useRef<number>(0);
   const autoStoragePromptedRef = useRef(false);
@@ -1103,6 +1105,7 @@ export default function App() {
             }
           }
         }
+        setLastDeviceSyncAt(Date.now());
       } finally {
         syncInFlightRef.current = false;
         setIsSyncingDevice(false);
@@ -3176,7 +3179,12 @@ export default function App() {
           mimeType: item.mimeType || 'application/octet-stream',
           dirPath: desktopDriveState.currentPath,
         });
-        if (kind === 'image' || kind === 'video' || kind === 'audio') {
+        if (kind === 'audio') {
+          const bytes = await readDesktopFileBytes(item.path);
+          setActivePreview({ entry: syntheticEntry, bytes });
+          return;
+        }
+        if (kind === 'image' || kind === 'video') {
           setActivePreview({
             entry: syntheticEntry,
             bytes: new Uint8Array(0),
@@ -3520,10 +3528,7 @@ export default function App() {
           documentId: mobileFolderState.documentId,
         });
         const nativeUrl = getNativeMediaUrl(syntheticEntry);
-        if (
-          nativeUrl &&
-          (kind === 'image' || kind === 'video' || kind === 'audio')
-        ) {
+        if (nativeUrl && (kind === 'image' || kind === 'video')) {
           setActivePreview({
             entry: syntheticEntry,
             bytes: new Uint8Array(0),
@@ -3859,6 +3864,61 @@ export default function App() {
     };
   }, [files]);
 
+  const syncOverview = useMemo(() => {
+    const activeFiles = files.filter(
+      (entry) =>
+        !entry.trashed &&
+        entry.kind !== 'folder' &&
+        !isCrucialDeviceOrSystemFile(entry) &&
+        !isHiddenIniFilename(entry.name)
+    );
+    const byKind = (kinds: FileEntry['kind'][]) =>
+      activeFiles.filter((entry) => kinds.includes(entry.kind));
+    const downloads = activeFiles.filter((entry) => entry.parentId === ROOT_IDS.DOWNLOADS);
+    const cards = [
+      {
+        title: 'Documents',
+        icon: FileText,
+        category: 'documents' as const,
+        entries: byKind(['pdf', 'word', 'document']),
+        color: 'text-blue-700 bg-blue-50 border-blue-100',
+      },
+      {
+        title: 'Images et captures',
+        icon: ImageIcon,
+        category: 'images' as const,
+        entries: byKind(['image']),
+        color: 'text-violet-700 bg-violet-50 border-violet-100',
+      },
+      {
+        title: 'Vidéos',
+        icon: FileVideo,
+        category: 'videos' as const,
+        entries: byKind(['video']),
+        color: 'text-rose-700 bg-rose-50 border-rose-100',
+      },
+      {
+        title: 'Musique',
+        icon: Music,
+        category: 'audio' as const,
+        entries: byKind(['audio']),
+        color: 'text-teal-700 bg-teal-50 border-teal-100',
+      },
+      {
+        title: 'Téléchargements',
+        icon: Download,
+        category: 'downloads' as const,
+        entries: downloads,
+        color: 'text-amber-700 bg-amber-50 border-amber-100',
+      },
+    ];
+    const recent = [...activeFiles]
+      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .slice(0, 6);
+
+    return { cards, recent, totalFiles: activeFiles.length };
+  }, [files]);
+
   const recentPreviewGroups = useMemo(() => {
     const foldersById = new Map(
       files.filter((entry) => entry.kind === 'folder').map((entry) => [entry.id, entry])
@@ -3986,6 +4046,13 @@ export default function App() {
             !f.trashed &&
             (f.kind === 'pdf' || f.kind === 'word' || f.kind === 'document') &&
             !isCrucialDeviceOrSystemFile(f)
+        );
+      } else if (cat === 'downloads') {
+        list = files.filter(
+          (f) =>
+            !f.trashed &&
+            f.parentId === ROOT_IDS.DOWNLOADS &&
+            (f.kind === 'folder' || !isCrucialDeviceOrSystemFile(f))
         );
       } else if (cat === 'apps') {
         list = files.filter(
@@ -5526,36 +5593,42 @@ export default function App() {
       {/* Primary navigation */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
-          className={`mx-auto grid grid-cols-5 ${
+          className={`mx-auto grid grid-cols-3 md:grid-cols-6 ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
         >
           {(
             [
-              { id: 'local', label: isElectronDesktop() ? 'Récents' : 'RÉCENTS' },
-              { id: 'library', label: isElectronDesktop() ? 'Bibliothèque' : 'BIBLIOTHÈQUE' },
-              { id: 'audio_edit', label: isElectronDesktop() ? 'Audio Edit' : 'AUDIO EDIT' },
-              { id: 'network', label: isElectronDesktop() ? 'Réseau' : 'RÉSEAU' },
-              { id: 'tailscale', label: isElectronDesktop() ? 'Tailscale' : 'TAILSCALE' },
+              { id: 'local', label: 'Récents', icon: RotateCcw },
+              { id: 'library', label: 'Bibliothèque', icon: FolderOpen },
+              { id: 'audio_edit', label: 'Musique', icon: Music },
+              { id: 'sync', label: 'Synchroniser', icon: RefreshCw },
+              { id: 'network', label: 'Réseau', icon: Wifi },
+              { id: 'tailscale', label: 'Tailscale', icon: Cloud },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
+            const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => {
                   setActiveTab(tab.id);
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
                 }}
-                className={`relative h-11 sm:h-12 px-1 text-[11px] sm:text-sm font-display font-semibold tracking-wide transition-colors whitespace-nowrap ${
-                  active ? 'text-[#0284C7]' : 'text-slate-600 hover:text-slate-900'
+                className={`relative min-h-12 px-1.5 sm:px-3 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-[10px] sm:text-sm font-display font-semibold transition-colors ${
+                  active
+                    ? 'text-sky-700 bg-sky-50/70'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                 }`}
               >
-                {tab.label}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-sky-600' : 'text-slate-400'}`} />
+                <span className="truncate">{tab.label}</span>
                 {active && (
-                  <span className="absolute bottom-0 left-3 right-3 sm:left-10 sm:right-10 h-[2.5px] bg-[#0284C7] rounded-t-full" />
+                  <span className="absolute bottom-0 inset-x-3 h-[2.5px] bg-sky-600 rounded-t-full" />
                 )}
               </button>
             );
@@ -10614,6 +10687,162 @@ export default function App() {
             onStartEntriesDrag={startAudioEntriesDrag}
             onNotify={notify}
           />
+        ) : activeTab === 'sync' ? (
+          <section className="space-y-5 pt-1">
+            <header className="rounded-2xl bg-gradient-to-br from-sky-700 via-blue-700 to-indigo-800 p-5 sm:p-6 text-white shadow-sm">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-11 h-11 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                    <RefreshCw className={`w-5 h-5 ${isSyncingDevice ? 'animate-spin' : ''}`} />
+                  </div>
+                  <div>
+                    <h1 className="text-lg sm:text-xl font-bold">Synchronisation des fichiers</h1>
+                    <p className="mt-1 max-w-2xl text-xs sm:text-sm text-sky-100">
+                      Les fichiers de vos dossiers Documents, Images, Vidéos, Musique et Téléchargements
+                      sont indexés dans la bibliothèque Pivot.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSyncingDevice}
+                  onClick={() => void runDeviceSync({ silent: false })}
+                  className="h-10 px-4 rounded-xl bg-white text-sky-800 hover:bg-sky-50 disabled:opacity-70 text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isSyncingDevice ? 'animate-spin' : ''}`} />
+                  {isSyncingDevice ? 'Synchronisation…' : 'Synchroniser maintenant'}
+                </button>
+              </div>
+              <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-sky-100">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-300" />
+                  {isNativeAndroidDevice() || isElectronDesktop()
+                    ? 'Détection automatique active'
+                    : linkedWebFolders.length > 0
+                      ? 'Dossier lié surveillé'
+                      : 'Aucun dossier lié'}
+                </span>
+                <span>{syncOverview.totalFiles} fichier(s) indexé(s)</span>
+                <span>
+                  {lastDeviceSyncAt
+                    ? `Dernière synchronisation : ${formatDateRelative(lastDeviceSyncAt)}`
+                    : 'Synchronisation au démarrage'}
+                </span>
+              </div>
+            </header>
+
+            {isNativeAndroidDevice() &&
+              (!deviceAccessStatus?.granted || !deviceAccessStatus.hasAllMedia) && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                  <p className="text-sm text-amber-900">
+                    Autorisez l’accès aux fichiers pour synchroniser les médias et documents du mobile.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runDeviceSync({
+                        requestPermission: true,
+                        openAllFilesSettings: !deviceAccessStatus?.allFilesAccess,
+                        silent: false,
+                      })
+                    }
+                    className="h-9 px-3 rounded-lg bg-amber-600 text-white hover:bg-amber-700 text-xs font-semibold shrink-0"
+                  >
+                    Autoriser l’accès
+                  </button>
+                </div>
+              )}
+
+            {!isNativeAndroidDevice() &&
+              !isElectronDesktop() &&
+              linkedWebFolders.length === 0 && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50 p-4">
+                  <p className="text-sm text-sky-900">
+                    Dans le navigateur, choisissez un dossier à lier pour activer sa synchronisation.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void runDeviceSync({ silent: false })}
+                    className="h-9 px-3 rounded-lg bg-sky-700 text-white hover:bg-sky-800 text-xs font-semibold shrink-0"
+                  >
+                    Choisir un dossier
+                  </button>
+                </div>
+              )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+              {syncOverview.cards.map((card) => {
+                const Icon = card.icon;
+                const bytes = card.entries.reduce((total, entry) => total + entry.size, 0);
+                return (
+                  <button
+                    key={card.title}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('library');
+                      setBrowseView({
+                        kind: 'category',
+                        category: card.category,
+                        title: card.title,
+                      });
+                      setSearchQuery('');
+                    }}
+                    className="rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm transition-all"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <span className={`w-10 h-10 rounded-xl border flex items-center justify-center ${card.color}`}>
+                        <Icon className="w-5 h-5" />
+                      </span>
+                      <ChevronRight className="w-4 h-4 text-slate-300 mt-1" />
+                    </div>
+                    <p className="mt-3 text-sm font-semibold text-slate-900">{card.title}</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {card.entries.length} fichier{card.entries.length === 1 ? '' : 's'} · {formatBytes(bytes)}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">Fichiers récemment détectés</h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Les ajouts et modifications apparaissent ici après la prochaine vérification.
+                  </p>
+                </div>
+                <span className="text-xs text-slate-400">{syncOverview.recent.length}</span>
+              </div>
+              {syncOverview.recent.length === 0 ? (
+                <p className="px-4 py-8 text-center text-sm text-slate-500">
+                  Aucun fichier synchronisé pour le moment.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {syncOverview.recent.map((entry) => (
+                    <div key={entry.id} className="flex items-center gap-3 px-4 py-3">
+                      <FileThumbnail entry={entry} variant="compact" />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-slate-800">{entry.name}</p>
+                        <p className="truncate text-xs text-slate-500">
+                          {entry.parentFolderName || 'Bibliothèque Pivot'} · {formatBytes(entry.size)}
+                        </p>
+                      </div>
+                      <span className="shrink-0 text-[11px] text-slate-400">
+                        {formatDateRelative(entry.modifiedAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <p className="text-xs text-slate-500">
+              Pivot détecte les changements pendant l’utilisation et à la reprise de l’application.
+              Les fichiers supprimés de la source sont retirés de la bibliothèque lors de la synchronisation.
+            </p>
+          </section>
         ) : activeTab === 'network' ? (
           /* RÉSEAU TAB */
           <section className="space-y-6 pt-1">

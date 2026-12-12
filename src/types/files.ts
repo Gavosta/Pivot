@@ -253,7 +253,13 @@ export interface CloudRemoteItem {
   webUrl?: string;
 }
 
-export type ExplorerTab = 'local' | 'library' | 'audio_edit' | 'network' | 'tailscale';
+export type ExplorerTab =
+  | 'local'
+  | 'library'
+  | 'audio_edit'
+  | 'sync'
+  | 'network'
+  | 'tailscale';
 
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';
