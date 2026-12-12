@@ -233,6 +233,31 @@ type BrowseView =
       title: string;
     };
 
+interface AppNavigationSnapshot {
+  activeTab: ExplorerTab;
+  browseView: BrowseView;
+  desktopDrive?: DesktopDriveInfo;
+  desktopPath?: string;
+  mobileFolder?: {
+    dirPath?: string;
+    safTreeUri?: string;
+    documentId?: string;
+    rootLabel: string;
+  };
+}
+
+function getNavigationKey(snapshot: AppNavigationSnapshot): string {
+  return JSON.stringify([
+    snapshot.activeTab,
+    snapshot.browseView,
+    snapshot.desktopDrive?.rootPath,
+    snapshot.desktopPath,
+    snapshot.mobileFolder?.dirPath,
+    snapshot.mobileFolder?.safTreeUri,
+    snapshot.mobileFolder?.documentId,
+  ]);
+}
+
 interface PromptDialogState {
   title: string;
   placeholder: string;
@@ -244,6 +269,12 @@ interface PromptDialogState {
 export default function App() {
   const [activeTab, setActiveTab] = useState<ExplorerTab>('local');
   const [browseView, setBrowseView] = useState<BrowseView>({ kind: 'home' });
+  const navigationStacksRef = useRef<{
+    back: AppNavigationSnapshot[];
+    forward: AppNavigationSnapshot[];
+    current: AppNavigationSnapshot | null;
+    replaying: boolean;
+  }>({ back: [], forward: [], current: null, replaying: false });
   const [editingAudioEntry, setEditingAudioEntry] = useState<FileEntry | null>(null);
   const [importedDesktopAudio, setImportedDesktopAudio] = useState<FileEntry[]>(() => {
     try {
@@ -820,6 +851,41 @@ export default function App() {
   useEffect(() => {
     desktopDriveStateRef.current = desktopDriveState;
   }, [desktopDriveState]);
+  useEffect(() => {
+    const snapshot: AppNavigationSnapshot = {
+      activeTab,
+      browseView,
+      ...(browseView.kind === 'desktop_drive' && desktopDriveState
+        ? {
+            desktopDrive: desktopDriveState.drive,
+            desktopPath: desktopDriveState.currentPath,
+          }
+        : {}),
+      ...(browseView.kind === 'mobile_folder' && mobileFolderState
+        ? {
+            mobileFolder: {
+              dirPath: mobileFolderState.safTreeUri
+                ? undefined
+                : mobileFolderState.listing.currentPath,
+              safTreeUri: mobileFolderState.safTreeUri,
+              documentId: mobileFolderState.documentId,
+              rootLabel: mobileFolderState.rootLabel,
+            },
+          }
+        : {}),
+    };
+    const navigation = navigationStacksRef.current;
+    if (!navigation.current) {
+      navigation.current = snapshot;
+    } else if (getNavigationKey(navigation.current) !== getNavigationKey(snapshot)) {
+      if (!navigation.replaying) {
+        navigation.back.push(navigation.current);
+        navigation.back = navigation.back.slice(-50);
+        navigation.forward = [];
+      }
+      navigation.current = snapshot;
+    }
+  }, [activeTab, browseView, desktopDriveState, mobileFolderState]);
   const [desktopEditSession, setDesktopEditSession] = useState<{
     syntheticId: string;
     filePath: string;
@@ -998,14 +1064,10 @@ export default function App() {
             notify(summary.message);
           }
         } else if (isElectronDesktop()) {
-          const [summary, winApps, refreshedDrives] = await Promise.all([
+          const [summary, winApps] = await Promise.all([
             syncAndroidDevice(),
             listInstalledDesktopApps().catch(() => [] as InstalledAppEntry[]),
-            listDesktopDrives(true).catch(() => null as DesktopDriveInfo[] | null),
           ]);
-          if (refreshedDrives) {
-            setDesktopDrives(refreshedDrives);
-          }
           if (winApps.length > 0) {
             setInstalledApps(winApps);
           }
@@ -1120,19 +1182,10 @@ export default function App() {
       cleanupSub = unsub;
     });
 
-    let lastDesktopFocusRefreshAt = 0;
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         const nowTs = Date.now();
-        if (isElectronDesktop() && nowTs - lastDesktopFocusRefreshAt >= 4_500) {
-          lastDesktopFocusRefreshAt = nowTs;
-          void listDesktopDrives(true)
-            .then((drv) => {
-              setDesktopDrives(drv);
-            })
-            .catch(() => {});
-        }
-        if (nowTs - lastSilentSyncAtRef.current < 25_000) return;
+        if (nowTs - lastSilentSyncAtRef.current < 8_000) return;
         lastSilentSyncAtRef.current = nowTs;
         runDeviceSync({ silent: true });
       }
@@ -1931,6 +1984,55 @@ export default function App() {
       setMoveModalItems(movable);
     },
     [discoveredLanHosts.length, lanScanning, runLocalWifiScan]
+  );
+
+  const prepareAudioEntriesForDrag = useCallback(
+    (entries: FileEntry[]) => {
+      if (!isElectronDesktop()) return;
+      const pivotIds = entries
+        .filter(
+          (entry) =>
+            !(entry.source === 'desktop-device' && entry.devicePath) &&
+            filesRef.current.some((file) => file.id === entry.id)
+        )
+        .map((entry) => entry.id);
+      if (pivotIds.length > 0) {
+        void prestagePivotEntriesForDrag(pivotIds);
+      }
+    },
+    [prestagePivotEntriesForDrag]
+  );
+
+  const startAudioEntriesDrag = useCallback(
+    (event: React.DragEvent, entries: FileEntry[]) => {
+      if (!isElectronDesktop() || !window.pivotDesktop?.startNativeDrag) return;
+      const nativePaths = entries
+        .filter((entry) => entry.source === 'desktop-device' && entry.devicePath)
+        .map((entry) => entry.devicePath!)
+        .filter((path) => !/^mtp:\/\//i.test(path));
+      const pivotIds = entries
+        .filter(
+          (entry) =>
+            !(entry.source === 'desktop-device' && entry.devicePath) &&
+            filesRef.current.some((file) => file.id === entry.id)
+        )
+        .map((entry) => entry.id);
+      const stagedPaths =
+        pivotIds.length > 0 ? resolveImmediateDiskPathsForPivot(pivotIds) : [];
+      if (stagedPaths) nativePaths.push(...stagedPaths);
+      const uniquePaths = Array.from(new Set(nativePaths));
+      if (uniquePaths.length === 0) return;
+
+      event.preventDefault();
+      event.dataTransfer.effectAllowed = 'copy';
+      setNativeOutboundDragActive(true);
+      const started = window.pivotDesktop.startNativeDrag(uniquePaths);
+      if (!started) {
+        setNativeOutboundDragActive(false);
+        notify('Impossible de préparer le glisser-déposer des pistes audio.');
+      }
+    },
+    [notify, resolveImmediateDiskPathsForPivot]
   );
 
   const handleConfirmMove = useCallback(
@@ -3693,6 +3795,48 @@ export default function App() {
     };
   }, [files]);
 
+  const recentPreviewGroups = useMemo(() => {
+    const foldersById = new Map(
+      files.filter((entry) => entry.kind === 'folder').map((entry) => [entry.id, entry])
+    );
+    const groups = new Map<string, { path: string; items: FileEntry[] }>();
+    for (const item of recentPreviewItems) {
+      const ancestors: string[] = [];
+      const seen = new Set<string>();
+      let parentId = item.parentId;
+      while (parentId && !seen.has(parentId)) {
+        seen.add(parentId);
+        const parent = foldersById.get(parentId);
+        if (!parent) break;
+        if (!parent.isSystem) ancestors.unshift(parent.name);
+        parentId = parent.parentId;
+      }
+
+      let path = ancestors.join(' / ');
+      if (!path && item.devicePath) {
+        const parts = item.devicePath.split(/[\\/]/).filter(Boolean);
+        if (parts.length > 1) path = parts.slice(-3, -1).join(' / ');
+      }
+      if (!path) {
+        path =
+          item.parentFolderName ||
+          (item.parentId === ROOT_IDS.DOWNLOADS
+            ? 'Téléchargements'
+            : item.parentId === ROOT_IDS.DCIM
+              ? 'Images'
+              : item.parentId === ROOT_IDS.MUSIC
+                ? 'Musique'
+                : 'Dossier principal');
+      }
+
+      const key = path.toLocaleLowerCase();
+      const group = groups.get(key) || { path, items: [] };
+      group.items.push(item);
+      groups.set(key, group);
+    }
+    return Array.from(groups.values()).sort((a, b) => a.path.localeCompare(b.path));
+  }, [files, recentPreviewItems]);
+
   const { photoFolderCounts, folderNameById } = useMemo(() => {
     const idNameMap = new Map<string, string>();
     for (const f of files) {
@@ -4858,9 +5002,6 @@ export default function App() {
     const handleWindowDrop = (e: DragEvent) => {
       dragDepth = 0;
       const isExt = isExternalFileDrag(e, Boolean(dragPayloadRef.current));
-      if (isExt) {
-        e.preventDefault();
-      }
       // Defer UI state clear until after bubble-phase React onDrop handlers finish reading event state
       setTimeout(() => {
         setExternalFileDrag(false);
@@ -4871,6 +5012,34 @@ export default function App() {
           setDragPayload(null);
         }
       }, 0);
+    };
+
+    const handleWindowDropFallback = (e: DragEvent) => {
+      if (
+        e.defaultPrevented ||
+        !isExternalFileDrag(e, Boolean(dragPayloadRef.current))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void extractExternalDropPayload(e.dataTransfer)
+        .then((drop) => {
+          if (!drop) return;
+          dropExternalToPivotFolder({
+            drop,
+            targetFolderId: ROOT_IDS.PRIMARY,
+            destinationLabel: 'Stockage principal',
+            onRefresh: refreshData,
+            onNotify: notify,
+          });
+        })
+        .catch((err) => {
+          notify(
+            err instanceof Error
+              ? err.message
+              : 'Impossible d’importer les éléments déposés dans Pivot.'
+          );
+        });
     };
 
     const unsubNativeDragEnded =
@@ -4893,6 +5062,7 @@ export default function App() {
     window.addEventListener('dragend', handleWindowDragEnd);
     window.addEventListener('mousemove', handleWindowMouseMove);
     window.addEventListener('drop', handleWindowDrop, true);
+    window.addEventListener('drop', handleWindowDropFallback);
     return () => {
       unsubNativeDragEnded();
       window.removeEventListener('dragenter', handleWindowDragEnter);
@@ -4901,8 +5071,9 @@ export default function App() {
       window.removeEventListener('dragend', handleWindowDragEnd);
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('drop', handleWindowDrop, true);
+      window.removeEventListener('drop', handleWindowDropFallback);
     };
-  }, [openDesktopDrivePath, refreshData]);
+  }, [notify, openDesktopDrivePath, refreshData]);
 
   const handleExternalDropToDesktopDir = useCallback(
     async (e: React.DragEvent, targetDirPath: string, driveLabel?: string) => {
@@ -4948,6 +5119,46 @@ export default function App() {
     },
     [notify, refreshData]
   );
+
+  useEffect(() => {
+    const handleMouseNavigation = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.closest('input, textarea, select, [contenteditable="true"]'))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+
+      const navigation = navigationStacksRef.current;
+      const source = event.button === 3 ? navigation.back : navigation.forward;
+      const destination = event.button === 3 ? navigation.forward : navigation.back;
+      const next = source.pop();
+      if (!next) return;
+      if (navigation.current) destination.push(navigation.current);
+      navigation.current = next;
+      navigation.replaying = true;
+      window.setTimeout(() => {
+        navigation.replaying = false;
+      }, 500);
+      setActiveTab(next.activeTab);
+      setBrowseView(next.browseView);
+      if (next.desktopDrive && next.desktopPath) {
+        void openDesktopDrivePath(next.desktopDrive, next.desktopPath);
+      } else if (next.mobileFolder) {
+        void openMobileFolderPath({ ...next.mobileFolder, pushHistory: false });
+      }
+    };
+
+    window.addEventListener('auxclick', handleMouseNavigation);
+    return () => {
+      window.removeEventListener('auxclick', handleMouseNavigation);
+    };
+  }, [openDesktopDrivePath, openMobileFolderPath]);
 
   // Global keyboard shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Escape, Delete) for Desktop, Mobile & Pivot
   useEffect(() => {
@@ -5139,6 +5350,17 @@ export default function App() {
         aria-hidden="true"
         className="fixed top-0 inset-x-0 h-[env(safe-area-inset-top,0px)] bg-[#F8FAFC]/95 backdrop-blur-md z-30 pointer-events-none"
       />
+      {externalFileDrag && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-[calc(0.75rem+env(safe-area-inset-top,0px))] inset-x-3 z-[110] flex justify-center pointer-events-none"
+        >
+          <div className="rounded-full bg-sky-700 px-4 py-2 text-xs font-semibold text-white shadow-lg">
+            Déposez ici pour importer dans Pivot, ou sur un dossier pour le choisir
+          </div>
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -5201,8 +5423,15 @@ export default function App() {
         isDesktopApp={isElectronDesktop()}
         activeTab={activeTab}
         desktopDrives={desktopDrives}
+        desktopUserFolders={desktopUserFolders}
         loadingDesktopDrives={loadingDesktopDrives || loading}
         onRefreshDesktopDrives={() => void refreshDesktopDrivesList()}
+        onOpenDesktopFolder={(folder) => {
+          const targetDrive = desktopDrives.find((drive) =>
+            folder.path.toLowerCase().startsWith(drive.rootPath.toLowerCase())
+          );
+          if (targetDrive) void openDesktopDrivePath(targetDrive, folder.path);
+        }}
         onOpenDesktopDrive={(drive) => void openDesktopDrivePath(drive, drive.rootPath)}
       />
 
@@ -5438,6 +5667,68 @@ export default function App() {
           </section>
         ) : isDesktopDriveView && desktopDriveState ? (
           /* WINDOWS PC HARD DRIVE FILE BROWSER */
+          <div className="flex flex-col lg:flex-row gap-4 items-start">
+          <aside className="w-full lg:w-56 shrink-0 rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-2 lg:grid-cols-1 gap-1">
+            <p className="col-span-2 lg:col-span-1 px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              Accès rapide
+            </p>
+            {desktopUserFolders.map((folder) => (
+              <button
+                key={folder.key}
+                type="button"
+                onClick={() => {
+                  const targetDrive = desktopDrives.find((drive) =>
+                    folder.path.toLowerCase().startsWith(drive.rootPath.toLowerCase())
+                  );
+                  if (targetDrive) void openDesktopDrivePath(targetDrive, folder.path);
+                }}
+                className="min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0 text-sky-600" />
+                <span className="truncate">{folder.label}</span>
+              </button>
+            ))}
+            <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              Ce PC
+            </p>
+            {desktopDrives
+              .filter((drive) => !drive.isMtp && drive.driveType !== 'mobile-usb')
+              .map((drive) => (
+              <button
+                key={drive.rootPath}
+                type="button"
+                onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
+                className={`min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 ${
+                  drive.rootPath === desktopDriveState.drive.rootPath
+                    ? 'bg-sky-50 font-semibold text-sky-800'
+                    : 'text-slate-700'
+                }`}
+              >
+                <HardDrive className="w-4 h-4 shrink-0 text-slate-500" />
+                <span className="truncate">
+                  {drive.label} {drive.letter ? `(${drive.letter})` : ''}
+                </span>
+              </button>
+              ))}
+            {networks.length > 0 && (
+              <>
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Réseau
+                </p>
+                {networks.map((connection) => (
+                  <button
+                    key={connection.id}
+                    type="button"
+                    onClick={() => setActiveLanBrowser(connection)}
+                    className="min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                  >
+                    <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                    <span className="truncate">{connection.name}</span>
+                  </button>
+                ))}
+              </>
+            )}
+          </aside>
           <section
             onContextMenu={(e) => {
               openContextMenu(e, { kind: 'desktop-bg' });
@@ -5476,7 +5767,7 @@ export default function App() {
                 );
               }
             }}
-            className={`space-y-4 min-h-[55vh] rounded-2xl transition-all ${
+            className={`min-w-0 flex-1 space-y-4 min-h-[55vh] rounded-2xl transition-all ${
               dropTargetKey === 'desktop-current-bg'
                 ? 'ring-2 ring-sky-500 ring-offset-4 bg-sky-50/40'
                 : ''
@@ -6518,6 +6809,7 @@ export default function App() {
               </div>
             )}
           </section>
+          </div>
         ) : isMobileFolderView && mobileFolderState ? (
           /* MOBILE UNRESTRICTED FOLDER BROWSER (ALL FOLDERS WITHOUT EXCEPTION) */
           <section className="space-y-4">
@@ -9102,8 +9394,29 @@ export default function App() {
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
-                  {recentPreviewItems.map((docItem, idx) => {
+                <div className="space-y-4">
+                  {recentPreviewGroups.map((group) => (
+                    <section
+                      key={group.path}
+                      className="rounded-2xl border border-slate-200 bg-white p-3 space-y-3"
+                    >
+                      <div className="flex items-center gap-2 border-b border-slate-100 pb-2">
+                        <FolderOpen className="w-4 h-4 text-sky-600 shrink-0" />
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-semibold text-slate-900 truncate">
+                            {group.path.split(/[\\/]/).filter(Boolean).slice(-1)[0] || group.path}
+                          </h3>
+                          {group.path.includes('/') && (
+                            <p className="text-[10px] text-slate-500 truncate">{group.path}</p>
+                          )}
+                        </div>
+                        <span className="ml-auto text-[10px] text-slate-500 shrink-0">
+                          {group.items.length} fichier{group.items.length > 1 ? 's' : ''}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 gap-2">
+                        {group.items.map((docItem) => {
+                    const idx = recentPreviewItems.findIndex((entry) => entry.id === docItem.id);
                     const isSelected = selectedIds.has(docItem.id);
                     const orderedRecentIds = recentPreviewItems.map((r) => r.id);
                     return (
@@ -9207,6 +9520,9 @@ export default function App() {
                       </div>
                     );
                   })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
               )}
             </div>
@@ -9954,6 +10270,14 @@ export default function App() {
               });
               return [...extras, ...baseAudio];
             })()}
+            audioFolders={files.filter(
+              (entry) =>
+                !entry.trashed &&
+                entry.kind === 'folder' &&
+                entry.parentId !== null &&
+                !entry.isSystem &&
+                !isCrucialDeviceOrSystemFile(entry)
+            )}
             initialEntry={editingAudioEntry}
             onClearInitialEntry={() => setEditingAudioEntry(null)}
             isDesktopApp={isElectronDesktop()}
@@ -10164,6 +10488,12 @@ export default function App() {
                   : prev
               );
             }}
+            onMoveEntries={(entries) => handleOpenMoveModal(entries, undefined, 'move')}
+            onDeleteEntries={(entries) => {
+              void handleDirectDelete(entries.map((entry) => entry.id));
+            }}
+            onPrepareEntriesForDrag={prepareAudioEntriesForDrag}
+            onStartEntriesDrag={startAudioEntriesDrag}
             onNotify={notify}
           />
         ) : (
@@ -10216,6 +10546,78 @@ export default function App() {
                   <p className="text-[11px] text-slate-500 truncate">PC, Mac &amp; NAS</p>
                 </div>
               </button>
+            </div>
+
+            <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Services Cloud ({cloudAccounts.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Google Drive, OneDrive, Dropbox, Nextcloud, WebDAV — transferts entre serveurs et Cloud.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCloudReconnectAccount(null);
+                    setCloudConnectProvider('google-drive');
+                    setCloudConnectOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Ajouter un Cloud
+                </button>
+              </div>
+              {cloudAccounts.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {cloudAccounts.map((account) => {
+                    const meta = getCloudProviderMeta(account.provider);
+                    return (
+                      <div
+                        key={account.id}
+                        className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2.5"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0"
+                            style={{ backgroundColor: meta.color }}
+                          >
+                            <Cloud className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 truncate">
+                              {account.name}
+                            </p>
+                            <p className="text-xs text-slate-500 truncate">
+                              {meta.label}{account.email ? ` · ${account.email}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveCloudBrowser(account)}
+                            className="h-9 px-3 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold"
+                          >
+                            Parcourir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCloudAccounts(deleteCloudAccount(account.id))}
+                            aria-label="Supprimer le compte Cloud"
+                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -10274,8 +10676,8 @@ export default function App() {
                     <p className="text-sm font-semibold text-slate-900">
                       {lanScanning
                         ? 'Recherche des appareils sur votre Wi-Fi...'
-                        : discoveredLanHosts.length > 0
-                        ? `${discoveredLanHosts.length} appareil(s) prêt(s) sur le réseau local`
+                        : discoveredLanHosts.some((item) => item.shareAvailable !== false)
+                        ? `${discoveredLanHosts.filter((item) => item.shareAvailable !== false).length} appareil(s) prêt(s) sur le réseau local`
                         : lanScanProgress !== null
                         ? 'Scan réseau local terminé'
                         : 'Recherche réseau local en attente'}
@@ -10308,30 +10710,27 @@ export default function App() {
                 </div>
               )}
 
-              {discoveredLanHosts.length > 0 ? (
+              {discoveredLanHosts.some((item) => item.shareAvailable !== false) ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {[...discoveredLanHosts]
+                  {discoveredLanHosts
+                    .filter((item) => item.shareAvailable !== false)
                     .sort((a, b) => {
-                      const aReady = a.shareAvailable !== false ? 0 : 1;
-                      const bReady = b.shareAvailable !== false ? 0 : 1;
-                      if (aReady !== bReady) return aReady - bReady;
                       return a.latencyMs - b.latencyMs;
                     })
                     .map((item) => {
-                    const isPassive = item.shareAvailable === false;
                     const isMobileDevice = item.deviceType === 'mobile';
                     const savedMatch = networks.find(
                       (n) =>
                         n.host.toLowerCase() === item.host.toLowerCase() &&
-                        (isPassive || n.port === item.port)
+                        n.port === item.port
                     );
                     const displayName = savedMatch?.name || item.name;
                     const tempConn: NetworkConnection = savedMatch || {
                       id: `discovered-${item.id}`,
                       name: item.name,
-                      protocol: isPassive ? (isMobileDevice ? 'Wi-Fi (LAN)' : 'SMB') : item.protocol,
+                      protocol: item.protocol,
                       host: item.host,
-                      port: isPassive ? (isMobileDevice ? 8765 : 445) : item.port,
+                      port: item.port,
                       username: 'anonymous',
                       anonymous: true,
                       connected: true,
@@ -10341,10 +10740,8 @@ export default function App() {
                       <div
                         key={item.id}
                         className={`px-2.5 py-2 rounded-xl bg-white border flex items-center justify-between gap-2 ${
-                          isPassive
-                            ? isMobileDevice
-                              ? 'border-emerald-200/80'
-                              : 'border-slate-200'
+                          isMobileDevice
+                            ? 'border-emerald-200/80'
                             : 'border-sky-200/80'
                         }`}
                       >
@@ -10353,8 +10750,6 @@ export default function App() {
                             className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
                               isMobileDevice
                                 ? 'bg-emerald-50 text-emerald-600'
-                                : isPassive
-                                ? 'bg-slate-100 text-slate-600'
                                 : 'bg-sky-50 text-sky-600'
                             }`}
                           >
@@ -10373,115 +10768,37 @@ export default function App() {
                                 <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[9.5px] font-semibold shrink-0 leading-none">
                                   Mobile Wi-Fi
                                 </span>
-                              ) : isPassive ? (
-                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9.5px] font-medium shrink-0 leading-none">
-                                  Détecté Wi-Fi
-                                </span>
                               ) : null}
                             </div>
                             <p className="text-[11px] font-mono text-slate-500 truncate leading-tight mt-0.5">
-                              {isPassive
-                                ? `${item.host}${item.macAddress ? ` · ${item.macAddress}` : ''}${item.hint ? ` · ${item.hint}` : ''}`
-                                : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
+                              {`${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
-                          {isPassive ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const candidatePorts: Array<{
-                                    port: number;
-                                    protocol: NetworkConnection['protocol'];
-                                  }> = [
-                                    { port: 8765, protocol: 'Wi-Fi (LAN)' },
-                                    { port: 445, protocol: 'SMB' },
-                                    { port: 21, protocol: 'FTP' },
-                                    { port: 2121, protocol: 'FTP' },
-                                    { port: 5005, protocol: 'WebDAV' },
-                                    { port: 80, protocol: 'Wi-Fi (LAN)' },
-                                    { port: 8080, protocol: 'Wi-Fi (LAN)' },
-                                  ];
-                                  let firstHit: DiscoveredLanHost | null = null;
-                                  for (const c of candidatePorts) {
-                                    const hit = await probeLanEndpoint(
-                                      item.host,
-                                      c.port,
-                                      1000,
-                                      undefined,
-                                      c.protocol
-                                    );
-                                    if (hit) {
-                                      firstHit = hit;
-                                      break;
-                                    }
-                                  }
-                                  if (firstHit) {
-                                    const resolvedHit = {
-                                      ...firstHit,
-                                      deviceType: firstHit.deviceType || item.deviceType,
-                                    };
-                                    setDiscoveredLanHosts((prev) => [
-                                      ...prev.filter((x) => x.id !== `${item.host}:0`),
-                                      resolvedHit,
-                                    ]);
-                                    notify(
-                                      `Partage actif détecté sur ${item.host}:${resolvedHit.port} (${resolvedHit.protocol}).`
-                                    );
-                                  } else {
-                                    notify(
-                                      `Aucun port de partage ouvert sur ${item.host} (ouvrez Pivot ou activez le partage SMB/FTP).`
-                                    );
-                                  }
-                                }}
-                                className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
-                              >
-                                Tester
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setNetworkInitialProtocol(
-                                    isMobileDevice ? 'Wi-Fi (LAN)' : 'SMB'
-                                  );
-                                  setNetworkInitialHost(item.host);
-                                  setNetworkInitialName(displayName);
-                                  setNetworkModalOpen(true);
-                                }}
-                                className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
-                              >
-                                Connecter
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => setActiveLanBrowser(tempConn)}
-                                className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
-                              >
-                                Parcourir
-                              </button>
-                              {!savedMatch && (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    await saveNetworkConnection({
-                                      ...tempConn,
-                                      id: `net-${crypto.randomUUID()}`,
-                                    });
-                                    await refreshData();
-                                    notify(`${item.name} enregistré dans Réseau`);
-                                  }}
-                                  className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
-                                >
-                                  Enregistrer
-                                </button>
-                              )}
-                            </>
+                          <button
+                            type="button"
+                            onClick={() => setActiveLanBrowser(tempConn)}
+                            className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
+                          >
+                            Parcourir
+                          </button>
+                          {!savedMatch && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await saveNetworkConnection({
+                                  ...tempConn,
+                                  id: `net-${crypto.randomUUID()}`,
+                                });
+                                await refreshData();
+                                notify(`${item.name} enregistré dans Réseau`);
+                              }}
+                              className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
+                            >
+                              Enregistrer
+                            </button>
                           )}
                         </div>
                       </div>
@@ -10604,83 +10921,6 @@ export default function App() {
                 );
               })}
             </div>
-            {/* Cloud Accounts (Serveur <-> Cloud Transfers) */}
-            <div className="p-4 rounded-2xl border border-indigo-100 bg-indigo-50/50 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Services Cloud ({cloudAccounts.length})
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Google Drive, OneDrive, Dropbox, Nextcloud, WebDAV — lecture directe et transferts Serveur ↔ Cloud.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCloudReconnectAccount(null);
-                    setCloudConnectProvider('google-drive');
-                    setCloudConnectOpen(true);
-                  }}
-                  className="h-9 px-3 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Ajouter un Cloud
-                </button>
-              </div>
-              {cloudAccounts.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {cloudAccounts.map((acc) => {
-                    const meta = getCloudProviderMeta(acc.provider);
-                    return (
-                      <div
-                        key={acc.id}
-                        className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-2.5"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div
-                            className="w-9 h-9 rounded-lg text-white flex items-center justify-center shrink-0"
-                            style={{ backgroundColor: meta.color }}
-                          >
-                            <Cloud className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {acc.name}
-                            </p>
-                            <p className="text-xs text-slate-500 truncate">
-                              {meta.label}
-                              {acc.email ? ` · ${acc.email}` : ''}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setActiveCloudBrowser(acc)}
-                            className="h-9 px-3 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold"
-                          >
-                            Parcourir
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = deleteCloudAccount(acc.id);
-                              setCloudAccounts(next);
-                            }}
-                            aria-label="Supprimer le compte Cloud"
-                            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
           </section>
         )}
       </main>

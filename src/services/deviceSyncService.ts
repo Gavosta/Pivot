@@ -576,7 +576,7 @@ export async function subscribeToDeviceChanges(
     if (document.visibilityState === 'visible') {
       onChange();
     }
-  }, 45_000);
+  }, 10_000);
 
   return () => {
     if (debounceTimer !== null) {

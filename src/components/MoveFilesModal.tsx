@@ -188,12 +188,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const isNative = Capacitor.isNativePlatform();
   const isDesktop = !isNative && isElectronDesktop();
   const [browseTab, setBrowseTab] = useState<'mobile' | 'pivot' | 'servers' | 'desktop'>(() => {
-    if (defaultTab === 'mobile' && !isNative) return isDesktop ? 'desktop' : 'pivot';
-    if (defaultTab === 'desktop' && !isDesktop) return isNative ? 'mobile' : 'pivot';
-    if (defaultTab) return defaultTab;
+    if (defaultTab === 'mobile' && !isNative) {
+      return isDesktop ? 'desktop' : 'servers';
+    }
+    if (defaultTab === 'desktop' && !isDesktop) {
+      return isNative ? 'mobile' : 'servers';
+    }
+    if (defaultTab && defaultTab !== 'pivot') return defaultTab;
     if (isNative) return 'mobile';
     if (isDesktop) return 'desktop';
-    return 'pivot';
+    return 'servers';
   });
 
   // Explicit Move vs Copy mode across all destinations (never delete source unless user chooses Déplacer)
@@ -302,6 +306,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     const filtered: DiscoveredLanHost[] = [];
     for (const item of merged.values()) {
       const isPassive = item.shareAvailable === false;
+      if (isPassive) continue;
       if (`discovered-${item.id}` === excludeServerId) continue;
       if (
         !isPassive &&
@@ -971,21 +976,6 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
               <span className="truncate">Disques PC</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setCreatingFolder(false);
-              setBrowseTab('pivot');
-            }}
-            className={`flex-1 h-9 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-              browseTab === 'pivot'
-                ? 'bg-sky-600 text-white shadow-xs'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <Folder className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Dossiers Pivot</span>
-          </button>
           <button
             type="button"
             onClick={() => {

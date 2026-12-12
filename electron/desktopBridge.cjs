@@ -324,17 +324,19 @@ function getLocalNetworkInterfaces(preferredIp = null) {
       if (!validLan) continue;
 
       const lower = ifaceName.toLowerCase();
+      const wireless =
+        lower.includes('wi-fi') ||
+        lower.includes('wifi') ||
+        lower.includes('wlan') ||
+        lower.includes('wireless') ||
+        lower.includes('sans fil');
       const virtual =
         isVirtualAdapterName(ifaceName) ||
         isMobileHotspotSubnet(addr.address) ||
         isCgnatOrTunnelIpv4(addr.address);
       const isWifiOrEth =
         !virtual &&
-        (lower.includes('wi-fi') ||
-          lower.includes('wifi') ||
-          lower.includes('wlan') ||
-          lower.includes('wireless') ||
-          lower.includes('sans fil') ||
+        (wireless ||
           lower.includes('ethernet') ||
           lower.includes('eth') ||
           lower.includes('en0') ||
@@ -357,6 +359,7 @@ function getLocalNetworkInterfaces(preferredIp = null) {
         ip: addr.address,
         subnet: addr.address.split('.').slice(0, 3).join('.'),
         virtual,
+        wireless,
         score,
       });
     }
@@ -1494,22 +1497,23 @@ async function probeSingleEndpoint(
   }
 
   const httpInfo = await probeHttpHeaders(host, port, Math.max(950, timeoutMs));
-  const isDedicatedSharePort = port === 8765 || port === 5005 || port === 5006;
+  const isPivotSharePort = port >= 8765 && port <= 8773;
+  const isDedicatedSharePort = isPivotSharePort || port === 5005 || port === 5006;
   if (!httpInfo) {
     if (!isDedicatedSharePort && !protocolHint) return null;
     const fallbackProtocol = port === 5005 || port === 5006 ? 'WebDAV' : 'Wi-Fi (LAN)';
     let fallbackName =
-      port === 8765
+      isPivotSharePort
         ? `Appareil Pivot · ${host}`
         : port === 5005 || port === 5006
         ? `WebDAV · ${host}`
         : `Partage Wi-Fi · ${host}`;
     if (knownNameHint) {
-      fallbackName = `${knownNameHint} (${port === 8765 ? 'Pivot' : fallbackProtocol})`;
+      fallbackName = `${knownNameHint} (${isPivotSharePort ? 'Pivot' : fallbackProtocol})`;
     } else if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       const resolved = await resolveHostDisplayName(host);
       if (resolved) {
-        fallbackName = `${resolved} (${port === 8765 ? 'Pivot' : fallbackProtocol})`;
+        fallbackName = `${resolved} (${isPivotSharePort ? 'Pivot' : fallbackProtocol})`;
       }
     }
     return {
@@ -1521,7 +1525,7 @@ async function probeSingleEndpoint(
       latencyMs: tcpLatency,
       corsReadable: true,
       shareAvailable: true,
-      deviceType: knownDeviceType || inferDeviceTypeFromName(fallbackName) || (port === 8765 ? 'mobile' : 'device'),
+      deviceType: knownDeviceType || inferDeviceTypeFromName(fallbackName) || (isPivotSharePort ? 'mobile' : 'device'),
     };
   }
 
@@ -1544,7 +1548,7 @@ async function probeSingleEndpoint(
   const deviceType =
     knownDeviceType ||
     inferDeviceTypeFromName(name) ||
-    (port === 8765 && (httpInfo.pivotDevice || serverLower.includes('pivot')) && !serverLower.includes('win')
+    (isPivotSharePort && (httpInfo.pivotDevice || serverLower.includes('pivot')) && !serverLower.includes('win')
       ? 'mobile'
       : protocol === 'WebDAV'
       ? 'nas'
@@ -1916,7 +1920,7 @@ function warmupArpTableForSubnets(subnets, ownIps, onPivotUdpReply) {
       } catch {
         // Ignore
       }
-      for (const sub of subnets.slice(0, 2)) {
+      for (const sub of subnets.slice(0, 4)) {
         try {
           sock.send(pingPayload, 8765, `${sub}.255`);
           sock.send(NBSTAT_QUERY_PACKET, 137, `${sub}.255`);
@@ -2001,6 +2005,15 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
         activeSubnets.push(iface.subnet);
       }
     }
+    const wirelessSubnets = ifaces
+      .filter((iface) => iface.wireless)
+      .map((iface) => iface.subnet);
+    const mobileHotspotSubnets = ifaces
+      .filter((iface) => isMobileHotspotSubnet(iface.ip))
+      .map((iface) => iface.subnet);
+    const prioritizedScanSubnets = Array.from(
+      new Set([...wirelessSubnets, ...mobileHotspotSubnets, ...activeSubnets])
+    ).slice(0, 4);
 
     const displayLocalIp =
       preferredIp && isPrivateIpv4(preferredIp) && !isMobileHotspotSubnet(preferredIp)
@@ -2014,7 +2027,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   emit({
     type: 'progress',
     scanned: 1,
-    total: Math.max(254, Math.max(1, activeSubnets.slice(0, 2).length) * 254),
+    total: Math.max(254, prioritizedScanSubnets.length * 254),
     localIp: displayLocalIp,
     subnet: displaySubnet,
   });
@@ -2080,12 +2093,13 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     if (immediateProbedIps.has(ip)) return;
     immediateProbedIps.add(ip);
     const allowedFileSharePorts = new Set([
-      8765, 445, 139, 5005, 5006, 21, 2121, 3721, 2221, 9999, 5000, 5001, 8080,
+      ...Array.from({ length: 9 }, (_, i) => 8765 + i),
+      445, 139, 5005, 5006, 21, 2121, 3721, 2221, 9999, 5000, 5001, 8080,
     ]);
     const ports = Array.from(
       new Set([
         ...extraPorts.filter((p) => Number.isInteger(p) && allowedFileSharePorts.has(p)),
-        8765,
+        ...Array.from({ length: 9 }, (_, i) => 8765 + i),
         445,
         139,
         5005,
@@ -2282,7 +2296,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       } catch {
         // Ignore
       }
-      for (const sub of activeSubnets.slice(0, 3)) {
+      for (const sub of prioritizedScanSubnets) {
         try {
           nbSock.send(NBSTAT_QUERY_PACKET, 137, `${sub}.255`);
         } catch {
@@ -2295,7 +2309,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
   }
 
   // Paced UDP ARP warmup (with Pivot UDP 8765 responder detection) + read ARP + Get-NetNeighbor
-  await warmupArpTableForSubnets(activeSubnets, ownIps, (senderIp, json) => {
+  await warmupArpTableForSubnets(prioritizedScanSubnets, ownIps, (senderIp, json) => {
     const replyPort = Number(json.port) || 8765;
     const replyName = typeof json.deviceName === 'string' && json.deviceName.trim()
       ? json.deviceName.trim()
@@ -2333,8 +2347,13 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
 
   const finalLocalIp = displayLocalIp || arpData.interfaceIps[0] || null;
   const finalSubnet = activeSubnets[0] || displaySubnet;
-  const hasHotspotSubnet = activeSubnets.some((s) => s === '192.168.137');
-  const targetSubnets = activeSubnets.slice(0, hasHotspotSubnet ? 3 : 2);
+  const targetSubnets = Array.from(
+    new Set([
+      ...wirelessSubnets,
+      ...mobileHotspotSubnets,
+      ...activeSubnets,
+    ])
+  ).slice(0, 4);
 
   // Stage 1: Priority live neighbors (ARP/Get-NetNeighbor + mDNS/SSDP/NetBIOS + gateways)
   const priorityIps = [];
@@ -2360,7 +2379,10 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
     })
   );
 
-  const coreSharePorts = [8765, 445, 139, 5005, 5006, 2121, 3721, 21];
+  const coreSharePorts = [
+    ...Array.from({ length: 9 }, (_, i) => 8765 + i),
+    445, 139, 5005, 5006, 2121, 3721, 21,
+  ];
   const extraSharePorts = [2221, 9999, 5000, 5001, 8080];
 
   const wave1CoreJobs = [];
@@ -2558,1278 +2580,88 @@ function formatDriveFallbackLabel(driveType) {
   return 'Disque local';
 }
 
-const ATA_SMART_NAMES_FR = {
-  '01': "Taux d'erreurs en lecture",
-  '02': 'Performance globale (Throughput)',
-  '03': 'Temps de mise en rotation',
-  '04': 'Décompte des cycles de rotation',
-  '05': 'Nombre de secteurs réalloués',
-  '07': "Taux d'erreurs de recherche",
-  '08': 'Performance des opérations de recherche',
-  '09': 'Heures de fonctionnement',
-  '0A': 'Essais de relance de rotation',
-  '0B': 'Tentatives de recalibrage',
-  '0C': "Nombre d'allumages",
-  '0D': "Taux d'erreurs de lecture logicielle",
-  'AA': 'Blocs réservés disponibles',
-  'AB': 'Échecs de programmation',
-  'AC': "Échecs d'effacement",
-  'AD': "Compte d'usure moyen des blocs",
-  'AE': "Pertes d'alimentation inattendues",
-  'AF': 'Échec de protection perte alimentation',
-  'B0': 'Échecs effacement (puce)',
-  'B1': 'Plage de nivellement d’usure',
-  'B2': 'Blocs réservés utilisés (puce)',
-  'B3': 'Blocs réservés utilisés (total)',
-  'B4': 'Blocs réservés inutilisés (total)',
-  'B5': 'Échecs programmation non alignés',
-  'B6': "Échecs d'effacement (puce)",
-  'B7': 'Rétrogradations interface SATA',
-  'B8': 'Erreurs de bout en bout',
-  'BB': 'Erreurs incorrigibles signalées',
-  'BC': 'Dépassement de délai commande',
-  'BD': 'Écritures à haute vélocité',
-  'BE': "Température du flux d'air",
-  'BF': 'Erreurs détectées par accéléromètre',
-  'C0': 'Rétractations hors tension',
-  'C1': 'Cycles de chargement/déchargement',
-  'C2': 'Température',
-  'C3': 'Récupérations ECC matérielles',
-  'C4': 'Événements de réallocation',
-  'C5': 'Secteurs instables',
-  'C6': 'Secteurs incorrigibles hors ligne',
-  'C7': 'Erreurs CRC UltraDMA',
-  'C8': "Taux d'erreurs d'écriture",
-  'CA': "Erreurs d'adresse de données",
-  'D2': 'Récupérations ECC réussies',
-  'E6': 'Amplitude tête / Usure GMR',
-  'E7': 'Durée de vie SSD restante',
-  'E8': 'Espace réservé disponible',
-  'E9': 'Indicateur d’usure des médias',
-  'EA': 'État thermique',
-  'EB': 'Sauvegarde récupération alimentation',
-  'F1': 'Total écritures hôte (LBA)',
-  'F2': 'Total lectures hôte (LBA)',
-  'F9': 'Écritures NAND totales',
-  'FA': 'Tentatives lecture NAND',
-  'FE': 'Protection chute libre',
-};
 
-const CRITICAL_SMART_IDS = new Set(['05', 'BB', 'C4', 'C5', 'C6']);
-
-function formatRawHex48(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num) || num < 0) return '000000000000';
-  const big = BigInt(Math.floor(num));
-  return big.toString(16).toUpperCase().padStart(12, '0').slice(-12);
-}
-
-function decodeAtaSmartVendorData(dataB64, threshB64) {
-  if (!dataB64) return null;
-  let dataBuf;
-  try {
-    dataBuf = Buffer.from(String(dataB64), 'base64');
-  } catch {
-    return null;
-  }
-  if (!dataBuf || dataBuf.length < 14) return null;
-
-  let threshBuf = null;
-  if (threshB64) {
-    try {
-      threshBuf = Buffer.from(String(threshB64), 'base64');
-    } catch {
-      threshBuf = null;
-    }
-  }
-
-  const thresholdById = new Map();
-  if (threshBuf && threshBuf.length >= 14) {
-    for (let offset = 2; offset + 12 <= threshBuf.length; offset += 12) {
-      const idNum = threshBuf[offset];
-      if (!idNum) continue;
-      const idHex = idNum.toString(16).toUpperCase().padStart(2, '0');
-      thresholdById.set(idHex, threshBuf[offset + 1]);
-    }
-  }
-
-  const attributes = [];
-  const seenIds = new Set();
-  let temperatureC = null;
-  let powerOnHours = null;
-  let powerOnCount = null;
-  let wearHealthPercent = null;
-  let hasBadThreshold = false;
-  let hasWarningFlag = false;
-
-  for (let offset = 2; offset + 12 <= dataBuf.length; offset += 12) {
-    const idNum = dataBuf[offset];
-    if (!idNum) continue;
-    const idHex = idNum.toString(16).toUpperCase().padStart(2, '0');
-    if (seenIds.has(idHex)) continue;
-    seenIds.add(idHex);
-
-    const current = dataBuf[offset + 3];
-    const worst = dataBuf[offset + 4];
-    const threshold = thresholdById.has(idHex) ? thresholdById.get(idHex) : undefined;
-
-    let rawHex = '';
-    for (let b = 5; b >= 0; b -= 1) {
-      const byteVal = dataBuf[offset + 5 + b];
-      rawHex += byteVal.toString(16).toUpperCase().padStart(2, '0');
-    }
-
-    const rawLow32 =
-      dataBuf[offset + 5] +
-      dataBuf[offset + 6] * 256 +
-      dataBuf[offset + 7] * 65536 +
-      dataBuf[offset + 8] * 16777216;
-    const rawLow16 = dataBuf[offset + 5] + dataBuf[offset + 6] * 256;
-
-    if (idHex === 'C2' || idHex === 'BE') {
-      const tempByte = dataBuf[offset + 5];
-      if (tempByte > 0 && tempByte < 120 && (idHex === 'C2' || temperatureC == null)) {
-        temperatureC = tempByte;
-      }
-    } else if (idHex === '09') {
-      if (rawLow32 >= 0 && rawLow32 < 2000000) {
-        powerOnHours = rawLow32;
-      }
-    } else if (idHex === '0C') {
-      if (rawLow32 >= 0 && rawLow32 < 20000000) {
-        powerOnCount = rawLow32;
-      }
-    } else if (idHex === 'E7') {
-      if (current >= 0 && current <= 100) {
-        wearHealthPercent = current;
-      }
-    }
-
-    let status = 'good';
-    if (threshold != null && threshold > 0 && current > 0 && current <= threshold) {
-      status = 'bad';
-      hasBadThreshold = true;
-    } else if (CRITICAL_SMART_IDS.has(idHex) && rawLow16 > 0) {
-      status = rawLow16 > 10 ? 'bad' : 'warn';
-      hasWarningFlag = true;
-    }
-
-    attributes.push({
-      id: idHex,
-      name: ATA_SMART_NAMES_FR[idHex] || `Attribut spécifique fournisseur (${idHex})`,
-      status,
-      current,
-      worst,
-      threshold,
-      rawHex,
-    });
-  }
-
-  return {
-    attributes,
-    temperatureC,
-    powerOnHours,
-    powerOnCount,
-    wearHealthPercent,
-    hasBadThreshold,
-    hasWarningFlag,
-  };
-}
-
-function readUInt128LE(buf, offset) {
-  let val = 0n;
-  for (let i = 15; i >= 0; i -= 1) {
-    val = (val << 8n) | BigInt(buf[offset + i] || 0);
-  }
-  return val;
-}
-
-function formatBigIntHex48(val) {
-  const safe = val < 0n ? 0n : val;
-  return safe.toString(16).toUpperCase().padStart(12, '0').slice(-12);
-}
-
-function formatSmartBytesDisplay(bytesBig) {
-  const num = Number(bytesBig);
-  if (!Number.isFinite(num) || num <= 0) return '0 Go';
-  const tb = num / (1000 * 1000 * 1000 * 1000);
-  if (tb >= 1) return `${tb.toFixed(2).replace('.', ',')} To`;
-  const gb = num / (1000 * 1000 * 1000);
-  return `${gb >= 10 ? gb.toFixed(0) : gb.toFixed(1).replace('.', ',')} Go`;
-}
-
-function decodeNvmeHealthLog(dataB64) {
-  if (!dataB64) return null;
-  let buf;
-  try {
-    buf = Buffer.from(String(dataB64), 'base64');
-  } catch {
-    return null;
-  }
-  if (!buf || buf.length < 192) return null;
-
-  const criticalWarning = buf[0];
-  const tempKelvin = buf.readUInt16LE(1);
-  const temperatureC =
-    tempKelvin > 150 && tempKelvin < 450 ? Math.round(tempKelvin - 273.15) : null;
-  const availableSpare = buf[3];
-  const availableSpareThreshold = buf[4];
-  const percentageUsed = buf[5];
-  const dataUnitsRead = readUInt128LE(buf, 32);
-  const dataUnitsWritten = readUInt128LE(buf, 48);
-  const hostReadCommands = readUInt128LE(buf, 64);
-  const hostWriteCommands = readUInt128LE(buf, 80);
-  const controllerBusyTime = readUInt128LE(buf, 96);
-  const powerCycles = readUInt128LE(buf, 112);
-  const powerOnHours = readUInt128LE(buf, 128);
-  const unsafeShutdowns = readUInt128LE(buf, 144);
-  const mediaErrors = readUInt128LE(buf, 160);
-  const errorLogEntries = readUInt128LE(buf, 176);
-
-  const hostReadsBytes = Number(dataUnitsRead * 512000n);
-  const hostWritesBytes = Number(dataUnitsWritten * 512000n);
-  const powerOnCount =
-    powerCycles <= 100000000n ? Number(powerCycles) : null;
-  const powerOnHoursNum =
-    powerOnHours <= 10000000n ? Number(powerOnHours) : null;
-  const mediaErrorsNum =
-    mediaErrors <= 1000000000n ? Number(mediaErrors) : null;
-  const wearHealthPercent =
-    percentageUsed <= 100 ? Math.max(0, 100 - percentageUsed) : 0;
-
-  const hasBad =
-    criticalWarning !== 0 ||
-    (availableSpareThreshold > 0 && availableSpare < availableSpareThreshold) ||
-    mediaErrors > 0n;
-  const hasWarn = !hasBad && percentageUsed >= 85;
-
-  const attributes = [
-    {
-      id: '01',
-      name: 'Avertissement critique',
-      status: criticalWarning !== 0 ? 'bad' : 'good',
-      rawHex: formatBigIntHex48(BigInt(criticalWarning)),
-    },
-    {
-      id: '02',
-      name: 'Température composite',
-      status:
-        temperatureC !== null && temperatureC >= 70
-          ? 'bad'
-          : temperatureC !== null && temperatureC >= 55
-          ? 'warn'
-          : 'good',
-      rawHex: formatBigIntHex48(BigInt(tempKelvin)),
-      rawDisplay: temperatureC !== null ? `${temperatureC} °C` : undefined,
-    },
-    {
-      id: '03',
-      name: 'Cellules de rechange disponibles',
-      status:
-        availableSpareThreshold > 0 && availableSpare < availableSpareThreshold
-          ? 'bad'
-          : 'good',
-      current: availableSpare,
-      threshold: availableSpareThreshold,
-      rawHex: formatBigIntHex48(BigInt(availableSpare)),
-      rawDisplay: `${availableSpare} %`,
-    },
-    {
-      id: '04',
-      name: 'Seuil de cellules de rechange disponibles',
-      status: 'good',
-      rawHex: formatBigIntHex48(BigInt(availableSpareThreshold)),
-      rawDisplay: `${availableSpareThreshold} %`,
-    },
-    {
-      id: '05',
-      name: 'Pourcentage utilisé',
-      status: percentageUsed >= 95 ? 'bad' : percentageUsed >= 80 ? 'warn' : 'good',
-      current: wearHealthPercent,
-      rawHex: formatBigIntHex48(BigInt(percentageUsed)),
-      rawDisplay: `${percentageUsed} % utilisé`,
-    },
-    {
-      id: '06',
-      name: 'Unités de données lues',
-      status: 'good',
-      rawHex: formatBigIntHex48(dataUnitsRead),
-      rawDisplay: formatSmartBytesDisplay(dataUnitsRead * 512000n),
-    },
-    {
-      id: '07',
-      name: 'Unités de données écrites',
-      status: 'good',
-      rawHex: formatBigIntHex48(dataUnitsWritten),
-      rawDisplay: formatSmartBytesDisplay(dataUnitsWritten * 512000n),
-    },
-    {
-      id: '08',
-      name: "Commandes de lecture de l'hôte",
-      status: 'good',
-      rawHex: formatBigIntHex48(hostReadCommands),
-    },
-    {
-      id: '09',
-      name: "Commandes d'écriture de l'hôte",
-      status: 'good',
-      rawHex: formatBigIntHex48(hostWriteCommands),
-    },
-    {
-      id: '0A',
-      name: 'Temps occupé du contrôleur',
-      status: 'good',
-      rawHex: formatBigIntHex48(controllerBusyTime),
-      rawDisplay: `${controllerBusyTime.toString()} min`,
-    },
-    {
-      id: '0B',
-      name: "Cycles d'alimentation",
-      status: 'good',
-      rawHex: formatBigIntHex48(powerCycles),
-      rawDisplay: `${powerCycles.toString()} fois`,
-    },
-    {
-      id: '0C',
-      name: 'Heures de mise sous tension',
-      status: 'good',
-      rawHex: formatBigIntHex48(powerOnHours),
-      rawDisplay: `${powerOnHours.toString()} heures`,
-    },
-    {
-      id: '0D',
-      name: 'Arrêts dangereux',
-      status: 'good',
-      rawHex: formatBigIntHex48(unsafeShutdowns),
-    },
-    {
-      id: '0E',
-      name: "Erreurs d'intégrité des médias et des données",
-      status: mediaErrors > 0n ? 'bad' : 'good',
-      rawHex: formatBigIntHex48(mediaErrors),
-    },
-    {
-      id: '0F',
-      name: "Nombre d'entrées du journal d'informations sur les erreurs",
-      status: 'good',
-      rawHex: formatBigIntHex48(errorLogEntries),
-    },
-  ];
-
-  return {
-    attributes,
-    criticalWarning,
-    temperatureC,
-    availableSpare,
-    availableSpareThreshold,
-    percentageUsed,
-    wearHealthPercent,
-    hostReadsBytes: Number.isFinite(hostReadsBytes) ? hostReadsBytes : null,
-    hostWritesBytes: Number.isFinite(hostWritesBytes) ? hostWritesBytes : null,
-    powerOnCount,
-    powerOnHours: powerOnHoursNum,
-    mediaErrors: mediaErrorsNum,
-    hasBad,
-    hasWarn,
-  };
-}
-
-function normalizeInterfaceLabel(busType, mediaType, wmiInterface) {
-  const raw = String(busType || wmiInterface || '').trim();
-  const upper = raw.toUpperCase();
-  if (upper === 'NVME') return 'NVM Express';
-  if (upper === 'SATA') return 'Serial ATA';
-  if (upper === 'ATA') return 'Parallel ATA';
-  if (upper === 'USB') return 'USB';
-  if (upper === 'SAS') return 'SAS';
-  if (upper === 'RAID') return 'RAID';
-  if (upper === 'ISCSI') return 'iSCSI';
-  if (upper === 'SCSI') {
-    const mt = String(mediaType || '').toUpperCase();
-    if (mt.includes('SSD')) return 'NVM Express / SCSI';
-    return 'SCSI';
-  }
-  return raw || null;
-}
-
-function normalizeStandardLabel(busType) {
-  const upper = String(busType || '').trim().toUpperCase();
-  if (upper === 'NVME') return 'NVM Express';
-  if (upper === 'SATA' || upper === 'ATA') return 'ATA/ATAPI';
-  if (upper === 'USB') return 'USB / UASP';
-  if (upper === 'SAS') return 'SAS / SCSI';
-  return null;
-}
-
-function normalizeTransferModeLabel(busType, mediaType, wmiInterface) {
-  const upper = String(busType || '').trim().toUpperCase();
-  if (upper === 'NVME') return 'PCIe / NVMe';
-  if (upper === 'SATA') return 'SATA / 600';
-  if (upper === 'ATA') return 'Ultra ATA';
-  if (upper === 'USB') return 'USB 3.x / UASP';
-  if (upper === 'SAS') return 'SAS / SCSI';
-  if (upper === 'RAID') return 'RAID Contrôleur';
-  if (upper === 'SCSI') {
-    const mt = String(mediaType || '').toUpperCase();
-    return mt.includes('SSD') ? 'PCIe / SCSI' : 'SCSI';
-  }
-  return wmiInterface ? String(wmiInterface).trim() : null;
-}
-
-function toNullableFiniteNumber(val) {
-  if (val === null || val === undefined || val === '') return null;
-  const num = Number(val);
-  return Number.isFinite(num) ? num : null;
-}
-
-function matchSmartRecordByPnp(list, pnpDeviceId) {
-  if (!Array.isArray(list) || list.length === 0 || !pnpDeviceId) return null;
-  const target = String(pnpDeviceId).trim().toLowerCase();
-  if (!target) return null;
-  return (
-    list.find((item) => {
-      const inst = String(item?.InstanceName || '').trim().toLowerCase();
-      return inst && (inst.startsWith(target) || target.startsWith(inst));
-    }) || null
-  );
-}
-
-function buildReliabilityFallbackAttributes({
-  healthStatus,
-  predictFailure,
-  temperatureC,
-  temperatureMaxC,
-  wearPercent,
-  powerOnHours,
-  powerOnCount,
-  hostReadsBytes,
-  hostWritesBytes,
-  readErrorsTotal,
-  readErrorsCorrected,
-  readErrorsUncorrected,
-  writeErrorsTotal,
-  readLatencyMax,
-  writeLatencyMax,
-  flushLatencyMax,
-}) {
-  const attrs = [];
-  attrs.push({
-    id: '01',
-    name: 'Avertissement critique / État S.M.A.R.T.',
-    status: healthStatus === 'Mauvais' ? 'bad' : healthStatus === 'Prudence' ? 'warn' : 'good',
-    rawHex: formatRawHex48(predictFailure ? 1 : 0),
-  });
-  if (temperatureC !== null) {
-    attrs.push({
-      id: '02',
-      name: 'Température composite du capteur',
-      status: temperatureC >= 70 ? 'bad' : temperatureC >= 55 ? 'warn' : 'good',
-      rawHex: formatRawHex48(temperatureC),
-      rawDisplay:
-        temperatureMaxC !== null
-          ? `${temperatureC} °C (seuil ${temperatureMaxC} °C)`
-          : `${temperatureC} °C`,
-    });
-  }
-  if (wearPercent !== null) {
-    const remaining = Math.max(0, Math.min(100, 100 - wearPercent));
-    attrs.push({
-      id: '05',
-      name: "Pourcentage d'usure SSD",
-      status: wearPercent >= 90 ? 'bad' : wearPercent >= 75 ? 'warn' : 'good',
-      current: remaining,
-      rawHex: formatRawHex48(wearPercent),
-      rawDisplay: `${wearPercent} % utilisé (${remaining} % restant)`,
-    });
-  }
-  if (hostReadsBytes !== null && hostReadsBytes > 0) {
-    attrs.push({
-      id: '06',
-      name: 'Total lecture hôte',
-      status: 'good',
-      rawHex: formatRawHex48(Math.round(hostReadsBytes / 512000)),
-      rawDisplay: formatSmartBytesDisplay(BigInt(Math.round(hostReadsBytes))),
-    });
-  }
-  if (hostWritesBytes !== null && hostWritesBytes > 0) {
-    attrs.push({
-      id: '07',
-      name: 'Total écriture hôte',
-      status: 'good',
-      rawHex: formatRawHex48(Math.round(hostWritesBytes / 512000)),
-      rawDisplay: formatSmartBytesDisplay(BigInt(Math.round(hostWritesBytes))),
-    });
-  }
-  if (powerOnCount !== null) {
-    attrs.push({
-      id: '0B',
-      name: "Cycles d'alimentation",
-      status: 'good',
-      rawHex: formatRawHex48(powerOnCount),
-      rawDisplay: `${powerOnCount} fois`,
-    });
-  }
-  if (powerOnHours !== null) {
-    attrs.push({
-      id: '0C',
-      name: 'Heures de mise sous tension',
-      status: 'good',
-      rawHex: formatRawHex48(powerOnHours),
-      rawDisplay: `${powerOnHours} heures`,
-    });
-  }
-  if (readErrorsTotal !== null) {
-    attrs.push({
-      id: '10',
-      name: 'Erreurs de lecture totales',
-      status: readErrorsTotal > 0 ? 'warn' : 'good',
-      rawHex: formatRawHex48(readErrorsTotal),
-    });
-  }
-  if (readErrorsCorrected !== null) {
-    attrs.push({
-      id: '11',
-      name: 'Erreurs de lecture corrigées (ECC)',
-      status: 'good',
-      rawHex: formatRawHex48(readErrorsCorrected),
-    });
-  }
-  if (readErrorsUncorrected !== null) {
-    attrs.push({
-      id: '12',
-      name: 'Erreurs de lecture non corrigées',
-      status: readErrorsUncorrected > 0 ? 'bad' : 'good',
-      rawHex: formatRawHex48(readErrorsUncorrected),
-    });
-  }
-  if (writeErrorsTotal !== null) {
-    attrs.push({
-      id: '13',
-      name: "Erreurs d'écriture totales",
-      status: writeErrorsTotal > 0 ? 'bad' : 'good',
-      rawHex: formatRawHex48(writeErrorsTotal),
-    });
-  }
-  if (readLatencyMax !== null) {
-    attrs.push({
-      id: '14',
-      name: 'Latence maximale en lecture',
-      status: 'good',
-      rawHex: formatRawHex48(readLatencyMax),
-      rawDisplay: `${readLatencyMax} ms`,
-    });
-  }
-  if (writeLatencyMax !== null) {
-    attrs.push({
-      id: '15',
-      name: 'Latence maximale en écriture',
-      status: 'good',
-      rawHex: formatRawHex48(writeLatencyMax),
-      rawDisplay: `${writeLatencyMax} ms`,
-    });
-  }
-  if (flushLatencyMax !== null) {
-    attrs.push({
-      id: '16',
-      name: 'Latence maximale de vidage cache',
-      status: 'good',
-      rawHex: formatRawHex48(flushLatencyMax),
-      rawDisplay: `${flushLatencyMax} ms`,
-    });
-  }
-  return attrs;
-}
 
 async function computeDesktopStorageDrivesUncached() {
   if (process.platform === 'win32') {
     const psScript = [
       "$ErrorActionPreference = 'SilentlyContinue'",
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-      '$csProbe = @"',
-      'using System;',
-      'using System.Runtime.InteropServices;',
-      'using Microsoft.Win32.SafeHandles;',
-      'public class PivotDiskProbe {',
-      '  private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;',
-      '  private const uint SMART_RCV_DRIVE_DATA = 0x0007C088;',
-      '  private const uint FILE_SHARE_RW = 3;',
-      '  private const uint OPEN_EXISTING = 3;',
-      '  private const uint GENERIC_READ = 0x80000000;',
-      '  private const uint GENERIC_WRITE = 0x40000000;',
-      '  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
-      '  private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
-      '  [DllImport("kernel32.dll", SetLastError = true)]',
-      '  private static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize, ref uint lpBytesReturned, IntPtr lpOverlapped);',
-      '  private static SafeFileHandle OpenDev(string path, uint access) {',
-      '    return CreateFileW(path, access, FILE_SHARE_RW, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);',
+      '$drives = @(Get-CimInstance Win32_LogicalDisk | Where-Object { $_.Size -gt 0 } | ForEach-Object {',
+      '  $kind = switch ([int]$_.DriveType) { 2 { "removable" } 3 { "fixed" } 4 { "network" } 5 { "optical" } default { "fixed" } }',
+      '  [PSCustomObject]@{',
+      '    letter = [string]$_.DeviceID',
+      '    rootPath = ([string]$_.DeviceID + "\\")',
+      '    label = if ($_.VolumeName) { [string]$_.VolumeName } else { $null }',
+      '    driveType = $kind',
+      '    mediaKind = "Disque"',
+      '    fileSystem = if ($_.FileSystem) { [string]$_.FileSystem } else { "—" }',
+      '    totalBytes = [double]$_.Size',
+      '    freeBytes = [double]$_.FreeSpace',
       '  }',
-      '  private static string ReadAsciiAt(IntPtr basePtr, int offset, int maxLen) {',
-      '    if (offset <= 0 || offset >= maxLen) return null;',
-      '    var sb = new System.Text.StringBuilder();',
-      '    for (int i = offset; i < maxLen; i++) {',
-      '      byte b = Marshal.ReadByte(basePtr, i);',
-      '      if (b == 0) break;',
-      '      if (b >= 32 && b < 127) sb.Append((char)b);',
-      '    }',
-      '    var s = sb.ToString().Trim();',
-      '    return s.Length > 0 ? s : null;',
-      '  }',
-      '  public class ProbeResult {',
-      '    public int TempC = -999;',
-      '    public int TempMaxC = -999;',
-      '    public string NvmeSmartB64 = null;',
-      '    public string AtaSmartB64 = null;',
-      '    public string AtaThreshB64 = null;',
-      '    public string Serial = null;',
-      '    public string Firmware = null;',
-      '    public string Product = null;',
-      '    public int BusTypeCode = -1;',
-      '  }',
-      '  private static void TryReadTemp(SafeFileHandle h, int propId, ProbeResult r) {',
-      '    if (h == null || h.IsInvalid || r.TempC != -999) return;',
-      '    int inSize = 12; int outSize = 512;',
-      '    IntPtr inBuf = Marshal.AllocHGlobal(inSize);',
-      '    IntPtr outBuf = Marshal.AllocHGlobal(outSize);',
-      '    try {',
-      '      for (int i = 0; i < inSize; i++) Marshal.WriteByte(inBuf, i, 0);',
-      '      for (int i = 0; i < outSize; i++) Marshal.WriteByte(outBuf, i, 0);',
-      '      Marshal.WriteInt32(inBuf, 0, propId);',
-      '      Marshal.WriteInt32(inBuf, 4, 0);',
-      '      uint ret = 0;',
-      '      if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, inBuf, (uint)inSize, outBuf, (uint)outSize, ref ret, IntPtr.Zero) && ret >= 40) {',
-      '        short critT = Marshal.ReadInt16(outBuf, 8);',
-      '        short warnT = Marshal.ReadInt16(outBuf, 10);',
-      '        ushort infoCnt = (ushort)Marshal.ReadInt16(outBuf, 12);',
-      '        if (infoCnt >= 1) {',
-      '          short t = Marshal.ReadInt16(outBuf, 26);',
-      '          short overT = Marshal.ReadInt16(outBuf, 28);',
-      '          if (t > -40 && t < 130 && t != 0) {',
-      '            r.TempC = t;',
-      '            int maxCandidate = overT > 0 && overT < 150 ? overT : (warnT > 0 && warnT < 150 ? warnT : (critT > 0 && critT < 150 ? critT : -999));',
-      '            if (maxCandidate != -999) r.TempMaxC = maxCandidate;',
-      '          }',
-      '        }',
-      '      }',
-      '    } finally {',
-      '      Marshal.FreeHGlobal(inBuf); Marshal.FreeHGlobal(outBuf);',
-      '    }',
-      '  }',
-      '  private static void TryReadDevProp(SafeFileHandle h, ProbeResult r) {',
-      '    if (h == null || h.IsInvalid) return;',
-      '    int inSize = 12; int outSize = 1024;',
-      '    IntPtr inBuf = Marshal.AllocHGlobal(inSize);',
-      '    IntPtr outBuf = Marshal.AllocHGlobal(outSize);',
-      '    try {',
-      '      for (int i = 0; i < inSize; i++) Marshal.WriteByte(inBuf, i, 0);',
-      '      for (int i = 0; i < outSize; i++) Marshal.WriteByte(outBuf, i, 0);',
-      '      Marshal.WriteInt32(inBuf, 0, 0);',
-      '      Marshal.WriteInt32(inBuf, 4, 0);',
-      '      uint ret = 0;',
-      '      if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, inBuf, (uint)inSize, outBuf, (uint)outSize, ref ret, IntPtr.Zero) && ret >= 36) {',
-      '        int len = (int)Math.Min(ret, (uint)outSize);',
-      '        int prodOff = Marshal.ReadInt32(outBuf, 16);',
-      '        int revOff = Marshal.ReadInt32(outBuf, 20);',
-      '        int serOff = Marshal.ReadInt32(outBuf, 24);',
-      '        r.BusTypeCode = Marshal.ReadInt32(outBuf, 28);',
-      '        if (r.Product == null) r.Product = ReadAsciiAt(outBuf, prodOff, len);',
-      '        if (r.Firmware == null) r.Firmware = ReadAsciiAt(outBuf, revOff, len);',
-      '        if (r.Serial == null) r.Serial = ReadAsciiAt(outBuf, serOff, len);',
-      '      }',
-      '    } finally {',
-      '      Marshal.FreeHGlobal(inBuf); Marshal.FreeHGlobal(outBuf);',
-      '    }',
-      '  }',
-      '  private static void TryReadNvmeLog(SafeFileHandle h, int propId, uint subVal, ProbeResult r) {',
-      '    if (h == null || h.IsInvalid || r.NvmeSmartB64 != null) return;',
-      '    int bufSize = 8 + 40 + 512;',
-      '    IntPtr buf = Marshal.AllocHGlobal(bufSize);',
-      '    try {',
-      '      for (int i = 0; i < bufSize; i++) Marshal.WriteByte(buf, i, 0);',
-      '      Marshal.WriteInt32(buf, 0, propId);',
-      '      Marshal.WriteInt32(buf, 4, 0);',
-      '      Marshal.WriteInt32(buf, 8, 3);',
-      '      Marshal.WriteInt32(buf, 12, 2);',
-      '      Marshal.WriteInt32(buf, 16, 2);',
-      '      Marshal.WriteInt32(buf, 20, unchecked((int)subVal));',
-      '      Marshal.WriteInt32(buf, 24, 40);',
-      '      Marshal.WriteInt32(buf, 28, 512);',
-      '      uint ret = 0;',
-      '      if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, buf, (uint)bufSize, buf, (uint)bufSize, ref ret, IntPtr.Zero) && ret >= 48) {',
-      '        int dataOff = Marshal.ReadInt32(buf, 8 + 16);',
-      '        int dataLen = Marshal.ReadInt32(buf, 8 + 20);',
-      '        int absOff = 8 + dataOff;',
-      '        if (dataOff >= 40 && dataLen >= 192 && absOff + dataLen <= (int)ret && absOff + 512 <= bufSize) {',
-      '          byte[] log = new byte[512];',
-      '          Marshal.Copy(IntPtr.Add(buf, absOff), log, 0, Math.Min(512, dataLen));',
-      '          r.NvmeSmartB64 = Convert.ToBase64String(log);',
-      '        }',
-      '      }',
-      '    } finally {',
-      '      Marshal.FreeHGlobal(buf);',
-      '    }',
-      '  }',
-      '  private static string TryReadAtaSmart(SafeFileHandle h, byte feature) {',
-      '    if (h == null || h.IsInvalid) return null;',
-      '    int inSize = 33; int outSize = 16 + 512;',
-      '    IntPtr inBuf = Marshal.AllocHGlobal(inSize);',
-      '    IntPtr outBuf = Marshal.AllocHGlobal(outSize);',
-      '    try {',
-      '      for (int i = 0; i < inSize; i++) Marshal.WriteByte(inBuf, i, 0);',
-      '      for (int i = 0; i < outSize; i++) Marshal.WriteByte(outBuf, i, 0);',
-      '      Marshal.WriteInt32(inBuf, 0, 512);',
-      '      Marshal.WriteByte(inBuf, 4, feature);',
-      '      Marshal.WriteByte(inBuf, 5, 1);',
-      '      Marshal.WriteByte(inBuf, 6, 1);',
-      '      Marshal.WriteByte(inBuf, 7, 0x4F);',
-      '      Marshal.WriteByte(inBuf, 8, 0xC2);',
-      '      Marshal.WriteByte(inBuf, 9, 0xA0);',
-      '      Marshal.WriteByte(inBuf, 10, 0xB0);',
-      '      uint ret = 0;',
-      '      if (DeviceIoControl(h, SMART_RCV_DRIVE_DATA, inBuf, (uint)inSize, outBuf, (uint)outSize, ref ret, IntPtr.Zero) && ret >= 16 + 24) {',
-      '        byte[] padded = new byte[514];',
-      '        int copyLen = Math.Min(512, (int)ret - 16);',
-      '        Marshal.Copy(IntPtr.Add(outBuf, 16), padded, 2, copyLen);',
-      '        return Convert.ToBase64String(padded);',
-      '      }',
-      '    } finally {',
-      '      Marshal.FreeHGlobal(inBuf); Marshal.FreeHGlobal(outBuf);',
-      '    }',
-      '    return null;',
-      '  }',
-      '  public static ProbeResult Probe(string path) {',
-      '    var r = new ProbeResult();',
-      '    using (var h0 = OpenDev(path, 0)) {',
-      '      if (!h0.IsInvalid) {',
-      '        TryReadDevProp(h0, r);',
-      '        TryReadTemp(h0, 52, r);',
-      '        TryReadTemp(h0, 51, r);',
-      '        TryReadNvmeLog(h0, 49, 0xFFFFFFFFu, r);',
-      '        TryReadNvmeLog(h0, 50, 0u, r);',
-      '        TryReadNvmeLog(h0, 49, 0u, r);',
-      '      }',
-      '    }',
-      '    if (r.NvmeSmartB64 == null || r.TempC == -999) {',
-      '      using (var hr = OpenDev(path, GENERIC_READ)) {',
-      '        if (!hr.IsInvalid) {',
-      '          TryReadTemp(hr, 52, r);',
-      '          TryReadTemp(hr, 51, r);',
-      '          TryReadNvmeLog(hr, 49, 0xFFFFFFFFu, r);',
-      '          TryReadNvmeLog(hr, 50, 0u, r);',
-      '          TryReadNvmeLog(hr, 49, 0u, r);',
-      '        }',
-      '      }',
-      '    }',
-      '    if (r.NvmeSmartB64 == null) {',
-      '      using (var hrw = OpenDev(path, GENERIC_READ | GENERIC_WRITE)) {',
-      '        if (!hrw.IsInvalid) {',
-      '          TryReadNvmeLog(hrw, 49, 0xFFFFFFFFu, r);',
-      '          TryReadNvmeLog(hrw, 50, 0u, r);',
-      '          r.AtaSmartB64 = TryReadAtaSmart(hrw, 0xD0);',
-      '          if (r.AtaSmartB64 != null) r.AtaThreshB64 = TryReadAtaSmart(hrw, 0xD1);',
-      '        }',
-      '      }',
-      '    }',
-      '    return r;',
-      '  }',
-      '}',
-      '"@',
-      '$probeAvailable = $false',
-      'try { Add-Type -TypeDefinition $csProbe -Language CSharp; $probeAvailable = $true } catch {}',
-      '$physList = @()',
-      '$relByPhysId = @{}',
-      'try { $physList = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk) } catch {}',
-      'if ($physList.Count -eq 0) { try { $physList = @(Get-PhysicalDisk) } catch {} }',
-      'try {',
-      '  foreach ($rc in @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_StorageReliabilityCounter)) {',
-      '    if ($null -ne $rc.DeviceId) { $relByPhysId[[string]$rc.DeviceId] = $rc }',
-      '  }',
-      '} catch {}',
-      'if ($relByPhysId.Count -eq 0) {',
-      '  foreach ($p in $physList) {',
-      '    if ($null -ne $p.DeviceId) {',
-      '      try {',
-      '        $rc = $p | Get-StorageReliabilityCounter',
-      '        if ($rc) { $relByPhysId[[string]$p.DeviceId] = $rc }',
-      '      } catch {}',
-      '    }',
-      '  }',
-      '}',
-      '$physByUnique = @{}',
-      '$physBySerial = @{}',
-      '$physByName = @{}',
-      '$physById = @{}',
-      'foreach ($p in $physList) {',
-      '  if ($null -ne $p.DeviceId) { $physById[[string]$p.DeviceId] = $p }',
-      '  if ($p.UniqueId) { $physByUnique[([string]$p.UniqueId).Trim().ToUpper()] = $p }',
-      '  if ($p.SerialNumber) { $physBySerial[([string]$p.SerialNumber).Trim().ToUpper()] = $p }',
-      '  if ($p.FriendlyName) { $physByName[([string]$p.FriendlyName).Trim().ToUpper()] = $p }',
-      '}',
-      '$diskByNum = @{}',
-      '$msftDisks = @()',
-      'try { $msftDisks = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Disk) } catch {}',
-      'if ($msftDisks.Count -eq 0) { try { $msftDisks = @(Get-Disk) } catch {} }',
-      'foreach ($dk in $msftDisks) {',
-      '  if ($null -ne $dk.Number) { $diskByNum[[string]$dk.Number] = $dk }',
-      '}',
-      '$wmiDiskByIndex = @{}',
-      '$wmiDiskByDeviceId = @{}',
-      'try {',
-      '  foreach ($wd in @(Get-CimInstance Win32_DiskDrive)) {',
-      '    if ($null -ne $wd.Index) { $wmiDiskByIndex[[string]$wd.Index] = $wd }',
-      '    if ($wd.DeviceID) { $wmiDiskByDeviceId[([string]$wd.DeviceID).Trim().ToUpper()] = $wd }',
-      '  }',
-      '} catch {}',
-      '$wmiIndexByLetter = @{}',
-      '$lettersByDisk = @{}',
-      'try {',
-      '  foreach ($part in @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition)) {',
-      '    $dlChar = [string]$part.DriveLetter',
-      '    if ($dlChar -and $dlChar.Trim().Length -eq 1 -and [char]::IsLetter($dlChar[0])) {',
-      "      $dl = ($dlChar.ToUpper() + ':')",
-      '      $dNumStr = [string]$part.DiskNumber',
-      '      $wmiIndexByLetter[$dl] = $dNumStr',
-      '      if (-not $lettersByDisk.ContainsKey($dNumStr)) { $lettersByDisk[$dNumStr] = New-Object System.Collections.ArrayList }',
-      '      if (-not $lettersByDisk[$dNumStr].Contains($dl)) { [void]$lettersByDisk[$dNumStr].Add($dl) }',
-      '    }',
-      '  }',
-      '} catch {}',
-      'if ($wmiIndexByLetter.Count -eq 0) {',
-      '  try {',
-      '    foreach ($part in @(Get-Partition)) {',
-      '      $dlChar = [string]$part.DriveLetter',
-      '      if ($dlChar -and $dlChar.Trim().Length -eq 1 -and [char]::IsLetter($dlChar[0])) {',
-      "        $dl = ($dlChar.ToUpper() + ':')",
-      '        $dNumStr = [string]$part.DiskNumber',
-      '        $wmiIndexByLetter[$dl] = $dNumStr',
-      '        if (-not $lettersByDisk.ContainsKey($dNumStr)) { $lettersByDisk[$dNumStr] = New-Object System.Collections.ArrayList }',
-      '        if (-not $lettersByDisk[$dNumStr].Contains($dl)) { [void]$lettersByDisk[$dNumStr].Add($dl) }',
-      '      }',
-      '    }',
-      '  } catch {}',
-      '}',
-      'try {',
-      '  $partToDisk = @{}',
-      '  foreach ($link in @(Get-CimInstance Win32_DiskDriveToDiskPartition)) {',
-      '    if ($link.Antecedent.DeviceID -and $link.Dependent.DeviceID) {',
-      '      $partToDisk[[string]$link.Dependent.DeviceID] = [string]$link.Antecedent.DeviceID',
-      '    }',
-      '  }',
-      '  foreach ($ldLink in @(Get-CimInstance Win32_LogicalDiskToPartition)) {',
-      '    $ldId = [string]$ldLink.Dependent.DeviceID',
-      '    $pId = [string]$ldLink.Antecedent.DeviceID',
-      '    if ($ldId -and $pId -and $partToDisk.ContainsKey($pId)) {',
-      '      $devId = $partToDisk[$pId]',
-      '      $wdMatch = $wmiDiskByDeviceId[$devId.Trim().ToUpper()]',
-      '      if ($wdMatch -and $null -ne $wdMatch.Index) {',
-      '        $idxStr = [string]$wdMatch.Index',
-      '        $wmiIndexByLetter[$ldId.ToUpper()] = $idxStr',
-      '      }',
-      '    }',
-      '  }',
-      '} catch {}',
-      '$probeByDiskNum = @{}',
-      'if ($probeAvailable) {',
-      '  $diskNumsToProbe = New-Object System.Collections.Generic.HashSet[string]',
-      '  foreach ($k in $wmiDiskByIndex.Keys) { [void]$diskNumsToProbe.Add($k) }',
-      '  foreach ($k in $diskByNum.Keys) { [void]$diskNumsToProbe.Add($k) }',
-      '  foreach ($dn in $diskNumsToProbe) {',
-      '    try {',
-      '      $pr = [PivotDiskProbe]::Probe("\\\\.\\PhysicalDrive" + $dn)',
-      '      if ($pr) { $probeByDiskNum[$dn] = $pr }',
-      '    } catch {}',
-      '  }',
-      '}',
-      '$smartStatus = @()',
-      '$smartData = @()',
-      '$smartThresh = @()',
-      'try {',
-      '  $smartStatus = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus | ForEach-Object {',
-      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; PredictFailure = [bool]$_.PredictFailure; Reason = [int]$_.Reason }',
-      '  })',
-      '} catch {}',
-      'try {',
-      '  $smartData = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictData | ForEach-Object {',
-      "    $b64 = if ($_.VendorSpecific) { [Convert]::ToBase64String([byte[]]$_.VendorSpecific) } else { '' }",
-      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; VendorSpecificB64 = $b64 }',
-      '  })',
-      '} catch {}',
-      'try {',
-      '  $smartThresh = @(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictThresholds | ForEach-Object {',
-      "    $b64 = if ($_.VendorSpecific) { [Convert]::ToBase64String([byte[]]$_.VendorSpecific) } else { '' }",
-      '    [PSCustomObject]@{ InstanceName = [string]$_.InstanceName; VendorSpecificB64 = $b64 }',
-      '  })',
-      '} catch {}',
-      '$logical = @()',
-      'try { $logical = @(Get-CimInstance Win32_LogicalDisk) } catch {}',
-      'if ($logical.Count -eq 0) {',
-      '  try { $logical = @(Get-WmiObject Win32_LogicalDisk) } catch {}',
-      '}',
-      '$out = @()',
-      'foreach ($d in $logical) {',
-      '  $total = 0.0',
-      '  try { $total = [double]$d.Size } catch {}',
-      '  if ($total -le 0) { continue }',
-      '  $id = [string]$d.DeviceID',
-      '  $dt = [int]$d.DriveType',
-      '  $dNum = $wmiIndexByLetter[$id.ToUpper()]',
-      '  $dk = if ($null -ne $dNum) { $diskByNum[$dNum] } else { $null }',
-      '  $wd = if ($null -ne $dNum) { $wmiDiskByIndex[$dNum] } else { $null }',
-      '  $pd = $null',
-      '  if ($dk -and $dk.UniqueId) { $pd = $physByUnique[([string]$dk.UniqueId).Trim().ToUpper()] }',
-      '  if (-not $pd -and $dk -and $dk.SerialNumber) { $pd = $physBySerial[([string]$dk.SerialNumber).Trim().ToUpper()] }',
-      '  if (-not $pd -and $wd -and $wd.SerialNumber) { $pd = $physBySerial[([string]$wd.SerialNumber).Trim().ToUpper()] }',
-      '  if (-not $pd -and $dk -and $dk.FriendlyName) { $pd = $physByName[([string]$dk.FriendlyName).Trim().ToUpper()] }',
-      '  if (-not $pd -and $wd -and $wd.Model) { $pd = $physByName[([string]$wd.Model).Trim().ToUpper()] }',
-      '  if (-not $pd -and $null -ne $dNum) { $pd = $physById[$dNum] }',
-      '  $rc = if ($pd -and $null -ne $pd.DeviceId) { $relByPhysId[[string]$pd.DeviceId] } else { $null }',
-      '  $pr = if ($null -ne $dNum -and $probeByDiskNum.ContainsKey($dNum)) { $probeByDiskNum[$dNum] } else { $null }',
-      '  if ($probeAvailable -and (-not $pr -or ($pr.TempC -eq -999 -and -not $pr.NvmeSmartB64))) {',
-      '    try {',
-      '      $volProbe = [PivotDiskProbe]::Probe("\\\\.\\" + $id)',
-      '      if ($volProbe) {',
-      '        if (-not $pr) { $pr = $volProbe }',
-      '        else {',
-      '          if ($pr.TempC -eq -999 -and $volProbe.TempC -ne -999) { $pr.TempC = $volProbe.TempC; $pr.TempMaxC = $volProbe.TempMaxC }',
-      '          if (-not $pr.NvmeSmartB64 -and $volProbe.NvmeSmartB64) { $pr.NvmeSmartB64 = $volProbe.NvmeSmartB64 }',
-      '        }',
-      '      }',
-      '    } catch {}',
-      '  }',
-      "  $bus = if ($dk) { [string]$dk.BusType } else { '' }",
-      '  $pBus = if ($pd -and $pd.BusType) { [string]$pd.BusType } else { $bus }',
-      '  if ((-not $pBus -or $pBus -eq "0" -or $pBus -eq "Unknown") -and $pr -and $pr.BusTypeCode -gt 0) {',
-      '    switch ($pr.BusTypeCode) {',
-      '      1 { $pBus = "SCSI" }',
-      '      3 { $pBus = "ATA" }',
-      '      7 { $pBus = "USB" }',
-      '      8 { $pBus = "RAID" }',
-      '      10 { $pBus = "SAS" }',
-      '      11 { $pBus = "SATA" }',
-      '      17 { $pBus = "NVMe" }',
-      '    }',
-      '  }',
-      "  $mt = if ($pd) { [string]$pd.MediaType } else { '' }",
-      "  $mk = 'Disque'",
-      "  if ($pBus -match 'NVMe' -or $bus -match 'NVMe' -or ($wd -and $wd.Model -match 'NVMe')) { $mk = 'NVMe' }",
-      "  elseif ($mt -eq 'SSD' -or $mt -eq '4') { $mk = 'SSD' }",
-      "  elseif ($mt -eq 'HDD' -or $mt -eq '3') { $mk = 'HDD' }",
-      "  elseif ($pBus -eq 'USB' -or $bus -eq 'USB') { $mk = 'USB' }",
-      "  elseif ($dt -eq 2) { $mk = 'USB' }",
-      "  elseif ($dt -eq 4) { $mk = 'Réseau' }",
-      "  elseif ($dt -eq 5) { $mk = 'Optique' }",
-      '  $free = 0.0',
-      '  try { $free = [double]$d.FreeSpace } catch {}',
-      '  $lbl = [string]$d.VolumeName',
-      '  if (-not $lbl) {',
-      "    if ($dt -eq 2) { $lbl = 'Disque amovible' }",
-      "    elseif ($dt -eq 4) { $lbl = 'Lecteur réseau' }",
-      "    elseif ($dt -eq 5) { $lbl = 'Lecteur optique' }",
-      "    else { $lbl = 'Disque local' }",
-      '  }',
-      "  $dType = 'fixed'",
-      "  if ($dt -eq 2) { $dType = 'removable' }",
-      "  elseif ($dt -eq 4) { $dType = 'network' }",
-      "  elseif ($dt -eq 5) { $dType = 'optical' }",
-      "  elseif ($dt -eq 6) { $dType = 'ram' }",
-      '  $fsName = [string]$d.FileSystem',
-      "  if (-not $fsName) { $fsName = 'NTFS' }",
-      '  $model = if ($pd -and $pd.FriendlyName) { [string]$pd.FriendlyName } elseif ($dk -and $dk.FriendlyName) { [string]$dk.FriendlyName } elseif ($wd -and $wd.Model) { [string]$wd.Model } elseif ($pr -and $pr.Product) { [string]$pr.Product } else { $null }',
-      '  $serial = if ($pd -and $pd.SerialNumber) { ([string]$pd.SerialNumber).Trim() } elseif ($dk -and $dk.SerialNumber) { ([string]$dk.SerialNumber).Trim() } elseif ($wd -and $wd.SerialNumber) { ([string]$wd.SerialNumber).Trim() } elseif ($pr -and $pr.Serial) { [string]$pr.Serial } else { $null }',
-      '  $fw = if ($pd -and $pd.FirmwareVersion) { ([string]$pd.FirmwareVersion).Trim() } elseif ($dk -and $dk.FirmwareVersion) { ([string]$dk.FirmwareVersion).Trim() } elseif ($wd -and $wd.FirmwareRevision) { ([string]$wd.FirmwareRevision).Trim() } elseif ($pr -and $pr.Firmware) { [string]$pr.Firmware } else { $null }',
-      '  $physSize = if ($pd -and $pd.Size) { [double]$pd.Size } elseif ($dk -and $dk.Size) { [double]$dk.Size } elseif ($wd -and $wd.Size) { [double]$wd.Size } else { $null }',
-      '  $spindle = if ($pd -and $null -ne $pd.SpindleSpeed) { [int]$pd.SpindleSpeed } else { $null }',
-      '  $diskLetters = if ($null -ne $dNum -and $lettersByDisk.ContainsKey($dNum)) { @($lettersByDisk[$dNum]) } else { @($id) }',
-      '  $rcTemp = if ($rc -and $null -ne $rc.Temperature -and [int]$rc.Temperature -gt 0 -and [int]$rc.Temperature -lt 130) { [int]$rc.Temperature } else { $null }',
-      '  $rcTempMax = if ($rc -and $null -ne $rc.TemperatureMax -and [int]$rc.TemperatureMax -gt 0 -and [int]$rc.TemperatureMax -lt 150) { [int]$rc.TemperatureMax } else { $null }',
-      '  $probeTemp = if ($pr -and $pr.TempC -gt -40 -and $pr.TempC -lt 130 -and $pr.TempC -ne -999) { [int]$pr.TempC } else { $null }',
-      '  $probeTempMax = if ($pr -and $pr.TempMaxC -gt 0 -and $pr.TempMaxC -lt 150) { [int]$pr.TempMaxC } else { $null }',
-      '  $out += [PSCustomObject]@{',
-      '    letter = $id',
-      "    rootPath = ($id + '\\')",
-      '    label = $lbl',
-      '    driveType = $dType',
-      '    mediaKind = $mk',
-      '    fileSystem = $fsName',
-      '    totalBytes = $total',
-      '    freeBytes = $free',
-      '    usedBytes = [Math]::Max(0, $total - $free)',
-      '    diskNumber = if ($null -ne $dNum -and $dNum -ne "") { [int]$dNum } else { $null }',
-      '    driveLetters = $diskLetters',
-      '    model = $model',
-      '    serialNumber = $serial',
-      '    firmware = $fw',
-      '    busType = $pBus',
-      '    mediaType = $mt',
-      '    wmiInterface = if ($wd) { [string]$wd.InterfaceType } else { $null }',
-      '    pnpDeviceId = if ($wd) { [string]$wd.PNPDeviceID } else { $null }',
-      '    physicalSizeBytes = $physSize',
-      '    spindleSpeedRpm = $spindle',
-      '    partitionStyle = if ($dk) { [string]$dk.PartitionStyle } else { $null }',
-      '    healthRaw = if ($pd -and $pd.HealthStatus) { [string]$pd.HealthStatus } elseif ($dk -and $dk.HealthStatus) { [string]$dk.HealthStatus } else { $null }',
-      '    operationalStatus = if ($pd -and $pd.OperationalStatus) { [string]$pd.OperationalStatus } elseif ($dk -and $dk.OperationalStatus) { [string]$dk.OperationalStatus } elseif ($wd -and $wd.Status) { [string]$wd.Status } else { $null }',
-      '    temperatureC = if ($null -ne $probeTemp) { $probeTemp } else { $rcTemp }',
-      '    temperatureMaxC = if ($null -ne $probeTempMax) { $probeTempMax } else { $rcTempMax }',
-      '    wearPercent = if ($rc -and $null -ne $rc.Wear) { [int]$rc.Wear } else { $null }',
-      '    powerOnHours = if ($rc -and $null -ne $rc.PowerOnHours -and [double]$rc.PowerOnHours -gt 0) { [double]$rc.PowerOnHours } else { $null }',
-      '    powerOnCount = if ($rc -and $null -ne $rc.StartStopCycleCount -and [double]$rc.StartStopCycleCount -gt 0) { [double]$rc.StartStopCycleCount } else { $null }',
-      '    readErrorsTotal = if ($rc -and $null -ne $rc.ReadErrorsTotal) { [double]$rc.ReadErrorsTotal } else { $null }',
-      '    readErrorsCorrected = if ($rc -and $null -ne $rc.ReadErrorsCorrected) { [double]$rc.ReadErrorsCorrected } else { $null }',
-      '    readErrorsUncorrected = if ($rc -and $null -ne $rc.ReadErrorsUncorrected) { [double]$rc.ReadErrorsUncorrected } else { $null }',
-      '    writeErrorsTotal = if ($rc -and $null -ne $rc.WriteErrorsTotal) { [double]$rc.WriteErrorsTotal } else { $null }',
-      '    readLatencyMax = if ($rc -and $null -ne $rc.ReadLatencyMax) { [double]$rc.ReadLatencyMax } else { $null }',
-      '    writeLatencyMax = if ($rc -and $null -ne $rc.WriteLatencyMax) { [double]$rc.WriteLatencyMax } else { $null }',
-      '    flushLatencyMax = if ($rc -and $null -ne $rc.FlushLatencyMax) { [double]$rc.FlushLatencyMax } else { $null }',
-      '    nvmeSmartB64 = if ($pr -and $pr.NvmeSmartB64) { [string]$pr.NvmeSmartB64 } else { $null }',
-      '    ataSmartB64 = if ($pr -and $pr.AtaSmartB64) { [string]$pr.AtaSmartB64 } else { $null }',
-      '    ataThreshB64 = if ($pr -and $pr.AtaThreshB64) { [string]$pr.AtaThreshB64 } else { $null }',
-      '  }',
-      '}',
-      '$payload = [PSCustomObject]@{',
-      '  drives = @($out)',
-      '  smartStatus = @($smartStatus)',
-      '  smartData = @($smartData)',
-      '  smartThresh = @($smartThresh)',
-      '}',
-      'ConvertTo-Json -InputObject $payload -Depth 5 -Compress',
+      '})',
+      'ConvertTo-Json -InputObject $drives -Depth 3 -Compress',
     ].join('\n');
 
     try {
-      const { stdout } = await runPowerShellScript(psScript, 20000);
+      const { stdout } = await runPowerShellScript(psScript, 10000);
       const parsed = parseJsonFromStdout(stdout);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray(parsed.drives)
-        ? parsed.drives
-        : parsed && parsed.letter
-        ? [parsed]
-        : [];
-      const smartStatusList = parsed && Array.isArray(parsed.smartStatus) ? parsed.smartStatus : [];
-      const smartDataList = parsed && Array.isArray(parsed.smartData) ? parsed.smartData : [];
-      const smartThreshList = parsed && Array.isArray(parsed.smartThresh) ? parsed.smartThresh : [];
-
-      const clean = list
-        .filter((d) => d && d.letter && Number(d.totalBytes) > 0)
-        .map((d) => {
-          const matchedStatus = matchSmartRecordByPnp(smartStatusList, d.pnpDeviceId);
-          const matchedData = matchSmartRecordByPnp(smartDataList, d.pnpDeviceId);
-          const matchedThresh = matchSmartRecordByPnp(smartThreshList, d.pnpDeviceId);
-          const decodedNvme = decodeNvmeHealthLog(d.nvmeSmartB64);
-          const decodedAta = decodeAtaSmartVendorData(
-            d.ataSmartB64 || matchedData?.VendorSpecificB64,
-            d.ataThreshB64 || matchedThresh?.VendorSpecificB64
-          );
-
-          const wearPercent =
-            decodedNvme?.percentageUsed ?? toNullableFiniteNumber(d.wearPercent);
-          const temperatureC =
-            decodedNvme?.temperatureC ??
-            toNullableFiniteNumber(d.temperatureC) ??
-            decodedAta?.temperatureC ??
-            null;
-          const powerOnHours =
-            decodedNvme?.powerOnHours ??
-            toNullableFiniteNumber(d.powerOnHours) ??
-            decodedAta?.powerOnHours ??
-            null;
-          const powerOnCount =
-            decodedNvme?.powerOnCount ??
-            toNullableFiniteNumber(d.powerOnCount) ??
-            decodedAta?.powerOnCount ??
-            null;
-          const hostReadsBytes = decodedNvme?.hostReadsBytes ?? null;
-          const hostWritesBytes = decodedNvme?.hostWritesBytes ?? null;
-          const readErrorsTotal = toNullableFiniteNumber(d.readErrorsTotal);
-          const readErrorsCorrected = toNullableFiniteNumber(d.readErrorsCorrected);
-          const readErrorsUncorrected =
-            decodedNvme?.mediaErrors ?? toNullableFiniteNumber(d.readErrorsUncorrected);
-          const writeErrorsTotal = toNullableFiniteNumber(d.writeErrorsTotal);
-          const readLatencyMax = toNullableFiniteNumber(d.readLatencyMax);
-          const writeLatencyMax = toNullableFiniteNumber(d.writeLatencyMax);
-          const flushLatencyMax = toNullableFiniteNumber(d.flushLatencyMax);
-          const temperatureMaxC = toNullableFiniteNumber(d.temperatureMaxC);
-
-          const healthRaw = String(d.healthRaw || '').trim();
-          const predictFailure = Boolean(matchedStatus?.PredictFailure);
-          let healthStatus = 'Bon';
-          if (
-            healthRaw.toLowerCase() === 'unhealthy' ||
-            predictFailure ||
-            decodedNvme?.hasBad ||
-            decodedAta?.hasBadThreshold ||
-            (readErrorsUncorrected !== null && readErrorsUncorrected > 0) ||
-            (writeErrorsTotal !== null && writeErrorsTotal > 0)
-          ) {
-            healthStatus = 'Mauvais';
-          } else if (
-            healthRaw.toLowerCase() === 'warning' ||
-            decodedNvme?.hasWarn ||
-            decodedAta?.hasWarningFlag ||
-            (wearPercent !== null && wearPercent >= 80)
-          ) {
-            healthStatus = 'Prudence';
-          } else if (!healthRaw && String(d.driveType) === 'network') {
-            healthStatus = 'Bon';
-          }
-
-          let healthPercent = null;
-          if (decodedNvme?.wearHealthPercent != null) {
-            healthPercent = decodedNvme.wearHealthPercent;
-          } else if (wearPercent !== null) {
-            healthPercent = Math.max(0, Math.min(100, Math.round(100 - wearPercent)));
-          } else if (decodedAta?.wearHealthPercent != null) {
-            healthPercent = decodedAta.wearHealthPercent;
-          }
-
-          const interfaceName = normalizeInterfaceLabel(d.busType, d.mediaType, d.wmiInterface);
-          const standard = normalizeStandardLabel(d.busType);
-          const transferMode = normalizeTransferModeLabel(d.busType, d.mediaType, d.wmiInterface);
-          const features = [];
-          if (
-            matchedStatus ||
-            decodedNvme ||
-            decodedAta ||
-            temperatureC !== null ||
-            powerOnHours !== null ||
-            wearPercent !== null
-          ) {
-            features.push('S.M.A.R.T.');
-          }
-          const upperMedia = String(d.mediaType || d.mediaKind || '').toUpperCase();
-          const upperBus = String(d.busType || '').toUpperCase();
-          if (upperMedia === 'SSD' || upperMedia === '4' || upperBus === 'NVME') {
-            features.push('TRIM');
-          }
-          if (upperBus === 'NVME' || decodedNvme) {
-            features.push('NVMe');
-          }
-
-          const spindleSpeedRpm = toNullableFiniteNumber(d.spindleSpeedRpm);
-          const smartAttributes =
-            decodedNvme && decodedNvme.attributes.length > 0
-              ? decodedNvme.attributes
-              : decodedAta && decodedAta.attributes.length > 0
-              ? decodedAta.attributes
-              : buildReliabilityFallbackAttributes({
-                  healthStatus,
-                  predictFailure,
-                  temperatureC,
-                  temperatureMaxC,
-                  wearPercent,
-                  powerOnHours,
-                  powerOnCount,
-                  hostReadsBytes,
-                  hostWritesBytes,
-                  readErrorsTotal,
-                  readErrorsCorrected,
-                  readErrorsUncorrected,
-                  writeErrorsTotal,
-                  readLatencyMax,
-                  writeLatencyMax,
-                  flushLatencyMax,
-                });
-
-          const driveLetters = Array.isArray(d.driveLetters) && d.driveLetters.length > 0
-            ? d.driveLetters.map((l) => String(l))
-            : [String(d.letter)];
-
-          return {
-            letter: String(d.letter),
-            rootPath: String(d.rootPath || `${d.letter}\\`),
-            label: String(d.label || formatDriveFallbackLabel(d.driveType)),
-            driveType: String(d.driveType || 'fixed'),
-            mediaKind: String(d.mediaKind || 'Disque'),
-            fileSystem: String(d.fileSystem || 'NTFS'),
-            totalBytes: Number(d.totalBytes) || 0,
-            freeBytes: Number(d.freeBytes) || 0,
-            usedBytes: Math.max(0, (Number(d.totalBytes) || 0) - (Number(d.freeBytes) || 0)),
-            health: {
-              diskNumber: toNullableFiniteNumber(d.diskNumber),
-              driveLetters,
-              model: d.model ? String(d.model).trim() : null,
-              firmware: d.firmware ? String(d.firmware).trim() : null,
-              serialNumber: d.serialNumber ? String(d.serialNumber).trim() : null,
-              interfaceName,
-              standard,
-              transferMode,
-              partitionStyle: d.partitionStyle ? String(d.partitionStyle) : null,
-              physicalSizeBytes: toNullableFiniteNumber(d.physicalSizeBytes),
-              healthStatus,
-              healthPercent,
-              operationalStatus: d.operationalStatus ? String(d.operationalStatus) : null,
-              temperatureC,
-              temperatureMaxC,
-              wearPercent,
-              spindleSpeedRpm,
-              powerOnCount,
-              powerOnHours,
-              hostReadsBytes,
-              hostWritesBytes,
-              readErrorsTotal,
-              readErrorsCorrected,
-              readErrorsUncorrected,
-              writeErrorsTotal,
-              features,
-              smartSource:
-                decodedNvme || (decodedAta && decodedAta.attributes.length > 0)
-                  ? 'wmi-smart'
-                  : smartAttributes.length > 0
-                  ? 'storage-reliability'
-                  : 'basic',
-              smartAttributes,
-            },
-          };
-        });
-      if (clean.length > 0) return clean;
+      const drives = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+      const cleaned = drives
+        .filter((drive) => drive && drive.letter && Number(drive.totalBytes) > 0)
+        .map((drive) => ({
+          letter: String(drive.letter),
+          rootPath: String(drive.rootPath || `${drive.letter}\\`),
+          label: String(drive.label || formatDriveFallbackLabel(drive.driveType)),
+          driveType: String(drive.driveType || 'fixed'),
+          mediaKind: String(drive.mediaKind || 'Disque'),
+          fileSystem: String(drive.fileSystem || '—'),
+          totalBytes: Number(drive.totalBytes) || 0,
+          freeBytes: Number(drive.freeBytes) || 0,
+          usedBytes: Math.max(
+            0,
+            (Number(drive.totalBytes) || 0) - (Number(drive.freeBytes) || 0)
+          ),
+        }));
+      if (cleaned.length > 0) return cleaned;
     } catch {
-      // Fallback to fs.statfs below
+      // Fall back to filesystem capacity queries below.
     }
 
-    // Pure Node fallback probing C..Z asynchronously
-    const fallbackDrives = [];
+    const drives = [];
     for (let code = 67; code <= 90; code += 1) {
       const letter = `${String.fromCharCode(code)}:`;
       const rootPath = `${letter}\\`;
       try {
-        if (!fs.existsSync(rootPath)) continue;
-        let totalBytes = 0;
-        let freeBytes = 0;
-        if (typeof fs.promises.statfs === 'function') {
-          const st = await fs.promises.statfs(rootPath);
-          const bsize = Number(st.bsize) || 4096;
-          totalBytes = bsize * Number(st.blocks || 0);
-          freeBytes = bsize * Number(st.bavail ?? st.bfree ?? 0);
-        } else if (typeof fs.statfsSync === 'function') {
-          const st = fs.statfsSync(rootPath);
-          const bsize = Number(st.bsize) || 4096;
-          totalBytes = bsize * Number(st.blocks || 0);
-          freeBytes = bsize * Number(st.bavail ?? st.bfree ?? 0);
-        }
-        if (totalBytes > 0) {
-          fallbackDrives.push({
-            letter,
-            rootPath,
-            label: 'Disque local',
-            driveType: 'fixed',
-            mediaKind: 'Disque',
-            fileSystem: 'NTFS',
-            totalBytes,
-            freeBytes,
-            usedBytes: Math.max(0, totalBytes - freeBytes),
-          });
-        }
+        if (!fs.existsSync(rootPath) || typeof fs.promises.statfs !== 'function') continue;
+        const stats = await fs.promises.statfs(rootPath);
+        const blockSize = Number(stats.bsize) || 4096;
+        const totalBytes = blockSize * Number(stats.blocks || 0);
+        const freeBytes = blockSize * Number(stats.bavail ?? stats.bfree ?? 0);
+        if (totalBytes <= 0) continue;
+        drives.push({
+          letter,
+          rootPath,
+          label: 'Disque local',
+          driveType: 'fixed',
+          mediaKind: 'Disque',
+          fileSystem: '—',
+          totalBytes,
+          freeBytes,
+          usedBytes: Math.max(0, totalBytes - freeBytes),
+        });
       } catch {
-        // Skip unreadable drive
+        // Skip unavailable drives.
       }
     }
-    return fallbackDrives;
+    return drives;
   }
 
-  // POSIX fallback for non-Windows environments
   try {
     if (typeof fs.statfsSync === 'function') {
-      const st = fs.statfsSync('/');
-      const totalBytes = Number(st.bsize) * Number(st.blocks);
-      const freeBytes = Number(st.bsize) * Number(st.bavail);
+      const stats = fs.statfsSync('/');
+      const totalBytes = Number(stats.bsize) * Number(stats.blocks);
+      const freeBytes = Number(stats.bsize) * Number(stats.bavail);
       return [
         {
           letter: '/',
@@ -3845,7 +2677,7 @@ async function computeDesktopStorageDrivesUncached() {
       ];
     }
   } catch {
-    // Ignore
+    // Ignore unavailable filesystem capacity.
   }
   return [];
 }
@@ -8016,9 +6848,6 @@ module.exports = {
   startWindowsWifiShareServer,
   handleDesktopBridgeRoute,
   getDesktopStorageDrives,
-  decodeAtaSmartVendorData,
-  decodeNvmeHealthLog,
-  buildReliabilityFallbackAttributes,
   cleanupDragStagingDir,
   sendJson,
 };

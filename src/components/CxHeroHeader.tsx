@@ -12,12 +12,13 @@ import {
 } from 'lucide-react';
 import type {
   DesktopDriveInfo,
+  DesktopUserFolder,
   DeviceStorageStats,
   ExplorerTab,
   FileEntry,
 } from '../types/files';
 import { formatBytes } from '../services/fileStore';
-import { WindowsDiskHealthPanel } from './WindowsDiskHealthPanel';
+import { WindowsDriveLibraryPanel } from './WindowsDriveLibraryPanel';
 
 interface CxHeroHeaderProps {
   files: FileEntry[];
@@ -34,8 +35,10 @@ interface CxHeroHeaderProps {
   isDesktopApp?: boolean;
   activeTab?: ExplorerTab;
   desktopDrives?: DesktopDriveInfo[];
+  desktopUserFolders?: DesktopUserFolder[];
   loadingDesktopDrives?: boolean;
   onRefreshDesktopDrives?: () => void;
+  onOpenDesktopFolder?: (folder: DesktopUserFolder) => void;
   onOpenDesktopDrive?: (drive: DesktopDriveInfo) => void;
 }
 
@@ -55,8 +58,10 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
     isDesktopApp = false,
     activeTab = 'local',
     desktopDrives = [],
+    desktopUserFolders = [],
     loadingDesktopDrives = false,
     onRefreshDesktopDrives,
+    onOpenDesktopFolder,
     onOpenDesktopDrive,
   }) => {
     const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -458,10 +463,12 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
           {isDesktopApp ? (
             activeTab === 'library' ? (
               <div className="pt-2 pb-5">
-                <WindowsDiskHealthPanel
+                <WindowsDriveLibraryPanel
                   drives={desktopDrives}
+                  userFolders={desktopUserFolders}
                   loading={loadingDesktopDrives}
                   onRefresh={onRefreshDesktopDrives}
+                  onOpenFolder={(folder) => onOpenDesktopFolder?.(folder)}
                   onOpenDrive={onOpenDesktopDrive}
                 />
               </div>

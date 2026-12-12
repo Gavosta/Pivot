@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -74,6 +75,10 @@ function isLocalLoopbackDesktopRequest(req: Request): boolean {
 }
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10) || 3000;
+const remoteAccessPassword = process.env.PIVOT_REMOTE_ACCESS_PASSWORD || '';
+const remoteAccessCredentialHash = remoteAccessPassword
+  ? createHash('sha256').update(`pivot:${remoteAccessPassword}`).digest()
+  : null;
 const ALLOWED_WEBDAV_METHODS = new Set([
   'PROPFIND',
   'GET',
@@ -250,6 +255,29 @@ async function assertSafePublicWebDavUrl(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  app.use((req: Request, res: Response, next) => {
+    if (!remoteAccessCredentialHash) {
+      next();
+      return;
+    }
+
+    const authorization = req.headers.authorization || '';
+    const match = authorization.match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
+    let suppliedCredentialHash = Buffer.alloc(remoteAccessCredentialHash.length);
+    if (match) {
+      const credential = Buffer.from(match[1], 'base64').toString('utf8');
+      suppliedCredentialHash = createHash('sha256').update(credential).digest();
+    }
+    if (timingSafeEqual(suppliedCredentialHash, remoteAccessCredentialHash)) {
+      next();
+      return;
+    }
+
+    res.setHeader('WWW-Authenticate', 'Basic realm="Pivot remote access", charset="UTF-8"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(401).send('Authentification requise.');
+  });
 
   app.use(express.json({ limit: '100mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));

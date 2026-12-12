@@ -8,12 +8,14 @@ import {
   ClipboardPaste,
   Copy,
   Disc3,
+  Folder,
   Hash,
   ImagePlus,
   Layers,
   Loader2,
   Mic,
   Music,
+  FolderInput,
   Pause,
   Pencil,
   Play,
@@ -54,6 +56,7 @@ import { FileThumbnail } from './FileThumbnail';
 
 interface AudioEditorTabProps {
   audioFiles: FileEntry[];
+  audioFolders: FileEntry[];
   initialEntry?: FileEntry | null;
   onClearInitialEntry?: () => void;
   isDesktopApp: boolean;
@@ -62,6 +65,10 @@ interface AudioEditorTabProps {
   onRequestAllFilesAccess: () => Promise<void> | void;
   onImportAudioFiles: (selectedFiles: File[]) => Promise<FileEntry | null>;
   onEntryUpdated: (updated: FileEntry, previousId?: string) => void;
+  onMoveEntries: (entries: FileEntry[]) => void;
+  onDeleteEntries: (entries: FileEntry[]) => void;
+  onPrepareEntriesForDrag: (entries: FileEntry[]) => void;
+  onStartEntriesDrag: (event: React.DragEvent, entries: FileEntry[]) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -202,6 +209,7 @@ function formatAudioSeconds(sec: number): string {
 
 export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   audioFiles,
+  audioFolders,
   initialEntry,
   onClearInitialEntry,
   isDesktopApp,
@@ -210,9 +218,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   onRequestAllFilesAccess,
   onImportAudioFiles,
   onEntryUpdated,
+  onMoveEntries,
+  onDeleteEntries,
+  onPrepareEntriesForDrag,
+  onStartEntriesDrag,
   onNotify,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTrackIds, setSelectedTrackIds] = useState<Set<string>>(() => new Set());
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(
     () => initialEntry || audioFiles[0] || null
   );
@@ -268,6 +281,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const [isImportingAudio, setIsImportingAudio] = useState(false);
   const [isDragOverAudio, setIsDragOverAudio] = useState(false);
   const dragOverDepthRef = useRef(0);
+  const trackSelectionAnchorRef = useRef<string | null>(null);
 
   useEffect(() => {
     selectedEntryRef.current = selectedEntry;
@@ -301,7 +315,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
   }, [meta.coverArt]);
 
-  const combinedTrackList = useMemo(() => {
+  const allSelectableEntries = useMemo(() => {
     const map = new Map<string, FileEntry>();
     if (selectedEntry) {
       map.set(selectedEntry.id, selectedEntry);
@@ -309,11 +323,34 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     for (const f of audioFiles) {
       if (!f.trashed) map.set(f.id, f);
     }
+    for (const folder of audioFolders) {
+      if (!folder.trashed) map.set(folder.id, folder);
+    }
+    return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
+  }, [audioFiles, audioFolders, selectedEntry]);
+
+  const combinedTrackList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return Array.from(map.values())
-      .filter((f) => !q || f.name.toLowerCase().includes(q))
-      .sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [audioFiles, searchQuery, selectedEntry]);
+    return allSelectableEntries.filter(
+      (f) => !q || f.name.toLowerCase().includes(q)
+    );
+  }, [allSelectableEntries, searchQuery]);
+
+  const selectedEntries = useMemo(
+    () => allSelectableEntries.filter((entry) => selectedTrackIds.has(entry.id)),
+    [allSelectableEntries, selectedTrackIds]
+  );
+  const visibleSelectedCount = combinedTrackList.filter((entry) =>
+    selectedTrackIds.has(entry.id)
+  ).length;
+
+  useEffect(() => {
+    const availableIds = new Set(allSelectableEntries.map((entry) => entry.id));
+    setSelectedTrackIds((previous) => {
+      const next = new Set(Array.from(previous).filter((id) => availableIds.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [allSelectableEntries]);
 
   // Auto-select first track if none selected and list becomes available
   useEffect(() => {
@@ -715,6 +752,67 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     setMobileEditingOpen(true);
   };
 
+  const handleTrackRowClick = (
+    track: FileEntry,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) => {
+    if (track.kind === 'audio') void handleSelectTrack(track);
+    if (event.shiftKey) {
+      const anchorIndex = combinedTrackList.findIndex(
+        (item) => item.id === trackSelectionAnchorRef.current
+      );
+      const trackIndex = combinedTrackList.findIndex((item) => item.id === track.id);
+      if (anchorIndex >= 0 && trackIndex >= 0) {
+        const [start, end] = [anchorIndex, trackIndex].sort((a, b) => a - b);
+        setSelectedTrackIds(
+          new Set(combinedTrackList.slice(start, end + 1).map((item) => item.id))
+        );
+      } else {
+        setSelectedTrackIds(new Set([track.id]));
+      }
+      return;
+    }
+
+    if (event.ctrlKey || event.metaKey) {
+      setSelectedTrackIds((previous) => {
+        const next = new Set(previous);
+        if (next.has(track.id)) next.delete(track.id);
+        else next.add(track.id);
+        return next;
+      });
+      trackSelectionAnchorRef.current = track.id;
+      return;
+    }
+
+    setSelectedTrackIds(new Set([track.id]));
+    trackSelectionAnchorRef.current = track.id;
+  };
+
+  const toggleTrackSelection = (track: FileEntry) => {
+    setSelectedTrackIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(track.id)) next.delete(track.id);
+      else next.add(track.id);
+      return next;
+    });
+    trackSelectionAnchorRef.current = track.id;
+  };
+
+  const handleSelectAllTracks = () => {
+    const shouldDeselect = visibleSelectedCount === combinedTrackList.length;
+    setSelectedTrackIds((previous) => {
+      const next = new Set(previous);
+      for (const entry of combinedTrackList) {
+        if (shouldDeselect) next.delete(entry.id);
+        else next.add(entry.id);
+      }
+      return next;
+    });
+    trackSelectionAnchorRef.current = shouldDeselect
+      ? null
+      : combinedTrackList[0]?.id || null;
+  };
+
   const applyCoverImageBlob = useCallback(
     async (blob: Blob, noticeText = 'Pochette mise à jour et sauvegardée dans le fichier audio.') => {
       const normalized = await normalizeCoverImageBytes(blob);
@@ -1042,15 +1140,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     setIsDragOverAudio(false);
     const dropped = Array.from(e.dataTransfer?.files || []);
     if (dropped.length === 0) return;
+    const audioOnly = dropped.filter(isSupportedAudioFile);
+    if (audioOnly.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
-    const audioOnly = dropped.filter(isSupportedAudioFile);
-    if (audioOnly.length === 0) {
-      onNotify(
-        'Aucun fichier audio compatible dans les éléments déposés (MP3, WAV, FLAC, M4A, AAC, OGG, OPUS, AIFF).'
-      );
-      return;
-    }
     void importSelectedAudioFiles(audioOnly);
   };
 
@@ -1211,14 +1304,52 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           }`}
         >
           <div className="p-3 border-b border-slate-100 space-y-2.5 bg-slate-50/70">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
-                Pistes audio ({combinedTrackList.length})
+                Pistes audio et dossiers ({combinedTrackList.length})
               </p>
-              <span className="text-[11px] text-slate-500">
-                Pochette affichée sur chaque piste
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-500">
+                  {selectedEntries.length > 0
+                    ? `${selectedEntries.length} sélectionné${selectedEntries.length > 1 ? 's' : ''}`
+                    : 'Pochette affichée sur chaque piste'}
+                </span>
+                {combinedTrackList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectAllTracks}
+                    className="text-[11px] font-semibold text-sky-700 hover:text-sky-900 whitespace-nowrap"
+                  >
+                    {visibleSelectedCount === combinedTrackList.length
+                      ? 'Tout désélectionner'
+                      : 'Tout sélectionner'}
+                  </button>
+                )}
+              </div>
             </div>
+            {selectedEntries.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onMoveEntries(selectedEntries)}
+                  className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <FolderInput className="w-3.5 h-3.5" />
+                  Déplacer vers…
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteEntries(selectedEntries)}
+                  className="h-8 px-3 rounded-lg bg-rose-600 text-white hover:bg-rose-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Supprimer
+                </button>
+                <span className="text-[11px] text-slate-500">
+                  Ctrl/Cmd ou Maj pour sélectionner plusieurs éléments
+                </span>
+              </div>
+            )}
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -1261,34 +1392,64 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           ) : (
             <div className="divide-y divide-slate-100 max-h-[68vh] overflow-y-auto">
               {combinedTrackList.map((track) => {
-                const isSelected = selectedEntry?.id === track.id;
+                const isFolder = track.kind === 'folder';
+                const isSelected = !isFolder && selectedEntry?.id === track.id;
+                const isTrackChecked = selectedTrackIds.has(track.id);
                 const ext = (track.name.split('.').pop() || 'AUDIO').toUpperCase();
                 const bustKey = thumbnailBustMap[track.id] || 0;
                 return (
-                  <button
+                  <div
                     key={`${track.id}-${bustKey}`}
-                    type="button"
-                    onClick={() => void handleSelectTrack(track)}
-                    className={`w-full px-3.5 py-2.5 text-left flex items-center gap-3 transition-colors min-h-[56px] ${
-                      isSelected
+                    className={`w-full px-3.5 py-2.5 flex items-center gap-3 transition-colors min-h-[56px] ${
+                      isSelected || isTrackChecked
                         ? 'bg-sky-50/90 border-l-[3px] border-l-[#0284C7]'
                         : 'hover:bg-slate-50'
                     }`}
                   >
-                    <FileThumbnail entry={track} variant="compact" />
-                    <div className="min-w-0 flex-1">
-                      <p
-                        className={`text-xs sm:text-sm font-semibold truncate ${
-                          isSelected ? 'text-[#0284C7]' : 'text-slate-900'
-                        }`}
-                      >
-                        {track.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500 tabular-nums truncate mt-0.5">
-                        {ext} · {formatBytes(track.size)} · {formatDateRelative(track.modifiedAt)}
-                      </p>
-                    </div>
-                  </button>
+                    <input
+                      type="checkbox"
+                      checked={isTrackChecked}
+                      aria-label={`Sélectionner ${isFolder ? 'le dossier' : 'la piste'} ${track.name}`}
+                      onChange={() => toggleTrackSelection(track)}
+                      className="w-4 h-4 shrink-0 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    />
+                    <button
+                      type="button"
+                      draggable={isDesktopApp}
+                      onClick={(event) => handleTrackRowClick(track, event)}
+                      onPointerDown={() => {
+                        const entries = isTrackChecked ? selectedEntries : [track];
+                        onPrepareEntriesForDrag(entries);
+                      }}
+                      onDragStart={(event) => {
+                        const entries = isTrackChecked ? selectedEntries : [track];
+                        onStartEntriesDrag(event, entries);
+                      }}
+                      className="min-w-0 flex-1 text-left flex items-center gap-3 cursor-pointer select-none"
+                    >
+                      {isFolder ? (
+                        <div className="w-12 h-12 shrink-0 rounded-xl border border-amber-200 bg-amber-50 text-amber-700 flex items-center justify-center">
+                          <Folder className="w-5 h-5" />
+                        </div>
+                      ) : (
+                        <FileThumbnail entry={track} variant="compact" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-xs sm:text-sm font-semibold truncate ${
+                            isSelected ? 'text-[#0284C7]' : 'text-slate-900'
+                          }`}
+                        >
+                          {track.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums truncate mt-0.5">
+                          {isFolder
+                            ? 'Dossier'
+                            : `${ext} · ${formatBytes(track.size)} · ${formatDateRelative(track.modifiedAt)}`}
+                        </p>
+                      </div>
+                    </button>
+                  </div>
                 );
               })}
             </div>
