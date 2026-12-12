@@ -303,7 +303,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     isElevated: boolean;
     canElevate: boolean;
   }>({ isElevated: false, canElevate: false });
-  const [forceAdminMode, setForceAdminMode] = useState(false);
+  const forceAdminMode = false;
 
   // Audio player state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -1195,6 +1195,32 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
   };
 
+  const handlePasteCoverFromClipboard = async () => {
+    if (!latestMetaRef.current.writable) return;
+    if (!navigator.clipboard?.read) {
+      onNotify('Collez une image avec Ctrl+V dans l’éditeur audio.');
+      return;
+    }
+
+    try {
+      const clipboardItems = await navigator.clipboard.read();
+      for (const item of clipboardItems) {
+        const imageType = item.types.find((type) => type.startsWith('image/'));
+        if (!imageType) continue;
+        const image = await item.getType(imageType);
+        await applyCoverImageBlob(image, 'Pochette collée et sauvegardée.');
+        return;
+      }
+      onNotify('Aucune image trouvée dans le presse-papiers.');
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? `Impossible de lire l’image du presse-papiers : ${err.message}`
+          : 'Impossible de lire l’image du presse-papiers. Utilisez Ctrl+V dans l’éditeur audio.'
+      );
+    }
+  };
+
   const handleCopyCover = async () => {
     const cover = latestMetaRef.current.coverArt;
     const current = selectedEntryRef.current;
@@ -1623,9 +1649,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 {isDesktopApp
                   ? windowsAdmin.isElevated
                     ? 'Admin Windows actif'
-                    : forceAdminMode
-                    ? 'Écriture Admin auto'
-                    : 'Mode standard'
+                      : 'Élévation automatique si nécessaire'
                   : isNativeAndroid
                   ? allFilesAccess
                     ? 'Accès complet actif'
@@ -1640,20 +1664,6 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {isDesktopApp && (
-            <button
-              type="button"
-              onClick={() => setForceAdminMode((v) => !v)}
-              className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                forceAdminMode
-                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              {forceAdminMode ? 'Mode Admin activé' : 'Activer Mode Admin'}
-            </button>
-          )}
           {isNativeAndroid && !allFilesAccess && (
             <button
               type="button"
@@ -2057,11 +2067,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   {saveStatus === 'error' && (
                     <button
                       type="button"
-                      onClick={() => void performBinarySave(selectedEntry, latestMetaRef.current, true)}
+                      onClick={() => void performBinarySave(selectedEntry, latestMetaRef.current)}
                       className="h-8 px-3 rounded-lg bg-rose-600 text-white hover:bg-rose-700 text-xs font-semibold flex items-center gap-1 shrink-0"
                     >
                       <RefreshCw className="w-3 h-3" />
-                      Réessayer en Admin
+                      Réessayer
                     </button>
                   )}
                 </div>
@@ -2114,6 +2124,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       >
                         <ImagePlus className="w-3.5 h-3.5 text-sky-600" />
                         {meta.coverArt ? 'Changer pochette' : 'Ajouter pochette'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!meta.writable}
+                        onClick={() => void handlePasteCoverFromClipboard()}
+                        className="h-8 px-2.5 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-xs font-semibold text-sky-700 flex items-center gap-1.5"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        Coller image
                       </button>
                       {meta.coverArt && (
                         <button

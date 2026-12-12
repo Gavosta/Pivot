@@ -237,7 +237,7 @@ export async function scanDesktopSharedAudioFolder(
   return { files };
 }
 
-export async function syncDesktopLibrary(): Promise<{
+export async function syncDesktopLibrary(forceRefresh = false): Promise<{
   filesSynced: number;
   userFolders: DesktopUserFolder[];
 }> {
@@ -245,7 +245,10 @@ export async function syncDesktopLibrary(): Promise<{
     const ok = await probeDesktopBridgeAvailability();
     if (!ok) return { filesSynced: 0, userFolders: [] };
   }
-  const res = await fetch('/__pivot_desktop/scan-library', { cache: 'no-store' });
+  const res = await fetch(
+    `/__pivot_desktop/scan-library${forceRefresh ? '?refresh=1' : ''}`,
+    { cache: 'no-store' }
+  );
   if (!res.ok) {
     throw new Error('Impossible de synchroniser les dossiers de cet ordinateur.');
   }
@@ -291,10 +294,11 @@ export async function syncAndroidDevice(options: {
   requestPermission?: boolean;
   openAllFilesSettings?: boolean;
   forceAppsRefresh?: boolean;
+  forceDesktopRefresh?: boolean;
 } = {}): Promise<MobileSyncSummary> {
   if (!Capacitor.isNativePlatform()) {
     if (isElectronDesktop()) {
-      const desktopRes = await syncDesktopLibrary();
+      const desktopRes = await syncDesktopLibrary(options.forceDesktopRefresh);
       const stats = await getRealStorageStats([]);
       return {
         supported: true,
@@ -690,6 +694,25 @@ export async function listDesktopDirectory(dirPath: string): Promise<{
       (item) => item.isDirectory || !isHiddenIniFilename(item.name)
     ),
   };
+}
+
+export async function calculateDesktopFolderSizes(
+  paths: string[]
+): Promise<Array<{ path: string; size?: number; error?: string }>> {
+  if (paths.length === 0) return [];
+  const res = await fetch('/__pivot_desktop/fs/folder-sizes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    items?: Array<{ path: string; size?: number; error?: string }>;
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de calculer les tailles des dossiers.');
+  }
+  return Array.isArray(json.items) ? json.items : [];
 }
 
 export async function statDesktopPaths(paths: string[]): Promise<DesktopFsItem[]> {

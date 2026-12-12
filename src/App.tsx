@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRightLeft,
   ArrowUpDown,
+  Calculator,
   CheckSquare,
   ChevronRight,
   ClipboardPaste,
@@ -90,6 +91,7 @@ import {
 import {
   copyDesktopPaths,
   copyToDesktopDragStaging,
+  calculateDesktopFolderSizes,
   createDesktopDragStagingFolder,
   createDesktopFolder,
   createMobileFolder,
@@ -391,6 +393,7 @@ export default function App() {
     requestPermission?: boolean;
     openAllFilesSettings?: boolean;
     silent?: boolean;
+    forceDesktopRefresh?: boolean;
   } | null>(null);
   const [deviceAccessStatus, setDeviceAccessStatus] = useState<{
     granted: boolean;
@@ -828,6 +831,10 @@ export default function App() {
     loading: boolean;
     error: string | null;
   } | null>(null);
+  const [calculatedDesktopFolderSizes, setCalculatedDesktopFolderSizes] =
+    useState<Set<string>>(() => new Set());
+  const [calculatingDesktopFolderSizes, setCalculatingDesktopFolderSizes] =
+    useState(false);
   const [mobileNavStack, setMobileNavStack] = useState<
     Array<{ dirPath?: string; safTreeUri?: string; documentId?: string; rootLabel: string }>
   >([]);
@@ -1034,6 +1041,7 @@ export default function App() {
       requestPermission?: boolean;
       openAllFilesSettings?: boolean;
       silent?: boolean;
+      forceDesktopRefresh?: boolean;
     } = {}) => {
       if (syncInFlightRef.current) {
         pendingSyncOptsRef.current = {
@@ -1043,6 +1051,9 @@ export default function App() {
           openAllFilesSettings:
             Boolean(pendingSyncOptsRef.current?.openAllFilesSettings) ||
             Boolean(opts.openAllFilesSettings),
+          forceDesktopRefresh:
+            Boolean(pendingSyncOptsRef.current?.forceDesktopRefresh) ||
+            Boolean(opts.forceDesktopRefresh),
           silent:
             pendingSyncOptsRef.current?.silent === false || opts.silent === false
               ? false
@@ -1075,7 +1086,7 @@ export default function App() {
           }
         } else if (isElectronDesktop()) {
           const [summary, winApps] = await Promise.all([
-            syncAndroidDevice(),
+            syncAndroidDevice({ forceDesktopRefresh: opts.forceDesktopRefresh }),
             listInstalledDesktopApps().catch(() => [] as InstalledAppEntry[]),
           ]);
           if (winApps.length > 0) {
@@ -3148,6 +3159,7 @@ export default function App() {
   const openDesktopDrivePath = useCallback(
     async (drive: DesktopDriveInfo, targetPath: string) => {
       const isMtpDrive = Boolean(drive.isMtp || drive.driveType === 'mobile-usb');
+      setCalculatedDesktopFolderSizes(new Set());
       setBrowseView({
         kind: 'desktop_drive',
         rootPath: drive.rootPath,
@@ -3184,6 +3196,70 @@ export default function App() {
     },
     []
   );
+
+  const handleCalculateDesktopFolderSizes = useCallback(async () => {
+    if (!desktopDriveState || calculatingDesktopFolderSizes) return;
+    const folders = desktopDriveState.items.filter((item) => item.isDirectory);
+    if (folders.length === 0) {
+      notify('Aucun dossier à mesurer dans cet emplacement.');
+      return;
+    }
+
+    const targetPath = desktopDriveState.currentPath;
+    const targetDriveRoot = desktopDriveState.drive.rootPath;
+    setCalculatingDesktopFolderSizes(true);
+    try {
+      const results = await calculateDesktopFolderSizes(folders.map((item) => item.path));
+      const sizesByPath = new Map(
+        results
+          .filter((result): result is { path: string; size: number } =>
+            typeof result.size === 'number'
+          )
+          .map((result) => [result.path, result.size])
+      );
+      setDesktopDriveState((current) => {
+        if (
+          !current ||
+          current.currentPath !== targetPath ||
+          current.drive.rootPath !== targetDriveRoot
+        ) {
+          return current;
+        }
+        return {
+          ...current,
+          items: current.items.map((item) => {
+            const size = sizesByPath.get(item.path);
+            return size === undefined ? item : { ...item, size };
+          }),
+        };
+      });
+      setCalculatedDesktopFolderSizes((previous) => {
+        const next = new Set(previous);
+        for (const path of sizesByPath.keys()) next.add(path);
+        return next;
+      });
+
+      const failedCount = results.length - sizesByPath.size;
+      if (failedCount > 0) {
+        const firstError = results.find((result) => result.error)?.error;
+        notify(
+          `${sizesByPath.size} dossier(s) mesuré(s), ${failedCount} inaccessible(s).${
+            firstError ? ` ${firstError}` : ''
+          }`
+        );
+      } else {
+        notify(`Taille calculée pour ${sizesByPath.size} dossier(s).`);
+      }
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de calculer les tailles des dossiers.'
+      );
+    } finally {
+      setCalculatingDesktopFolderSizes(false);
+    }
+  }, [calculatingDesktopFolderSizes, desktopDriveState, notify]);
 
   const handleOpenDesktopFsItem = useCallback(
     async (item: DesktopFsItem) => {
@@ -6321,6 +6397,31 @@ export default function App() {
                 )}
                 <button
                   type="button"
+                  onClick={() => void handleCalculateDesktopFolderSizes()}
+                  disabled={
+                    calculatingDesktopFolderSizes ||
+                    desktopDriveState.loading ||
+                    !sortedDesktopItems.some((item) => item.isDirectory) ||
+                    Boolean(desktopDriveState.drive.isMtp) ||
+                    desktopDriveState.drive.driveType === 'mobile-usb'
+                  }
+                  title={
+                    desktopDriveState.drive.isMtp ||
+                    desktopDriveState.drive.driveType === 'mobile-usb'
+                      ? 'Le calcul des tailles est disponible pour les dossiers Windows.'
+                      : 'Calculer la taille réelle de chaque dossier affiché'
+                  }
+                  className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-700 hover:bg-sky-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Calculator
+                    className={`w-3.5 h-3.5 ${
+                      calculatingDesktopFolderSizes ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  {calculatingDesktopFolderSizes ? 'Calcul des tailles…' : 'Calculer tailles'}
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     void openDesktopDrivePath(
                       desktopDriveState.drive,
@@ -6799,7 +6900,11 @@ export default function App() {
                             {item.name}
                           </p>
                           <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                            {item.isDirectory ? 'Dossier' : formatBytes(item.size)}
+                            {item.isDirectory
+                              ? calculatedDesktopFolderSizes.has(item.path)
+                                ? formatBytes(item.size)
+                                : 'Dossier · taille à calculer'
+                              : formatBytes(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
                           </p>
@@ -6810,7 +6915,11 @@ export default function App() {
                         {formatDateRelative(item.modifiedAt)}
                       </span>
                       <span className="hidden sm:block w-24 shrink-0 text-right text-xs text-slate-500 tabular-nums">
-                        {item.isDirectory ? '—' : formatBytes(item.size)}
+                        {item.isDirectory
+                          ? calculatedDesktopFolderSizes.has(item.path)
+                            ? formatBytes(item.size)
+                            : '—'
+                          : formatBytes(item.size)}
                       </span>
                       {!desktopSelectionMode && (
                         <div className="flex items-center gap-1 shrink-0 sm:w-36 sm:justify-end">
@@ -7053,7 +7162,11 @@ export default function App() {
                             {item.name}
                           </p>
                           <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
-                            {item.isDirectory ? 'Dossier' : formatBytes(item.size)}
+                            {item.isDirectory
+                              ? calculatedDesktopFolderSizes.has(item.path)
+                                ? formatBytes(item.size)
+                                : 'Dossier · taille à calculer'
+                              : formatBytes(item.size)}
                           </p>
                         </div>
                       </div>
@@ -9839,7 +9952,9 @@ export default function App() {
                   <button
                     type="button"
                     disabled={isSyncingDevice}
-                    onClick={() => void runDeviceSync({ silent: false })}
+                    onClick={() =>
+                      void runDeviceSync({ silent: false, forceDesktopRefresh: true })
+                    }
                     className="h-8 px-3 rounded-lg bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-60 text-xs font-semibold flex items-center gap-1.5 shrink-0"
                   >
                     <RefreshCw
@@ -10839,7 +10954,9 @@ export default function App() {
                 <button
                   type="button"
                   disabled={isSyncingDevice}
-                  onClick={() => void runDeviceSync({ silent: false })}
+                  onClick={() =>
+                    void runDeviceSync({ silent: false, forceDesktopRefresh: true })
+                  }
                   className="h-10 px-4 rounded-xl bg-white text-sky-800 hover:bg-sky-50 disabled:opacity-70 text-sm font-semibold inline-flex items-center justify-center gap-2 shrink-0"
                 >
                   <RefreshCw className={`w-4 h-4 ${isSyncingDevice ? 'animate-spin' : ''}`} />
@@ -11161,7 +11278,9 @@ export default function App() {
                       {lanScanning
                         ? 'Recherche des appareils sur votre Wi-Fi...'
                         : discoveredLanHosts.some((item) => item.shareAvailable !== false)
-                        ? `${discoveredLanHosts.filter((item) => item.shareAvailable !== false).length} appareil(s) prêt(s) sur le réseau local`
+                        ? `${discoveredLanHosts.filter((item) => item.shareAvailable !== false).length} service(s) actif(s) · ${discoveredLanHosts.filter((item) => item.deviceType === 'mobile').length} mobile(s) détecté(s)`
+                        : discoveredLanHosts.some((item) => item.deviceType === 'mobile')
+                        ? `${discoveredLanHosts.filter((item) => item.deviceType === 'mobile').length} mobile(s) détecté(s) · aucun partage actif`
                         : lanScanProgress !== null
                         ? 'Scan réseau local terminé'
                         : 'Recherche réseau local en attente'}
@@ -11194,15 +11313,26 @@ export default function App() {
                 </div>
               )}
 
-              {discoveredLanHosts.some((item) => item.shareAvailable !== false) ? (
+              {discoveredLanHosts.some(
+                (item) => item.shareAvailable !== false || item.deviceType === 'mobile'
+              ) ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   {discoveredLanHosts
-                    .filter((item) => item.shareAvailable !== false)
+                    .filter(
+                      (item) => item.shareAvailable !== false || item.deviceType === 'mobile'
+                    )
                     .sort((a, b) => {
+                      const aPassiveMobile = a.shareAvailable === false ? 1 : 0;
+                      const bPassiveMobile = b.shareAvailable === false ? 1 : 0;
+                      if (aPassiveMobile !== bPassiveMobile) {
+                        return aPassiveMobile - bPassiveMobile;
+                      }
                       return a.latencyMs - b.latencyMs;
                     })
                     .map((item) => {
                     const isMobileDevice = item.deviceType === 'mobile';
+                    const isPassiveMobile =
+                      item.shareAvailable === false && isMobileDevice;
                     const savedMatch = networks.find(
                       (n) =>
                         n.host.toLowerCase() === item.host.toLowerCase() &&
@@ -11214,7 +11344,7 @@ export default function App() {
                       name: item.name,
                       protocol: item.protocol,
                       host: item.host,
-                      port: item.port,
+                      port: isPassiveMobile ? 8765 : item.port,
                       username: 'anonymous',
                       anonymous: true,
                       connected: true,
@@ -11255,34 +11385,53 @@ export default function App() {
                               ) : null}
                             </div>
                             <p className="text-[11px] font-mono text-slate-500 truncate leading-tight mt-0.5">
-                              {`${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
+                              {isPassiveMobile
+                                ? `${item.host} · ${item.hint || 'Mobile détecté, partage de fichiers inactif'}`
+                                : `${item.protocol} · ${item.host}:${item.port} · ${item.latencyMs} ms`}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setActiveLanBrowser(tempConn)}
-                            className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
-                          >
-                            Parcourir
-                          </button>
-                          {!savedMatch && (
+                          {isPassiveMobile ? (
                             <button
                               type="button"
-                              onClick={async () => {
-                                await saveNetworkConnection({
-                                  ...tempConn,
-                                  id: `net-${crypto.randomUUID()}`,
-                                });
-                                await refreshData();
-                                notify(`${item.name} enregistré dans Réseau`);
+                              onClick={() => {
+                                setNetworkInitialProtocol('Wi-Fi (LAN)');
+                                setNetworkInitialHost(item.host);
+                                setNetworkInitialName(item.name);
+                                setNetworkModalOpen(true);
                               }}
-                              className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
+                              className="h-7 px-2.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 text-[11px] font-semibold"
                             >
-                              Enregistrer
+                              Configurer
                             </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setActiveLanBrowser(tempConn)}
+                                className="h-7 px-2.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 text-[11px] font-semibold"
+                              >
+                                Parcourir
+                              </button>
+                              {!savedMatch && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await saveNetworkConnection({
+                                      ...tempConn,
+                                      id: `net-${crypto.randomUUID()}`,
+                                    });
+                                    await refreshData();
+                                    notify(`${item.name} enregistré dans Réseau`);
+                                  }}
+                                  className="h-7 px-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-[11px] font-medium"
+                                >
+                                  Enregistrer
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>

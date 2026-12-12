@@ -3533,6 +3533,46 @@ async function listDesktopDirectory(targetPath) {
   };
 }
 
+async function measureDesktopFolderSize(rawPath) {
+  if (isMtpPath(rawPath)) {
+    throw new Error('Le calcul des tailles MTP n’est pas disponible.');
+  }
+  const rootPath = normalizeDesktopPath(rawPath);
+  const directories = [rootPath];
+  let totalBytes = 0;
+
+  while (directories.length > 0) {
+    const currentPath = directories.pop();
+    const entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const entryPath = path.join(currentPath, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(entryPath);
+      } else if (entry.isFile()) {
+        const stats = await fs.promises.stat(entryPath);
+        totalBytes += stats.size;
+      }
+    }
+  }
+
+  return totalBytes;
+}
+
+async function calculateDesktopFolderSizes(rawPaths) {
+  const paths = Array.isArray(rawPaths) ? Array.from(new Set(rawPaths.filter(Boolean))) : [];
+  return mapWithConcurrency(paths, 3, async (folderPath) => {
+    try {
+      return { path: folderPath, size: await measureDesktopFolderSize(folderPath) };
+    } catch (err) {
+      return {
+        path: folderPath,
+        error: err instanceof Error ? err.message : 'Impossible de lire ce dossier.',
+      };
+    }
+  });
+}
+
 async function inspectDesktopPaths(rawPaths) {
   const list = Array.isArray(rawPaths) ? rawPaths.filter(Boolean) : [];
   const mtpRaw = list.filter((p) => isMtpPath(p));
@@ -6171,6 +6211,19 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     } catch (err) {
       sendJson(res, 400, {
         error: err instanceof Error ? err.message : 'Dossier inaccessible.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/fs/folder-sizes' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const items = await calculateDesktopFolderSizes(payload.paths);
+      sendJson(res, 200, { items });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Calcul des tailles impossible.',
       });
     }
     return true;
