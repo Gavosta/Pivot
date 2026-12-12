@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Code2,
@@ -7,6 +7,8 @@ import {
   FileCode,
   FileText,
   Package,
+  Pencil,
+  RotateCcw,
   Save,
   Trash2,
   X,
@@ -26,8 +28,22 @@ interface FilePreviewModalProps {
   previewUrl?: string;
   onClose: () => void;
   onDownload: (entry: FileEntry, bytes: Uint8Array) => void;
-  onSaveText?: (id: string, newBytes: Uint8Array) => Promise<void>;
+  onSaveBytes?: (id: string, newBytes: Uint8Array) => Promise<void>;
   onDelete?: () => Promise<void> | void;
+}
+
+interface ImageStroke {
+  points: Array<{ x: number; y: number }>;
+  color: string;
+  width: number;
+  opacity: number;
+}
+
+function getEditableImageMime(entry: FileEntry): string | null {
+  if (entry.mimeType === 'image/jpeg' || /\.(jpe?g)$/i.test(entry.name)) return 'image/jpeg';
+  if (entry.mimeType === 'image/png' || /\.png$/i.test(entry.name)) return 'image/png';
+  if (entry.mimeType === 'image/webp' || /\.webp$/i.test(entry.name)) return 'image/webp';
+  return null;
 }
 
 function isLikelyBinaryBytes(bytes: Uint8Array): boolean {
@@ -75,7 +91,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   previewUrl,
   onClose,
   onDownload,
-  onSaveText,
+  onSaveBytes,
   onDelete,
 }) => {
   const [objectUrl, setObjectUrl] = useState<string>('');
@@ -84,8 +100,21 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [richPreviewMode, setRichPreviewMode] = useState<'rendered' | 'source'>('rendered');
   const [savingText, setSavingText] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [textEditMode, setTextEditMode] = useState(false);
+  const [imageEditMode, setImageEditMode] = useState(false);
+  const [imageEditError, setImageEditError] = useState<string | null>(null);
+  const [savingImage, setSavingImage] = useState(false);
+  const [imageCanvasReady, setImageCanvasReady] = useState(false);
+  const [imageStrokes, setImageStrokes] = useState<ImageStroke[]>([]);
+  const [penColor, setPenColor] = useState('#ef4444');
+  const [penWidth, setPenWidth] = useState(6);
+  const [penOpacity, setPenOpacity] = useState(90);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const imageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sourceImageRef = useRef<HTMLImageElement | null>(null);
+  const activeImageStrokeRef = useRef<ImageStroke | null>(null);
+  const imageStrokesRef = useRef<ImageStroke[]>([]);
 
   // Archive / APK in-app inspector
   const [zipEntries, setZipEntries] = useState<ZipFileEntry[] | null>(null);
@@ -103,11 +132,18 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     entry.kind === 'archive' ||
     entry.kind === 'apk' ||
     /\.(zip|jar|apk|xapk|aab|epub|cbz)$/i.test(lowerName);
+  const editableImageMime = getEditableImageMime(entry);
 
   useEffect(() => {
     setSelectedZipChild(null);
     setZipEntries(null);
     setZipError(null);
+    setTextEditMode(false);
+    setImageEditMode(false);
+    setImageEditError(null);
+    setImageCanvasReady(false);
+    imageStrokesRef.current = [];
+    setImageStrokes([]);
 
     if (entry.kind === 'image' || entry.kind === 'audio' || entry.kind === 'video') {
       if (previewUrl) {
@@ -144,6 +180,85 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       }
     }
   }, [entry, bytes, previewUrl]);
+
+  const redrawImageCanvas = useCallback(() => {
+    const canvas = imageCanvasRef.current;
+    const image = sourceImageRef.current;
+    const context = canvas?.getContext('2d');
+    if (!canvas || !image || !context) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const stroke of imageStrokesRef.current) {
+      if (stroke.points.length === 0) continue;
+      context.beginPath();
+      context.lineCap = 'round';
+      context.lineJoin = 'round';
+      context.lineWidth = stroke.width;
+      context.strokeStyle = stroke.color;
+      context.globalAlpha = stroke.opacity;
+      context.moveTo(stroke.points[0].x, stroke.points[0].y);
+      for (const point of stroke.points.slice(1)) {
+        context.lineTo(point.x, point.y);
+      }
+      context.stroke();
+    }
+    context.globalAlpha = 1;
+  }, []);
+
+  useEffect(() => {
+    if (!imageEditMode || !objectUrl) return;
+    let active = true;
+    let temporaryUrl = '';
+    setImageCanvasReady(false);
+    const image = new Image();
+    image.onload = () => {
+      if (!active) return;
+      const canvas = imageCanvasRef.current;
+      if (!canvas) return;
+      sourceImageRef.current = image;
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      setImageCanvasReady(true);
+      setImageEditError(null);
+      redrawImageCanvas();
+    };
+    image.onerror = () => {
+      if (active) setImageEditError('Impossible de charger cette image pour l’annotation.');
+    };
+    const loadImageSource = async () => {
+      let sourceUrl = objectUrl;
+      if (bytes.byteLength > 0) {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        temporaryUrl = URL.createObjectURL(
+          new Blob([copy.buffer], { type: entry.mimeType || 'application/octet-stream' })
+        );
+        sourceUrl = temporaryUrl;
+      } else {
+        const response = await fetch(objectUrl);
+        if (!response.ok) throw new Error('Impossible de lire les données de cette image.');
+        const blob = await response.blob();
+        if (!active) return;
+        temporaryUrl = URL.createObjectURL(blob);
+        sourceUrl = temporaryUrl;
+      }
+      if (active) image.src = sourceUrl;
+    };
+    void loadImageSource().catch((err) => {
+      if (active) {
+        setImageEditError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de charger les données de cette image.'
+        );
+      }
+    });
+    return () => {
+      active = false;
+      sourceImageRef.current = null;
+      if (temporaryUrl) URL.revokeObjectURL(temporaryUrl);
+    };
+  }, [imageEditMode, objectUrl, bytes, entry.mimeType, redrawImageCanvas]);
 
   useEffect(() => {
     if (!isZipLike || bytes.byteLength === 0) return;
@@ -195,6 +310,8 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     setZipChildUrl('');
   }, [selectedZipChild]);
 
+  const imageIsEditable = entry.kind === 'image' && Boolean(editableImageMime);
+
   const hexDump = useMemo(() => {
     if (!isBinaryDocument && !(zipError && bytes.byteLength > 0)) return '';
     return formatHexPreview(bytes, 8192);
@@ -210,14 +327,114 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     );
   }, [selectedZipChild]);
 
+  const handleImagePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!imageCanvasReady) return;
+    event.preventDefault();
+    const canvas = event.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const point = {
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    };
+    const stroke: ImageStroke = {
+      points: [point],
+      color: penColor,
+      width: penWidth,
+      opacity: penOpacity / 100,
+    };
+    activeImageStrokeRef.current = stroke;
+    canvas.setPointerCapture(event.pointerId);
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.beginPath();
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.lineWidth = stroke.width;
+    context.strokeStyle = stroke.color;
+    context.globalAlpha = stroke.opacity;
+    context.moveTo(point.x, point.y);
+    context.lineTo(point.x + 0.1, point.y + 0.1);
+    context.stroke();
+    context.globalAlpha = 1;
+  };
+
+  const handleImagePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeImageStrokeRef.current;
+    if (!stroke) return;
+    event.preventDefault();
+    const canvas = event.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    const point = {
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    };
+    const previous = stroke.points[stroke.points.length - 1];
+    stroke.points.push(point);
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    context.beginPath();
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.lineWidth = stroke.width;
+    context.strokeStyle = stroke.color;
+    context.globalAlpha = stroke.opacity;
+    context.moveTo(previous.x, previous.y);
+    context.lineTo(point.x, point.y);
+    context.stroke();
+    context.globalAlpha = 1;
+  };
+
+  const handleImagePointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeImageStrokeRef.current;
+    if (!stroke) return;
+    activeImageStrokeRef.current = null;
+    imageStrokesRef.current = [...imageStrokesRef.current, stroke];
+    setImageStrokes(imageStrokesRef.current);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleUndoImageStroke = () => {
+    imageStrokesRef.current = imageStrokesRef.current.slice(0, -1);
+    setImageStrokes(imageStrokesRef.current);
+    redrawImageCanvas();
+  };
+
+  const handleSaveImage = async () => {
+    const canvas = imageCanvasRef.current;
+    if (!canvas || !editableImageMime || !onSaveBytes || savingImage) return;
+    setSavingImage(true);
+    setImageEditError(null);
+    try {
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, editableImageMime, 0.94)
+      );
+      if (!blob || blob.type !== editableImageMime) {
+        throw new Error('Impossible d’encoder cette image dans son format d’origine.');
+      }
+      await onSaveBytes(entry.id, new Uint8Array(await blob.arrayBuffer()));
+      setImageEditMode(false);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2000);
+    } catch (err) {
+      setImageEditError(
+        err instanceof Error ? err.message : 'Impossible d’enregistrer les annotations.'
+      );
+    } finally {
+      setSavingImage(false);
+    }
+  };
+
   const handleSaveText = async () => {
-    if (!onSaveText) return;
+    if (!onSaveBytes) return;
     setSavingText(true);
     try {
       const encoded = new TextEncoder().encode(textContent);
-      await onSaveText(entry.id, encoded);
+      await onSaveBytes(entry.id, encoded);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
+      setTextEditMode(false);
     } finally {
       setSavingText(false);
     }
@@ -248,6 +465,27 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {onSaveBytes && (imageIsEditable || (entry.kind === 'document' && !isBinaryDocument)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (imageIsEditable) {
+                    imageStrokesRef.current = [];
+                    setImageStrokes([]);
+                    setImageEditError(null);
+                    setImageEditMode(true);
+                  } else {
+                    setTextEditMode(true);
+                    if (isHtmlOrSvg) setRichPreviewMode('source');
+                  }
+                }}
+                aria-label={imageIsEditable ? 'Annoter la photo' : 'Modifier le document'}
+                title={imageIsEditable ? 'Annoter la photo' : 'Modifier le document'}
+                className="h-10 w-10 rounded-xl text-slate-600 hover:bg-slate-100 flex items-center justify-center"
+              >
+                <Pencil className="h-4 w-4" />
+              </button>
+            )}
             {onDelete && (
               <button
                 type="button"
@@ -308,13 +546,110 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
         <div className="p-4 sm:p-5 overflow-y-auto flex-1 bg-slate-50/70">
           {entry.kind === 'image' && objectUrl && (
-            <div className="flex items-center justify-center">
-              <img
-                src={objectUrl}
-                alt={entry.name}
-                className="max-h-[70vh] rounded-xl object-contain shadow-sm bg-white"
-              />
-            </div>
+            imageEditMode ? (
+              <div className="space-y-3">
+                <div className="flex min-h-[30vh] items-center justify-center overflow-auto rounded-xl bg-slate-200 p-2">
+                  {!imageCanvasReady && (
+                    <p className="text-sm text-slate-600">Préparation de l’outil de dessin…</p>
+                  )}
+                  <canvas
+                    ref={imageCanvasRef}
+                    aria-label={`Zone d’annotation de ${entry.name}`}
+                    onPointerDown={handleImagePointerDown}
+                    onPointerMove={handleImagePointerMove}
+                    onPointerUp={handleImagePointerUp}
+                    onPointerCancel={handleImagePointerUp}
+                    className={`max-h-[68vh] max-w-full rounded-lg bg-white shadow-sm ${
+                      imageCanvasReady ? 'touch-none cursor-crosshair' : 'hidden'
+                    }`}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="flex items-center gap-1.5">
+                    {['#ef4444', '#facc15', '#22c55e', '#2563eb', '#111827', '#ffffff'].map(
+                      (color) => (
+                        <button
+                          key={color}
+                          type="button"
+                          onClick={() => setPenColor(color)}
+                          aria-label={`Choisir la couleur ${color}`}
+                          className={`h-7 w-7 rounded-full border ${
+                            penColor === color ? 'ring-2 ring-sky-500 ring-offset-1' : ''
+                          } ${color === '#ffffff' ? 'border-slate-300' : 'border-transparent'}`}
+                          style={{ backgroundColor: color }}
+                        />
+                      )
+                    )}
+                  </div>
+                  <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
+                    Épaisseur
+                    <input
+                      type="range"
+                      min="1"
+                      max="24"
+                      value={penWidth}
+                      onChange={(event) => setPenWidth(Number(event.target.value))}
+                      className="min-w-0 flex-1"
+                    />
+                  </label>
+                  <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
+                    Opacité
+                    <input
+                      type="range"
+                      min="10"
+                      max="100"
+                      value={penOpacity}
+                      onChange={(event) => setPenOpacity(Number(event.target.value))}
+                      className="min-w-0 flex-1"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={imageStrokes.length === 0 || savingImage}
+                    onClick={handleUndoImageStroke}
+                    className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <RotateCcw className="mr-1 inline h-3.5 w-3.5" />
+                    Annuler trait
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingImage}
+                    onClick={() => {
+                      setImageEditMode(false);
+                      setImageEditError(null);
+                    }}
+                    className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!imageCanvasReady || savingImage}
+                    onClick={() => void handleSaveImage()}
+                    className="h-9 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    {savingImage ? 'Enregistrement…' : 'Enregistrer'}
+                  </button>
+                </div>
+                {imageEditError && (
+                  <p role="alert" className="rounded-lg bg-rose-50 p-2.5 text-xs text-rose-700">
+                    {imageEditError}
+                  </p>
+                )}
+                <p className="text-[11px] text-slate-500">
+                  L’enregistrement réencode l’image et peut retirer ses métadonnées EXIF.
+                </p>
+              </div>
+            ) : (
+              <div className="flex items-center justify-center">
+                <img
+                  src={objectUrl}
+                  alt={entry.name}
+                  className="max-h-[70vh] rounded-xl object-contain shadow-sm bg-white"
+                />
+              </div>
+            )
           )}
 
           {entry.kind === 'audio' && objectUrl && (
@@ -384,7 +719,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 <textarea
                   value={textContent}
                   onChange={(e) => setTextContent(e.target.value)}
-                  readOnly={!onSaveText}
+                  readOnly={!onSaveBytes || !textEditMode}
                   rows={16}
                   className="w-full rounded-xl border border-slate-200 bg-white p-4 text-xs sm:text-sm font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
@@ -394,16 +729,29 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 <span className="text-xs text-emerald-600 font-medium">
                   {savedNotice ? 'Modifications enregistrées.' : ''}
                 </span>
-                {onSaveText && (
-                  <button
-                    type="button"
-                    onClick={handleSaveText}
-                    disabled={savingText}
-                    className="h-10 px-4 rounded-xl bg-sky-600 text-white text-sm font-medium hover:bg-sky-700 flex items-center gap-2"
-                  >
-                    <Save className="w-4 h-4" />
-                    {savingText ? 'Enregistrement...' : 'Enregistrer le texte'}
-                  </button>
+                {onSaveBytes && textEditMode && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingText}
+                      onClick={() => {
+                        setTextContent(new TextDecoder('utf-8', { fatal: false }).decode(bytes));
+                        setTextEditMode(false);
+                      }}
+                      className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Annuler
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveText}
+                      disabled={savingText}
+                      className="h-10 px-4 rounded-xl bg-sky-600 text-white text-sm font-medium hover:bg-sky-700 flex items-center gap-2"
+                    >
+                      <Save className="w-4 h-4" />
+                      {savingText ? 'Enregistrement...' : 'Enregistrer le texte'}
+                    </button>
+                  </div>
                 )}
               </div>
             </div>

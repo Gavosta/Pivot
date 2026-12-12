@@ -785,12 +785,12 @@ const DESKTOP_LIBRARY_SKIP_DIRS = new Set([
 function getDesktopUserFolders() {
   const home = os.homedir();
   const defs = [
+    { key: 'music', dir: 'Music', label: 'Musique' },
+    { key: 'downloads', dir: 'Downloads', label: 'Téléchargements' },
     { key: 'desktop', dir: 'Desktop', label: 'Bureau' },
     { key: 'documents', dir: 'Documents', label: 'Documents' },
-    { key: 'downloads', dir: 'Downloads', label: 'Téléchargements' },
     { key: 'pictures', dir: 'Pictures', label: 'Images' },
     { key: 'videos', dir: 'Videos', label: 'Vidéos' },
-    { key: 'music', dir: 'Music', label: 'Musique' },
   ];
   const out = [];
   for (const d of defs) {
@@ -804,6 +804,92 @@ function getDesktopUserFolders() {
     }
   }
   return out;
+}
+
+async function getDesktopSharedFolders() {
+  if (process.platform !== 'win32') return [];
+  const output = await execPowerShellEncoded(
+    "$ErrorActionPreference = 'Stop'; $shares = @(Get-CimInstance -ClassName Win32_Share | Where-Object { $_.Type -eq 0 -and $_.Name -notlike '*$' -and $_.Path } | Select-Object Name, Path); ConvertTo-Json -InputObject $shares -Compress"
+  );
+  if (!output) return [];
+  let shares;
+  try {
+    shares = JSON.parse(output);
+  } catch {
+    throw new Error('Impossible de lire la liste des dossiers partagés Windows.');
+  }
+  const entries = Array.isArray(shares) ? shares : [shares];
+  return entries
+    .filter((share) => typeof share?.Name === 'string' && typeof share?.Path === 'string')
+    .map((share) => ({
+      key: share.Name,
+      label: share.Name,
+      path: share.Path,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'fr'));
+}
+
+async function scanDesktopSharedAudioFolder(sharedPath, maxAudioFiles = 5000) {
+  const requestedPath = normalizeDesktopPath(sharedPath);
+  const shares = await getDesktopSharedFolders();
+  const share = shares.find(
+    (item) => normalizeDesktopPath(item.path).toLowerCase() === requestedPath.toLowerCase()
+  );
+  if (!share) {
+    throw new Error('Choisissez un dossier Windows activé pour le partage.');
+  }
+
+  const audioFiles = [];
+  const seenPaths = new Set();
+  let visitedEntries = 0;
+  const maxVisitedEntries = 100000;
+  const walk = async (dirPath, depth) => {
+    if (depth > 12 || audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries) {
+      return;
+    }
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries) break;
+      visitedEntries += 1;
+      if (entry.name.startsWith('.') || DESKTOP_LIBRARY_SKIP_DIRS.has(entry.name.toLowerCase())) {
+        continue;
+      }
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath, depth + 1);
+      } else if (entry.isFile() && classifyExtKind(entry.name) === 'audio') {
+        const key = fullPath.toLowerCase();
+        if (seenPaths.has(key)) continue;
+        seenPaths.add(key);
+        try {
+          const stat = await fs.promises.stat(fullPath);
+          const ext = path.extname(entry.name).toLowerCase();
+          audioFiles.push({
+            path: fullPath,
+            name: entry.name,
+            parentFolder: path.basename(dirPath),
+            size: stat.size,
+            mimeType: MIME_TYPES[ext] || 'application/octet-stream',
+            modifiedAt: Math.round(stat.mtimeMs || Date.now()),
+          });
+        } catch {
+          // Ignore files removed or made inaccessible during the scan.
+        }
+      }
+    }
+  };
+
+  await walk(share.path, 0);
+  audioFiles.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  return {
+    files: audioFiles,
+    truncated: audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries,
+  };
 }
 
 async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
@@ -6044,6 +6130,30 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     return true;
   }
 
+  if (pathname === '/__pivot_desktop/shared-folders') {
+    try {
+      sendJson(res, 200, { folders: await getDesktopSharedFolders() });
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : 'Impossible de lire les dossiers partagés.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/scan-shared-audio' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await scanDesktopSharedAudioFolder(payload.path);
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Erreur pendant le scan audio partagé.',
+      });
+    }
+    return true;
+  }
+
   if (pathname === '/__pivot_desktop/scan-library') {
     try {
       const limitParam = Number.parseInt(reqUrl.searchParams.get('limit') || '3500', 10);
@@ -6379,7 +6489,43 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       return true;
     }
     const absPath = normalizeDesktopPath(payload.path);
+    const forceAdmin = Boolean(payload.forceAdmin);
+    try {
+      await fs.promises.stat(absPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        invalidateDesktopLibraryCache();
+        sendJson(res, 200, { deleted: true, missing: true });
+        return true;
+      }
+      if (
+        forceAdmin &&
+        process.platform === 'win32' &&
+        err &&
+        (err.code === 'EACCES' || err.code === 'EPERM')
+      ) {
+        try {
+          await deleteDesktopPathWithPrivilegeFallback(absPath, Boolean(payload.isDirectory));
+          invalidateDesktopLibraryCache();
+          sendJson(res, 200, { deleted: true, elevated: true });
+        } catch (elevatedError) {
+          sendJson(res, 400, {
+            error:
+              elevatedError instanceof Error
+                ? elevatedError.message
+                : 'Suppression administrateur refusée.',
+          });
+        }
+        return true;
+      }
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : 'Chemin inaccessible.',
+      });
+      return true;
+    }
+
     let trashed = false;
+    let elevated = false;
     if (typeof trashItem === 'function') {
       try {
         await trashItem(absPath);
@@ -6389,14 +6535,46 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       }
     }
     if (!trashed) {
-      if (payload.isDirectory) {
-        await fs.promises.rm(absPath, { recursive: true, force: true });
-      } else {
-        await fs.promises.unlink(absPath);
+      try {
+        if (payload.isDirectory) {
+          await fs.promises.rm(absPath, { recursive: true, force: true });
+        } else {
+          await fs.promises.unlink(absPath);
+        }
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          invalidateDesktopLibraryCache();
+          sendJson(res, 200, { deleted: true, missing: true });
+          return true;
+        }
+        if (
+          forceAdmin &&
+          process.platform === 'win32' &&
+          err &&
+          (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EROFS')
+        ) {
+          try {
+            await deleteDesktopPathWithPrivilegeFallback(absPath, Boolean(payload.isDirectory));
+            elevated = true;
+          } catch (elevatedError) {
+            sendJson(res, 400, {
+              error:
+                elevatedError instanceof Error
+                  ? elevatedError.message
+                  : 'Suppression administrateur refusée.',
+            });
+            return true;
+          }
+        } else {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : 'Suppression impossible.',
+          });
+          return true;
+        }
       }
     }
     invalidateDesktopLibraryCache();
-    sendJson(res, 200, { deleted: true });
+    sendJson(res, 200, { deleted: true, elevated });
     return true;
   }
 
@@ -6584,6 +6762,23 @@ async function getWindowsAdminStatus() {
 
 function escapePsSingleQuoted(str) {
   return String(str || '').replace(/'/g, "''");
+}
+
+async function deleteDesktopPathWithPrivilegeFallback(targetPath, isDirectory) {
+  if (process.platform !== 'win32') {
+    throw new Error('La suppression administrateur est disponible uniquement sous Windows.');
+  }
+  const escapedPath = escapePsSingleQuoted(targetPath);
+  const deleteCommand = isDirectory
+    ? `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${escapedPath}', [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)`
+    : `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${escapedPath}', [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)`;
+  const innerCmd = `Add-Type -AssemblyName Microsoft.VisualBasic; ${deleteCommand}`;
+  const innerEncoded = Buffer.from(innerCmd, 'utf16le').toString('base64');
+  await execPowerShellEncoded(
+    `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${innerEncoded}'); if (-not $p -or $p.ExitCode -ne 0) { throw 'Autorisation administrateur refusée ou suppression impossible.' }`,
+    45000
+  );
+  cachedWinAdminAt = 0;
 }
 
 async function writeDesktopFileWithPrivilegeFallback(targetPath, buffer, options = {}) {

@@ -80,6 +80,7 @@ import {
   renameFileEntry,
   restoreFileEntry,
   saveBytesToDestination,
+  saveFileBytesToEntry,
   saveNetworkConnection,
   saveNewFile,
   saveSignatureProfile,
@@ -338,6 +339,8 @@ export default function App() {
     return 'grid';
   });
   const [photoFolderFilter, setPhotoFolderFilter] = useState<string>('ALL');
+  const [clearImagesConfirmOpen, setClearImagesConfirmOpen] = useState(false);
+  const [isClearingDesktopImages, setIsClearingDesktopImages] = useState(false);
 
   const [cleanerOpen, setCleanerOpen] = useState(false);
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
@@ -1904,7 +1907,7 @@ export default function App() {
   };
 
   const handleDirectDelete = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], options: { forceAdmin?: boolean } = {}) => {
       if (ids.length === 0) return;
       const desktopFsIds = ids.filter((id) => id.startsWith('desktop-fs::'));
       const normalIds = ids.filter((id) => !id.startsWith('desktop-fs::'));
@@ -1912,16 +1915,26 @@ export default function App() {
       let deletedTotal = 0;
       let needsAllFilesAccess = false;
       let deviceSyncFailures = 0;
+      const deleteErrors: string[] = [];
+      const deletedDesktopIds = new Set<string>();
 
       for (const dId of desktopFsIds) {
         const rawPath = dId.slice('desktop-fs::'.length);
         if (!rawPath) continue;
         try {
-          await deleteDesktopPath(rawPath, false);
+          await deleteDesktopPath(rawPath, false, options);
           deletedTotal += 1;
-        } catch {
+          deletedDesktopIds.add(dId);
+        } catch (err) {
           deviceSyncFailures += 1;
+          if (err instanceof Error && err.message) deleteErrors.push(err.message);
         }
+      }
+
+      if (deletedDesktopIds.size > 0) {
+        setImportedDesktopAudio((previous) =>
+          previous.filter((entry) => !deletedDesktopIds.has(entry.id))
+        );
       }
 
       if (normalIds.length > 0) {
@@ -1942,7 +1955,9 @@ export default function App() {
         void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
       } else if (deviceSyncFailures > 0) {
         notify(
-          `${deletedTotal} supprimé(s) (${deviceSyncFailures} fichier(s) protégé(s) sur l’appareil).`
+          `${deletedTotal} supprimé(s) (${deviceSyncFailures} échec(s)). ${
+            deleteErrors[0] || 'Vérifiez les droits d’accès au fichier.'
+          }`
         );
       } else {
         notify(`${deletedTotal} élément(s) supprimé(s).`);
@@ -1950,6 +1965,54 @@ export default function App() {
     },
     [clearSelection, notify, refreshData, runDeviceSync]
   );
+
+  const desktopImageEntries = useMemo(
+    () =>
+      files.filter(
+        (entry) =>
+          entry.id.startsWith('desktop-fs::') &&
+          !entry.trashed &&
+          entry.kind === 'image' &&
+          !isCrucialDeviceOrSystemFile(entry)
+      ),
+    [files]
+  );
+
+  const handleClearDesktopImages = useCallback(async () => {
+    if (desktopImageEntries.length === 0 || isClearingDesktopImages) return;
+    setIsClearingDesktopImages(true);
+    setClearImagesConfirmOpen(false);
+
+    let movedToTrash = 0;
+    let failed = 0;
+    let firstError = '';
+    try {
+      for (const entry of desktopImageEntries) {
+        const path = entry.id.slice('desktop-fs::'.length);
+        if (!path) continue;
+        try {
+          await deleteDesktopPath(path, false, { forceAdmin: true });
+          movedToTrash += 1;
+        } catch (err) {
+          failed += 1;
+          if (!firstError && err instanceof Error) firstError = err.message;
+        }
+      }
+
+      await refreshData();
+      if (failed > 0) {
+        notify(
+          `${movedToTrash} image(s) déplacée(s) vers la Corbeille Windows; ${failed} échec(s). ${
+            firstError || ''
+          }`
+        );
+      } else {
+        notify(`${movedToTrash} image(s) déplacée(s) vers la Corbeille Windows.`);
+      }
+    } finally {
+      setIsClearingDesktopImages(false);
+    }
+  }, [deleteDesktopPath, desktopImageEntries, isClearingDesktopImages, notify, refreshData]);
 
   const handleCloudAccountRefresh = useCallback((updated: CloudAccount) => {
     const next = saveCloudAccount(updated);
@@ -10036,7 +10099,13 @@ export default function App() {
               )}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            <div className="space-y-4">
+              <section className="space-y-2">
+                <h3 className="px-1 text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500">
+                  Médias
+                </h3>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div className="flex items-stretch gap-1.5">
               <button
                 type="button"
                 onClick={() =>
@@ -10046,7 +10115,7 @@ export default function App() {
                     title: 'Images',
                   })
                 }
-                className="group rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
+                className="group min-w-0 flex-1 rounded-xl bg-white border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-purple-300/90 hover:shadow-sm active:scale-[0.98] transition-all p-3 text-left flex items-center gap-2.5"
               >
                 <div className="w-9 h-9 rounded-lg bg-purple-600 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform shrink-0">
                   <ImageIcon className="w-4 h-4" />
@@ -10060,6 +10129,23 @@ export default function App() {
                   </p>
                 </div>
               </button>
+              {isElectronDesktop() && desktopImageEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isClearingDesktopImages}
+                  onClick={() => setClearImagesConfirmOpen(true)}
+                  aria-label={`Déplacer ${desktopImageEntries.length} image(s) vers la Corbeille Windows`}
+                  title="Déplacer les images de l’ordinateur vers la Corbeille Windows"
+                  className="w-11 shrink-0 rounded-xl border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 hover:border-rose-300 disabled:opacity-50 flex items-center justify-center transition-colors"
+                >
+                  {isClearingDesktopImages ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
+                </button>
+              )}
+              </div>
 
               <button
                 type="button"
@@ -10108,7 +10194,14 @@ export default function App() {
                   </p>
                 </div>
               </button>
+                </div>
+              </section>
 
+              <section className="space-y-2">
+                <h3 className="px-1 text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500">
+                  Documents et outils
+                </h3>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -10247,6 +10340,8 @@ export default function App() {
                   </p>
                 </div>
               </button>
+                </div>
+              </section>
             </div>
           </section>
         ) : activeTab === 'audio_edit' ? (
@@ -10431,6 +10526,24 @@ export default function App() {
               }
               return lastSaved;
             }}
+            onDesktopAudioDiscovered={(entries) => {
+              setImportedDesktopAudio((previous) => {
+                const next = [...previous];
+                for (const entry of entries) {
+                  const normalizedPath = entry.devicePath?.replace(/\\/g, '/').toLowerCase();
+                  const existingIndex = next.findIndex(
+                    (item) =>
+                      item.id === entry.id ||
+                      (normalizedPath &&
+                        item.devicePath?.replace(/\\/g, '/').toLowerCase() ===
+                          normalizedPath)
+                  );
+                  if (existingIndex >= 0) next[existingIndex] = entry;
+                  else next.unshift(entry);
+                }
+                return next;
+              });
+            }}
             onEntryUpdated={(updated, previousId) => {
               const targetId = previousId || updated.id;
               const oldDesktopPath = targetId.startsWith('desktop-fs::')
@@ -10492,7 +10605,10 @@ export default function App() {
             }}
             onMoveEntries={(entries) => handleOpenMoveModal(entries, undefined, 'move')}
             onDeleteEntries={(entries) => {
-              void handleDirectDelete(entries.map((entry) => entry.id));
+              void handleDirectDelete(
+                entries.map((entry) => entry.id),
+                { forceAdmin: isElectronDesktop() }
+              );
             }}
             onPrepareEntriesForDrag={prepareAudioEntriesForDrag}
             onStartEntriesDrag={startAudioEntriesDrag}
@@ -11165,11 +11281,14 @@ export default function App() {
                   await handleDirectDelete([id]);
                 }
           }
-          onSaveText={async (id, newBytes) => {
+          onSaveBytes={
+            activePreview.entry.id.startsWith('cloud-view::')
+              ? undefined
+              : async (id, newBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, newBytes);
               setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes } : null
+                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
               );
               if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
@@ -11184,7 +11303,7 @@ export default function App() {
                 bytes: newBytes,
               });
               setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes } : null
+                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
               );
               if (mobileFolderState) {
                 void openMobileFolderPath({
@@ -11197,6 +11316,25 @@ export default function App() {
               notify(`Modifications enregistrées sur ${mobileFolderEditSession.name}.`);
               return;
             }
+            if (
+              isNativeAndroidDevice() &&
+              id === activePreview.entry.id &&
+              activePreview.entry.source === 'android-device'
+            ) {
+              const saved = await saveFileBytesToEntry(activePreview.entry, newBytes);
+              if (saved.needsAllFilesAccess) {
+                throw new Error(
+                  'Autorisation d’accès complet aux fichiers requise pour modifier cette photo.'
+                );
+              }
+              if (saved.saved === false) {
+                throw new Error('Impossible de modifier le fichier source sur cet appareil.');
+              }
+              setActivePreview({ entry: saved.entry, bytes: newBytes });
+              await refreshData();
+              notify(`Modifications enregistrées sur ${saved.entry.name}.`);
+              return;
+            }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,
@@ -11206,7 +11344,7 @@ export default function App() {
                 remoteEditSession.mimeType
               );
               setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes } : null
+                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
               );
               notify(`Modifications enregistrées sur ${remoteEditSession.connection.name}.`);
               return;
@@ -11216,7 +11354,8 @@ export default function App() {
             if (updated) {
               setActivePreview({ entry: updated, bytes: newBytes });
             }
-          }}
+                }
+          }
         />
       )}
 
@@ -11543,6 +11682,53 @@ export default function App() {
             );
           }}
         />
+      )}
+
+      {clearImagesConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/55 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="presentation"
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="clear-desktop-images-title"
+            className="w-full space-y-4 rounded-t-3xl bg-white p-5 shadow-2xl sm:max-w-md sm:rounded-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 id="clear-desktop-images-title" className="text-base font-semibold text-slate-900">
+                  Vider Images de l’ordinateur ?
+                </h3>
+                <p className="mt-1 text-sm leading-5 text-slate-600">
+                  {desktopImageEntries.length} fichier(s) image seront déplacés vers la
+                  Corbeille Windows. Les images du stockage Pivot ne seront pas touchées.
+                  Windows peut demander une autorisation administrateur si nécessaire.
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setClearImagesConfirmOpen(false)}
+                className="h-11 flex-1 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleClearDesktopImages()}
+                disabled={isClearingDesktopImages}
+                className="h-11 flex-1 rounded-xl bg-rose-600 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                Déplacer vers la Corbeille
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {promptDialog && (

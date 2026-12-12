@@ -182,6 +182,62 @@ export async function listDesktopUserFolders(): Promise<DesktopUserFolder[]> {
   }
 }
 
+export async function listDesktopSharedFolders(): Promise<DesktopUserFolder[]> {
+  if (!isElectronDesktop()) {
+    const ok = await probeDesktopBridgeAvailability();
+    if (!ok) return [];
+  }
+  const res = await fetch('/__pivot_desktop/shared-folders', { cache: 'no-store' });
+  const json = (await res.json().catch(() => ({}))) as {
+    folders?: DesktopUserFolder[];
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de lire les dossiers partagés Windows.');
+  }
+  return Array.isArray(json.folders) ? json.folders : [];
+}
+
+export async function scanDesktopSharedAudioFolder(
+  folderPath: string
+): Promise<{ files: FileEntry[]; truncated: boolean }> {
+  const res = await fetch('/__pivot_desktop/scan-shared-audio', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: folderPath }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    files?: Array<{
+      path: string;
+      name: string;
+      parentFolder: string;
+      size: number;
+      mimeType: string;
+      modifiedAt: number;
+    }>;
+    truncated?: boolean;
+    error?: string;
+  };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de rechercher les pistes audio partagées.');
+  }
+  const files = (Array.isArray(json.files) ? json.files : []).map((item) => ({
+    id: `desktop-fs::${item.path}`,
+    name: item.name,
+    parentId: ROOT_IDS.MUSIC,
+    kind: 'audio' as const,
+    size: item.size || 0,
+    mimeType: item.mimeType || 'application/octet-stream',
+    createdAt: item.modifiedAt || Date.now(),
+    modifiedAt: item.modifiedAt || Date.now(),
+    trashed: false,
+    source: 'desktop-device' as const,
+    devicePath: item.path,
+    parentFolderName: item.parentFolder,
+  }));
+  return { files, truncated: Boolean(json.truncated) };
+}
+
 export async function syncDesktopLibrary(): Promise<{
   filesSynced: number;
   userFolders: DesktopUserFolder[];
@@ -792,12 +848,17 @@ export async function renameDesktopPath(
 
 export async function deleteDesktopPath(
   targetPath: string,
-  isDirectory: boolean
+  isDirectory: boolean,
+  options: { forceAdmin?: boolean } = {}
 ): Promise<void> {
   const res = await fetch('/__pivot_desktop/fs/delete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: targetPath, isDirectory }),
+    body: JSON.stringify({
+      path: targetPath,
+      isDirectory,
+      forceAdmin: Boolean(options.forceAdmin),
+    }),
   });
   const json = (await res.json()) as { deleted?: boolean; error?: string };
   if (!res.ok || json.error) {

@@ -29,15 +29,19 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { AudioMetadata, FileEntry } from '../types/files';
+import type { AudioMetadata, DesktopUserFolder, FileEntry } from '../types/files';
 import {
   formatBytes,
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
   renameAudioEntry,
-  saveAudioMetadataBytesToEntry,
+  saveFileBytesToEntry,
 } from '../services/fileStore';
+import {
+  listDesktopSharedFolders,
+  scanDesktopSharedAudioFolder,
+} from '../services/deviceSyncService';
 import {
   getDesktopAdminStatus,
   readDesktopFileBytes,
@@ -64,6 +68,7 @@ interface AudioEditorTabProps {
   allFilesAccess: boolean;
   onRequestAllFilesAccess: () => Promise<void> | void;
   onImportAudioFiles: (selectedFiles: File[]) => Promise<FileEntry | null>;
+  onDesktopAudioDiscovered: (entries: FileEntry[]) => void;
   onEntryUpdated: (updated: FileEntry, previousId?: string) => void;
   onMoveEntries: (entries: FileEntry[]) => void;
   onDeleteEntries: (entries: FileEntry[]) => void;
@@ -207,6 +212,23 @@ function formatAudioSeconds(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function isEntryInSharedDesktopFolder(
+  entry: FileEntry,
+  sharedFolders: DesktopUserFolder[]
+): boolean {
+  const isAutomaticallyScannedDesktopEntry =
+    entry.id.startsWith('win-') ||
+    (entry.source === 'desktop-device' && !entry.id.startsWith('desktop-fs::'));
+  if (!isAutomaticallyScannedDesktopEntry) return true;
+  const rawPath = entry.devicePath || '';
+  if (!rawPath) return false;
+  const normalizedPath = rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return sharedFolders.some((folder) => {
+    const rootPath = folder.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return normalizedPath === rootPath || normalizedPath.startsWith(`${rootPath}/`);
+  });
+}
+
 export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   audioFiles,
   audioFolders,
@@ -217,6 +239,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   allFilesAccess,
   onRequestAllFilesAccess,
   onImportAudioFiles,
+  onDesktopAudioDiscovered,
   onEntryUpdated,
   onMoveEntries,
   onDeleteEntries,
@@ -250,6 +273,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     done: number;
     total: number;
   } | null>(null);
+  const [sharedFoldersOpen, setSharedFoldersOpen] = useState(false);
+  const [sharedFolders, setSharedFolders] = useState<DesktopUserFolder[]>([]);
+  const [sharedFoldersLoading, setSharedFoldersLoading] = useState(false);
+  const [sharedFoldersError, setSharedFoldersError] = useState<string | null>(null);
+  const [scanningSharedFolder, setScanningSharedFolder] = useState<string | null>(null);
 
   // Admin privilege controls (off by default: direct fast write first, automatic UAC fallback only on EACCES/EPERM)
   const [windowsAdmin, setWindowsAdmin] = useState<{
@@ -293,6 +321,27 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   useEffect(() => {
     if (!isDesktopApp) return;
+    let active = true;
+    listDesktopSharedFolders()
+      .then((folders) => {
+        if (active) setSharedFolders(folders);
+      })
+      .catch((err) => {
+        if (active) {
+          setSharedFoldersError(
+            err instanceof Error
+              ? err.message
+              : 'Impossible de charger les dossiers Windows partagés.'
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isDesktopApp]);
+
+  useEffect(() => {
+    if (!isDesktopApp) return;
     void getDesktopAdminStatus().then((st) => {
       setWindowsAdmin({ isElevated: st.isElevated, canElevate: st.canElevate });
     });
@@ -317,17 +366,19 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   const allSelectableEntries = useMemo(() => {
     const map = new Map<string, FileEntry>();
-    if (selectedEntry) {
+    if (selectedEntry && isEntryInSharedDesktopFolder(selectedEntry, sharedFolders)) {
       map.set(selectedEntry.id, selectedEntry);
     }
     for (const f of audioFiles) {
-      if (!f.trashed) map.set(f.id, f);
+      if (!f.trashed && isEntryInSharedDesktopFolder(f, sharedFolders)) {
+        map.set(f.id, f);
+      }
     }
     for (const folder of audioFolders) {
       if (!folder.trashed) map.set(folder.id, folder);
     }
     return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [audioFiles, audioFolders, selectedEntry]);
+  }, [audioFiles, audioFolders, selectedEntry, sharedFolders]);
 
   const combinedTrackList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -358,6 +409,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       setSelectedEntry(combinedTrackList[0]);
     }
   }, [combinedTrackList, selectedEntry]);
+
+  useEffect(() => {
+    if (
+      selectedEntry &&
+      !allSelectableEntries.some((entry) => entry.id === selectedEntry.id)
+    ) {
+      setSelectedEntry(allSelectableEntries[0] || null);
+    }
+  }, [allSelectableEntries, selectedEntry]);
 
   const stopAudioPlayback = useCallback(() => {
     if (audioRef.current) {
@@ -508,7 +568,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             targetEntry.name,
             targetMeta
           );
-          const result = await saveAudioMetadataBytesToEntry(targetEntry, updatedBytes, {
+          const result = await saveFileBytesToEntry(targetEntry, updatedBytes, {
             forceAdmin: overrideForceAdmin ?? forceAdminMode,
           });
 
@@ -940,7 +1000,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           },
         };
         const updatedBytes = writeAudioMetadata(raw, track.name, updatedMeta);
-        const saveRes = await saveAudioMetadataBytesToEntry(track, updatedBytes, {
+        const saveRes = await saveFileBytesToEntry(track, updatedBytes, {
           forceAdmin: forceAdminMode,
         });
         if (saveRes.needsAllFilesAccess) {
@@ -1108,6 +1168,45 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     );
   };
 
+  const handleOpenSharedFolders = async () => {
+    setSharedFoldersOpen(true);
+    setSharedFoldersLoading(true);
+    setSharedFoldersError(null);
+    try {
+      setSharedFolders(await listDesktopSharedFolders());
+    } catch (err) {
+      setSharedFoldersError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de charger les dossiers Windows partagés.'
+      );
+    } finally {
+      setSharedFoldersLoading(false);
+    }
+  };
+
+  const handleScanSharedFolder = async (folder: DesktopUserFolder) => {
+    if (scanningSharedFolder) return;
+    setScanningSharedFolder(folder.path);
+    setSharedFoldersError(null);
+    try {
+      const result = await scanDesktopSharedAudioFolder(folder.path);
+      if (result.files.length > 0) onDesktopAudioDiscovered(result.files);
+      const suffix = result.truncated ? ' (résultats limités)' : '';
+      onNotify(
+        result.files.length > 0
+          ? `${result.files.length} piste(s) audio détectée(s) dans « ${folder.label} »${suffix}.`
+          : `Aucune piste audio trouvée dans « ${folder.label} ».`
+      );
+    } catch (err) {
+      setSharedFoldersError(
+        err instanceof Error ? err.message : 'Erreur pendant le scan du dossier partagé.'
+      );
+    } finally {
+      setScanningSharedFolder(null);
+    }
+  };
+
   const handleAudioWorkspaceDragEnter = (e: React.DragEvent<HTMLElement>) => {
     const types = Array.from(e.dataTransfer?.types || []);
     if (!types.includes('Files')) return;
@@ -1272,6 +1371,21 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               Autoriser Admin fichiers
             </button>
           )}
+          {isDesktopApp && (
+            <button
+              type="button"
+              disabled={isImportingAudio || sharedFoldersLoading}
+              onClick={() => void handleOpenSharedFolders()}
+              className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              {sharedFoldersLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Folder className="w-4 h-4" />
+              )}
+              Dossiers partagés
+            </button>
+          )}
           <button
             type="button"
             disabled={isImportingAudio}
@@ -1372,13 +1486,19 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   Aucune piste audio détectée
                 </p>
                 <p className="text-xs text-slate-500 max-w-xs mx-auto">
-                  Importez un fichier MP3, WAV, FLAC, M4A, OGG ou OPUS, ou synchronisez vos dossiers Musique / Téléchargements.
+                  {isDesktopApp
+                    ? 'Ouvrez « Dossiers partagés » pour rechercher les pistes dans les dossiers Windows activés pour le partage.'
+                    : 'Importez un fichier MP3, WAV, FLAC, M4A, OGG ou OPUS, ou synchronisez vos dossiers Musique / Téléchargements.'}
                 </p>
               </div>
               <button
                 type="button"
                 disabled={isImportingAudio}
-                onClick={() => importAudioInputRef.current?.click()}
+                onClick={() =>
+                  isDesktopApp
+                    ? void handleOpenSharedFolders()
+                    : importAudioInputRef.current?.click()
+                }
                 className="h-9 px-4 rounded-xl bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-60 text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 {isImportingAudio ? (
@@ -1386,7 +1506,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 ) : (
                   <Plus className="w-4 h-4" />
                 )}
-                {isImportingAudio ? 'Importation...' : 'Choisir un fichier audio'}
+                {isImportingAudio
+                  ? 'Importation...'
+                  : isDesktopApp
+                    ? 'Choisir un dossier partagé'
+                    : 'Choisir un fichier audio'}
               </button>
             </div>
           ) : (
@@ -1954,6 +2078,96 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       </div>
 
       {/* Multi-Track Cover Art Apply Modal */}
+      {sharedFoldersOpen && (
+        <div
+          className="fixed inset-0 z-[70] flex items-end justify-center bg-slate-950/55 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+          role="presentation"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shared-audio-folders-title"
+            className="w-full space-y-4 rounded-t-3xl bg-white p-5 shadow-2xl sm:max-w-lg sm:rounded-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="shared-audio-folders-title" className="text-base font-semibold text-slate-900">
+                  Dossiers Windows partagés
+                </h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  Pivot affiche ici uniquement les dossiers activés pour le partage. Choisissez-en un
+                  pour rechercher les pistes audio qu’il contient.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSharedFoldersOpen(false)}
+                aria-label="Fermer"
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {sharedFoldersLoading ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-sm text-slate-500">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Recherche des partages Windows…
+              </div>
+            ) : sharedFoldersError ? (
+              <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700">
+                {sharedFoldersError}
+              </p>
+            ) : sharedFolders.length === 0 ? (
+              <p className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">
+                Aucun dossier partagé détecté. Activez le partage Windows sur un dossier contenant
+                vos pistes audio, puis réessayez.
+              </p>
+            ) : (
+              <div className="max-h-[55vh] space-y-2 overflow-y-auto">
+                {sharedFolders.map((folder) => {
+                  const scanning = scanningSharedFolder === folder.path;
+                  return (
+                    <button
+                      key={`${folder.key}:${folder.path}`}
+                      type="button"
+                      disabled={Boolean(scanningSharedFolder)}
+                      onClick={() => void handleScanSharedFolder(folder)}
+                      className="flex w-full items-center gap-3 rounded-xl border border-slate-200 p-3 text-left hover:border-sky-300 hover:bg-sky-50/60 disabled:cursor-wait disabled:opacity-70"
+                    >
+                      {scanning ? (
+                        <Loader2 className="h-5 w-5 shrink-0 animate-spin text-sky-600" />
+                      ) : (
+                        <Folder className="h-5 w-5 shrink-0 text-sky-600" />
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold text-slate-900">
+                          {folder.label}
+                        </span>
+                        <span className="block truncate text-xs text-slate-500">{folder.path}</span>
+                      </span>
+                      <span className="text-xs font-semibold text-sky-700">
+                        {scanning ? 'Scan…' : 'Rechercher'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex justify-end border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setSharedFoldersOpen(false)}
+                className="h-9 rounded-xl border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {applyCoverModalOpen && copiedCover && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"

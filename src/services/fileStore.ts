@@ -956,11 +956,16 @@ export async function updateFileBlob(
   return updated;
 }
 
-export async function saveAudioMetadataBytesToEntry(
+export async function saveFileBytesToEntry(
   entry: FileEntry,
   data: Uint8Array,
   options: { forceAdmin?: boolean } = {}
-): Promise<{ entry: FileEntry; elevated?: boolean; needsAllFilesAccess?: boolean }> {
+): Promise<{
+  entry: FileEntry;
+  elevated?: boolean;
+  needsAllFilesAccess?: boolean;
+  saved?: boolean;
+}> {
   const now = Date.now();
   let updated: FileEntry = {
     ...entry,
@@ -988,6 +993,7 @@ export async function saveAudioMetadataBytesToEntry(
     if (written && written.saved === false) {
       return {
         entry,
+        saved: false,
         needsAllFilesAccess: Boolean(written.needsAllFilesAccess),
       };
     }
@@ -1046,7 +1052,7 @@ export async function saveAudioMetadataBytesToEntry(
     schedulePersistentBackup();
   }
 
-  return { entry: updated, elevated };
+  return { entry: updated, elevated, saved: true };
 }
 
 export async function createFolder(name: string, parentId: string): Promise<FileEntry> {
