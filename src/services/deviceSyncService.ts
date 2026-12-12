@@ -365,21 +365,27 @@ export async function syncAndroidDevice(options: {
 
   const now = Date.now();
   const mappedEntries: FileEntry[] = (scanRes.files || [])
-    .map((item): FileEntry => ({
-      id: item.id,
-      name: item.name,
-      parentId: mapScannedFileToParentId(item),
-      kind: item.kind,
-      size: item.size || 0,
-      mimeType: item.mimeType || 'application/octet-stream',
-      createdAt: item.modifiedAt || now,
-      modifiedAt: item.modifiedAt || now,
-      trashed: false,
-      source: 'android-device',
-      devicePath: item.path,
-      deviceUri: item.uri,
-      parentFolderName: item.parentFolder === '0' ? 'Stockage interne' : item.parentFolder,
-    }))
+    .map((item): FileEntry => {
+      const detectedKind = detectKindFromFilename(item.name, item.mimeType);
+      const kind: ScannedDeviceFile['kind'] =
+        detectedKind === 'document' || detectedKind === 'folder' ? item.kind : detectedKind;
+      const normalizedItem = { ...item, kind };
+      return {
+        id: item.id,
+        name: item.name,
+        parentId: mapScannedFileToParentId(normalizedItem),
+        kind,
+        size: item.size || 0,
+        mimeType: item.mimeType || 'application/octet-stream',
+        createdAt: item.modifiedAt || now,
+        modifiedAt: item.modifiedAt || now,
+        trashed: false,
+        source: 'android-device',
+        devicePath: item.path,
+        deviceUri: item.uri,
+        parentFolderName: item.parentFolder === '0' ? 'Stockage interne' : item.parentFolder,
+      };
+    })
     .filter((entry) => !isCrucialDeviceOrSystemFile(entry));
 
   await upsertSyncedEntries(mappedEntries, undefined, 'android-device');
