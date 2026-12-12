@@ -174,6 +174,7 @@ import { DocEditorModal, type DocEditorTarget } from './components/DocEditorModa
 import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
+import { TailscaleTab } from './components/TailscaleTab';
 import {
   type RemoteEditPayload,
   type RemotePreviewPayload,
@@ -5459,10 +5460,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Primary 4-Tab Navigation (Récents / Bibliothèque / Audio Edit / Réseau) */}
+      {/* Primary navigation */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
-          className={`mx-auto grid grid-cols-4 ${
+          className={`mx-auto grid grid-cols-5 ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
         >
@@ -5472,6 +5473,7 @@ export default function App() {
               { id: 'library', label: isElectronDesktop() ? 'Bibliothèque' : 'BIBLIOTHÈQUE' },
               { id: 'audio_edit', label: isElectronDesktop() ? 'Audio Edit' : 'AUDIO EDIT' },
               { id: 'network', label: isElectronDesktop() ? 'Réseau' : 'RÉSEAU' },
+              { id: 'tailscale', label: isElectronDesktop() ? 'Tailscale' : 'TAILSCALE' },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -10496,7 +10498,7 @@ export default function App() {
             onStartEntriesDrag={startAudioEntriesDrag}
             onNotify={notify}
           />
-        ) : (
+        ) : activeTab === 'network' ? (
           /* RÉSEAU TAB */
           <section className="space-y-6 pt-1">
             {/* Wi-Fi & Local Server Shortcuts */}
@@ -10922,6 +10924,8 @@ export default function App() {
               })}
             </div>
           </section>
+        ) : (
+          <TailscaleTab onNotify={notify} />
         )}
       </main>
 

@@ -1,0 +1,36 @@
+GUIDE PIVOT — CONNEXION TAILSCALE FUNNEL
+
+Ce guide prépare un accès HTTPS temporaire à l’interface web de Pivot.
+
+AVANT DE COMMENCER
+1. Installez Tailscale sur le PC hôte et sur chaque appareil client.
+2. Connectez tous les appareils au même tailnet avec votre compte Tailscale.
+3. Dans la console https://login.tailscale.com/admin, activez Funnel pour le tailnet.
+4. Sur le PC hôte, vérifiez que Node.js, npm, les dépendances du projet Pivot et le
+   client Tailscale sont installés et que Tailscale indique « Connected ».
+
+DÉMARRER PIVOT AVEC FUNNEL
+1. Ouvrez un terminal dans le dossier du projet Pivot.
+2. Lancez : npm run funnel
+3. Attendez la compilation, puis notez le mot de passe affiché dans le terminal.
+4. Suivez l’URL HTTPS affichée par Tailscale.
+5. Connectez-vous avec l’utilisateur « pivot » et le mot de passe affiché.
+6. Gardez le terminal ouvert tant que vous utilisez Pivot à distance.
+7. Pour couper l’accès public, revenez au terminal et faites Ctrl+C.
+
+MOT DE PASSE PERSONNALISÉ (FACULTATIF)
+Définissez PIVOT_REMOTE_ACCESS_PASSWORD avant de lancer npm run funnel. Le mot
+de passe doit contenir au moins 24 caractères. Si aucune valeur n’est définie,
+Pivot en génère un aléatoire et l’affiche dans le terminal.
+
+SÉCURITÉ ET LIMITES
+- Funnel rend Pivot accessible depuis Internet, pas seulement depuis votre tailnet.
+- Ne partagez jamais le mot de passe ni l’URL avec des personnes non autorisées.
+- Le partage s’arrête quand le processus Funnel est arrêté (Ctrl+C).
+- Cette configuration partage l’interface web Pivot. Elle ne donne pas accès aux
+  fichiers locaux du PC et ne lance pas Funnel automatiquement.
+- Le PC hôte doit rester allumé et connecté à Internet et à Tailscale.
+- Si Funnel ne démarre pas, vérifiez l’autorisation Funnel dans la console, la
+  connexion Tailscale, et qu’aucun autre service n’utilise le port 3000.
+
+Documentation du projet : TAILSCALE.md
