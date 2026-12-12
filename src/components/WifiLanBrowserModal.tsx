@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
   ArrowRightLeft,
+  Calculator,
   Check,
   CheckSquare,
   ChevronRight,
@@ -26,6 +27,7 @@ import {
   Pencil,
   Play,
   RefreshCw,
+  Search,
   Server,
   Smartphone,
   Square,
@@ -72,7 +74,7 @@ import {
   type MoveDestination,
   createFolder,
   detectKindFromFilename,
-  formatBytes,
+  formatBytesPrecise,
   isHiddenIniFilename,
   joinDesktopFsPath,
   permanentlyDeleteMultipleFiles,
@@ -665,6 +667,11 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
   const [browserViewMode, setBrowserViewMode] = useState<'grid' | 'list'>('grid');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [remoteFolderSizes, setRemoteFolderSizes] = useState<
+    Record<string, { bytes: number; unknownFiles: number; error?: string }>
+  >({});
+  const [calculatingRemoteFolderSizes, setCalculatingRemoteFolderSizes] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Rename connection state
@@ -730,6 +737,16 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const previewWorkersActiveRef = useRef(0);
   const browseGenRef = useRef(0);
   const [externalDropTarget, setExternalDropTarget] = useState<string | null>(null);
+  const visibleItems = useMemo(() => {
+    const query = searchQuery.trim().toLocaleLowerCase('fr');
+    return query
+      ? items.filter((item) => item.name.toLocaleLowerCase('fr').includes(query))
+      : items;
+  }, [items, searchQuery]);
+
+  useEffect(() => {
+    setSearchQuery('');
+  }, [activeConn.id, subPath]);
 
   useEffect(() => {
     thumbsRef.current = thumbs;
@@ -851,6 +868,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
       setLoading(true);
       setError(null);
       setWarningNote(null);
+      setRemoteFolderSizes({});
       try {
         const res = await fetchDirectoryItems(targetConn, pathToLoad);
         const sorted = [...res.items].sort((a, b) => {
@@ -886,6 +904,92 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     },
     [activeConn, fetchDirectoryItems]
   );
+
+  const handleCalculateRemoteFolderSizes = useCallback(async () => {
+    const folders = visibleItems.filter((item) => item.isDirectory);
+    if (folders.length === 0 || calculatingRemoteFolderSizes) return;
+
+    const browseGeneration = browseGenRef.current;
+    setCalculatingRemoteFolderSizes(true);
+    setStatusNote(null);
+    const measuredSizes: typeof remoteFolderSizes = {};
+    let completed = 0;
+
+    for (const rootFolder of folders) {
+      const rootKey = `${activeConn.id}::${getRemoteItemKey(rootFolder)}`;
+      const pending = [{ item: rootFolder, parentPath: subPath }];
+      const visitedPaths = new Set<string>();
+      let bytes = 0;
+      let unknownFiles = 0;
+      let errorMessage: string | undefined;
+      let visitedDirectories = 0;
+
+      while (pending.length > 0) {
+        const current = pending.shift();
+        if (!current) continue;
+        const folderPath = buildSubPathForDirectory(
+          activeConn,
+          current.parentPath,
+          current.item
+        );
+        const normalizedPath = folderPath.replace(/[\\/]+$/, '').toLocaleLowerCase();
+        if (visitedPaths.has(normalizedPath)) continue;
+        visitedPaths.add(normalizedPath);
+
+        if (++visitedDirectories > 1000) {
+          errorMessage = 'Limite de 1 000 dossiers atteinte; résultat partiel.';
+          break;
+        }
+
+        try {
+          const result = await fetchDirectoryItems(activeConn, folderPath);
+          if (browseGeneration !== browseGenRef.current) {
+            setCalculatingRemoteFolderSizes(false);
+            return;
+          }
+          for (const child of result.items) {
+            if (child.isDirectory) {
+              pending.push({ item: child, parentPath: folderPath });
+            } else if (typeof child.size === 'number' && Number.isFinite(child.size) && child.size >= 0) {
+              bytes += child.size;
+            } else {
+              unknownFiles += 1;
+            }
+          }
+        } catch (err) {
+          if (browseGeneration !== browseGenRef.current) {
+            setCalculatingRemoteFolderSizes(false);
+            return;
+          }
+          errorMessage = err instanceof Error ? err.message : 'Dossier inaccessible.';
+          break;
+        }
+      }
+
+      if (pending.length > 0 && !errorMessage) {
+        errorMessage = 'Parcours incomplet.';
+      }
+      measuredSizes[rootKey] = { bytes, unknownFiles, error: errorMessage };
+      completed += 1;
+      setRemoteFolderSizes((previous) => ({ ...previous, [rootKey]: measuredSizes[rootKey] }));
+    }
+
+    setCalculatingRemoteFolderSizes(false);
+    const incomplete = Object.values(measuredSizes).filter(
+      (result) => result.error || result.unknownFiles > 0
+    ).length;
+    setStatusNote(
+      incomplete
+        ? `Tailles calculées pour ${completed} dossier(s); ${incomplete} résultat(s) incomplet(s), affiché(s) comme minimum ou partiel.`
+        : `Tailles exactes calculées pour ${completed} dossier(s).`
+    );
+  }, [
+    activeConn,
+    calculatingRemoteFolderSizes,
+    fetchDirectoryItems,
+    subPath,
+    visibleItems,
+  ]);
 
   useEffect(() => {
     if (supportsTransfer) {
@@ -2331,6 +2435,23 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               </button>
             )}
 
+            {visibleItems.some((item) => item.isDirectory) && (
+              <button
+                type="button"
+                disabled={calculatingRemoteFolderSizes || loading || Boolean(busyMessage)}
+                onClick={() => void handleCalculateRemoteFolderSizes()}
+                title="Parcourir les dossiers visibles et additionner les tailles de fichiers disponibles"
+                className="h-8 px-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-800 hover:bg-sky-100 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Calculator
+                  className={`w-3.5 h-3.5 ${
+                    calculatingRemoteFolderSizes ? 'animate-pulse' : ''
+                  }`}
+                />
+                {calculatingRemoteFolderSizes ? 'Calcul…' : 'Calculer tailles'}
+              </button>
+            )}
+
             {items.some((i) => !i.isShare) && (
               <button
                 type="button"
@@ -2354,6 +2475,30 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             )}
           </div>
         )}
+
+        <div className="px-4 py-2.5 border-b border-slate-100 bg-white">
+          <label className="relative block">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Rechercher dans ce dossier réseau…"
+              aria-label="Rechercher dans le dossier réseau"
+              className="w-full h-10 pl-9 pr-10 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Effacer la recherche"
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </label>
+        </div>
 
         {/* Inline New Folder Bar */}
         {creatingFolder && (
@@ -2491,7 +2636,9 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
               </button>
             ) : (
               <span className="text-xs font-medium text-slate-500">
-                {items.length} élément{items.length > 1 ? 's' : ''}
+                {visibleItems.length}
+                {searchQuery.trim() && ` / ${items.length}`} élément
+                {visibleItems.length > 1 ? 's' : ''}
               </span>
             )}
 
@@ -2531,7 +2678,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
           )}
 
           {statusNote && (
-            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+            <div
+              className={`p-3 rounded-xl border text-xs font-medium ${
+                statusNote.includes('incomplet')
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
               {statusNote}
             </div>
           )}
@@ -2606,19 +2759,22 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                 </div>
               )}
             </div>
-          ) : items.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">
-              {activeConn.protocol === 'SMB' && !subPath
+              {items.length > 0
+                ? `Aucun élément ne correspond à « ${searchQuery} » dans ce dossier.`
+                : activeConn.protocol === 'SMB' && !subPath
                 ? 'Aucun partage détecté automatiquement.'
                 : 'Dossier vide. Utilisez « Ajouter du mobile » ou « Dossier » pour ajouter du contenu.'}
             </div>
           ) : browserViewMode === 'grid' ? (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 pb-4">
-              {items.map((item) => {
+              {visibleItems.map((item) => {
                 const itemKey = getRemoteItemKey(item);
                 const peekKey = `${activeConn.id}::${itemKey}`;
                 const previewKey = getPreviewCacheKey(activeConn, item);
                 const peek = folderPeeks[peekKey];
+                const measuredSize = remoteFolderSizes[peekKey];
                 const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isDownloading = downloadingName === item.name;
                 const isSelected = selectedKeys.has(itemKey);
@@ -2702,14 +2858,37 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                         <p className="text-xs font-medium text-slate-900 truncate">
                           {item.name}
                         </p>
-                        <p className="text-[10px] text-slate-500 truncate mt-0.5 tabular-nums">
+                        <p
+                          className={`text-[10px] truncate mt-0.5 tabular-nums ${
+                            item.isDirectory && measuredSize && !measuredSize.unknownFiles && !measuredSize.error
+                              ? 'text-sky-800 font-semibold'
+                              : 'text-slate-500'
+                          }`}
+                          title={
+                            item.isDirectory && measuredSize
+                              ? `${measuredSize.bytes.toLocaleString('fr-FR')} octets${
+                                  measuredSize.unknownFiles
+                                    ? ` · ${measuredSize.unknownFiles} fichier(s) sans taille`
+                                    : ''
+                                }${measuredSize.error ? ` · ${measuredSize.error}` : ''}`
+                              : undefined
+                          }
+                        >
                           {isDownloading
                             ? 'Transfert...'
                             : item.isDirectory
-                            ? peek?.summaryText ||
-                              (item.isShare ? 'Partage réseau SMB' : 'Dossier')
+                            ? measuredSize
+                              ? `${measuredSize.error ? 'Partiel · ' : ''}${
+                                  measuredSize.unknownFiles ? '≥ ' : ''
+                                }${formatBytesPrecise(measuredSize.bytes)}${
+                                  measuredSize.unknownFiles
+                                    ? ` · ${measuredSize.unknownFiles} inconnue(s)`
+                                    : ''
+                                }`
+                              : peek?.summaryText ||
+                                (item.isShare ? 'Partage réseau SMB' : 'Dossier')
                             : item.size !== undefined
-                            ? formatBytes(item.size)
+                            ? formatBytesPrecise(item.size)
                             : 'Fichier réseau'}
                         </p>
                       </div>
@@ -2720,11 +2899,12 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden mb-4">
-              {items.map((item) => {
+              {visibleItems.map((item) => {
                 const itemKey = getRemoteItemKey(item);
                 const peekKey = `${activeConn.id}::${itemKey}`;
                 const previewKey = getPreviewCacheKey(activeConn, item);
                 const peek = folderPeeks[peekKey];
+                const measuredSize = remoteFolderSizes[peekKey];
                 const thumb = thumbs[previewKey] || getCachedRemoteThumbnailSync(previewKey);
                 const isSelected = selectedKeys.has(itemKey);
                 const dirDropKey = `lan-dir::${itemKey}`;
@@ -2793,14 +2973,37 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                         <p className="text-sm font-medium text-slate-900 truncate">
                           {item.name}
                         </p>
-                        <p className="text-xs text-slate-500 truncate tabular-nums">
+                        <p
+                          className={`text-xs truncate tabular-nums ${
+                            item.isDirectory && measuredSize && !measuredSize.unknownFiles && !measuredSize.error
+                              ? 'text-sky-800 font-semibold'
+                              : 'text-slate-500'
+                          }`}
+                          title={
+                            item.isDirectory && measuredSize
+                              ? `${measuredSize.bytes.toLocaleString('fr-FR')} octets${
+                                  measuredSize.unknownFiles
+                                    ? ` · ${measuredSize.unknownFiles} fichier(s) sans taille`
+                                    : ''
+                                }${measuredSize.error ? ` · ${measuredSize.error}` : ''}`
+                              : undefined
+                          }
+                        >
                           {downloadingName === item.name
                             ? 'Transfert...'
                             : item.isDirectory
-                            ? peek?.summaryText ||
-                              (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')
+                            ? measuredSize
+                              ? `${measuredSize.error ? 'Partiel · ' : ''}${
+                                  measuredSize.unknownFiles ? '≥ ' : ''
+                                }${formatBytesPrecise(measuredSize.bytes)}${
+                                  measuredSize.unknownFiles
+                                    ? ` · ${measuredSize.unknownFiles} inconnue(s)`
+                                    : ''
+                                }`
+                              : peek?.summaryText ||
+                                (item.isShare ? 'Partage réseau SMB' : 'Dossier réseau')
                             : item.size !== undefined
-                            ? formatBytes(item.size)
+                            ? formatBytesPrecise(item.size)
                             : 'Fichier réseau'}
                         </p>
                       </div>

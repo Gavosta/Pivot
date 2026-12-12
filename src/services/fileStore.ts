@@ -205,6 +205,14 @@ export function formatBytes(bytes: number): string {
   return `${value >= 10 || i === 0 ? value.toFixed(0) : value.toFixed(1).replace('.', ',')} ${units[i]}`;
 }
 
+export function formatBytesPrecise(bytes: number): string {
+  if (bytes <= 0) return '0 o';
+  const units = ['o', 'Ko', 'Mo', 'Go', 'To'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / Math.pow(1024, i);
+  return `${value.toFixed(i === 0 ? 0 : 2).replace('.', ',')} ${units[i]}`;
+}
+
 export function formatDateRelative(ts: number): string {
   const d = new Date(ts);
   const now = new Date();

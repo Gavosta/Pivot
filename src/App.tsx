@@ -33,6 +33,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Scissors,
   Server,
   Smartphone,
@@ -40,6 +41,7 @@ import {
   Trash2,
   Upload,
   Wifi,
+  X,
 } from 'lucide-react';
 import type {
   CloudAccount,
@@ -67,6 +69,7 @@ import {
   detectKindFromFilename,
   downloadOrShareFile,
   formatBytes,
+  formatBytesPrecise,
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
@@ -835,6 +838,7 @@ export default function App() {
     useState<Set<string>>(() => new Set());
   const [calculatingDesktopFolderSizes, setCalculatingDesktopFolderSizes] =
     useState(false);
+  const [desktopSearchQuery, setDesktopSearchQuery] = useState('');
   const [mobileNavStack, setMobileNavStack] = useState<
     Array<{ dirPath?: string; safTreeUri?: string; documentId?: string; rootLabel: string }>
   >([]);
@@ -3207,6 +3211,12 @@ export default function App() {
 
     const targetPath = desktopDriveState.currentPath;
     const targetDriveRoot = desktopDriveState.drive.rootPath;
+    const folderPaths = new Set(folders.map((item) => item.path));
+    setCalculatedDesktopFolderSizes((previous) => {
+      const next = new Set(previous);
+      for (const path of folderPaths) next.delete(path);
+      return next;
+    });
     setCalculatingDesktopFolderSizes(true);
     try {
       const results = await calculateDesktopFolderSizes(folders.map((item) => item.path));
@@ -4233,6 +4243,13 @@ export default function App() {
         return (a.modifiedAt - b.modifiedAt) * factor;
       });
   }, [desktopDriveState, sortField, sortDir]);
+  const visibleDesktopItems = useMemo(() => {
+    const query = desktopSearchQuery.trim().toLocaleLowerCase('fr');
+    if (!query) return sortedDesktopItems;
+    return sortedDesktopItems.filter((item) =>
+      item.name.toLocaleLowerCase('fr').includes(query)
+    );
+  }, [desktopSearchQuery, sortedDesktopItems]);
 
   const desktopItemToEntry = useCallback((item: DesktopFsItem): FileEntry => {
     return {
@@ -6191,7 +6208,9 @@ export default function App() {
                           : `${desktopDriveState.drive.label} (${desktopDriveState.drive.letter})`}
                       </h2>
                       <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
-                        · {desktopDriveState.drive.mediaKind} · {sortedDesktopItems.length} élément{sortedDesktopItems.length > 1 ? 's' : ''}
+                        · {desktopDriveState.drive.mediaKind} · {visibleDesktopItems.length}
+                        {desktopSearchQuery.trim() && ` / ${sortedDesktopItems.length}`} élément
+                        {visibleDesktopItems.length > 1 ? 's' : ''}
                       </span>
                     </div>
                     <div className="flex items-center gap-1 text-xs font-mono text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
@@ -6358,7 +6377,7 @@ export default function App() {
                   <FolderPlus className="w-3.5 h-3.5" />
                   Dossier
                 </button>
-                {sortedDesktopItems.length > 0 && (
+                {visibleDesktopItems.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -6382,15 +6401,15 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (selectedDesktopPaths.size >= sortedDesktopItems.length) {
+                      if (selectedDesktopPaths.size >= visibleDesktopItems.length) {
                         setSelectedDesktopPaths(new Set());
                       } else {
-                        setSelectedDesktopPaths(new Set(sortedDesktopItems.map((i) => i.path)));
+                        setSelectedDesktopPaths(new Set(visibleDesktopItems.map((i) => i.path)));
                       }
                     }}
                     className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
                   >
-                    {selectedDesktopPaths.size >= sortedDesktopItems.length
+                    {selectedDesktopPaths.size >= visibleDesktopItems.length
                       ? 'Tout désél.'
                       : 'Tout sél.'}
                   </button>
@@ -6401,7 +6420,7 @@ export default function App() {
                   disabled={
                     calculatingDesktopFolderSizes ||
                     desktopDriveState.loading ||
-                    !sortedDesktopItems.some((item) => item.isDirectory) ||
+                    !visibleDesktopItems.some((item) => item.isDirectory) ||
                     Boolean(desktopDriveState.drive.isMtp) ||
                     desktopDriveState.drive.driveType === 'mobile-usb'
                   }
@@ -6444,6 +6463,28 @@ export default function App() {
                   {sortField === 'name' ? 'Nom' : 'Date'}
                 </button>
               </div>
+
+              <label className="relative block mt-2.5">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                <input
+                  type="search"
+                  value={desktopSearchQuery}
+                  onChange={(e) => setDesktopSearchQuery(e.target.value)}
+                  placeholder="Rechercher dans ce dossier Windows…"
+                  aria-label="Rechercher dans le dossier Windows"
+                  className="w-full h-10 pl-9 pr-10 rounded-xl border border-slate-200 bg-white text-sm text-slate-800 placeholder:text-slate-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-400"
+                />
+                {desktopSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setDesktopSearchQuery('')}
+                    aria-label="Effacer la recherche"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </label>
 
               {(dragPayload?.sourceKind === 'desktop' || externalFileDrag) && (
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar px-3 py-2 rounded-xl bg-sky-50/90 border border-dashed border-sky-300 text-xs">
@@ -6727,6 +6768,14 @@ export default function App() {
                     : 'Clic droit pour coller ou créer un nouveau dossier.'}
                 </p>
               </div>
+            ) : visibleDesktopItems.length === 0 ? (
+              <div className="py-12 px-4 text-center rounded-2xl border border-slate-200 bg-white space-y-2">
+                <Search className="w-8 h-8 text-slate-300 mx-auto" />
+                <p className="text-sm font-medium text-slate-700">Aucun résultat</p>
+                <p className="text-xs text-slate-500">
+                  Aucun élément ne correspond à « {desktopSearchQuery} » dans ce dossier.
+                </p>
+              </div>
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-200/90 rounded-xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
                 <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
@@ -6736,9 +6785,9 @@ export default function App() {
                   <span className="w-24 shrink-0 text-right">Taille</span>
                   <span className="w-36 shrink-0 text-right">Actions</span>
                 </div>
-                {sortedDesktopItems.map((item, idx) => {
+                {visibleDesktopItems.map((item, idx) => {
                   const previewEntry = desktopItemToEntry(item);
-                  const orderedDesktopPaths = sortedDesktopItems.map((i) => i.path);
+                  const orderedDesktopPaths = visibleDesktopItems.map((i) => i.path);
                   const isSelected = selectedDesktopPaths.has(item.path);
                   const dropKey = `desktop::${item.path}`;
                   const isDropTarget = item.isDirectory && dropTargetKey === dropKey;
@@ -6900,11 +6949,20 @@ export default function App() {
                             {item.name}
                           </p>
                           <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                            {item.isDirectory
-                              ? calculatedDesktopFolderSizes.has(item.path)
-                                ? formatBytes(item.size)
-                                : 'Dossier · taille à calculer'
-                              : formatBytes(item.size)}
+                            {item.isDirectory ? (
+                              calculatedDesktopFolderSizes.has(item.path) ? (
+                                <span
+                                  title={`${item.size.toLocaleString('fr-FR')} octets`}
+                                  className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
+                                >
+                                  {formatBytesPrecise(item.size)}
+                                </span>
+                              ) : (
+                                'Dossier · taille à calculer'
+                              )
+                            ) : (
+                              formatBytesPrecise(item.size)
+                            )}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
                           </p>
@@ -6915,11 +6973,20 @@ export default function App() {
                         {formatDateRelative(item.modifiedAt)}
                       </span>
                       <span className="hidden sm:block w-24 shrink-0 text-right text-xs text-slate-500 tabular-nums">
-                        {item.isDirectory
-                          ? calculatedDesktopFolderSizes.has(item.path)
-                            ? formatBytes(item.size)
-                            : '—'
-                          : formatBytes(item.size)}
+                        {item.isDirectory ? (
+                          calculatedDesktopFolderSizes.has(item.path) ? (
+                            <span
+                              title={`${item.size.toLocaleString('fr-FR')} octets`}
+                              className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
+                            >
+                              {formatBytesPrecise(item.size)}
+                            </span>
+                          ) : (
+                            <span className="text-amber-700">À calculer</span>
+                          )
+                        ) : (
+                          formatBytesPrecise(item.size)
+                        )}
                       </span>
                       {!desktopSelectionMode && (
                         <div className="flex items-center gap-1 shrink-0 sm:w-36 sm:justify-end">
@@ -6998,9 +7065,9 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                {sortedDesktopItems.map((item, idx) => {
+                {visibleDesktopItems.map((item, idx) => {
                   const previewEntry = desktopItemToEntry(item);
-                  const orderedDesktopPaths = sortedDesktopItems.map((i) => i.path);
+                  const orderedDesktopPaths = visibleDesktopItems.map((i) => i.path);
                   const isSelected = selectedDesktopPaths.has(item.path);
                   const dropKey = `desktop::${item.path}`;
                   const isDropTarget = item.isDirectory && dropTargetKey === dropKey;
@@ -7162,11 +7229,20 @@ export default function App() {
                             {item.name}
                           </p>
                           <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
-                            {item.isDirectory
-                              ? calculatedDesktopFolderSizes.has(item.path)
-                                ? formatBytes(item.size)
-                                : 'Dossier · taille à calculer'
-                              : formatBytes(item.size)}
+                            {item.isDirectory ? (
+                              calculatedDesktopFolderSizes.has(item.path) ? (
+                                <span
+                                  title={`${item.size.toLocaleString('fr-FR')} octets`}
+                                  className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
+                                >
+                                  {formatBytesPrecise(item.size)}
+                                </span>
+                              ) : (
+                                'Dossier · taille à calculer'
+                              )
+                            ) : (
+                              formatBytesPrecise(item.size)
+                            )}
                           </p>
                         </div>
                       </div>
