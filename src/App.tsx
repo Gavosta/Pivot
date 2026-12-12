@@ -20,6 +20,7 @@ import {
   FolderPlus,
   Grid2x2,
   HardDrive,
+  Home,
   Image as ImageIcon,
   KeyRound,
   List,
@@ -107,6 +108,7 @@ import {
   linkAndroidSafFolder,
   listDesktopDirectory,
   listDesktopDrives,
+  listDesktopSharedFolders,
   listDesktopUserFolders,
   listInstalledDesktopApps,
   listMobileDirectoryContents,
@@ -843,6 +845,8 @@ export default function App() {
   // Desktop (Windows/Electron) hard drives & real filesystem browser state
   const [desktopDrives, setDesktopDrives] = useState<DesktopDriveInfo[]>([]);
   const [desktopUserFolders, setDesktopUserFolders] = useState<DesktopUserFolder[]>([]);
+  const [desktopSharedFolders, setDesktopSharedFolders] = useState<DesktopUserFolder[]>([]);
+  const [desktopSharedFoldersError, setDesktopSharedFoldersError] = useState<string | null>(null);
   const [linkedWebFolders, setLinkedWebFolders] = useState<SyncRootRecord[]>([]);
   const [loadingDesktopDrives, setLoadingDesktopDrives] = useState(false);
   const [desktopDriveState, setDesktopDriveState] = useState<{
@@ -3095,18 +3099,51 @@ export default function App() {
     }
     setLoadingDesktopDrives(true);
     try {
-      const [drives, folders] = await Promise.all([
+      const [drives, folders, shares] = await Promise.all([
         listDesktopDrives(true),
         listDesktopUserFolders().catch(() => [] as DesktopUserFolder[]),
+        listDesktopSharedFolders()
+          .then((items) => ({ items, error: null }))
+          .catch((err) => ({
+            items: [] as DesktopUserFolder[],
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Impossible de charger les dossiers partagés Windows.',
+          })),
       ]);
       setDesktopDrives(drives);
       setDesktopUserFolders(folders);
+      setDesktopSharedFolders(shares.items);
+      setDesktopSharedFoldersError(shares.error);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erreur lecture des disques.');
     } finally {
       setLoadingDesktopDrives(false);
     }
   }, [notify]);
+
+  useEffect(() => {
+    if (!isElectronDesktop()) return;
+    let active = true;
+    listDesktopSharedFolders()
+      .then((folders) => {
+        if (!active) return;
+        setDesktopSharedFolders(folders);
+        setDesktopSharedFoldersError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setDesktopSharedFoldersError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de charger les dossiers partagés Windows.'
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const openDesktopDrivePath = useCallback(
     async (drive: DesktopDriveInfo, targetPath: string) => {
@@ -5366,6 +5403,17 @@ export default function App() {
         }
       }
 
+      if (e.key === 'F2' && isDesktopDriveView && selectedDesktopPaths.size === 1) {
+        const selectedItem = sortedDesktopItems.find((item) =>
+          selectedDesktopPaths.has(item.path)
+        );
+        if (selectedItem) {
+          e.preventDefault();
+          handleRenameDesktopItem(selectedItem);
+          return;
+        }
+      }
+
       if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowLeft')) {
         if (isDesktopDriveView && desktopDriveState) {
           e.preventDefault();
@@ -5416,6 +5464,7 @@ export default function App() {
     handleCopyOrCutPivotItems,
     handleDirectDelete,
     handlePasteClipboard,
+    handleRenameDesktopItem,
     isDesktopDriveView,
     isExploring,
     isMobileFolderView,
@@ -5513,6 +5562,9 @@ export default function App() {
         activeTab={activeTab}
         desktopDrives={desktopDrives}
         desktopUserFolders={desktopUserFolders}
+        desktopSharedFolders={desktopSharedFolders}
+        desktopSharedFoldersError={desktopSharedFoldersError}
+        showDesktopLibraryPanel={browseView.kind === 'home'}
         loadingDesktopDrives={loadingDesktopDrives || loading}
         onRefreshDesktopDrives={() => void refreshDesktopDrivesList()}
         onOpenDesktopFolder={(folder) => {
@@ -5520,6 +5572,16 @@ export default function App() {
             folder.path.toLowerCase().startsWith(drive.rootPath.toLowerCase())
           );
           if (targetDrive) void openDesktopDrivePath(targetDrive, folder.path);
+        }}
+        onOpenDesktopSharedFolder={(folder) => {
+          const targetDrive = desktopDrives.find((drive) =>
+            folder.path.toLowerCase().startsWith(drive.rootPath.toLowerCase())
+          );
+          if (targetDrive) {
+            void openDesktopDrivePath(targetDrive, folder.path);
+          } else {
+            notify(`Lecteur Windows introuvable pour « ${folder.label} ».`);
+          }
         }}
         onOpenDesktopDrive={(drive) => void openDesktopDrivePath(drive, drive.rootPath)}
       />
@@ -5552,7 +5614,7 @@ export default function App() {
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
           className={`mx-auto grid ${
-            isElectronDesktop() ? 'grid-cols-5' : 'grid-cols-3 md:grid-cols-6'
+            isElectronDesktop() ? 'grid-cols-6' : 'grid-cols-3 md:grid-cols-6'
           } ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
@@ -5560,14 +5622,17 @@ export default function App() {
           {(
             [
               { id: 'local', label: 'Récents', icon: RotateCcw },
-              { id: 'library', label: 'Bibliothèque', icon: FolderOpen },
+              {
+                id: 'library',
+                label: isElectronDesktop() ? 'Répertoire' : 'Bibliothèque',
+                icon: FolderOpen,
+              },
               { id: 'audio_edit', label: 'Musique', icon: Music },
               { id: 'sync', label: 'Synchroniser', icon: RefreshCw },
               { id: 'network', label: 'Réseau', icon: Wifi },
               { id: 'tailscale', label: 'Tailscale', icon: Cloud },
             ] as const
           )
-            .filter((tab) => !(isElectronDesktop() && tab.id === 'library'))
             .map((tab) => {
             const active = activeTab === tab.id;
             const Icon = tab.icon;
@@ -5580,6 +5645,27 @@ export default function App() {
                   setActiveTab(tab.id);
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
+                  if (tab.id === 'library' && isElectronDesktop()) {
+                    setViewMode('list');
+                    const defaultFolder =
+                      desktopUserFolders.find((folder) => folder.key === 'documents') ??
+                      desktopUserFolders[0];
+                    const targetDrive = defaultFolder
+                      ? desktopDrives.find((drive) =>
+                          defaultFolder.path
+                            .toLowerCase()
+                            .startsWith(drive.rootPath.toLowerCase())
+                        )
+                      : undefined;
+                    if (defaultFolder && targetDrive) {
+                      void openDesktopDrivePath(targetDrive, defaultFolder.path);
+                    } else if (desktopDrives[0]) {
+                      void openDesktopDrivePath(
+                        desktopDrives[0],
+                        desktopDrives[0].rootPath
+                      );
+                    }
+                  }
                 }}
                 className={`relative min-h-12 px-1.5 sm:px-3 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-[10px] sm:text-sm font-display font-semibold transition-colors ${
                   active
@@ -5769,6 +5855,29 @@ export default function App() {
           /* WINDOWS PC HARD DRIVE FILE BROWSER */
           <div className="flex flex-col lg:flex-row gap-4 items-start">
           <aside className="w-full lg:w-56 shrink-0 rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-2 lg:grid-cols-1 gap-1">
+            <button
+              type="button"
+              onClick={() => setBrowseView({ kind: 'home' })}
+              className="col-span-2 lg:col-span-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+            >
+              <Home className="w-4 h-4 shrink-0 text-slate-500" />
+              <span>Accueil</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setBrowseView({
+                  kind: 'category',
+                  category: 'images',
+                  title: 'Images et captures',
+                })
+              }
+              className="col-span-2 lg:col-span-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+            >
+              <ImageIcon className="w-4 h-4 shrink-0 text-violet-500" />
+              <span>Galerie</span>
+            </button>
+            <div className="col-span-2 lg:col-span-1 border-t border-slate-100 my-1" />
             <p className="col-span-2 lg:col-span-1 px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
               Accès rapide
             </p>
@@ -5782,12 +5891,45 @@ export default function App() {
                   );
                   if (targetDrive) void openDesktopDrivePath(targetDrive, folder.path);
                 }}
-                className="min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                className={`min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                  desktopDriveState.currentPath.toLowerCase() === folder.path.toLowerCase()
+                    ? 'bg-sky-50 font-semibold text-sky-800'
+                    : 'text-slate-700'
+                }`}
               >
                 <FolderOpen className="w-4 h-4 shrink-0 text-sky-600" />
                 <span className="truncate">{folder.label}</span>
               </button>
             ))}
+            {desktopSharedFolders.length > 0 && (
+              <>
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Dossiers partagés
+                </p>
+                {desktopSharedFolders.map((folder) => (
+                  <button
+                    key={`shared-${folder.key}`}
+                    type="button"
+                    onClick={() => {
+                      const targetDrive = desktopDrives.find((drive) =>
+                        folder.path
+                          .toLowerCase()
+                          .startsWith(drive.rootPath.toLowerCase())
+                      );
+                      if (targetDrive) void openDesktopDrivePath(targetDrive, folder.path);
+                    }}
+                    className={`min-w-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                      desktopDriveState.currentPath.toLowerCase() === folder.path.toLowerCase()
+                        ? 'bg-sky-50 font-semibold text-sky-800'
+                        : 'text-slate-700'
+                    }`}
+                  >
+                    <FolderOpen className="w-4 h-4 shrink-0 text-emerald-600" />
+                    <span className="truncate">{folder.label}</span>
+                  </button>
+                ))}
+              </>
+            )}
             <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
               Ce PC
             </p>
@@ -5841,6 +5983,13 @@ export default function App() {
                 if (dropTargetKey !== 'desktop-current-bg') {
                   setDropTargetKey('desktop-current-bg');
                 }
+              } else if (activeDrag?.sourceKind === 'pivot') {
+                e.preventDefault();
+                e.dataTransfer.dropEffect =
+                  e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                if (dropTargetKey !== 'desktop-current-bg') {
+                  setDropTargetKey('desktop-current-bg');
+                }
               }
             }}
             onDragLeave={(e) => {
@@ -5864,6 +6013,14 @@ export default function App() {
                   e,
                   desktopDriveState.currentPath,
                   currentFolderLabel
+                );
+              } else if (activeDrag?.sourceKind === 'pivot') {
+                e.preventDefault();
+                e.stopPropagation();
+                void handlePivotDropToDesktopTarget(
+                  desktopDriveState.currentPath,
+                  e.ctrlKey || e.metaKey || e.altKey,
+                  desktopBreadcrumbs[desktopBreadcrumbs.length - 1]?.label || 'Dossier Windows'
                 );
               }
             }}
@@ -6471,11 +6628,12 @@ export default function App() {
               </div>
             ) : viewMode === 'list' ? (
               <div className="divide-y divide-slate-100 border border-slate-200/90 rounded-xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                <div className="hidden sm:flex items-center justify-between gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
-                  <div className="flex items-center gap-2.5 flex-1 min-w-0 pl-9">
-                    <span>Nom · Taille · Modifié</span>
-                  </div>
-                  <span className="pr-2">Actions</span>
+                <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
+                  <span className="w-8 shrink-0" />
+                  <span className="flex-1 min-w-0">Nom</span>
+                  <span className="w-36 shrink-0">Modifié le</span>
+                  <span className="w-24 shrink-0 text-right">Taille</span>
+                  <span className="w-36 shrink-0 text-right">Actions</span>
                 </div>
                 {sortedDesktopItems.map((item, idx) => {
                   const previewEntry = desktopItemToEntry(item);
@@ -6516,6 +6674,12 @@ export default function App() {
                           e.dataTransfer.dropEffect =
                             e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
                           setDropTargetKey(dropKey);
+                        } else if (activeDrag?.sourceKind === 'pivot') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
                         }
                       }}
                       onDragLeave={(e) => {
@@ -6539,6 +6703,14 @@ export default function App() {
                           void handleDesktopDropToTarget(
                             item.path,
                             e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        } else if (activeDrag?.sourceKind === 'pivot') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handlePivotDropToDesktopTarget(
+                            item.path,
+                            e.ctrlKey || e.metaKey || e.altKey,
+                            item.name
                           );
                         }
                       }}
@@ -6626,7 +6798,7 @@ export default function App() {
                           <p className="text-sm font-medium text-slate-900 truncate">
                             {item.name}
                           </p>
-                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                          <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.isDirectory ? 'Dossier' : formatBytes(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
@@ -6634,8 +6806,14 @@ export default function App() {
                         </div>
                       </div>
 
+                      <span className="hidden sm:block w-36 shrink-0 text-xs text-slate-500 tabular-nums truncate">
+                        {formatDateRelative(item.modifiedAt)}
+                      </span>
+                      <span className="hidden sm:block w-24 shrink-0 text-right text-xs text-slate-500 tabular-nums">
+                        {item.isDirectory ? '—' : formatBytes(item.size)}
+                      </span>
                       {!desktopSelectionMode && (
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0 sm:w-36 sm:justify-end">
                           {previewEntry.kind === 'pdf' && (
                             <button
                               type="button"
@@ -6750,6 +6928,12 @@ export default function App() {
                           e.dataTransfer.dropEffect =
                             e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
                           setDropTargetKey(dropKey);
+                        } else if (activeDrag?.sourceKind === 'pivot') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(dropKey);
                         }
                       }}
                       onDragLeave={(e) => {
@@ -6773,6 +6957,14 @@ export default function App() {
                           void handleDesktopDropToTarget(
                             item.path,
                             e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        } else if (activeDrag?.sourceKind === 'pivot') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handlePivotDropToDesktopTarget(
+                            item.path,
+                            e.ctrlKey || e.metaKey || e.altKey,
+                            item.name
                           );
                         }
                       }}

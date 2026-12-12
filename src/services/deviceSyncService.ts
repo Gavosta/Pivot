@@ -200,7 +200,7 @@ export async function listDesktopSharedFolders(): Promise<DesktopUserFolder[]> {
 
 export async function scanDesktopSharedAudioFolder(
   folderPath: string
-): Promise<{ files: FileEntry[]; truncated: boolean }> {
+): Promise<{ files: FileEntry[] }> {
   const res = await fetch('/__pivot_desktop/scan-shared-audio', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -215,7 +215,6 @@ export async function scanDesktopSharedAudioFolder(
       mimeType: string;
       modifiedAt: number;
     }>;
-    truncated?: boolean;
     error?: string;
   };
   if (!res.ok || json.error) {
@@ -235,7 +234,7 @@ export async function scanDesktopSharedAudioFolder(
     devicePath: item.path,
     parentFolderName: item.parentFolder,
   }));
-  return { files, truncated: Boolean(json.truncated) };
+  return { files };
 }
 
 export async function syncDesktopLibrary(): Promise<{

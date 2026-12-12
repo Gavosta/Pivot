@@ -88,7 +88,6 @@ const mtpReadTempCache = new Map();
 let libraryScanInFlightPromise = null;
 let cachedLibraryScanResult = null;
 let cachedLibraryScanTimestamp = 0;
-let cachedLibraryScanLimit = 0;
 const LIBRARY_SCAN_CACHE_TTL_MS = 20000;
 
 function invalidateDesktopLibraryCache() {
@@ -324,12 +323,19 @@ function getLocalNetworkInterfaces(preferredIp = null) {
       if (!validLan) continue;
 
       const lower = ifaceName.toLowerCase();
+      const hotspotAdapter =
+        lower.includes('hosted network') ||
+        lower.includes('local area connection*') ||
+        lower.includes('connexion au réseau local*') ||
+        lower.includes('connexion au reseau local*') ||
+        isMobileHotspotSubnet(addr.address);
       const wireless =
         lower.includes('wi-fi') ||
         lower.includes('wifi') ||
         lower.includes('wlan') ||
         lower.includes('wireless') ||
-        lower.includes('sans fil');
+        lower.includes('sans fil') ||
+        hotspotAdapter;
       const virtual =
         isVirtualAdapterName(ifaceName) ||
         isMobileHotspotSubnet(addr.address) ||
@@ -829,7 +835,7 @@ async function getDesktopSharedFolders() {
     .sort((a, b) => a.label.localeCompare(b.label, 'fr'));
 }
 
-async function scanDesktopSharedAudioFolder(sharedPath, maxAudioFiles = 5000) {
+async function scanDesktopSharedAudioFolder(sharedPath) {
   const requestedPath = normalizeDesktopPath(sharedPath);
   const shares = await getDesktopSharedFolders();
   const share = shares.find(
@@ -841,12 +847,7 @@ async function scanDesktopSharedAudioFolder(sharedPath, maxAudioFiles = 5000) {
 
   const audioFiles = [];
   const seenPaths = new Set();
-  let visitedEntries = 0;
-  const maxVisitedEntries = 100000;
-  const walk = async (dirPath, depth) => {
-    if (depth > 12 || audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries) {
-      return;
-    }
+  const walk = async (dirPath) => {
     let entries;
     try {
       entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
@@ -854,14 +855,12 @@ async function scanDesktopSharedAudioFolder(sharedPath, maxAudioFiles = 5000) {
       return;
     }
     for (const entry of entries) {
-      if (audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries) break;
-      visitedEntries += 1;
       if (entry.name.startsWith('.') || DESKTOP_LIBRARY_SKIP_DIRS.has(entry.name.toLowerCase())) {
         continue;
       }
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        await walk(fullPath, depth + 1);
+        await walk(fullPath);
       } else if (entry.isFile() && classifyExtKind(entry.name) === 'audio') {
         const key = fullPath.toLowerCase();
         if (seenPaths.has(key)) continue;
@@ -884,20 +883,18 @@ async function scanDesktopSharedAudioFolder(sharedPath, maxAudioFiles = 5000) {
     }
   };
 
-  await walk(share.path, 0);
+  await walk(share.path);
   audioFiles.sort((a, b) => b.modifiedAt - a.modifiedAt);
   return {
     files: audioFiles,
-    truncated: audioFiles.length >= maxAudioFiles || visitedEntries >= maxVisitedEntries,
   };
 }
 
-async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
+async function scanDesktopLibrary(forceRefresh = false) {
   const now = Date.now();
   if (
     !forceRefresh &&
     cachedLibraryScanResult &&
-    cachedLibraryScanLimit >= maxFiles &&
     now - cachedLibraryScanTimestamp < LIBRARY_SCAN_CACHE_TTL_MS
   ) {
     return cachedLibraryScanResult;
@@ -911,8 +908,7 @@ async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
     const pendingFiles = [];
     const seenPaths = new Set();
 
-    const walk = async (dirPath, rootKey, depth) => {
-      if (depth > 5 || pendingFiles.length >= maxFiles) return;
+    const walk = async (dirPath, rootKey) => {
       let entries;
       try {
         entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
@@ -922,7 +918,6 @@ async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
 
       const subDirs = [];
       for (const ent of entries) {
-        if (pendingFiles.length >= maxFiles) break;
         const name = ent.name;
         const lower = name.toLowerCase();
         if (
@@ -951,14 +946,12 @@ async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
       }
 
       for (const subDir of subDirs) {
-        if (pendingFiles.length >= maxFiles) break;
-        await walk(subDir, rootKey, depth + 1);
+        await walk(subDir, rootKey);
       }
     };
 
     for (const uf of userFolders) {
-      if (pendingFiles.length >= maxFiles) break;
-      await walk(uf.path, uf.key, 0);
+      await walk(uf.path, uf.key);
     }
 
     const statResults = await mapWithConcurrency(pendingFiles, 24, async (item) => {
@@ -990,7 +983,6 @@ async function scanDesktopLibrary(maxFiles = 3500, forceRefresh = false) {
     };
     cachedLibraryScanResult = result;
     cachedLibraryScanTimestamp = Date.now();
-    cachedLibraryScanLimit = maxFiles;
     return result;
   })().finally(() => {
     libraryScanInFlightPromise = null;
@@ -2099,7 +2091,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       .map((iface) => iface.subnet);
     const prioritizedScanSubnets = Array.from(
       new Set([...wirelessSubnets, ...mobileHotspotSubnets, ...activeSubnets])
-    ).slice(0, 4);
+    );
 
     const displayLocalIp =
       preferredIp && isPrivateIpv4(preferredIp) && !isMobileHotspotSubnet(preferredIp)
@@ -2439,7 +2431,7 @@ async function handleDiscoverLanStream(req, res, wifiShareActivePort = LAN_SHARE
       ...mobileHotspotSubnets,
       ...activeSubnets,
     ])
-  ).slice(0, 4);
+  );
 
   // Stage 1: Priority live neighbors (ARP/Get-NetNeighbor + mDNS/SSDP/NetBIOS + gateways)
   const priorityIps = [];
@@ -6156,12 +6148,8 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
 
   if (pathname === '/__pivot_desktop/scan-library') {
     try {
-      const limitParam = Number.parseInt(reqUrl.searchParams.get('limit') || '3500', 10);
       const force = reqUrl.searchParams.get('refresh') === '1';
-      const result = await scanDesktopLibrary(
-        Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 3500,
-        force
-      );
+      const result = await scanDesktopLibrary(force);
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 500, {

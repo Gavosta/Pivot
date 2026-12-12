@@ -102,6 +102,7 @@ const CODEC_LABELS: Record<string, string> = {
 
 const MAX_EDITABLE_AUDIO_BYTES = 140 * 1024 * 1024; // 140 MB
 const ANDROID_AUDIO_FOLDER_PREFIX = 'android-audio-folder::';
+const DESKTOP_AUDIO_FOLDER_PREFIX = 'desktop-audio-folder::';
 
 function getAndroidStorageRoot(path: string): string {
   const normalized = path.replace(/\\/g, '/');
@@ -423,6 +424,66 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     return Array.from(folders.values());
   }, [audioFiles, isNativeAndroid]);
 
+  const desktopSharedAudioTree = useMemo(() => {
+    const folders = new Map<string, FileEntry>();
+    const files = new Map<string, FileEntry>();
+    if (!isDesktopApp) return { folders: [], files };
+
+    const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+    const getFolderId = (path: string) =>
+      `${DESKTOP_AUDIO_FOLDER_PREFIX}${normalizePath(path).toLowerCase()}`;
+
+    for (const track of audioFiles) {
+      if (track.source !== 'desktop-device' || !track.devicePath || track.trashed) continue;
+
+      const trackPath = normalizePath(track.devicePath);
+      const share = sharedFolders
+        .map((folder) => ({ folder, path: normalizePath(folder.path) }))
+        .filter(
+          ({ path }) =>
+            trackPath.toLowerCase() === path.toLowerCase() ||
+            trackPath.toLowerCase().startsWith(`${path.toLowerCase()}/`)
+        )
+        .sort((a, b) => b.path.length - a.path.length)[0];
+      if (!share) continue;
+
+      const relativePath = trackPath.slice(share.path.length).replace(/^\/+/, '');
+      const directorySegments = relativePath.split('/').filter(Boolean).slice(0, -1);
+      let folderPath = share.path;
+      let parentId: string = ROOT_IDS.MUSIC;
+
+      for (const segment of directorySegments) {
+        folderPath = `${folderPath}/${segment}`;
+        const id = getFolderId(folderPath);
+        const existing = folders.get(id);
+        if (existing) {
+          existing.modifiedAt = Math.max(existing.modifiedAt, track.modifiedAt);
+        } else {
+          const parentPath = folderPath.slice(0, folderPath.lastIndexOf('/'));
+          folders.set(id, {
+            id,
+            name: segment,
+            parentId,
+            kind: 'folder',
+            size: 0,
+            mimeType: 'inode/directory',
+            createdAt: track.createdAt,
+            modifiedAt: track.modifiedAt,
+            trashed: false,
+            source: 'desktop-device',
+            devicePath: folderPath,
+            parentFolderName: parentPath.split('/').pop(),
+          });
+        }
+        parentId = id;
+      }
+
+      files.set(track.id, { ...track, parentId });
+    }
+
+    return { folders: Array.from(folders.values()), files };
+  }, [audioFiles, isDesktopApp, sharedFolders]);
+
   const allSelectableEntries = useMemo(() => {
     const map = new Map<string, FileEntry>();
     if (selectedEntry && isEntryInSharedDesktopFolder(selectedEntry, sharedFolders)) {
@@ -430,7 +491,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
     for (const f of audioFiles) {
       if (!f.trashed && isEntryInSharedDesktopFolder(f, sharedFolders)) {
-        map.set(f.id, f);
+        map.set(f.id, desktopSharedAudioTree.files.get(f.id) || f);
       }
     }
     for (const folder of audioFolders) {
@@ -439,8 +500,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     for (const folder of androidAudioFolders) {
       map.set(folder.id, folder);
     }
+    for (const folder of desktopSharedAudioTree.folders) {
+      map.set(folder.id, folder);
+    }
     return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [audioFiles, audioFolders, androidAudioFolders, selectedEntry, sharedFolders]);
+  }, [
+    audioFiles,
+    audioFolders,
+    androidAudioFolders,
+    desktopSharedAudioTree,
+    selectedEntry,
+    sharedFolders,
+  ]);
 
   const combinedTrackList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1415,10 +1486,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     try {
       const result = await scanDesktopSharedAudioFolder(folder.path);
       if (result.files.length > 0) onDesktopAudioDiscovered(result.files);
-      const suffix = result.truncated ? ' (résultats limités)' : '';
       onNotify(
         result.files.length > 0
-          ? `${result.files.length} piste(s) audio détectée(s) dans « ${folder.label} »${suffix}.`
+          ? `${result.files.length} piste(s) audio détectée(s) dans « ${folder.label} ».`
           : `Aucune piste audio trouvée dans « ${folder.label} ».`
       );
     } catch (err) {

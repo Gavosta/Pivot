@@ -34,11 +34,15 @@ interface CxHeroHeaderProps {
   onConnectNetwork?: () => void;
   isDesktopApp?: boolean;
   activeTab?: ExplorerTab;
+  showDesktopLibraryPanel?: boolean;
   desktopDrives?: DesktopDriveInfo[];
   desktopUserFolders?: DesktopUserFolder[];
+  desktopSharedFolders?: DesktopUserFolder[];
+  desktopSharedFoldersError?: string | null;
   loadingDesktopDrives?: boolean;
   onRefreshDesktopDrives?: () => void;
   onOpenDesktopFolder?: (folder: DesktopUserFolder) => void;
+  onOpenDesktopSharedFolder?: (folder: DesktopUserFolder) => void;
   onOpenDesktopDrive?: (drive: DesktopDriveInfo) => void;
 }
 
@@ -57,11 +61,15 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
     onConnectNetwork,
     isDesktopApp = false,
     activeTab = 'local',
+    showDesktopLibraryPanel = true,
     desktopDrives = [],
     desktopUserFolders = [],
+    desktopSharedFolders = [],
+    desktopSharedFoldersError = null,
     loadingDesktopDrives = false,
     onRefreshDesktopDrives,
     onOpenDesktopFolder,
+    onOpenDesktopSharedFolder,
     onOpenDesktopDrive,
   }) => {
     const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -461,14 +469,17 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
           {/* Hero Dashboard Content: Windows Desktop vs Mobile/Web */}
           {isDesktopApp ? (
-            activeTab === 'library' ? (
+            activeTab === 'library' && showDesktopLibraryPanel ? (
               <div className="pt-2 pb-5">
                 <WindowsDriveLibraryPanel
                   drives={desktopDrives}
                   userFolders={desktopUserFolders}
+                  sharedFolders={desktopSharedFolders}
+                  sharedFoldersError={desktopSharedFoldersError}
                   loading={loadingDesktopDrives}
                   onRefresh={onRefreshDesktopDrives}
                   onOpenFolder={(folder) => onOpenDesktopFolder?.(folder)}
+                  onOpenSharedFolder={(folder) => onOpenDesktopSharedFolder?.(folder)}
                   onOpenDrive={onOpenDesktopDrive}
                 />
               </div>
