@@ -1491,6 +1491,35 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
         new Thread(() -> {
             byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+            if (existingUri != null && existingUri.startsWith("content://")) {
+                try {
+                    Uri parsed = Uri.parse(existingUri);
+                    ContentResolver resolver = getContext().getContentResolver();
+                    try (OutputStream os = resolver.openOutputStream(parsed, "rwt")) {
+                        if (os != null) {
+                            os.write(bytes);
+                            os.flush();
+                            if (existingPath != null && !existingPath.isEmpty()) {
+                                MediaScannerConnection.scanFile(
+                                    getContext(),
+                                    new String[] { existingPath },
+                                    null,
+                                    null
+                                );
+                            }
+                            JSObject res = new JSObject();
+                            res.put("saved", true);
+                            res.put("path", existingPath != null ? existingPath : "");
+                            res.put("uri", existingUri);
+                            res.put("size", bytes.length);
+                            res.put("modifiedAt", System.currentTimeMillis());
+                            call.resolve(res);
+                            return;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             try {
                 File target = null;
                 if (existingPath != null && !existingPath.isEmpty()) {

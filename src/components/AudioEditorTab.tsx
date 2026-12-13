@@ -789,6 +789,27 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           }
 
           let finalEntry = result.entry;
+          if (isNativeAndroid) {
+            const verifiedBytes = await readTrackBytes(finalEntry);
+            if (!verifiedBytes) {
+              throw new Error('Android n’a pas confirmé l’enregistrement : le fichier relu est inaccessible.');
+            }
+            const verifiedMeta = parseAudioMetadata(verifiedBytes, finalEntry.name);
+            const fieldsToVerify: Array<keyof Pick<
+              AudioMetadata,
+              'title' | 'composer' | 'artist' | 'albumArtist' | 'album' | 'genre' | 'year' | 'track' | 'lyrics'
+            >> = ['title', 'composer', 'artist', 'albumArtist', 'album', 'genre', 'year', 'track', 'lyrics'];
+            const failedField = fieldsToVerify.find((field) => {
+              const expected = targetMeta[field].trim();
+              const actual = verifiedMeta[field].trim();
+              return expected !== actual;
+            });
+            if (failedField) {
+              throw new Error(
+                `Android n’a pas confirmé l’enregistrement du champ « ${failedField} » dans le fichier audio.`
+              );
+            }
+          }
           const shouldRename =
             (syncFilenameWithTitle && titleEditedRef.current) || forceRenameFromTitle;
           if (shouldRename && targetMeta.title.trim()) {
@@ -1518,19 +1539,30 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
     try {
       if (!el.src || el.src === window.location.href) {
-        const nativeUrl = isNativeAndroid ? getNativeMediaUrl(entry) : null;
-        if (nativeUrl) {
-          el.src = nativeUrl;
-        } else if (rawBytesRef.current) {
+        if (rawBytesRef.current) {
+          const lowerName = entry.name.toLowerCase();
+          const guessedMime =
+            lowerName.endsWith('.flac') ? 'audio/flac'
+              : lowerName.endsWith('.m4a') || lowerName.endsWith('.aac') ? 'audio/mp4'
+              : lowerName.endsWith('.ogg') ? 'audio/ogg'
+              : lowerName.endsWith('.opus') ? 'audio/opus'
+              : lowerName.endsWith('.wav') ? 'audio/wav'
+              : lowerName.endsWith('.aiff') || lowerName.endsWith('.aif') ? 'audio/aiff'
+              : 'audio/mpeg';
           const blob = new Blob([new Uint8Array(rawBytesRef.current)], {
-            type: entry.mimeType || 'audio/mpeg',
+            type: entry.mimeType?.startsWith('audio/') ? entry.mimeType : guessedMime,
           });
           const url = URL.createObjectURL(blob);
           audioBlobUrlRef.current = url;
           el.src = url;
         } else {
-          onNotify('Source audio introuvable.');
-          return;
+          const nativeUrl = getNativeMediaUrl(entry);
+          if (nativeUrl) {
+            el.src = nativeUrl;
+          } else {
+            onNotify('Source audio introuvable.');
+            return;
+          }
         }
       }
       await el.play();
@@ -1757,6 +1789,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           const duration = e.currentTarget.duration;
           if (Number.isFinite(duration)) setAudioDurationSec(duration);
         }}
+        onPlaying={() => setIsPlaying(true)}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
         onEnded={() => setIsPlaying(false)}
         onError={() => void handleAudioError()}
         preload="metadata"

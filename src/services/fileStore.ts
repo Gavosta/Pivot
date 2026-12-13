@@ -1016,17 +1016,6 @@ export async function saveFileBytesToEntry(
     }
     const savedPath = written.path || entry.devicePath;
     const savedUri = written.uri || entry.deviceUri;
-    const savedFile = await PivotDeviceSync.readDeviceFile({
-      path: savedPath,
-      uri: savedUri,
-    });
-    const savedBytes = base64ToUint8(savedFile.dataBase64);
-    if (
-      savedBytes.byteLength !== data.byteLength ||
-      savedBytes.some((byte, index) => byte !== data[index])
-    ) {
-      throw new Error('La vérification après écriture a échoué : les métadonnées ne sont pas présentes dans le fichier Android.');
-    }
     updated = {
       ...updated,
       devicePath: savedPath,
