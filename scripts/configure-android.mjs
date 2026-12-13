@@ -349,7 +349,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
-import java.security.MessageDigest;
 import com.hierynomus.msdtyp.AccessMask;
 import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
@@ -1474,42 +1473,6 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }).start();
     }
 
-    private boolean verifyWrittenBytes(Uri uri, String path, byte[] expected) {
-        try {
-            MessageDigest expectedDigest = MessageDigest.getInstance("SHA-256");
-            expectedDigest.update(expected);
-            byte[] expectedHash = expectedDigest.digest();
-
-            InputStream input = null;
-            if (uri != null) {
-                try {
-                    input = getContext().getContentResolver().openInputStream(uri);
-                } catch (Exception ignored) {
-                }
-            }
-            if (input == null && path != null && !path.isEmpty()) {
-                File file = new File(path);
-                if (file.exists()) input = new FileInputStream(file);
-            }
-            if (input == null) return false;
-
-            MessageDigest actualDigest = MessageDigest.getInstance("SHA-256");
-            byte[] chunk = new byte[65536];
-            int count;
-            long total = 0;
-            try (InputStream stream = input) {
-                while ((count = stream.read(chunk)) != -1) {
-                    actualDigest.update(chunk, 0, count);
-                    total += count;
-                }
-            }
-            if (total != expected.length) return false;
-            return java.util.Arrays.equals(expectedHash, actualDigest.digest());
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
     @PluginMethod
     public void writeDeviceFile(PluginCall call) {
         String existingPath = call.getString("path");
@@ -1536,9 +1499,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         if (os != null) {
                             os.write(bytes);
                             os.flush();
-                            if (!verifyWrittenBytes(parsed, existingPath, bytes)) {
-                                throw new Exception("Écriture SAF non vérifiée.");
-                            }
+                            resolver.notifyChange(parsed, null);
                             if (existingPath != null && !existingPath.isEmpty()) {
                                 MediaScannerConnection.scanFile(
                                     getContext(),
@@ -1553,6 +1514,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             res.put("uri", existingUri);
                             res.put("size", bytes.length);
                             res.put("modifiedAt", System.currentTimeMillis());
+                            scheduleDeviceChangeNotification();
                             call.resolve(res);
                             return;
                         }
@@ -1579,9 +1541,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if (target != null) {
                     try (FileOutputStream fos = new FileOutputStream(target)) {
                         fos.write(bytes);
+                        fos.flush();
+                        fos.getFD().sync();
                     }
-                    if (!verifyWrittenBytes(Uri.fromFile(target), target.getAbsolutePath(), bytes)) {
-                        throw new Exception("Écriture directe non vérifiée.");
+                    if (target.length() != bytes.length) {
+                        throw new Exception("La taille du fichier écrit ne correspond pas.");
                     }
                     MediaScannerConnection.scanFile(
                         getContext(),
@@ -1595,6 +1559,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     res.put("uri", Uri.fromFile(target).toString());
                     res.put("size", target.length());
                     res.put("modifiedAt", target.lastModified());
+                    scheduleDeviceChangeNotification();
                     call.resolve(res);
                     return;
                 }
@@ -1608,9 +1573,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             if (os != null) {
                                 os.write(bytes);
                                 os.flush();
-                                if (!verifyWrittenBytes(parsed, existingPath, bytes)) {
-                                    throw new Exception("Écriture SAF de secours non vérifiée.");
-                                }
+                                resolver.notifyChange(parsed, null);
                                 if (existingPath != null && !existingPath.isEmpty()) {
                                     MediaScannerConnection.scanFile(
                                         getContext(),
@@ -1625,6 +1588,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                 res.put("uri", existingUri);
                                 res.put("size", bytes.length);
                                 res.put("modifiedAt", System.currentTimeMillis());
+                                scheduleDeviceChangeNotification();
                                 call.resolve(res);
                                 return;
                             }
@@ -1660,6 +1624,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             try (OutputStream os = resolver.openOutputStream(inserted)) {
                                 if (os != null) {
                                     os.write(bytes);
+                                    os.flush();
                                 }
                             }
                             JSObject res = new JSObject();
@@ -1668,6 +1633,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             res.put("uri", inserted.toString());
                             res.put("size", bytes.length);
                             res.put("modifiedAt", System.currentTimeMillis());
+                            resolver.notifyChange(inserted, null);
+                            scheduleDeviceChangeNotification();
                             call.resolve(res);
                             return;
                         }
