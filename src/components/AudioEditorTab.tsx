@@ -1015,7 +1015,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         }
       }
     });
-    onNotify('Paroles (Lyrics) collées.');
+    onNotify('Paroles (Lyrics) collées — sauvegarde en cours.');
   }, [isNativeAndroid, onNotify, saveStatus, scheduleMetaAutoSave]);
 
   const handleSelectTrack = async (track: FileEntry) => {

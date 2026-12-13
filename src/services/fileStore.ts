@@ -991,7 +991,11 @@ export async function saveFileBytesToEntry(
     !Capacitor.isNativePlatform() &&
     Boolean(entry.devicePath);
 
-  if (isMobileSource && (entry.devicePath || entry.deviceUri)) {
+  if (isMobileSource && !entry.devicePath && !entry.deviceUri) {
+    throw new Error('Impossible d’enregistrer : chemin du fichier Android introuvable.');
+  }
+
+  if (isMobileSource) {
     const written = await PivotDeviceSync.writeDeviceFile({
       path: entry.devicePath,
       uri: entry.deviceUri,
@@ -1007,14 +1011,28 @@ export async function saveFileBytesToEntry(
         error: written.error,
       };
     }
-    if (written) {
-      updated = {
-        ...updated,
-        devicePath: written.path || entry.devicePath,
-        deviceUri: written.uri || entry.deviceUri,
-        modifiedAt: written.modifiedAt || now,
-      };
+    if (!written || written.saved !== true) {
+      throw new Error(written?.error || 'Android n’a pas confirmé l’enregistrement du fichier audio.');
     }
+    const savedPath = written.path || entry.devicePath;
+    const savedUri = written.uri || entry.deviceUri;
+    const savedFile = await PivotDeviceSync.readDeviceFile({
+      path: savedPath,
+      uri: savedUri,
+    });
+    const savedBytes = base64ToUint8(savedFile.dataBase64);
+    if (
+      savedBytes.byteLength !== data.byteLength ||
+      savedBytes.some((byte, index) => byte !== data[index])
+    ) {
+      throw new Error('La vérification après écriture a échoué : les métadonnées ne sont pas présentes dans le fichier Android.');
+    }
+    updated = {
+      ...updated,
+      devicePath: savedPath,
+      deviceUri: savedUri,
+      modifiedAt: written.modifiedAt || now,
+    };
   } else if (isDesktopSource && entry.devicePath) {
     const qs = new URLSearchParams({ path: entry.devicePath });
     if (options.forceAdmin) {
@@ -1030,9 +1048,9 @@ export async function saveFileBytesToEntry(
       elevated?: boolean;
       error?: string;
     };
-    if (!res.ok || json.error) {
+    if (!res.ok || json.error || json.saved === false) {
       throw new Error(
-        json.error || 'Droits administrateur requis pour modifier ce fichier audio.'
+        json.error || 'Le fichier audio n’a pas été enregistré sur l’ordinateur.'
       );
     }
     elevated = Boolean(json.elevated);
