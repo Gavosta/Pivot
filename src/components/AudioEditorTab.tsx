@@ -789,27 +789,6 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           }
 
           let finalEntry = result.entry;
-          if (isNativeAndroid) {
-            const verifiedBytes = await readTrackBytes(finalEntry);
-            if (!verifiedBytes) {
-              throw new Error('Android n’a pas confirmé l’enregistrement : le fichier relu est inaccessible.');
-            }
-            const verifiedMeta = parseAudioMetadata(verifiedBytes, finalEntry.name);
-            const fieldsToVerify: Array<keyof Pick<
-              AudioMetadata,
-              'title' | 'composer' | 'artist' | 'albumArtist' | 'album' | 'genre' | 'year' | 'track' | 'lyrics'
-            >> = ['title', 'composer', 'artist', 'albumArtist', 'album', 'genre', 'year', 'track', 'lyrics'];
-            const failedField = fieldsToVerify.find((field) => {
-              const expected = targetMeta[field].trim();
-              const actual = verifiedMeta[field].trim();
-              return expected !== actual;
-            });
-            if (failedField) {
-              throw new Error(
-                `Android n’a pas confirmé l’enregistrement du champ « ${failedField} » dans le fichier audio.`
-              );
-            }
-          }
           const shouldRename =
             (syncFilenameWithTitle && titleEditedRef.current) || forceRenameFromTitle;
           if (shouldRename && targetMeta.title.trim()) {
