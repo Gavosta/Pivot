@@ -973,6 +973,7 @@ export async function saveFileBytesToEntry(
   elevated?: boolean;
   needsAllFilesAccess?: boolean;
   saved?: boolean;
+  error?: string;
 }> {
   const now = Date.now();
   let updated: FileEntry = {
@@ -1003,6 +1004,7 @@ export async function saveFileBytesToEntry(
         entry,
         saved: false,
         needsAllFilesAccess: Boolean(written.needsAllFilesAccess),
+        error: written.error,
       };
     }
     if (written) {

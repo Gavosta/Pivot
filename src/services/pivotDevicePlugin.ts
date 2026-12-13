@@ -100,6 +100,16 @@ export interface RemoteTransferEndpoint {
 }
 
 export interface PivotDeviceSyncPlugin {
+  readClipboard(): Promise<{
+    text: string;
+    dataBase64: string;
+    mimeType: string;
+  }>;
+  writeClipboardText(options: { text: string }): Promise<void>;
+  writeClipboardImage(options: {
+    dataBase64: string;
+    mimeType: string;
+  }): Promise<void>;
   getStorageStatus(): Promise<DeviceStorageStatusResult>;
   requestStorageAccess(options?: {
     openAllFilesSettings?: boolean;

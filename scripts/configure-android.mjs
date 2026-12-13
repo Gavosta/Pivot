@@ -122,6 +122,21 @@ if (fs.existsSync(manifestPath)) {
     </application>`
     );
   }
+  if (!manifest.includes('com.pivot.explorateur.fileprovider')) {
+    manifest = manifest.replace(
+      '</application>',
+      `        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.pivot.explorateur.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/pivot_file_paths" />
+        </provider>
+    </application>`
+    );
+  }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
   console.log('Configured AndroidManifest.xml with clean Scoped Storage, <queries> & background Wi-Fi service.');
@@ -236,6 +251,8 @@ import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -274,6 +291,7 @@ import android.webkit.MimeTypeMap;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import org.json.JSONObject;
@@ -613,6 +631,102 @@ public class PivotDeviceSyncPlugin extends Plugin {
             return Environment.isExternalStorageManager();
         }
         return hasAllMediaAccess();
+    }
+
+    @PluginMethod
+    public void readClipboard(PluginCall call) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData clip = clipboard != null ? clipboard.getPrimaryClip() : null;
+            String text = "";
+            String dataBase64 = "";
+            String mimeType = "";
+            if (clip != null && clip.getItemCount() > 0) {
+                ClipData.Item item = clip.getItemAt(0);
+                CharSequence clipText = item.coerceToText(getContext());
+                if (clipText != null) text = clipText.toString();
+                Uri uri = item.getUri();
+                if (uri != null) {
+                    ContentResolver resolver = getContext().getContentResolver();
+                    String resolvedMime = resolver.getType(uri);
+                    if (resolvedMime != null && resolvedMime.startsWith("image/")) {
+                        try (InputStream input = resolver.openInputStream(uri);
+                             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                            if (input != null) {
+                                byte[] chunk = new byte[16384];
+                                int count;
+                                while ((count = input.read(chunk)) != -1) {
+                                    if (output.size() + count > 8 * 1024 * 1024) {
+                                        throw new Exception("L’image du presse-papiers dépasse 8 Mo.");
+                                    }
+                                    output.write(chunk, 0, count);
+                                }
+                                dataBase64 = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP);
+                                mimeType = resolvedMime;
+                            }
+                        }
+                    }
+                }
+            }
+            JSObject result = new JSObject();
+            result.put("text", text);
+            result.put("dataBase64", dataBase64);
+            result.put("mimeType", mimeType);
+            call.resolve(result);
+        } catch (Exception ex) {
+            call.reject("Impossible de lire le presse-papiers Android : " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void writeClipboardText(PluginCall call) {
+        String text = call.getString("text");
+        if (text == null) {
+            call.reject("text requis");
+            return;
+        }
+        ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) {
+            call.reject("Presse-papiers Android indisponible.");
+            return;
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("Pivot", text));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void writeClipboardImage(PluginCall call) {
+        String dataBase64 = call.getString("dataBase64");
+        String mimeType = call.getString("mimeType", "image/png");
+        if (dataBase64 == null || !mimeType.startsWith("image/")) {
+            call.reject("Image ou type MIME invalide.");
+            return;
+        }
+        try {
+            byte[] imageBytes = Base64.decode(dataBase64, Base64.DEFAULT);
+            File cacheDir = new File(getContext().getCacheDir(), "clipboard");
+            if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                throw new Exception("Impossible de créer le cache image.");
+            }
+            String extension = mimeType.equals("image/jpeg") ? ".jpg" : ".png";
+            File imageFile = new File(cacheDir, "cover" + extension);
+            try (FileOutputStream stream = new FileOutputStream(imageFile)) {
+                stream.write(imageBytes);
+            }
+            Uri uri = FileProvider.getUriForFile(
+                getContext(),
+                getContext().getPackageName() + ".fileprovider",
+                imageFile
+            );
+            ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                throw new Exception("Presse-papiers Android indisponible.");
+            }
+            clipboard.setPrimaryClip(ClipData.newUri(getContext().getContentResolver(), "Pochette Pivot", uri));
+            call.resolve();
+        } catch (Exception ex) {
+            call.reject("Impossible de copier l’image dans le presse-papiers Android : " + ex.getMessage());
+        }
     }
 
     @PluginMethod
@@ -1149,7 +1263,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
             }
 
             List<File> roots = collectAllStorageRoots();
-            int walkLimit = 25000;
+            int walkLimit = 50000;
             for (File volRoot : roots) {
                 if (files.length() >= walkLimit) break;
                 walkDirectory(volRoot, files, seenKeys, 0, walkLimit);
@@ -8842,6 +8956,13 @@ fs.mkdirSync(javaPkgDir, { recursive: true });
 fs.writeFileSync(path.join(javaPkgDir, 'PivotWifiShareService.java'), pivotWifiShareServiceJava, 'utf8');
 fs.writeFileSync(path.join(javaPkgDir, 'PivotBootReceiver.java'), pivotBootReceiverJava, 'utf8');
 fs.writeFileSync(syncPluginPath, pivotDeviceSyncPluginJava, 'utf8');
+const clipboardXmlDir = path.resolve('android/app/src/main/res/xml');
+fs.mkdirSync(clipboardXmlDir, { recursive: true });
+fs.writeFileSync(
+  path.join(clipboardXmlDir, 'pivot_file_paths.xml'),
+  '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="clipboard_images" path="clipboard/" />\n</paths>\n',
+  'utf8'
+);
 
 let mainActivity = fs.readFileSync(mainActivityPath, 'utf8');
 if (!mainActivity.includes('PivotDeviceSyncPlugin.class')) {

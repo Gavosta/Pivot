@@ -51,6 +51,8 @@ export interface MobileSyncSummary {
   message: string;
 }
 
+const MAX_SYNCED_FOLDER_FILES = 10_000;
+
 function mapScannedFileToParentId(item: ScannedDeviceFile): string {
   const folderLower = (item.parentFolder || '').toLowerCase();
   const pathLower = (item.path || '').toLowerCase();
@@ -436,7 +438,7 @@ async function collectFilesFromDirectoryHandle(
   syncRootId: string,
   prefix = '',
   depth = 0,
-  limit = 1000
+  limit = MAX_SYNCED_FOLDER_FILES
 ): Promise<Array<{ entry: FileEntry; blob?: Uint8Array }>> {
   const results: Array<{ entry: FileEntry; blob?: Uint8Array }> = [];
   if (depth > 5) return results;

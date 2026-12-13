@@ -38,7 +38,10 @@ import {
   ROOT_IDS,
   renameAudioEntry,
   saveFileBytesToEntry,
+  base64ToUint8,
+  uint8ToBase64,
 } from '../services/fileStore';
+import { PivotDeviceSync } from '../services/pivotDevicePlugin';
 import {
   listDesktopSharedFolders,
   scanDesktopSharedAudioFolder,
@@ -781,6 +784,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             );
             return;
           }
+          if (result.saved === false) {
+            throw new Error(result.error || 'Android n’a pas pu enregistrer ce fichier audio.');
+          }
 
           let finalEntry = result.entry;
           const shouldRename =
@@ -957,6 +963,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     } catch {
       // Ignore Electron clipboard fallback error
     }
+    if (!clipText && isNativeAndroid) {
+      try {
+        const nativeClip = await PivotDeviceSync.readClipboard();
+        clipText = nativeClip.text;
+      } catch {
+        // Continue with the Web Clipboard API or native paste event.
+      }
+    }
     if (!clipText && typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
       try {
         clipText = await navigator.clipboard.readText();
@@ -1002,7 +1016,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       }
     });
     onNotify('Paroles (Lyrics) collées.');
-  }, [onNotify, saveStatus, scheduleMetaAutoSave]);
+  }, [isNativeAndroid, onNotify, saveStatus, scheduleMetaAutoSave]);
 
   const handleSelectTrack = async (track: FileEntry) => {
     if (selectedEntry && selectedEntry.id !== track.id && debounceTimerRef.current !== null) {
@@ -1195,15 +1209,52 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
   };
 
+  const applyCoverFromImageUrl = useCallback(
+    async (value: string): Promise<boolean> => {
+      const candidate = value.trim().replace(/^<|>$/g, '');
+      if (!/^https?:\/\//i.test(candidate)) return false;
+      try {
+        const response = await fetch(candidate);
+        if (!response.ok) return false;
+        const image = await response.blob();
+        if (!image.type.startsWith('image/')) return false;
+        await applyCoverImageBlob(image, 'Pochette du lien mise à jour et sauvegardée.');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [applyCoverImageBlob]
+  );
+
   const handlePasteCoverFromClipboard = async () => {
     if (!latestMetaRef.current.writable) return;
-    if (!navigator.clipboard?.read) {
-      onNotify('Collez une image avec Ctrl+V dans l’éditeur audio.');
-      return;
-    }
-
     try {
-      const clipboardItems = await navigator.clipboard.read();
+      if (isNativeAndroid) {
+        try {
+          const nativeClip = await PivotDeviceSync.readClipboard();
+          if (nativeClip.dataBase64) {
+            const clipBytes = base64ToUint8(nativeClip.dataBase64);
+            const imageBuffer = new ArrayBuffer(clipBytes.byteLength);
+            new Uint8Array(imageBuffer).set(clipBytes);
+            await applyCoverImageBlob(
+              new Blob([imageBuffer], {
+                type: nativeClip.mimeType || 'image/jpeg',
+              }),
+              'Pochette collée et sauvegardée.'
+            );
+            return;
+          }
+          if (nativeClip.text && await applyCoverFromImageUrl(nativeClip.text)) return;
+        } catch {
+          // Try the Web Clipboard API if the Android clipboard item is unavailable.
+        }
+      }
+      const clipboardItems = await navigator.clipboard?.read?.();
+      if (!clipboardItems) {
+        onNotify('Collez une image ou un lien d’image avec Ctrl+V dans l’éditeur audio.');
+        return;
+      }
       for (const item of clipboardItems) {
         const imageType = item.types.find((type) => type.startsWith('image/'));
         if (!imageType) continue;
@@ -1211,7 +1262,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         await applyCoverImageBlob(image, 'Pochette collée et sauvegardée.');
         return;
       }
-      onNotify('Aucune image trouvée dans le presse-papiers.');
+      const text = await navigator.clipboard?.readText?.();
+      if (text && await applyCoverFromImageUrl(text)) return;
+      onNotify('Aucune image ou lien d’image trouvé dans le presse-papiers.');
     } catch (err) {
       onNotify(
         err instanceof Error
@@ -1238,8 +1291,25 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     };
     sharedCopiedAudioCover = nextCopied;
     setCopiedCover(nextCopied);
+    let copiedToSystemClipboard = false;
+    let clipboardError = '';
     try {
+      if (isNativeAndroid) {
+        const pngBlob = await coverToPngBlob(cloned, cover.mimeType);
+        if (pngBlob) {
+          try {
+            await PivotDeviceSync.writeClipboardImage({
+              dataBase64: uint8ToBase64(new Uint8Array(await pngBlob.arrayBuffer())),
+              mimeType: 'image/png',
+            });
+            copiedToSystemClipboard = true;
+          } catch (err) {
+            clipboardError = err instanceof Error ? err.message : 'Presse-papiers Android indisponible.';
+          }
+        }
+      }
       if (
+        !copiedToSystemClipboard &&
         typeof navigator !== 'undefined' &&
         navigator.clipboard?.write &&
         typeof ClipboardItem !== 'undefined'
@@ -1247,12 +1317,19 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         const pngBlob = await coverToPngBlob(cloned, cover.mimeType);
         if (pngBlob) {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+          copiedToSystemClipboard = true;
         }
       }
-    } catch {
-      // Copied cover remains stored in Pivot for cross-track application
+    } catch (err) {
+      clipboardError = err instanceof Error ? err.message : 'Presse-papiers indisponible.';
     }
-    onNotify('Pochette copiée — appliquez-la sur une autre piste ou sur plusieurs pistes.');
+    onNotify(
+      copiedToSystemClipboard
+        ? 'Pochette copiée dans le presse-papiers.'
+        : clipboardError
+        ? `Pochette conservée dans Pivot, copie du presse-papiers impossible : ${clipboardError}`
+        : 'Pochette copiée dans Pivot — appliquez-la sur une autre piste ou plusieurs pistes.'
+    );
   };
 
   const handleApplyCopiedCoverToCurrent = () => {
@@ -1327,6 +1404,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           needsPermission = true;
           break;
         }
+        if (saveRes.saved === false) {
+          skippedCount += 1;
+          setApplyingCoverProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
 
         if (selectedEntryRef.current?.id === track.id) {
           rawBytesRef.current = updatedBytes;
@@ -1396,9 +1478,22 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           e.preventDefault();
           void applyCoverImageBlob(blob, 'Pochette collée et sauvegardée.');
         }
+        return;
+      }
+      const html = e.clipboardData?.getData('text/html') || '';
+      const imageSource = html.match(/<img[^>]+src=["']([^"']+)["']/i)?.[1];
+      const text = e.clipboardData?.getData('text/plain') || '';
+      const imageUrl = imageSource || text;
+      if (/^https?:\/\//i.test(imageUrl.trim())) {
+        e.preventDefault();
+        void applyCoverFromImageUrl(imageUrl).then((applied) => {
+          if (!applied) {
+            onNotify('Lien d’image inaccessible. Utilisez un lien direct vers une image ou choisissez un fichier.');
+          }
+        });
       }
     },
-    [applyCoverImageBlob]
+    [applyCoverFromImageUrl, applyCoverImageBlob, onNotify]
   );
 
   const handleRemoveCover = () => {
@@ -1423,7 +1518,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
     try {
       if (!el.src || el.src === window.location.href) {
-        if (rawBytesRef.current) {
+        const nativeUrl = isNativeAndroid ? getNativeMediaUrl(entry) : null;
+        if (nativeUrl) {
+          el.src = nativeUrl;
+        } else if (rawBytesRef.current) {
           const blob = new Blob([new Uint8Array(rawBytesRef.current)], {
             type: entry.mimeType || 'audio/mpeg',
           });
@@ -1431,13 +1529,8 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           audioBlobUrlRef.current = url;
           el.src = url;
         } else {
-          const nativeUrl = getNativeMediaUrl(entry);
-          if (nativeUrl) {
-            el.src = nativeUrl;
-          } else {
-            onNotify('Source audio introuvable.');
-            return;
-          }
+          onNotify('Source audio introuvable.');
+          return;
         }
       }
       await el.play();
@@ -1446,6 +1539,34 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       setIsPlaying(false);
       onNotify(err instanceof Error ? err.message : 'Lecture impossible sur cette piste.');
     }
+  };
+
+  const handleAudioError = async () => {
+    const el = audioRef.current;
+    if (
+      el &&
+      isNativeAndroid &&
+      rawBytesRef.current &&
+      el.src &&
+      !el.src.startsWith('blob:')
+    ) {
+      const blob = new Blob([new Uint8Array(rawBytesRef.current)], {
+        type: selectedEntryRef.current?.mimeType || 'audio/mpeg',
+      });
+      const fallbackUrl = URL.createObjectURL(blob);
+      audioBlobUrlRef.current = fallbackUrl;
+      el.src = fallbackUrl;
+      try {
+        await el.play();
+        setIsPlaying(true);
+        return;
+      } catch {
+        URL.revokeObjectURL(fallbackUrl);
+        audioBlobUrlRef.current = null;
+      }
+    }
+    setIsPlaying(false);
+    onNotify('Impossible de lire ou de déplacer la lecture sur cette piste audio.');
   };
 
   const importSelectedAudioFiles = useCallback(
@@ -1628,8 +1749,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       <audio
         ref={audioRef}
         onTimeUpdate={(e) => setAudioCurrentSec(e.currentTarget.currentTime || 0)}
-        onLoadedMetadata={(e) => setAudioDurationSec(e.currentTarget.duration || 0)}
+        onLoadedMetadata={(e) => {
+          const duration = e.currentTarget.duration;
+          setAudioDurationSec(Number.isFinite(duration) ? duration : 0);
+        }}
+        onDurationChange={(e) => {
+          const duration = e.currentTarget.duration;
+          if (Number.isFinite(duration)) setAudioDurationSec(duration);
+        }}
         onEnded={() => setIsPlaying(false)}
+        onError={() => void handleAudioError()}
+        preload="metadata"
+        playsInline
         className="hidden"
       />
 
@@ -2383,10 +2514,20 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                         <>
                           <button
                             type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(meta.lyrics).catch(() => {});
-                              onNotify('Paroles copiées.');
-                            }}
+                            onClick={() => void (async () => {
+                              try {
+                                if (isNativeAndroid) {
+                                  await PivotDeviceSync.writeClipboardText({ text: meta.lyrics });
+                                } else if (navigator.clipboard?.writeText) {
+                                  await navigator.clipboard.writeText(meta.lyrics);
+                                } else {
+                                  throw new Error('Presse-papiers indisponible.');
+                                }
+                                onNotify('Paroles copiées.');
+                              } catch (err) {
+                                onNotify(err instanceof Error ? err.message : 'Impossible de copier les paroles.');
+                              }
+                            })()}
                             className="h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1"
                           >
                             <Copy className="w-3 h-3" />
