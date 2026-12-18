@@ -133,6 +133,9 @@ export interface PivotDeviceSyncPlugin {
     path?: string;
     uri?: string;
   }): Promise<{ dataBase64: string; size: number }>;
+  checkDeviceFilesExist?(options: {
+    items: Array<{ id: string; path?: string; uri?: string }>;
+  }): Promise<{ missingIds: string[] }>;
   getAudioCoverArt(options: {
     path?: string;
     uri?: string;

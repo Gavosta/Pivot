@@ -741,6 +741,21 @@ export async function statDesktopPaths(paths: string[]): Promise<DesktopFsItem[]
   return Array.isArray(json.items) ? json.items : [];
 }
 
+export async function checkAndroidFilesExist(
+  items: Array<{ id: string; path?: string; uri?: string }>
+): Promise<string[]> {
+  if (!Capacitor.isNativePlatform() || items.length === 0) return [];
+  try {
+    if (typeof PivotDeviceSync.checkDeviceFilesExist !== 'function') {
+      return [];
+    }
+    const res = await PivotDeviceSync.checkDeviceFilesExist({ items });
+    return Array.isArray(res?.missingIds) ? res.missingIds : [];
+  } catch {
+    return [];
+  }
+}
+
 export function getDesktopFileStreamUrl(filePath: string): string {
   const qs = new URLSearchParams({ path: filePath });
   return `/__pivot_desktop/fs/read?${qs.toString()}`;

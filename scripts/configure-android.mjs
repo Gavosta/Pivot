@@ -249,6 +249,7 @@ import android.app.PendingIntent;
 import android.app.RecoverableSecurityException;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
+import android.content.res.AssetFileDescriptor;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.ClipData;
@@ -1433,6 +1434,77 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject("Erreur lecture fichier mobile : " + ex.getMessage());
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void checkDeviceFilesExist(PluginCall call) {
+        JSArray items = call.getArray("items");
+        new Thread(() -> {
+            JSArray missingIds = new JSArray();
+            try {
+                boolean canVerifyPath = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager());
+                if (items != null) {
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.optJSONObject(i);
+                        if (item == null) continue;
+                        String id = item.optString("id", "");
+                        if (id.isEmpty()) continue;
+                        String path = item.optString("path", "");
+                        String uriStr = item.optString("uri", "");
+
+                        boolean confirmedExists = false;
+                        boolean confirmedMissing = false;
+
+                        if (uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
+                            AssetFileDescriptor afd = null;
+                            try {
+                                afd = getContext().getContentResolver().openAssetFileDescriptor(Uri.parse(uriStr), "r");
+                                if (afd != null) {
+                                    confirmedExists = true;
+                                } else {
+                                    confirmedMissing = true;
+                                }
+                            } catch (java.io.FileNotFoundException fnf) {
+                                confirmedMissing = true;
+                            } catch (SecurityException se) {
+                                // Cannot verify URI due to permission; fall back to path check if allowed
+                            } catch (Exception ignored) {
+                                // Unknown error; avoid false deletion unless path proves missing
+                            } finally {
+                                if (afd != null) {
+                                    try { afd.close(); } catch (Exception ignored) {}
+                                }
+                            }
+                        }
+
+                        if (!confirmedExists && path != null && !path.isEmpty() && canVerifyPath) {
+                            try {
+                                File f = new File(path);
+                                if (f.exists() && f.isFile()) {
+                                    confirmedExists = true;
+                                    confirmedMissing = false;
+                                } else {
+                                    confirmedMissing = true;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+
+                        if (!confirmedExists && confirmedMissing) {
+                            missingIds.put(id);
+                        }
+                    }
+                }
+                JSObject res = new JSObject();
+                res.put("missingIds", missingIds);
+                call.resolve(res);
+            } catch (Exception ex) {
+                JSObject res = new JSObject();
+                res.put("missingIds", new JSArray());
+                call.resolve(res);
             }
         }).start();
     }

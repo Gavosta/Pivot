@@ -154,6 +154,26 @@ function idbDelete(storeName: string, key: string): Promise<void> {
   );
 }
 
+export function listExistingBlobIds(): Promise<Set<string>> {
+  return openDatabase().then(
+    (db) =>
+      new Promise((resolve) => {
+        try {
+          const tx = db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').getAllKeys();
+          req.onsuccess = () => {
+            const keys = Array.isArray(req.result) ? req.result : [];
+            resolve(new Set(keys.map((k) => String(k))));
+          };
+          req.onerror = () => resolve(new Set());
+        } catch {
+          resolve(new Set());
+        }
+      })
+  );
+}
+
+
 export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
   const lower = name.toLowerCase();
   if (lower.endsWith('.pdf') || mimeType === 'application/pdf') return 'pdf';
@@ -2190,6 +2210,22 @@ export async function removeSyncedEntriesByDevicePaths(options: {
     }
   }
 
+  if (removed > 0) {
+    schedulePersistentBackup(100);
+  }
+  return removed;
+}
+
+export async function removeEntriesByIds(ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  let removed = 0;
+  for (const id of ids) {
+    const existing = await idbGetOne<FileEntry>('files', id).catch(() => null);
+    if (!existing || existing.isSystem) continue;
+    await idbDelete('files', id).catch(() => {});
+    await idbDelete('blobs', id).catch(() => {});
+    removed += 1;
+  }
   if (removed > 0) {
     schedulePersistentBackup(100);
   }

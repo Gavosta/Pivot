@@ -78,10 +78,13 @@ import {
   joinDesktopFsPath,
   type MoveDestination,
   listAllFiles,
+  listExistingBlobIds,
   listNetworkConnections,
   listSavedSignatures,
   moveEntriesToDestination,
   permanentlyDeleteMultipleFiles,
+  removeEntriesByIds,
+  removeSyncedEntriesByDevicePaths,
   renameFileEntry,
   restoreFileEntry,
   saveBytesToDestination,
@@ -92,6 +95,7 @@ import {
   updateFileBlob,
 } from './services/fileStore';
 import {
+  checkAndroidFilesExist,
   copyDesktopPaths,
   copyToDesktopDragStaging,
   calculateDesktopFolderSizes,
@@ -347,6 +351,25 @@ export default function App() {
         });
         return next.length === previous.length ? previous : next;
       });
+      setFiles((previous) => {
+        if (previous.length === 0) return previous;
+        const next = previous.filter((entry) => {
+          if (entry.isSystem) return true;
+          if (entry.deviceUri && uriSet.has(entry.deviceUri)) return false;
+          if (entry.devicePath) {
+            const norm = entry.devicePath
+              .replace(/\\/g, '/')
+              .replace(/\/+$/, '')
+              .toLowerCase();
+            if (pathSet.has(norm)) return false;
+            if (isDir && normPaths.some((dir) => norm.startsWith(`${dir}/`))) {
+              return false;
+            }
+          }
+          return true;
+        });
+        return next.length === previous.length ? previous : next;
+      });
     };
     window.addEventListener('pivot:device-paths-deleted', handleDeletedDevicePaths);
     return () => {
@@ -354,9 +377,27 @@ export default function App() {
     };
   }, []);
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [unavailableRecentIds, setUnavailableRecentIds] = useState<Set<string>>(() => new Set());
+  const [localBlobIds, setLocalBlobIds] = useState<Set<string> | null>(null);
+  const lastVerifiedRecentKeyRef = useRef<string>('');
   const [signatures, setSignatures] = useState<SavedSignature[]>([]);
   const [networks, setNetworks] = useState<NetworkConnection[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const markEntriesUnavailable = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    setUnavailableRecentIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [sortField, setSortField] = useState<SortField>(() => {
@@ -984,11 +1025,24 @@ export default function App() {
   }, []);
 
   const refreshData = useCallback(async () => {
-    const [allFiles, allSigs, allNets] = await Promise.all([
+    const [allFiles, existingBlobIds, allSigs, allNets] = await Promise.all([
       listAllFiles(),
+      listExistingBlobIds(),
       listSavedSignatures(),
       listNetworkConnections(),
     ]);
+    setLocalBlobIds(existingBlobIds);
+    const liveFileIds = new Set(allFiles.map((f) => f.id));
+    setUnavailableRecentIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (liveFileIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
 
     let maxMod = 0;
     let totalSize = 0;
@@ -1125,6 +1179,7 @@ export default function App() {
           if (summary.storageStats) {
             setStorageStats(summary.storageStats);
           }
+          lastVerifiedRecentKeyRef.current = '';
           await refreshData();
           if (!opts.silent) {
             notify(summary.message);
@@ -1173,6 +1228,7 @@ export default function App() {
               // Ignore transient stat errors
             }
           }
+          lastVerifiedRecentKeyRef.current = '';
           await refreshData();
           if (!opts.silent) {
             notify(summary.message);
@@ -1640,15 +1696,46 @@ export default function App() {
       return;
     }
     let bytes = await getFileBlob(entry.id);
-    if (
-      !bytes &&
-      getNativeMediaUrl(entry) &&
-      (entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'audio')
-    ) {
+    const isMediaEntry =
+      entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'audio';
+    if (!bytes && entry.source === 'desktop-device' && entry.devicePath && isElectronDesktop()) {
+      try {
+        const existing = await statDesktopPaths([entry.devicePath]);
+        if (existing.length === 0) {
+          markEntriesUnavailable([entry.id]);
+          await removeSyncedEntriesByDevicePaths({
+            paths: [entry.devicePath],
+            source: 'desktop-device',
+          }).catch(() => {});
+          void refreshData();
+          notify('Ce fichier n’est plus disponible sur l’appareil.');
+          return;
+        }
+      } catch {
+        // Ignore transient stat errors
+      }
+    } else if (!bytes && entry.source === 'android-device' && isNativeAndroidDevice()) {
+      const missingIds = await checkAndroidFilesExist([
+        { id: entry.id, path: entry.devicePath, uri: entry.deviceUri },
+      ]);
+      if (missingIds.includes(entry.id)) {
+        markEntriesUnavailable([entry.id]);
+        await removeEntriesByIds([entry.id]).catch(() => {});
+        void refreshData();
+        notify('Ce fichier n’est plus disponible sur l’appareil.');
+        return;
+      }
+    }
+    if (!bytes && getNativeMediaUrl(entry) && isMediaEntry) {
       bytes = new Uint8Array(0);
     }
     if (!bytes) {
-      notify('Contenu du fichier introuvable sur l’appareil.');
+      markEntriesUnavailable([entry.id]);
+      if (!entry.isSystem) {
+        await removeEntriesByIds([entry.id]).catch(() => {});
+        void refreshData();
+      }
+      notify('Ce fichier n’est plus disponible sur l’appareil.');
       return;
     }
     if (entry.kind === 'pdf') {
@@ -1667,7 +1754,7 @@ export default function App() {
     } else {
       setActivePreview({ entry, bytes });
     }
-  }, [notify]);
+  }, [markEntriesUnavailable, notify, refreshData]);
 
   const clearHoldTimer = useCallback(() => {
     if (holdTimerRef.current !== null) {
@@ -3994,6 +4081,37 @@ export default function App() {
     []
   );
 
+  const validSyncRootIds = useMemo(
+    () => new Set(linkedWebFolders.map((r) => r.id)),
+    [linkedWebFolders]
+  );
+
+  const isRecentEntryAvailable = useCallback(
+    (f: FileEntry): boolean => {
+      if (unavailableRecentIds.has(f.id)) return false;
+      const isDesktopEntry =
+        f.source === 'desktop-device' || f.id.startsWith('desktop-fs::');
+      if (isDesktopEntry) {
+        return isElectronDesktop() && Boolean(f.devicePath);
+      }
+      const isAndroidEntry =
+        f.source === 'android-device' || f.id.startsWith('mobile-fs::');
+      if (isAndroidEntry) {
+        return isNativeAndroidDevice() && Boolean(f.devicePath || f.deviceUri);
+      }
+      if (f.source === 'folder-sync') {
+        return Boolean(f.syncRootId && validSyncRootIds.has(f.syncRootId));
+      }
+      if (f.source === 'local' || !f.source) {
+        if (localBlobIds !== null && !localBlobIds.has(f.id)) {
+          return false;
+        }
+      }
+      return true;
+    },
+    [localBlobIds, unavailableRecentIds, validSyncRootIds]
+  );
+
   const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
     const childCounts = new Map<string, number>();
     const stats = {
@@ -4031,8 +4149,10 @@ export default function App() {
       if (f.kind === 'folder') continue;
       if (isCrucialDeviceOrSystemFile(f)) continue;
 
-      stats.recentCount += 1;
-      previewCandidates.push(f);
+      if (isRecentEntryAvailable(f)) {
+        stats.recentCount += 1;
+        previewCandidates.push(f);
+      }
 
       if (f.kind === 'image') {
         stats.imagesCount += 1;
@@ -4058,7 +4178,102 @@ export default function App() {
       categoryStats: stats,
       recentPreviewItems: previewCandidates.slice(0, 80),
     };
-  }, [files]);
+  }, [files, isRecentEntryAvailable]);
+
+  // Verify existence of top recent device files on Windows & Android so unavailable files disappear immediately from Récents
+  useEffect(() => {
+    const isViewingRecents =
+      activeTab === 'local' ||
+      (browseView.kind === 'category' && browseView.category === 'recent');
+    if (!isViewingRecents) return;
+    if (!isElectronDesktop() && !isNativeAndroidDevice()) return;
+
+    const candidates = files
+      .filter(
+        (f) =>
+          !f.trashed &&
+          f.kind !== 'folder' &&
+          !isHiddenIniFilename(f.name) &&
+          !isCrucialDeviceOrSystemFile(f) &&
+          isRecentEntryAvailable(f)
+      )
+      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .slice(0, 150);
+
+    if (candidates.length === 0) return;
+
+    const verifyKey = candidates
+      .map((c) => `${c.id}:${c.modifiedAt}:${c.devicePath || ''}`)
+      .join('|');
+    if (verifyKey === lastVerifiedRecentKeyRef.current) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      lastVerifiedRecentKeyRef.current = verifyKey;
+
+      if (isElectronDesktop()) {
+        const desktopCandidates = candidates.filter(
+          (f) =>
+            (f.source === 'desktop-device' || f.id.startsWith('desktop-fs::')) &&
+            Boolean(f.devicePath)
+        );
+        const paths = desktopCandidates.map((f) => f.devicePath!);
+        if (paths.length === 0) return;
+        try {
+          const existingItems = await statDesktopPaths(paths);
+          if (cancelled) return;
+          const existingNormSet = new Set(
+            existingItems.map((it) =>
+              it.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+            )
+          );
+          const missingEntries = desktopCandidates.filter((f) => {
+            const norm = (f.devicePath || '')
+              .replace(/\\/g, '/')
+              .replace(/\/+$/, '')
+              .toLowerCase();
+            return norm && !existingNormSet.has(norm);
+          });
+          if (missingEntries.length > 0) {
+            markEntriesUnavailable(missingEntries.map((m) => m.id));
+            await removeSyncedEntriesByDevicePaths({
+              paths: missingEntries
+                .map((m) => m.devicePath)
+                .filter((p): p is string => Boolean(p)),
+              source: 'desktop-device',
+            }).catch(() => {});
+            if (!cancelled) void refreshData();
+          }
+        } catch {
+          // Ignore transient stat error
+        }
+      } else if (isNativeAndroidDevice()) {
+        const androidCandidates = candidates.filter(
+          (f) =>
+            (f.source === 'android-device' || f.id.startsWith('mobile-fs::')) &&
+            Boolean(f.devicePath || f.deviceUri)
+        );
+        if (androidCandidates.length === 0) return;
+        const missingIds = await checkAndroidFilesExist(
+          androidCandidates.map((f) => ({
+            id: f.id,
+            path: f.devicePath,
+            uri: f.deviceUri,
+          }))
+        );
+        if (cancelled || missingIds.length === 0) return;
+        markEntriesUnavailable(missingIds);
+        await removeEntriesByIds(missingIds).catch(() => {});
+        if (!cancelled) void refreshData();
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeTab, browseView, files, isRecentEntryAvailable, markEntriesUnavailable, refreshData]);
 
   const { photoFolderCounts, folderNameById } = useMemo(() => {
     const idNameMap = new Map<string, string>();
@@ -4166,7 +4381,9 @@ export default function App() {
             (f) =>
               !f.trashed &&
               f.kind !== 'folder' &&
-              !isCrucialDeviceOrSystemFile(f)
+              !isHiddenIniFilename(f.name) &&
+              !isCrucialDeviceOrSystemFile(f) &&
+              isRecentEntryAvailable(f)
           )
           .sort((a, b) => b.modifiedAt - a.modifiedAt)
           .slice(0, 150);
@@ -4183,7 +4400,7 @@ export default function App() {
       if (sortField === 'kind') return a.kind.localeCompare(b.kind) * factor;
       return (a.modifiedAt - b.modifiedAt) * factor;
     });
-  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById]);
+  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById, isRecentEntryAvailable]);
 
   useEffect(() => {
     setVisibleLimit(60);
