@@ -1006,7 +1006,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         int limit
     ) {
         ContentResolver resolver = getContext().getContentResolver();
-        String[] projection = Build.VERSION.SDK_INT >= 29
+        String[] projection = Build.VERSION.SDK_INT >= 30
             ? new String[] {
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -1014,7 +1014,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.MIME_TYPE,
-                MediaStore.MediaColumns.DATE_MODIFIED
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.IS_TRASHED,
+                MediaStore.MediaColumns.IS_PENDING
+            }
+            : Build.VERSION.SDK_INT >= 29
+            ? new String[] {
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.IS_PENDING
             }
             : new String[] {
                 MediaStore.MediaColumns._ID,
@@ -1024,6 +1037,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 MediaStore.MediaColumns.MIME_TYPE,
                 MediaStore.MediaColumns.DATE_MODIFIED
             };
+        boolean canVerifyExistence = Build.VERSION.SDK_INT < 29
+            || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
         String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
         try (Cursor cursor = resolver.query(collection, projection, null, null, sortOrder)) {
             if (cursor == null) return;
@@ -1036,8 +1051,16 @@ public class PivotDeviceSyncPlugin extends Plugin {
             int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
             int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
             int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+            int trashedCol = Build.VERSION.SDK_INT >= 30
+                ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
+                : -1;
+            int pendingCol = Build.VERSION.SDK_INT >= 29
+                ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                : -1;
 
             while (cursor.moveToNext() && out.length() < limit) {
+                if (trashedCol >= 0 && cursor.getInt(trashedCol) != 0) continue;
+                if (pendingCol >= 0 && cursor.getInt(pendingCol) != 0) continue;
                 String path = dataCol >= 0 ? cursor.getString(dataCol) : null;
                 String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
@@ -1054,7 +1077,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 if (path != null && !path.isEmpty()) {
                     if (path.contains("/.")) continue;
                     File fCheck = new File(path);
-                    if (fCheck.exists() && fCheck.isDirectory()) continue;
+                    if (fCheck.exists()) {
+                        if (fCheck.isDirectory()) continue;
+                    } else if (canVerifyExistence) {
+                        continue;
+                    }
                 }
                 if (relPath != null && (relPath.startsWith(".") || relPath.contains("/."))) continue;
                 if (forcedKind == null) {
@@ -1650,13 +1677,21 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private void removeMediaStoreEntryForPath(String absPath) {
         if (absPath == null || absPath.isEmpty()) return;
-        try {
-            getContext().getContentResolver().delete(
-                MediaStore.Files.getContentUri("external"),
-                MediaStore.MediaColumns.DATA + "=?",
-                new String[] { absPath }
-            );
-        } catch (Exception ignored) {
+        ContentResolver resolver = getContext().getContentResolver();
+        List<Uri> collections = new ArrayList<>();
+        collections.add(MediaStore.Files.getContentUri("external"));
+        collections.add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+        collections.add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
+        collections.add(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI);
+        if (Build.VERSION.SDK_INT >= 29) {
+            collections.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI);
+        }
+        String[] args = new String[] { absPath };
+        for (Uri col : collections) {
+            try {
+                resolver.delete(col, MediaStore.MediaColumns.DATA + "=?", args);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -1800,35 +1835,45 @@ public class PivotDeviceSyncPlugin extends Plugin {
         new Thread(() -> {
             boolean deleted = false;
             boolean needsAllFilesAccess = false;
+            boolean fileAlreadyMissing = false;
+            boolean canVerifyExistence = Build.VERSION.SDK_INT < 29
+                || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
             List<String> scannedPaths = new ArrayList<>();
             if (path != null && !path.isEmpty()) {
                 try {
                     File f = new File(path);
                     if (f.exists()) {
                         deleted = deleteFileOrDirRecursive(f, scannedPaths);
+                    } else if (canVerifyExistence) {
+                        fileAlreadyMissing = true;
+                        deleted = true;
                     }
                 } catch (Exception ignored) {
                 }
             }
-            if (!deleted && uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
+            if ((!deleted || fileAlreadyMissing) && uriStr != null && !uriStr.isEmpty() && uriStr.startsWith("content://")) {
                 Uri parsedUri = Uri.parse(uriStr);
                 try {
                     if (DocumentsContract.isDocumentUri(getContext(), parsedUri)) {
-                        deleted = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                        boolean docDel = DocumentsContract.deleteDocument(getContext().getContentResolver(), parsedUri);
+                        if (docDel) deleted = true;
                     }
                 } catch (Exception ignored) {
                 }
-                if (!deleted) {
+                if (!deleted || fileAlreadyMissing) {
                     try {
                         int count = getContext().getContentResolver().delete(parsedUri, null, null);
                         if (count > 0) deleted = true;
                     } catch (SecurityException secEx) {
-                        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                        if (!fileAlreadyMissing && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
                             needsAllFilesAccess = true;
                         }
                     } catch (Exception ignored) {
                     }
                 }
+            }
+            if (path != null && !path.isEmpty() && (deleted || fileAlreadyMissing)) {
+                removeMediaStoreEntryForPath(path);
             }
             if (!deleted && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
                 needsAllFilesAccess = true;
@@ -1970,7 +2015,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= 29) {
             collections.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI);
         }
-        String[] projection = Build.VERSION.SDK_INT >= 29
+        String[] projection = Build.VERSION.SDK_INT >= 30
             ? new String[] {
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -1978,7 +2023,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.MIME_TYPE,
-                MediaStore.MediaColumns.DATE_MODIFIED
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.IS_TRASHED,
+                MediaStore.MediaColumns.IS_PENDING
+            }
+            : Build.VERSION.SDK_INT >= 29
+            ? new String[] {
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.IS_PENDING
             }
             : new String[] {
                 MediaStore.MediaColumns._ID,
@@ -1988,6 +2046,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 MediaStore.MediaColumns.MIME_TYPE,
                 MediaStore.MediaColumns.DATE_MODIFIED
             };
+        boolean canVerifyExistence = Build.VERSION.SDK_INT < 29
+            || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
 
         for (Uri colUri : collections) {
             try (Cursor cursor = resolver.query(colUri, projection, null, null, null)) {
@@ -2001,11 +2061,20 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
                 int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
                 int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                int trashedCol = Build.VERSION.SDK_INT >= 30
+                    ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
+                    : -1;
+                int pendingCol = Build.VERSION.SDK_INT >= 29
+                    ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    : -1;
 
                 while (cursor.moveToNext()) {
+                    if (trashedCol >= 0 && cursor.getInt(trashedCol) != 0) continue;
+                    if (pendingCol >= 0 && cursor.getInt(pendingCol) != 0) continue;
                     String dataPath = dataCol >= 0 ? cursor.getString(dataCol) : null;
-                    if (dataPath != null && !dataPath.isEmpty() && !dataPath.startsWith(rootAbs + "/")) {
-                        continue;
+                    if (dataPath != null && !dataPath.isEmpty()) {
+                        if (!dataPath.startsWith(rootAbs + "/")) continue;
+                        if (canVerifyExistence && !new File(dataPath).exists()) continue;
                     }
                     String relDir = relCol >= 0 ? cursor.getString(relCol) : null;
                     if (relDir != null) {
@@ -7179,6 +7248,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     }
                     File target = new File(path);
                     if (!target.exists()) {
+                        removeMediaStoreEntryForPath(path);
                         deletedCount++;
                         freedBytes += Math.max(0L, declaredSize);
                         continue;
@@ -7195,6 +7265,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         } else {
                             long realLen = target.length();
                             if (target.delete()) {
+                                removeMediaStoreEntryForPath(path);
                                 deletedCount++;
                                 freedBytes += realLen > 0 ? realLen : Math.max(0L, declaredSize);
                                 scanPaths.add(path);
@@ -8107,9 +8178,12 @@ public class PivotWifiShareService extends Service {
 
     private static void queryMediaStore(Context ctx, Uri collection, String forcedKind, JSArray out, Set<String> seenKeys, int limit) {
         ContentResolver resolver = ctx.getContentResolver();
-        String[] projection = Build.VERSION.SDK_INT >= 29
-            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED }
+        String[] projection = Build.VERSION.SDK_INT >= 30
+            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.IS_TRASHED, MediaStore.MediaColumns.IS_PENDING }
+            : Build.VERSION.SDK_INT >= 29
+            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.IS_PENDING }
             : new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED };
+        boolean canVerifyExistence = Build.VERSION.SDK_INT < 29 || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
         try (Cursor cursor = resolver.query(collection, projection, null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
             if (cursor == null) return;
             int idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID);
@@ -8119,7 +8193,11 @@ public class PivotWifiShareService extends Service {
             int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
             int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
             int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+            int trashedCol = Build.VERSION.SDK_INT >= 30 ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED) : -1;
+            int pendingCol = Build.VERSION.SDK_INT >= 29 ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) : -1;
             while (cursor.moveToNext() && out.length() < limit) {
+                if (trashedCol >= 0 && cursor.getInt(trashedCol) != 0) continue;
+                if (pendingCol >= 0 && cursor.getInt(pendingCol) != 0) continue;
                 String path = dataCol >= 0 ? cursor.getString(dataCol) : null;
                 String relPath = relCol >= 0 ? cursor.getString(relCol) : null;
                 String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
@@ -8131,7 +8209,11 @@ public class PivotWifiShareService extends Service {
                 if (path != null && !path.isEmpty()) {
                     if (path.contains("/.")) continue;
                     File fCheck = new File(path);
-                    if (fCheck.exists() && fCheck.isDirectory()) continue;
+                    if (fCheck.exists()) {
+                        if (fCheck.isDirectory()) continue;
+                    } else if (canVerifyExistence) {
+                        continue;
+                    }
                 }
                 if (relPath != null && (relPath.startsWith(".") || relPath.contains("/."))) continue;
                 if (forcedKind == null) {
@@ -8276,9 +8358,12 @@ public class PivotWifiShareService extends Service {
         List<Uri> collections = new ArrayList<>();
         collections.add(MediaStore.Files.getContentUri("external"));
         if (Build.VERSION.SDK_INT >= 29) collections.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI);
-        String[] projection = Build.VERSION.SDK_INT >= 29
-            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED }
+        String[] projection = Build.VERSION.SDK_INT >= 30
+            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.IS_TRASHED, MediaStore.MediaColumns.IS_PENDING }
+            : Build.VERSION.SDK_INT >= 29
+            ? new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.IS_PENDING }
             : new String[] { MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED };
+        boolean canVerifyExistence = Build.VERSION.SDK_INT < 29 || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
         for (Uri colUri : collections) {
             try (Cursor cursor = resolver.query(colUri, projection, null, null, null)) {
                 if (cursor == null) continue;
@@ -8289,9 +8374,16 @@ public class PivotWifiShareService extends Service {
                 int sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
                 int mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
                 int modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                int trashedCol = Build.VERSION.SDK_INT >= 30 ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED) : -1;
+                int pendingCol = Build.VERSION.SDK_INT >= 29 ? cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) : -1;
                 while (cursor.moveToNext()) {
+                    if (trashedCol >= 0 && cursor.getInt(trashedCol) != 0) continue;
+                    if (pendingCol >= 0 && cursor.getInt(pendingCol) != 0) continue;
                     String dataPath = dataCol >= 0 ? cursor.getString(dataCol) : null;
-                    if (dataPath != null && !dataPath.isEmpty() && !dataPath.startsWith(rootAbs + "/")) continue;
+                    if (dataPath != null && !dataPath.isEmpty()) {
+                        if (!dataPath.startsWith(rootAbs + "/")) continue;
+                        if (canVerifyExistence && !new File(dataPath).exists()) continue;
+                    }
                     String relDir = relCol >= 0 ? cursor.getString(relCol) : null;
                     if (relDir != null) relDir = relDir.replace('\\\\', '/').replaceAll("^/+|/+$", "");
                     if ((relDir == null || relDir.isEmpty()) && dataPath != null && dataPath.startsWith(rootAbs + "/")) {
@@ -8600,7 +8692,17 @@ public class PivotWifiShareService extends Service {
                         File targetFile = new File(path);
                         if (targetFile.exists()) {
                             deleted = targetFile.delete();
-                            if (deleted) MediaScannerConnection.scanFile(ctx, new String[] { targetFile.getAbsolutePath() }, null, null);
+                            if (deleted) {
+                                try {
+                                    ctx.getContentResolver().delete(MediaStore.Files.getContentUri("external"), MediaStore.MediaColumns.DATA + "=?", new String[] { targetFile.getAbsolutePath() });
+                                } catch (Exception ignored) {}
+                                MediaScannerConnection.scanFile(ctx, new String[] { targetFile.getAbsolutePath() }, null, null);
+                            }
+                        } else if (Build.VERSION.SDK_INT < 29 || (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager())) {
+                            deleted = true;
+                            try {
+                                ctx.getContentResolver().delete(MediaStore.Files.getContentUri("external"), MediaStore.MediaColumns.DATA + "=?", new String[] { path });
+                            } catch (Exception ignored) {}
                         }
                     }
                     if (!deleted && uriStr != null && uriStr.startsWith("content://")) {

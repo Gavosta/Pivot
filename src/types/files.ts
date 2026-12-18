@@ -257,7 +257,6 @@ export type ExplorerTab =
   | 'local'
   | 'library'
   | 'audio_edit'
-  | 'sync'
   | 'network'
   | 'tailscale';
 

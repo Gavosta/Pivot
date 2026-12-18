@@ -21,6 +21,7 @@ import {
   isHiddenIniFilename,
   listSyncRoots,
   permanentlyDeleteMultipleFiles,
+  removeSyncedEntriesByDevicePaths,
   saveSyncRoot,
   uint8ToBase64,
   upsertSyncedEntries,
@@ -350,12 +351,16 @@ export async function syncAndroidDevice(options: {
     cachedApps.length === 0 ||
     nowTs - lastAppsFetchAt > APPS_CACHE_TTL_MS;
 
+  let scanSucceeded = true;
   const [scanRes, appsRes] = await Promise.all([
-    PivotDeviceSync.scanDeviceFiles().catch(() => ({
-      files: [] as ScannedDeviceFile[],
-      total: 0,
-      allFilesAccess: status.allFilesAccess,
-    })),
+    PivotDeviceSync.scanDeviceFiles().catch(() => {
+      scanSucceeded = false;
+      return {
+        files: [] as ScannedDeviceFile[],
+        total: 0,
+        allFilesAccess: status.allFilesAccess,
+      };
+    }),
     shouldFetchApps
       ? PivotDeviceSync.listInstalledApps().catch(() => ({
           apps: cachedApps,
@@ -393,7 +398,9 @@ export async function syncAndroidDevice(options: {
     })
     .filter((entry) => !isCrucialDeviceOrSystemFile(entry));
 
-  await upsertSyncedEntries(mappedEntries, undefined, 'android-device');
+  if (scanSucceeded) {
+    await upsertSyncedEntries(mappedEntries, undefined, 'android-device');
+  }
 
   const apps = [...(appsRes.apps || [])].sort((a, b) =>
     a.name.localeCompare(b.name, 'fr')
@@ -876,6 +883,19 @@ export async function renameDesktopPath(
   }
 }
 
+function emitDeletedDevicePathsEvent(detail: {
+  paths?: string[];
+  uris?: string[];
+  isDirectory?: boolean;
+}) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent('pivot:device-paths-deleted', { detail }));
+  } catch {
+    // Ignore event dispatch errors
+  }
+}
+
 export async function deleteDesktopPath(
   targetPath: string,
   isDirectory: boolean,
@@ -894,6 +914,12 @@ export async function deleteDesktopPath(
   if (!res.ok || json.error) {
     throw new Error(json.error || 'Impossible de supprimer cet élément.');
   }
+  await removeSyncedEntriesByDevicePaths({
+    paths: [targetPath],
+    isDirectory,
+    source: 'desktop-device',
+  }).catch(() => {});
+  emitDeletedDevicePathsEvent({ paths: [targetPath], isDirectory });
 }
 
 export async function copyDesktopPaths(
@@ -1073,7 +1099,21 @@ export async function deleteMobilePath(options: {
   if (!Capacitor.isNativePlatform()) {
     return { deleted: false };
   }
-  return PivotDeviceSync.deleteDeviceFile(options);
+  const res = await PivotDeviceSync.deleteDeviceFile(options);
+  if (res?.deleted) {
+    await removeSyncedEntriesByDevicePaths({
+      paths: options.path ? [options.path] : [],
+      uris: options.uri ? [options.uri] : [],
+      isDirectory: true,
+      source: 'android-device',
+    }).catch(() => {});
+    emitDeletedDevicePathsEvent({
+      paths: options.path ? [options.path] : [],
+      uris: options.uri ? [options.uri] : [],
+      isDirectory: true,
+    });
+  }
+  return res;
 }
 
 export async function readMobileFileBytes(options: {
@@ -1425,6 +1465,15 @@ export async function executeDeepStorageClean(
       failedCount += Number(json.failedCount || 0);
       freedBytes += Number(json.freedBytes || 0);
       if (Array.isArray(json.errors)) errors.push(...json.errors);
+      if (Number(json.deletedCount || 0) > 0) {
+        const winPaths = windowsItems.map((it) => it.path).filter(Boolean);
+        await removeSyncedEntriesByDevicePaths({
+          paths: winPaths,
+          isDirectory: true,
+          source: 'desktop-device',
+        }).catch(() => {});
+        emitDeletedDevicePathsEvent({ paths: winPaths, isDirectory: true });
+      }
     }
   }
 
@@ -1440,6 +1489,15 @@ export async function executeDeepStorageClean(
     failedCount += Number(nativeRes.failedCount || 0);
     freedBytes += Number(nativeRes.freedBytes || 0);
     if (Array.isArray(nativeRes.errors)) errors.push(...nativeRes.errors);
+    if (Number(nativeRes.deletedCount || 0) > 0) {
+      const androidPaths = androidItems.map((it) => it.path).filter(Boolean);
+      await removeSyncedEntriesByDevicePaths({
+        paths: androidPaths,
+        isDirectory: true,
+        source: 'android-device',
+      }).catch(() => {});
+      emitDeletedDevicePathsEvent({ paths: androidPaths, isDirectory: true });
+    }
   }
 
   return {

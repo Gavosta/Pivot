@@ -1466,6 +1466,7 @@ export async function moveEntriesToDestination(
           }
           if (childFailures === 0) {
             await idbDelete('files', entry.id);
+            schedulePersistentBackup(100);
           }
           movedCount += 1;
           onProgress?.({ items: 1, currentName: entry.name });
@@ -1487,6 +1488,7 @@ export async function moveEntriesToDestination(
           }
           await idbDelete('blobs', entry.id).catch(() => {});
           await idbDelete('files', entry.id);
+          schedulePersistentBackup(100);
           movedCount += 1;
           onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
           continue;
@@ -1502,6 +1504,7 @@ export async function moveEntriesToDestination(
         if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
         await idbDelete('blobs', entry.id).catch(() => {});
         await idbDelete('files', entry.id);
+        schedulePersistentBackup(100);
         movedCount += 1;
         onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
       } catch {
@@ -2127,11 +2130,70 @@ export async function permanentlyDeleteFile(
     if (deviceDeleted || !needsAllFilesAccess) {
       await idbDelete('files', id);
       await idbDelete('blobs', id);
-      schedulePersistentBackup();
+      schedulePersistentBackup(100);
     }
   }
 
   return { deletedFromDevice: deviceDeleted, needsAllFilesAccess };
+}
+
+function normalizeComparableDevicePath(raw: string): string {
+  return String(raw || '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+export async function removeSyncedEntriesByDevicePaths(options: {
+  paths?: string[];
+  uris?: string[];
+  isDirectory?: boolean;
+  source?: 'android-device' | 'desktop-device';
+}): Promise<number> {
+  const normPaths = (options.paths || [])
+    .map(normalizeComparableDevicePath)
+    .filter(Boolean);
+  const exactUris = new Set((options.uris || []).filter(Boolean));
+  if (normPaths.length === 0 && exactUris.size === 0) return 0;
+
+  const pathSet = new Set(normPaths);
+  const checkDescendants = Boolean(options.isDirectory);
+  const all = await idbGetAll<FileEntry>('files');
+  let removed = 0;
+
+  for (const entry of all) {
+    if (entry.isSystem) continue;
+    if (options.source && entry.source !== options.source) continue;
+    let matched = false;
+    if (entry.deviceUri && exactUris.has(entry.deviceUri)) {
+      matched = true;
+    }
+    if (!matched && entry.devicePath) {
+      const entryNorm = normalizeComparableDevicePath(entry.devicePath);
+      if (entryNorm) {
+        if (pathSet.has(entryNorm)) {
+          matched = true;
+        } else if (checkDescendants) {
+          for (const dirNorm of normPaths) {
+            if (entryNorm.startsWith(`${dirNorm}/`)) {
+              matched = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (matched) {
+      await idbDelete('files', entry.id).catch(() => {});
+      await idbDelete('blobs', entry.id).catch(() => {});
+      removed += 1;
+    }
+  }
+
+  if (removed > 0) {
+    schedulePersistentBackup(100);
+  }
+  return removed;
 }
 
 export async function permanentlyDeleteMultipleFiles(

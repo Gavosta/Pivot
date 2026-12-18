@@ -88,11 +88,33 @@ const mtpReadTempCache = new Map();
 let libraryScanInFlightPromise = null;
 let cachedLibraryScanResult = null;
 let cachedLibraryScanTimestamp = 0;
-const LIBRARY_SCAN_CACHE_TTL_MS = 20000;
+let libraryScanGeneration = 0;
+const LIBRARY_SCAN_CACHE_TTL_MS = 5000;
 
 function invalidateDesktopLibraryCache() {
+  libraryScanGeneration += 1;
   cachedLibraryScanResult = null;
   cachedLibraryScanTimestamp = 0;
+}
+
+function removePathsFromWinSharedIndex(targetPaths, isDirectory = true) {
+  const list = Array.isArray(targetPaths) ? targetPaths : [targetPaths];
+  const norms = list
+    .filter((p) => typeof p === 'string' && p.trim())
+    .map((p) => path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase());
+  if (norms.length === 0 || winSharedFileIndex.size === 0) return;
+
+  for (const [id, meta] of winSharedFileIndex.entries()) {
+    const raw = meta && meta.fullPath;
+    if (!raw) continue;
+    const norm = path.resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    for (const target of norms) {
+      if (norm === target || (isDirectory && norm.startsWith(`${target}/`))) {
+        winSharedFileIndex.delete(id);
+        break;
+      }
+    }
+  }
 }
 
 function invalidateMtpTempCache(mtpPath) {
@@ -903,6 +925,7 @@ async function scanDesktopLibrary(forceRefresh = false) {
     return libraryScanInFlightPromise;
   }
 
+  const scanGen = libraryScanGeneration;
   libraryScanInFlightPromise = (async () => {
     const userFolders = getDesktopUserFolders();
     const pendingFiles = [];
@@ -981,8 +1004,10 @@ async function scanDesktopLibrary(forceRefresh = false) {
       files,
       total: files.length,
     };
-    cachedLibraryScanResult = result;
-    cachedLibraryScanTimestamp = Date.now();
+    if (scanGen === libraryScanGeneration) {
+      cachedLibraryScanResult = result;
+      cachedLibraryScanTimestamp = Date.now();
+    }
     return result;
   })().finally(() => {
     libraryScanInFlightPromise = null;
@@ -4387,6 +4412,7 @@ function startWindowsWifiShareServer(port = LAN_SHARE_PORT, onActivePort) {
           if (req.method === 'DELETE') {
             fs.unlinkSync(meta.fullPath);
             winSharedFileIndex.delete(id);
+            invalidateDesktopLibraryCache();
             res.writeHead(200, {
               ...corsHeaders,
               'Content-Type': 'application/json; charset=utf-8',
@@ -5876,6 +5902,10 @@ async function deleteWindowsDeepStorageItems(items) {
     }
   }
 
+  removePathsFromWinSharedIndex(
+    list.map((entry) => (typeof entry === 'string' ? entry : entry?.path)).filter(Boolean),
+    true
+  );
   invalidateDesktopLibraryCache();
   return { deletedCount, failedCount, freedBytes, errors };
 }
@@ -6466,6 +6496,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         normalizeDesktopPath(payload.fromPath),
         normalizeDesktopPath(payload.toPath)
       );
+      removePathsFromWinSharedIndex(normalizeDesktopPath(payload.fromPath), true);
       invalidateDesktopLibraryCache();
       sendJson(res, 200, { renamed: true, elevated: Boolean(result.elevated) });
     } catch (err) {
@@ -6502,6 +6533,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         toDirPath: payload.toDirPath,
         mode: 'move',
       });
+      removePathsFromWinSharedIndex(payload.fromPaths, true);
       invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
     } catch (err) {
@@ -6535,6 +6567,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       await fs.promises.stat(absPath);
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        removePathsFromWinSharedIndex(absPath, Boolean(payload.isDirectory));
         invalidateDesktopLibraryCache();
         sendJson(res, 200, { deleted: true, missing: true });
         return true;
@@ -6570,7 +6603,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     if (typeof trashItem === 'function') {
       try {
         await trashItem(absPath);
-        trashed = true;
+        trashed = !fs.existsSync(absPath);
       } catch {
         trashed = false;
       }
@@ -6614,6 +6647,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         }
       }
     }
+    removePathsFromWinSharedIndex(absPath, Boolean(payload.isDirectory));
     invalidateDesktopLibraryCache();
     sendJson(res, 200, { deleted: true, elevated });
     return true;
