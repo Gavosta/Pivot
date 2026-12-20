@@ -86,17 +86,38 @@ if (fs.existsSync(manifestPath)) {
     }
   }
 
-  // Standard Android 11+ <queries> visibility for user-launchable apps (replaces QUERY_ALL_PACKAGES)
+  // Standard Android 11+ <queries> visibility for user-launchable apps & torrent/file handlers (replaces QUERY_ALL_PACKAGES)
   if (!manifest.includes('android.intent.action.MAIN') || !manifest.includes('<queries>')) {
     const queriesBlock = `    <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/x-bittorrent" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="magnet" />
+        </intent>
     </queries>`;
     if (!manifest.includes('<queries>')) {
       manifest = manifest.replace('<application', `${queriesBlock}\n\n    <application`);
     }
+  } else if (!manifest.includes('application/x-bittorrent')) {
+    manifest = manifest.replace(
+      '</queries>',
+      `        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/x-bittorrent" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="magnet" />
+        </intent>
+    </queries>`
+    );
   }
 
   // Register background Wi-Fi share foreground service & boot receiver so the phone stays detectable on LAN
@@ -1400,7 +1421,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String dataBase64 = call.getString("dataBase64");
         String mimeType = call.getString("mimeType", "application/x-bittorrent");
         String chooserTitle = call.getString("chooserTitle", "Ouvrir avec…");
-        boolean forceChooser = Boolean.TRUE.equals(call.getBoolean("forceChooser", true));
+        boolean forceChooser = Boolean.TRUE.equals(call.getBoolean("forceChooser", false));
 
         try {
             Uri targetUri = null;
@@ -1444,9 +1465,34 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 return;
             }
 
+            String resolvedMime = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "*/*";
             Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(targetUri, mimeType != null && !mimeType.isEmpty() ? mimeType : "*/*");
+            intent.setDataAndType(targetUri, resolvedMime);
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            PackageManager pm = getContext().getPackageManager();
+            List<ResolveInfo> handlers = pm.queryIntentActivities(intent, 0);
+            if (handlers != null && !handlers.isEmpty()) {
+                for (ResolveInfo info : handlers) {
+                    if (info.activityInfo != null && info.activityInfo.packageName != null) {
+                        try {
+                            getContext().grantUriPermission(
+                                info.activityInfo.packageName,
+                                targetUri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            );
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (!forceChooser && handlers.size() == 1 && handlers.get(0).activityInfo != null) {
+                    ResolveInfo only = handlers.get(0);
+                    intent.setComponent(new android.content.ComponentName(
+                        only.activityInfo.packageName,
+                        only.activityInfo.name
+                    ));
+                }
+            }
 
             Intent launchIntent = forceChooser ? Intent.createChooser(intent, chooserTitle) : intent;
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

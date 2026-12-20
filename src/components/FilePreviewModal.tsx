@@ -537,10 +537,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         chooserTitle: 'Ouvrir avec un programme torrent',
       });
       if (result.mode === 'android') {
-        setTorrentActionMsg('Sélecteur d’applications Android ouvert.');
+        setTorrentActionMsg('Application torrent ouverte.');
       } else if (result.mode === 'android-share-fallback') {
         setTorrentActionMsg(
-          'Menu de partage Android ouvert : choisissez votre application torrent (Flud, LibreTorrent, µTorrent…).'
+          'Menu de partage ouvert car votre APK actuel ne dispose pas encore de l’ouverture directe. Installez le nouvel APK pour ouvrir l’application torrent directement.'
         );
       } else if (result.mode === 'android-magnet-fallback') {
         setTorrentActionMsg(

@@ -1004,7 +1004,7 @@ export async function openFileWithExternalProgram(
         fileName: options.fileName,
         mimeType,
         chooserTitle: options.chooserTitle || 'Ouvrir avec un programme torrent',
-        forceChooser: true,
+        forceChooser: false,
       };
       if (options.filePath) payload.path = options.filePath;
       if (options.fileUri) payload.uri = options.fileUri;

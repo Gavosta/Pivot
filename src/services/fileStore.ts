@@ -1023,7 +1023,7 @@ export async function saveFileBytesToEntry(
       dataBase64: uint8ToBase64(data),
       overwriteOnly: true,
     });
-    if (written && written.saved === false) {
+    if (written && (written.saved === false || written.needsAllFilesAccess)) {
       return {
         entry,
         saved: false,
@@ -1031,8 +1031,17 @@ export async function saveFileBytesToEntry(
         error: written.error,
       };
     }
-    if (!written || written.saved !== true) {
-      throw new Error(written?.error || 'Android n’a pas confirmé l’enregistrement du fichier audio.');
+    const confirmedByLegacyApk =
+      Boolean(written) &&
+      written.saved === undefined &&
+      !written.error &&
+      Boolean(written.path || written.uri) &&
+      (typeof written.size !== 'number' || written.size === data.byteLength);
+    if (!written || (written.saved !== true && !confirmedByLegacyApk)) {
+      throw new Error(
+        written?.error ||
+          'Android n’a pas confirmé l’enregistrement du fichier audio.'
+      );
     }
     const savedPath = written.path || entry.devicePath;
     const savedUri = written.uri || entry.deviceUri;
