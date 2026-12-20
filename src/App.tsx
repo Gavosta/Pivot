@@ -290,6 +290,9 @@ export default function App() {
     replaying: boolean;
   }>({ back: [], forward: [], current: null, replaying: false });
   const [editingAudioEntry, setEditingAudioEntry] = useState<FileEntry | null>(null);
+  const [editingAudioEntries, setEditingAudioEntries] = useState<FileEntry[]>([]);
+  const handleClearEditingAudioEntry = useCallback(() => setEditingAudioEntry(null), []);
+  const handleClearEditingAudioEntries = useCallback(() => setEditingAudioEntries([]), []);
   const [importedDesktopAudio, setImportedDesktopAudio] = useState<FileEntry[]>(() => {
     try {
       const raw = localStorage.getItem('pivot_imported_desktop_audio_v1');
@@ -1700,6 +1703,30 @@ export default function App() {
     lastDesktopSelectedIndexRef.current = null;
     lastPivotSelectedIndexRef.current = null;
   }, []);
+
+  const openAudioEntriesInEditor = useCallback(
+    (entries: FileEntry[]) => {
+      const seen = new Set<string>();
+      const audioOnly: FileEntry[] = [];
+      for (const entry of entries) {
+        if (!entry || entry.trashed || entry.kind !== 'audio' || seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        audioOnly.push(entry);
+      }
+      if (audioOnly.length === 0) return;
+      clearSelection();
+      if (audioOnly.length === 1) {
+        setEditingAudioEntries([]);
+        setEditingAudioEntry(audioOnly[0]);
+      } else {
+        setEditingAudioEntry(null);
+        setEditingAudioEntries(audioOnly);
+      }
+      setActiveTab('audio_edit');
+      setBrowseView({ kind: 'home' });
+    },
+    [clearSelection]
+  );
 
   useEffect(() => {
     clearSelection();
@@ -11087,7 +11114,9 @@ export default function App() {
                 !isCrucialDeviceOrSystemFile(entry)
             )}
             initialEntry={editingAudioEntry}
-            onClearInitialEntry={() => setEditingAudioEntry(null)}
+            initialEntries={editingAudioEntries}
+            onClearInitialEntry={handleClearEditingAudioEntry}
+            onClearInitialEntries={handleClearEditingAudioEntries}
             isDesktopApp={isElectronDesktop()}
             isNativeAndroid={isNativeAndroidDevice()}
             allFilesAccess={Boolean(mobileRoots.allFilesAccess || deviceAccessStatus?.allFilesAccess)}
@@ -11312,6 +11341,13 @@ export default function App() {
                 prev && (prev.id === targetId || prev.id === updated.id)
                   ? updated
                   : prev
+              );
+              setEditingAudioEntries((prev) =>
+                prev.length === 0
+                  ? prev
+                  : prev.map((item) =>
+                      item.id === targetId || item.id === updated.id ? updated : item
+                    )
               );
             }}
             onMoveEntries={(entries) => handleOpenMoveModal(entries, undefined, 'move')}
@@ -12613,6 +12649,29 @@ export default function App() {
             </div>
           </div>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
+            {(() => {
+              const selectedAudioEntries = files.filter(
+                (f) =>
+                  selectedIds.has(f.id) &&
+                  !f.trashed &&
+                  f.kind === 'audio' &&
+                  !isCrucialDeviceOrSystemFile(f)
+              );
+              if (selectedAudioEntries.length === 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => openAudioEntriesInEditor(selectedAudioEntries)}
+                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Music className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Audio Edit
+                    {selectedAudioEntries.length > 1 ? ` (${selectedAudioEntries.length})` : ''}
+                  </span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() => {
@@ -12673,6 +12732,30 @@ export default function App() {
             </button>
           </div>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
+            {(() => {
+              const chosenAudio = sortedDesktopItems
+                .filter(
+                  (i) =>
+                    selectedDesktopPaths.has(i.path) &&
+                    !i.isDirectory &&
+                    detectKindFromFilename(i.name, i.mimeType) === 'audio'
+                )
+                .map(desktopItemToEntry);
+              if (chosenAudio.length === 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => openAudioEntriesInEditor(chosenAudio)}
+                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Music className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Audio Edit
+                    {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
+                  </span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() => {
@@ -12819,6 +12902,25 @@ export default function App() {
             </button>
           </div>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
+            {(() => {
+              const chosenAudio = buildChosenMobileEntries().filter(
+                (entry) => entry.kind === 'audio'
+              );
+              if (chosenAudio.length === 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => openAudioEntriesInEditor(chosenAudio)}
+                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Music className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Audio Edit
+                    {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
+                  </span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() =>
@@ -12892,23 +12994,30 @@ export default function App() {
                     <span>Ouvrir</span>
                   </button>
                 )}
-                {single &&
-                  !item.isDirectory &&
-                  detectKindFromFilename(item.name, item.mimeType) === 'audio' && (
+                {(() => {
+                  const audioItems = items.filter(
+                    (it) =>
+                      !it.isDirectory &&
+                      detectKindFromFilename(it.name, it.mimeType) === 'audio'
+                  );
+                  if (audioItems.length === 0) return null;
+                  return (
                     <button
                       type="button"
                       onClick={() => {
                         setContextMenuState(null);
-                        setEditingAudioEntry(desktopItemToEntry(item));
-                        setActiveTab('audio_edit');
-                        setBrowseView({ kind: 'home' });
+                        openAudioEntriesInEditor(audioItems.map(desktopItemToEntry));
                       }}
                       className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
                     >
                       <Music className="w-3.5 h-3.5" />
-                      <span>Éditer tags audio</span>
+                      <span>
+                        Éditer tags audio
+                        {audioItems.length > 1 ? ` (${audioItems.length})` : ''}
+                      </span>
                     </button>
-                  )}
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
@@ -13108,21 +13217,28 @@ export default function App() {
                         <span>Ouvrir</span>
                       </button>
                     )}
-                    {single && entry.kind === 'audio' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setContextMenuState(null);
-                          setEditingAudioEntry(entry);
-                          setActiveTab('audio_edit');
-                          setBrowseView({ kind: 'home' });
-                        }}
-                        className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
-                      >
-                        <Music className="w-3.5 h-3.5" />
-                        <span>Éditer tags audio</span>
-                      </button>
-                    )}
+                    {(() => {
+                      const audioEntries = entries.filter(
+                        (it) => !it.trashed && it.kind === 'audio'
+                      );
+                      if (audioEntries.length === 0) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContextMenuState(null);
+                            openAudioEntriesInEditor(audioEntries);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
+                        >
+                          <Music className="w-3.5 h-3.5" />
+                          <span>
+                            Éditer tags audio
+                            {audioEntries.length > 1 ? ` (${audioEntries.length})` : ''}
+                          </span>
+                        </button>
+                      );
+                    })()}
                     <button
                       type="button"
                       onClick={() => {

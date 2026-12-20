@@ -61,12 +61,31 @@ import {
 } from '../services/audioMetadataEngine';
 import { invalidateThumbnailCache } from '../services/thumbnailService';
 import { FileThumbnail } from './FileThumbnail';
+import {
+  BATCH_EDITABLE_FIELDS,
+  BatchAudioMetadataEditor,
+  type BatchEditableField,
+  type BatchFieldSnapshot,
+  type BatchTrackStatus,
+} from './BatchAudioMetadataEditor';
+
+function createInitialBatchFields(): Record<BatchEditableField, BatchFieldSnapshot> {
+  return {
+    album: { commonValue: '', mixed: false, value: '', touched: false, cleared: false },
+    artist: { commonValue: '', mixed: false, value: '', touched: false, cleared: false },
+    albumArtist: { commonValue: '', mixed: false, value: '', touched: false, cleared: false },
+    year: { commonValue: '', mixed: false, value: '', touched: false, cleared: false },
+    composer: { commonValue: '', mixed: false, value: '', touched: false, cleared: false },
+  };
+}
 
 interface AudioEditorTabProps {
   audioFiles: FileEntry[];
   audioFolders: FileEntry[];
   initialEntry?: FileEntry | null;
+  initialEntries?: FileEntry[];
   onClearInitialEntry?: () => void;
+  onClearInitialEntries?: () => void;
   isDesktopApp: boolean;
   isNativeAndroid: boolean;
   allFilesAccess: boolean;
@@ -254,7 +273,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   audioFiles,
   audioFolders,
   initialEntry,
+  initialEntries,
   onClearInitialEntry,
+  onClearInitialEntries,
   isDesktopApp,
   isNativeAndroid,
   allFilesAccess,
@@ -270,9 +291,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [sessionExtraEntries, setSessionExtraEntries] = useState<FileEntry[]>([]);
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<string>>(() => new Set());
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(
-    () => initialEntry || audioFiles[0] || null
+    () => initialEntry || initialEntries?.[0] || audioFiles[0] || null
   );
   const [meta, setMeta] = useState<AudioMetadata>(() =>
     createEmptyAudioMetadata('unknown', true)
@@ -283,7 +305,31 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [wasElevatedSave, setWasElevatedSave] = useState(false);
 
-  const [mobileEditingOpen, setMobileEditingOpen] = useState<boolean>(() => Boolean(initialEntry));
+  const [mobileEditingOpen, setMobileEditingOpen] = useState<boolean>(() =>
+    Boolean(initialEntry || (initialEntries && initialEntries.length > 0))
+  );
+  const [batchEditDismissed, setBatchEditDismissed] = useState(false);
+  const [batchFields, setBatchFields] = useState<Record<BatchEditableField, BatchFieldSnapshot>>(
+    () => createInitialBatchFields()
+  );
+  const [batchLoadingProgress, setBatchLoadingProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [batchSavingProgress, setBatchSavingProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [batchTrackStatuses, setBatchTrackStatuses] = useState<
+    Record<string, { status: BatchTrackStatus; message?: string }>
+  >({});
+  const [batchSummaryMessage, setBatchSummaryMessage] = useState<string | null>(null);
+  const [batchSummaryKind, setBatchSummaryKind] = useState<
+    'success' | 'warning' | 'error' | null
+  >(null);
+  const [batchNeedsAllFilesAccess, setBatchNeedsAllFilesAccess] = useState(false);
+  const batchLoadSeqRef = useRef(0);
+  const batchSelectionKeyRef = useRef('');
   const [syncFilenameWithTitle, setSyncFilenameWithTitle] = useState(true);
   const [copiedCover, setCopiedCover] = useState<CopiedAudioCover | null>(
     () => sharedCopiedAudioCover
@@ -373,9 +419,38 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   useEffect(() => {
     if (!initialEntry) return;
     setSelectedEntry(initialEntry);
+    setSelectedTrackIds(new Set([initialEntry.id]));
+    setBatchEditDismissed(true);
     setMobileEditingOpen(true);
     onClearInitialEntry?.();
   }, [initialEntry, onClearInitialEntry]);
+
+  // Accept multiple tracks sent from Recent or any folder view
+  useEffect(() => {
+    if (!initialEntries || initialEntries.length === 0) return;
+    const uniqueMap = new Map<string, FileEntry>();
+    for (const entry of initialEntries) {
+      if (entry && !entry.trashed && entry.kind === 'audio') {
+        uniqueMap.set(entry.id, entry);
+      }
+    }
+    const validTracks = Array.from(uniqueMap.values());
+    if (validTracks.length === 0) {
+      onClearInitialEntries?.();
+      return;
+    }
+    setSessionExtraEntries((prev) => {
+      const next = new Map<string, FileEntry>();
+      for (const item of prev) next.set(item.id, item);
+      for (const item of validTracks) next.set(item.id, item);
+      return Array.from(next.values());
+    });
+    setSelectedTrackIds(new Set(validTracks.map((t) => t.id)));
+    setSelectedEntry(validTracks[0]);
+    setBatchEditDismissed(validTracks.length < 2);
+    setMobileEditingOpen(true);
+    onClearInitialEntries?.();
+  }, [initialEntries, onClearInitialEntries]);
 
   // Update cover preview data URL whenever coverArt changes
   useEffect(() => {
@@ -497,6 +572,12 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         map.set(f.id, desktopSharedAudioTree.files.get(f.id) || f);
       }
     }
+    // Always retain tracks explicitly sent from Recent or a non-shared folder
+    for (const extra of sessionExtraEntries) {
+      if (!extra.trashed) {
+        map.set(extra.id, desktopSharedAudioTree.files.get(extra.id) || extra);
+      }
+    }
     for (const folder of audioFolders) {
       if (!folder.trashed) map.set(folder.id, folder);
     }
@@ -513,6 +594,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     androidAudioFolders,
     desktopSharedAudioTree,
     selectedEntry,
+    sessionExtraEntries,
     sharedFolders,
   ]);
 
@@ -554,31 +636,122 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         .map((entry) => entry.devicePath!.replace(/\/+$/, '')),
     [allSelectableEntries, selectedTrackIds]
   );
+  const selectedDesktopFolderPaths = useMemo(
+    () =>
+      allSelectableEntries
+        .filter(
+          (entry) =>
+            entry.kind === 'folder' &&
+            entry.id.startsWith(DESKTOP_AUDIO_FOLDER_PREFIX) &&
+            selectedTrackIds.has(entry.id) &&
+            Boolean(entry.devicePath)
+        )
+        .map((entry) => entry.devicePath!.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()),
+    [allSelectableEntries, selectedTrackIds]
+  );
+  const selectedPivotDescendantFolderIds = useMemo(() => {
+    const roots = allSelectableEntries
+      .filter(
+        (entry) =>
+          entry.kind === 'folder' &&
+          !entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX) &&
+          !entry.id.startsWith(DESKTOP_AUDIO_FOLDER_PREFIX) &&
+          selectedTrackIds.has(entry.id)
+      )
+      .map((entry) => entry.id);
+    if (roots.length === 0) return new Set<string>();
+    const childrenByParent = new Map<string, string[]>();
+    for (const folder of audioFolders) {
+      if (folder.trashed || !folder.parentId) continue;
+      const list = childrenByParent.get(folder.parentId) || [];
+      list.push(folder.id);
+      childrenByParent.set(folder.parentId, list);
+    }
+    const result = new Set<string>(roots);
+    const queue = [...roots];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      for (const childId of childrenByParent.get(id) || []) {
+        if (!result.has(childId)) {
+          result.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+    return result;
+  }, [allSelectableEntries, audioFolders, selectedTrackIds]);
   const isEntrySelected = useCallback(
     (entry: FileEntry) =>
       selectedTrackIds.has(entry.id) ||
       (entry.source === 'android-device' &&
         Boolean(entry.devicePath) &&
-        selectedFolderPaths.some((path) => entry.devicePath!.startsWith(`${path}/`))),
-    [selectedTrackIds, selectedFolderPaths]
+        selectedFolderPaths.some((path) => entry.devicePath!.startsWith(`${path}/`))) ||
+      (entry.source === 'desktop-device' &&
+        Boolean(entry.devicePath) &&
+        selectedDesktopFolderPaths.some((path) =>
+          entry.devicePath!.replace(/\\/g, '/').toLowerCase().startsWith(`${path}/`)
+        )) ||
+      (entry.kind !== 'folder' &&
+        Boolean(entry.parentId) &&
+        selectedPivotDescendantFolderIds.has(entry.parentId!)),
+    [
+      selectedTrackIds,
+      selectedFolderPaths,
+      selectedDesktopFolderPaths,
+      selectedPivotDescendantFolderIds,
+    ]
   );
   const selectedEntries = useMemo(() => {
     const selected = new Map<string, FileEntry>();
     for (const entry of allSelectableEntries) {
       if (
         selectedTrackIds.has(entry.id) &&
-        !entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX)
+        !entry.id.startsWith(ANDROID_AUDIO_FOLDER_PREFIX) &&
+        !entry.id.startsWith(DESKTOP_AUDIO_FOLDER_PREFIX)
       ) {
         selected.set(entry.id, entry);
       }
     }
     for (const entry of audioFiles) {
+      if (entry.trashed) continue;
       if (selectedFolderPaths.some((path) => entry.devicePath?.startsWith(`${path}/`))) {
+        selected.set(entry.id, entry);
+      } else if (
+        entry.source === 'desktop-device' &&
+        entry.devicePath &&
+        selectedDesktopFolderPaths.some((path) =>
+          entry.devicePath!.replace(/\\/g, '/').toLowerCase().startsWith(`${path}/`)
+        )
+      ) {
+        selected.set(entry.id, entry);
+      } else if (entry.parentId && selectedPivotDescendantFolderIds.has(entry.parentId)) {
         selected.set(entry.id, entry);
       }
     }
     return Array.from(selected.values());
-  }, [allSelectableEntries, audioFiles, selectedFolderPaths, selectedTrackIds]);
+  }, [
+    allSelectableEntries,
+    audioFiles,
+    selectedFolderPaths,
+    selectedDesktopFolderPaths,
+    selectedPivotDescendantFolderIds,
+    selectedTrackIds,
+  ]);
+  const selectedAudioTracks = useMemo(() => {
+    const map = new Map<string, FileEntry>();
+    for (const entry of selectedEntries) {
+      if (entry.kind === 'audio' && !entry.trashed) {
+        map.set(entry.id, entry);
+      }
+    }
+    for (const extra of sessionExtraEntries) {
+      if (selectedTrackIds.has(extra.id) && extra.kind === 'audio' && !extra.trashed) {
+        map.set(extra.id, extra);
+      }
+    }
+    return Array.from(map.values());
+  }, [selectedEntries, sessionExtraEntries, selectedTrackIds]);
+  const batchModeActive = selectedAudioTracks.length >= 2 && !batchEditDismissed;
   const visibleSelectedCount = combinedTrackList.filter(isEntrySelected).length;
   const currentFolder = currentFolderId
     ? allSelectableEntries.find((entry) => entry.id === currentFolderId) || null
@@ -1018,6 +1191,356 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     onNotify('Paroles (Lyrics) collées — sauvegarde en cours.');
   }, [isNativeAndroid, onNotify, saveStatus, scheduleMetaAutoSave]);
 
+  // Re-enable batch edit mode automatically whenever user selects 2+ audio tracks
+  const prevSelectedAudioCountRef = useRef(0);
+  useEffect(() => {
+    const count = selectedAudioTracks.length;
+    if (count >= 2 && prevSelectedAudioCountRef.current < 2) {
+      setBatchEditDismissed(false);
+    } else if (count < 2) {
+      setBatchEditDismissed(false);
+    }
+    prevSelectedAudioCountRef.current = count;
+  }, [selectedAudioTracks.length]);
+
+  // Inspect existing tags for the 5 batch fields across all selected audio tracks
+  const selectedAudioSelectionKey = useMemo(
+    () =>
+      selectedAudioTracks
+        .map((t) => t.id)
+        .sort()
+        .join('|'),
+    [selectedAudioTracks]
+  );
+
+  useEffect(() => {
+    if (!batchModeActive || selectedAudioTracks.length < 2) return;
+    if (batchSelectionKeyRef.current === selectedAudioSelectionKey) return;
+    batchSelectionKeyRef.current = selectedAudioSelectionKey;
+
+    const seq = batchLoadSeqRef.current + 1;
+    batchLoadSeqRef.current = seq;
+    let cancelled = false;
+
+    const tracksSnapshot = [...selectedAudioTracks];
+    setBatchFields(createInitialBatchFields());
+    setBatchSummaryMessage(null);
+    setBatchSummaryKind(null);
+    setBatchNeedsAllFilesAccess(false);
+    setBatchTrackStatuses(
+      Object.fromEntries(tracksSnapshot.map((t) => [t.id, { status: 'pending' as BatchTrackStatus }]))
+    );
+    setBatchLoadingProgress({ done: 0, total: tracksSnapshot.length });
+
+    void (async () => {
+      const parsedList: AudioMetadata[] = [];
+      const nextStatuses: Record<string, { status: BatchTrackStatus; message?: string }> = {};
+
+      for (let i = 0; i < tracksSnapshot.length; i += 1) {
+        if (cancelled || batchLoadSeqRef.current !== seq) return;
+        const track = tracksSnapshot[i];
+        try {
+          if (track.size > MAX_EDITABLE_AUDIO_BYTES) {
+            nextStatuses[track.id] = { status: 'readonly', message: '> 140 Mo' };
+          } else {
+            const bytes =
+              selectedEntryRef.current?.id === track.id && rawBytesRef.current
+                ? rawBytesRef.current
+                : await readTrackBytes(track);
+            if (cancelled || batchLoadSeqRef.current !== seq) return;
+            if (!bytes || bytes.byteLength === 0) {
+              nextStatuses[track.id] = { status: 'error', message: 'Lecture impossible' };
+            } else {
+              const parsed = parseAudioMetadata(bytes, track.name);
+              if (!parsed.writable) {
+                nextStatuses[track.id] = { status: 'readonly', message: 'Format lecture seule' };
+              } else {
+                parsedList.push(parsed);
+                nextStatuses[track.id] = { status: 'pending' };
+              }
+            }
+          }
+        } catch {
+          nextStatuses[track.id] = { status: 'error', message: 'Erreur de lecture' };
+        }
+        if (cancelled || batchLoadSeqRef.current !== seq) return;
+        setBatchLoadingProgress({ done: i + 1, total: tracksSnapshot.length });
+      }
+
+      if (cancelled || batchLoadSeqRef.current !== seq) return;
+      const computed = createInitialBatchFields();
+      for (const field of BATCH_EDITABLE_FIELDS) {
+        if (parsedList.length === 0) {
+          computed[field] = {
+            commonValue: '',
+            mixed: false,
+            value: '',
+            touched: false,
+            cleared: false,
+          };
+          continue;
+        }
+        const firstVal = (parsedList[0][field] || '').trim();
+        const allMatch = parsedList.every((m) => (m[field] || '').trim() === firstVal);
+        computed[field] = {
+          commonValue: allMatch ? firstVal : '',
+          mixed: !allMatch,
+          value: allMatch ? firstVal : '',
+          touched: false,
+          cleared: false,
+        };
+      }
+      setBatchFields(computed);
+      setBatchTrackStatuses(nextStatuses);
+      setBatchLoadingProgress(null);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [batchModeActive, readTrackBytes, selectedAudioSelectionKey, selectedAudioTracks]);
+
+  const handleBatchFieldChange = (field: BatchEditableField, value: string) => {
+    setBatchSummaryMessage(null);
+    setBatchSummaryKind(null);
+    setBatchFields((prev) => ({
+      ...prev,
+      [field]: {
+        ...prev[field],
+        value,
+        touched: true,
+        cleared: false,
+      },
+    }));
+  };
+
+  const handleBatchFieldClear = (field: BatchEditableField) => {
+    setBatchSummaryMessage(null);
+    setBatchSummaryKind(null);
+    setBatchFields((prev) => ({
+      ...prev,
+      [field]: {
+        ...prev[field],
+        value: '',
+        touched: false,
+        cleared: true,
+      },
+    }));
+  };
+
+  const handleBatchFieldRevert = (field: BatchEditableField) => {
+    setBatchFields((prev) => ({
+      ...prev,
+      [field]: {
+        ...prev[field],
+        value: prev[field].commonValue,
+        touched: false,
+        cleared: false,
+      },
+    }));
+  };
+
+  const handleRemoveTrackFromBatch = (trackId: string) => {
+    setSelectedTrackIds((prev) => {
+      const next = new Set(prev);
+      next.delete(trackId);
+      return next;
+    });
+    setSessionExtraEntries((prev) => prev.filter((item) => item.id !== trackId));
+  };
+
+  const handleClearBatchSelection = () => {
+    batchSelectionKeyRef.current = '';
+    setSelectedTrackIds(new Set());
+    setBatchEditDismissed(false);
+    setBatchSummaryMessage(null);
+    setBatchSummaryKind(null);
+  };
+
+  const handleApplyBatchMetadata = async () => {
+    if (batchSavingProgress || batchLoadingProgress || selectedAudioTracks.length === 0) return;
+    const fieldsToWrite = BATCH_EDITABLE_FIELDS.filter(
+      (f) => batchFields[f].touched || batchFields[f].cleared
+    );
+    if (fieldsToWrite.length === 0) return;
+
+    const targets = [...selectedAudioTracks];
+    setBatchSavingProgress({ done: 0, total: targets.length });
+    setBatchSummaryMessage(null);
+    setBatchSummaryKind(null);
+    setBatchNeedsAllFilesAccess(false);
+
+    let savedCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
+    let permissionBlocked = false;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const track = targets[i];
+      setBatchTrackStatuses((prev) => ({
+        ...prev,
+        [track.id]: { status: 'saving' },
+      }));
+
+      try {
+        if (track.size > MAX_EDITABLE_AUDIO_BYTES) {
+          skippedCount += 1;
+          setBatchTrackStatuses((prev) => ({
+            ...prev,
+            [track.id]: { status: 'readonly', message: '> 140 Mo' },
+          }));
+          setBatchSavingProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+
+        const raw =
+          selectedEntryRef.current?.id === track.id && rawBytesRef.current
+            ? rawBytesRef.current
+            : await readTrackBytes(track);
+
+        if (!raw || raw.byteLength === 0) {
+          errorCount += 1;
+          setBatchTrackStatuses((prev) => ({
+            ...prev,
+            [track.id]: { status: 'error', message: 'Lecture impossible' },
+          }));
+          setBatchSavingProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+
+        const parsed = parseAudioMetadata(raw, track.name);
+        if (!parsed.writable) {
+          skippedCount += 1;
+          setBatchTrackStatuses((prev) => ({
+            ...prev,
+            [track.id]: { status: 'readonly', message: 'Format lecture seule' },
+          }));
+          setBatchSavingProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+
+        const updatedMeta: AudioMetadata = { ...parsed };
+        for (const field of fieldsToWrite) {
+          updatedMeta[field] = batchFields[field].cleared ? '' : batchFields[field].value;
+        }
+
+        const updatedBytes = writeAudioMetadata(raw, track.name, updatedMeta);
+        const saveRes = await saveFileBytesToEntry(track, updatedBytes, {
+          forceAdmin: forceAdminMode,
+        });
+
+        if (saveRes.needsAllFilesAccess) {
+          permissionBlocked = true;
+          setBatchNeedsAllFilesAccess(true);
+          setBatchTrackStatuses((prev) => ({
+            ...prev,
+            [track.id]: { status: 'error', message: 'Autorisation requise' },
+          }));
+          break;
+        }
+
+        if (saveRes.saved === false) {
+          errorCount += 1;
+          setBatchTrackStatuses((prev) => ({
+            ...prev,
+            [track.id]: { status: 'error', message: saveRes.error || 'Échec d’écriture' },
+          }));
+          setBatchSavingProgress({ done: i + 1, total: targets.length });
+          continue;
+        }
+
+        if (selectedEntryRef.current?.id === track.id) {
+          rawBytesRef.current = updatedBytes;
+          setMeta(updatedMeta);
+          latestMetaRef.current = updatedMeta;
+          selectedEntryRef.current = saveRes.entry;
+          setSelectedEntry(saveRes.entry);
+          setSaveStatus('saved');
+          setLastSavedAt(Date.now());
+        }
+
+        setSessionExtraEntries((prev) =>
+          prev.map((item) => (item.id === track.id ? saveRes.entry : item))
+        );
+        if (saveRes.entry.id !== track.id) {
+          setSelectedTrackIds((prev) => {
+            if (!prev.has(track.id)) return prev;
+            const next = new Set(prev);
+            next.delete(track.id);
+            next.add(saveRes.entry.id);
+            return next;
+          });
+        }
+
+        invalidateThumbnailCache(track.id);
+        if (saveRes.entry.id !== track.id) {
+          invalidateThumbnailCache(saveRes.entry.id);
+        }
+        thumbnailRefreshTickRef.current += 1;
+        const tick = thumbnailRefreshTickRef.current;
+        setThumbnailBustMap((prev) => ({ ...prev, [saveRes.entry.id]: tick }));
+        onEntryUpdated(saveRes.entry, track.id);
+
+        savedCount += 1;
+        setBatchTrackStatuses((prev) => ({
+          ...prev,
+          [track.id]: { status: 'saved' },
+        }));
+      } catch (err) {
+        errorCount += 1;
+        setBatchTrackStatuses((prev) => ({
+          ...prev,
+          [track.id]: {
+            status: 'error',
+            message: err instanceof Error ? err.message : 'Erreur d’écriture',
+          },
+        }));
+      }
+
+      setBatchSavingProgress({ done: i + 1, total: targets.length });
+    }
+
+    setBatchSavingProgress(null);
+
+    if (permissionBlocked) {
+      const msg =
+        'Autorisation d’accès complet aux fichiers requise sur mobile pour modifier ces pistes.';
+      setBatchSummaryMessage(msg);
+      setBatchSummaryKind('warning');
+      onNotify(msg);
+      return;
+    }
+
+    if (savedCount > 0) {
+      setBatchFields((prev) => {
+        const next = { ...prev };
+        for (const field of fieldsToWrite) {
+          const appliedVal = prev[field].cleared ? '' : prev[field].value;
+          next[field] = {
+            commonValue: appliedVal,
+            mixed: false,
+            value: appliedVal,
+            touched: false,
+            cleared: false,
+          };
+        }
+        return next;
+      });
+    }
+
+    if (errorCount > 0 || skippedCount > 0) {
+      const msg = `${savedCount} piste(s) enregistrée(s), ${skippedCount} ignorée(s), ${errorCount} erreur(s).`;
+      setBatchSummaryMessage(msg);
+      setBatchSummaryKind(savedCount > 0 ? 'warning' : 'error');
+      onNotify(msg);
+    } else {
+      const msg = `Tags appliqués sur ${savedCount} piste${savedCount > 1 ? 's' : ''} audio.`;
+      setBatchSummaryMessage(msg);
+      setBatchSummaryKind('success');
+      onNotify(msg);
+    }
+  };
+
   const handleSelectTrack = async (track: FileEntry) => {
     if (selectedEntry && selectedEntry.id !== track.id && debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
@@ -1051,6 +1574,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       } else {
         setSelectedTrackIds(new Set([track.id]));
       }
+      setBatchEditDismissed(false);
       return;
     }
 
@@ -1061,11 +1585,13 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         else next.add(track.id);
         return next;
       });
+      setBatchEditDismissed(false);
       trackSelectionAnchorRef.current = track.id;
       return;
     }
 
     setSelectedTrackIds(new Set([track.id]));
+    setBatchEditDismissed(true);
     trackSelectionAnchorRef.current = track.id;
   };
 
@@ -1703,8 +2229,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     for (const f of audioFiles) {
       if (!f.trashed) map.set(f.id, f);
     }
+    for (const extra of sessionExtraEntries) {
+      if (!extra.trashed && extra.kind === 'audio') map.set(extra.id, extra);
+    }
     return Array.from(map.values()).sort((a, b) => b.modifiedAt - a.modifiedAt);
-  }, [audioFiles, selectedEntry]);
+  }, [audioFiles, selectedEntry, sessionExtraEntries]);
 
   const applyCoverModalTracks = useMemo(() => {
     const q = applyCoverSearch.trim().toLowerCase();
@@ -1891,6 +2420,19 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             </div>
             {selectedEntries.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
+                {selectedAudioTracks.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchEditDismissed(false);
+                      setMobileEditingOpen(true);
+                    }}
+                    className="h-8 px-3 rounded-lg bg-teal-600 text-white hover:bg-teal-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Éditer tags ({selectedAudioTracks.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onMoveEntries(selectedEntries)}
@@ -1906,6 +2448,13 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Supprimer
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearBatchSelection}
+                  className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 text-xs font-medium"
+                >
+                  Effacer
                 </button>
                 <span className="text-[11px] text-slate-500">
                   Ctrl/Cmd ou Maj pour sélectionner plusieurs éléments
@@ -2067,7 +2616,28 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             showMobileListOnly ? 'hidden lg:block' : 'block'
           }`}
         >
-          {!selectedEntry ? (
+          {batchModeActive ? (
+            <BatchAudioMetadataEditor
+              tracks={selectedAudioTracks}
+              fields={batchFields}
+              loadingProgress={batchLoadingProgress}
+              savingProgress={batchSavingProgress}
+              trackStatuses={batchTrackStatuses}
+              summaryMessage={batchSummaryMessage}
+              summaryKind={batchSummaryKind}
+              needsAllFilesAccess={batchNeedsAllFilesAccess}
+              isNativeAndroid={isNativeAndroid}
+              onRequestAllFilesAccess={onRequestAllFilesAccess}
+              onFieldChange={handleBatchFieldChange}
+              onFieldClear={handleBatchFieldClear}
+              onFieldRevert={handleBatchFieldRevert}
+              onApply={() => void handleApplyBatchMetadata()}
+              onRemoveTrack={handleRemoveTrackFromBatch}
+              onClearSelection={handleClearBatchSelection}
+              onSwitchToSingle={() => setBatchEditDismissed(true)}
+              onBackMobile={() => setMobileEditingOpen(false)}
+            />
+          ) : !selectedEntry ? (
             <div className="p-10 text-center space-y-2">
               <Disc3 className="w-10 h-10 text-slate-300 mx-auto" />
               <p className="text-sm font-semibold text-slate-700">
