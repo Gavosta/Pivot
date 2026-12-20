@@ -6893,13 +6893,15 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     private HttpURLConnection openOtaDownloadConnection(String urlStr) throws Exception {
         String current = urlStr;
-        for (int hop = 0; hop < 8; hop++) {
+        boolean triedLatestFallback = urlStr.contains("/releases/latest/download/");
+        for (int hop = 0; hop < 10; hop++) {
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(25000);
             conn.setReadTimeout(60000);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("Accept", "application/octet-stream, */*");
+            boolean isGitHubApi = current.contains("api.github.com");
+            conn.setRequestProperty("Accept", isGitHubApi ? "application/octet-stream" : "*/*");
             conn.setRequestProperty("User-Agent", "Pivot-Android-OTA/1.0");
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_TEMP
@@ -6913,6 +6915,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     throw new Exception("Redirection OTA invalide (" + code + ").");
                 }
                 current = new URL(new URL(current), loc.trim()).toString();
+                continue;
+            }
+            if ((code == 404 || code == 410) && !triedLatestFallback && current.contains("github.com/Gavosta/Pivot/releases/download/")) {
+                conn.disconnect();
+                triedLatestFallback = true;
+                current = "https://github.com/Gavosta/Pivot/releases/latest/download/pivot-web-bundle.zip";
                 continue;
             }
             if (code < 200 || code >= 300) {

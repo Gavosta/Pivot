@@ -549,10 +549,13 @@ async function clearBrowserCachesAndWorkers(): Promise<void> {
 async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
   let targetUrl = initialUrl;
   for (let hop = 0; hop < 8; hop += 1) {
+    const isGitHubApi = /https?:\/\/api\.github\.com\//i.test(targetUrl);
     const res = await CapacitorHttp.get({
       url: targetUrl,
       headers: {
-        Accept: 'application/octet-stream, */*',
+        // GitHub REST API only redirects to the binary asset when Accept is strictly application/octet-stream
+        Accept: isGitHubApi ? 'application/octet-stream' : '*/*',
+        'User-Agent': 'Pivot-Android-OTA/1.0',
       },
       responseType: 'arraybuffer',
     });
@@ -577,6 +580,30 @@ async function downloadOtaZipBytes(initialUrl: string): Promise<Uint8Array> {
       : new Uint8Array(res.data as ArrayBuffer);
   }
   throw new Error('Trop de redirections lors du téléchargement OTA.');
+}
+
+function buildOtaCandidateUrls(result: UpdateCheckResult): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (raw?: string) => {
+    const url = (raw || '').trim();
+    if (url && !candidates.includes(url)) {
+      candidates.push(url);
+    }
+  };
+  pushUnique(result.otaAsset?.browserDownloadUrl);
+  pushUnique(`https://github.com/${GITHUB_REPO}/releases/latest/download/pivot-web-bundle.zip`);
+  pushUnique(result.otaAsset?.apiAssetUrl);
+  return candidates;
+}
+
+function isNotFoundOrGoneError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /\bHTTP\s*(404|410)\b/i.test(msg);
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /\bHTTP\s*(429|500|502|503|504)\b/i.test(msg);
 }
 
 function mapDesktopStage(
@@ -674,12 +701,24 @@ export async function applyOneClickAppUpdate(
 
   // 2. Native Android OTA flow using native ZIP download/extraction + WebView cache clear + setServerBasePath
   if (Capacitor.isNativePlatform()) {
-    const otaUrl =
-      checkResult.otaAsset?.browserDownloadUrl ||
-      `https://github.com/${GITHUB_REPO}/releases/latest/download/pivot-web-bundle.zip`;
+    let activeResult = checkResult;
+    const isStaleCheck =
+      !activeResult.checkedAt ||
+      Date.now() - activeResult.checkedAt > 10 * 1000 ||
+      !activeResult.otaAsset;
+    if (isStaleCheck) {
+      try {
+        activeResult = await checkForAppUpdate({ force: true });
+      } catch {
+        // Continue with existing metadata and fallback URLs
+      }
+    }
 
-    const targetTag =
-      checkResult.latestTag?.replace(/[^a-zA-Z0-9._-]/g, '_') || `ota-${Date.now()}`;
+    let didRefreshAfter404 = isStaleCheck;
+    const triedUrls = new Set<string>();
+    let candidateUrls = buildOtaCandidateUrls(activeResult);
+    let targetTag =
+      activeResult.latestTag?.replace(/[^a-zA-Z0-9._-]/g, '_') || `ota-${Date.now()}`;
 
     onProgress?.({
       stage: 'downloading',
@@ -700,43 +739,108 @@ export async function applyOneClickAppUpdate(
       progressSub = null;
     }
 
+    let nativeMissingMethod = false;
+    let lastNativeErr: unknown = null;
+
     try {
       await clearBrowserCachesAndWorkers();
-      const nativeRes = await PivotDeviceSync.installOtaBundle({
-        url: otaUrl,
-        tag: targetTag,
-        buildId: checkResult.webRemoteBuildId,
-      });
-      if (nativeRes?.installed) {
-        cachedUpdateCheck = null;
-        onProgress?.({
-          stage: 'done',
-          percent: 100,
-          message: 'Mise à jour installée ! Redémarrage...',
-        });
-        // Native side clears WebView cache and calls setServerBasePath(finalBasePath) cleanly after 180ms.
-        // Only run safety reload if WebView somehow did not unload within 4.5s.
-        let unloaded = false;
-        const onPageHide = () => {
-          unloaded = true;
-        };
-        window.addEventListener('pagehide', onPageHide, { once: true });
-        window.setTimeout(() => {
-          window.removeEventListener('pagehide', onPageHide);
-          if (!unloaded) {
-            const url = new URL(window.location.href);
-            url.searchParams.set('ota', String(Date.now()));
-            window.location.replace(url.toString());
+
+      for (let idx = 0; idx < candidateUrls.length; idx += 1) {
+        const candidateUrl = candidateUrls[idx];
+        if (!candidateUrl || triedUrls.has(candidateUrl)) continue;
+        triedUrls.add(candidateUrl);
+
+        if (idx > 0) {
+          onProgress?.({
+            stage: 'downloading',
+            percent: 10,
+            message: 'Nouvelle tentative de téléchargement OTA...',
+          });
+        }
+
+        try {
+          const nativeRes = await PivotDeviceSync.installOtaBundle({
+            url: candidateUrl,
+            tag: targetTag,
+            buildId: activeResult.webRemoteBuildId,
+          });
+          if (nativeRes?.installed) {
+            cachedUpdateCheck = null;
+            onProgress?.({
+              stage: 'done',
+              percent: 100,
+              message: 'Mise à jour installée ! Redémarrage...',
+            });
+            // Native side clears WebView cache and calls setServerBasePath(finalBasePath) cleanly after 180ms.
+            // Only run safety reload if WebView somehow did not unload within 4.5s.
+            let unloaded = false;
+            const onPageHide = () => {
+              unloaded = true;
+            };
+            window.addEventListener('pagehide', onPageHide, { once: true });
+            window.setTimeout(() => {
+              window.removeEventListener('pagehide', onPageHide);
+              if (!unloaded) {
+                const url = new URL(window.location.href);
+                url.searchParams.set('ota', String(Date.now()));
+                window.location.replace(url.toString());
+              }
+            }, 4500);
+            return;
           }
-        }, 4500);
-        return;
+        } catch (nativeErr) {
+          lastNativeErr = nativeErr;
+          const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
+          if (/not implemented|UNIMPLEMENTED/i.test(msg)) {
+            nativeMissingMethod = true;
+            break;
+          }
+
+          // If GitHub returned 404/410 (e.g. old release replaced/deleted), re-check latest release once
+          if (isNotFoundOrGoneError(nativeErr)) {
+            if (!didRefreshAfter404) {
+              didRefreshAfter404 = true;
+              try {
+                const refreshed = await checkForAppUpdate({ force: true });
+                activeResult = refreshed;
+                targetTag =
+                  refreshed.latestTag?.replace(/[^a-zA-Z0-9._-]/g, '_') || targetTag;
+                for (const freshUrl of buildOtaCandidateUrls(refreshed)) {
+                  if (!triedUrls.has(freshUrl) && !candidateUrls.includes(freshUrl)) {
+                    candidateUrls.push(freshUrl);
+                  }
+                }
+              } catch {
+                // Keep trying remaining candidates
+              }
+            }
+            continue;
+          }
+
+          if (isTransientNetworkError(nativeErr)) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
+
+          // Older APKs receive JSON instead of a redirect on api.github.com when Accept includes */*
+          if (/api\.github\.com/i.test(candidateUrl) || /HTML|ZIP/i.test(msg)) {
+            continue;
+          }
+
+          throw nativeErr instanceof Error
+            ? nativeErr
+            : new Error('Échec de l’installation OTA.');
+        }
       }
-    } catch (nativeErr) {
-      const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr || '');
-      const isMissingNativeMethod = /not implemented|UNIMPLEMENTED/i.test(msg);
-      if (!isMissingNativeMethod) {
-        throw nativeErr instanceof Error
-          ? nativeErr
+
+      if (!nativeMissingMethod && lastNativeErr) {
+        if (isNotFoundOrGoneError(lastNativeErr)) {
+          throw new Error(
+            'Le paquet OTA (pivot-web-bundle.zip) est introuvable (HTTP 404). Vérifiez la dernière release sur GitHub ou téléchargez l’APK directement.'
+          );
+        }
+        throw lastNativeErr instanceof Error
+          ? lastNativeErr
           : new Error('Échec de l’installation OTA.');
       }
     } finally {
@@ -752,7 +856,34 @@ export async function applyOneClickAppUpdate(
       message: 'Téléchargement de la mise à jour en cours...',
     });
 
-    const zipBytes = await downloadOtaZipBytes(otaUrl);
+    let zipBytes: Uint8Array | null = null;
+    let lastLegacyErr: unknown = null;
+    const legacyTried = new Set<string>();
+    const legacyCandidates = buildOtaCandidateUrls(activeResult);
+    for (const candidateUrl of legacyCandidates) {
+      if (!candidateUrl || legacyTried.has(candidateUrl)) continue;
+      legacyTried.add(candidateUrl);
+      try {
+        zipBytes = await downloadOtaZipBytes(candidateUrl);
+        break;
+      } catch (err) {
+        lastLegacyErr = err;
+        if (isNotFoundOrGoneError(err) || isTransientNetworkError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!zipBytes) {
+      if (isNotFoundOrGoneError(lastLegacyErr)) {
+        throw new Error(
+          'Le paquet OTA (pivot-web-bundle.zip) est introuvable (HTTP 404). Vérifiez la dernière release sur GitHub ou téléchargez l’APK directement.'
+        );
+      }
+      throw lastLegacyErr instanceof Error
+        ? lastLegacyErr
+        : new Error('Échec du téléchargement OTA.');
+    }
 
     onProgress?.({
       stage: 'extracting',

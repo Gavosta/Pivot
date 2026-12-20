@@ -62,7 +62,12 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     setUpdating(true);
     setError(null);
     try {
-      const target = result || (await checkForAppUpdate({ force: true }));
+      let target = result;
+      if (!target || Date.now() - target.checkedAt > 10 * 1000 || (current.isNative && !target.otaAsset)) {
+        target = await checkForAppUpdate({ force: true });
+        setResult(target);
+        onUpdateStateChange?.(target);
+      }
       await applyOneClickAppUpdate(target, (ev) => setProgress(ev));
     } catch (err) {
       setError(
@@ -72,7 +77,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       );
       setUpdating(false);
     }
-  }, [result]);
+  }, [result, current.isNative, onUpdateStateChange]);
 
   const didInitialRefreshRef = useRef(false);
 
