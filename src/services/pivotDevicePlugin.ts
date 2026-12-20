@@ -129,6 +129,16 @@ export interface PivotDeviceSyncPlugin {
   }>;
   launchApp(options: { packageName: string }): Promise<void>;
   uninstallApp(options: { packageName: string }): Promise<void>;
+  openFileWithSystem?(options: {
+    path?: string;
+    uri?: string;
+    fileName?: string;
+    dataBase64?: string;
+    mimeType?: string;
+    chooserTitle?: string;
+    forceChooser?: boolean;
+  }): Promise<{ opened: boolean }>;
+  openExternalUri?(options: { url: string }): Promise<{ opened: boolean }>;
   readDeviceFile(options: {
     path?: string;
     uri?: string;

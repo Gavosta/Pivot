@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Check,
   Code2,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   FileCode,
   FileText,
+  Globe,
+  Magnet,
   Package,
   Pencil,
   RotateCcw,
@@ -20,6 +25,16 @@ import {
   formatDateRelative,
   getNativeMediaUrl,
 } from '../services/fileStore';
+import {
+  detectExternalOpenCapabilities,
+  type ExternalOpenPlatformInfo,
+  openFileWithExternalProgram,
+} from '../services/deviceSyncService';
+import {
+  isTorrentFilename,
+  parseTorrentMetadata,
+  type TorrentMetadata,
+} from '../services/torrentUtils';
 import { extractZipArchive, type ZipFileEntry } from '../services/zipExtractor';
 
 interface FilePreviewModalProps {
@@ -123,7 +138,23 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [selectedZipChild, setSelectedZipChild] = useState<ZipFileEntry | null>(null);
   const [zipChildUrl, setZipChildUrl] = useState<string>('');
 
+  // Torrent inspector & external launcher
+  const [torrentMeta, setTorrentMeta] = useState<TorrentMetadata | null>(null);
+  const [torrentLoading, setTorrentLoading] = useState(false);
+  const [torrentShowHex, setTorrentShowHex] = useState(false);
+  const [torrentShowTrackers, setTorrentShowTrackers] = useState(false);
+  const [torrentActionMsg, setTorrentActionMsg] = useState<string | null>(null);
+  const [torrentActionErr, setTorrentActionErr] = useState<string | null>(null);
+  const [torrentLaunching, setTorrentLaunching] = useState(false);
+  const [copiedField, setCopiedField] = useState<'magnet' | 'hash' | null>(null);
+  const [openCapabilities, setOpenCapabilities] = useState<ExternalOpenPlatformInfo>({
+    androidNative: false,
+    desktopBridge: false,
+    desktopPlatform: 'web',
+  });
+
   const lowerName = entry.name.toLowerCase();
+  const isTorrentFile = isTorrentFilename(entry.name, entry.mimeType);
   const isHtmlOrSvg =
     lowerName.endsWith('.html') ||
     lowerName.endsWith('.htm') ||
@@ -170,6 +201,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
 
     if (entry.kind === 'document') {
+      if (isTorrentFile) {
+        setIsBinaryDocument(true);
+        setTextContent('');
+        return;
+      }
       const binary = isLikelyBinaryBytes(bytes);
       setIsBinaryDocument(binary);
       if (!binary) {
@@ -179,7 +215,40 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         setTextContent('');
       }
     }
-  }, [entry, bytes, previewUrl]);
+  }, [entry, bytes, previewUrl, isTorrentFile]);
+
+  useEffect(() => {
+    if (!isTorrentFile) {
+      setTorrentMeta(null);
+      setTorrentLoading(false);
+      return;
+    }
+    let active = true;
+    setTorrentMeta(null);
+    setTorrentShowHex(false);
+    setTorrentShowTrackers(false);
+    setTorrentActionMsg(null);
+    setTorrentActionErr(null);
+    setCopiedField(null);
+    setTorrentLoading(bytes.byteLength > 0);
+
+    void detectExternalOpenCapabilities().then((caps) => {
+      if (active) setOpenCapabilities(caps);
+    });
+
+    if (bytes.byteLength > 0) {
+      void parseTorrentMetadata(bytes)
+        .then((meta) => {
+          if (active) setTorrentMeta(meta);
+        })
+        .finally(() => {
+          if (active) setTorrentLoading(false);
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [isTorrentFile, bytes, entry.id]);
 
   const redrawImageCanvas = useCallback(() => {
     const canvas = imageCanvasRef.current;
@@ -451,6 +520,63 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
   };
 
+  const handleOpenTorrentExternally = async (action: 'open' | 'openWith' | 'magnet') => {
+    if (torrentLaunching) return;
+    setTorrentLaunching(true);
+    setTorrentActionErr(null);
+    setTorrentActionMsg(null);
+    try {
+      const result = await openFileWithExternalProgram({
+        fileName: entry.name,
+        bytes,
+        filePath: entry.devicePath,
+        fileUri: entry.deviceUri,
+        mimeType: 'application/x-bittorrent',
+        magnetUri: torrentMeta?.magnetUri,
+        action,
+        chooserTitle: 'Ouvrir avec un programme torrent',
+      });
+      if (result.mode === 'android') {
+        setTorrentActionMsg('Sélecteur d’applications Android ouvert.');
+      } else if (result.mode === 'desktop-open-with') {
+        setTorrentActionMsg('Fenêtre « Ouvrir avec… » ouverte.');
+      } else if (result.mode === 'desktop-open') {
+        setTorrentActionMsg('Fichier .torrent envoyé au programme par défaut.');
+      } else if (result.mode === 'desktop-magnet') {
+        setTorrentActionMsg('Lien Magnet envoyé au client torrent.');
+      } else if (result.mode === 'web-magnet') {
+        setTorrentActionMsg(
+          'Lien Magnet transmis au navigateur. Si rien ne s’ouvre, copiez le lien Magnet ou téléchargez le fichier .torrent.'
+        );
+      } else {
+        setTorrentActionErr(
+          'Votre navigateur ne peut pas lancer directement un programme local. Téléchargez le fichier .torrent pour l’ouvrir dans qBittorrent, Transmission ou Flud.'
+        );
+      }
+    } catch (err) {
+      setTorrentActionErr(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’ouvrir ce fichier torrent avec un programme externe.'
+      );
+    } finally {
+      setTorrentLaunching(false);
+    }
+  };
+
+  const handleCopyTorrentValue = async (value: string, field: 'magnet' | 'hash') => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => {
+        setCopiedField((prev) => (prev === field ? null : prev));
+      }, 2000);
+    } catch {
+      setTorrentActionErr('Impossible de copier automatiquement dans le presse-papiers.');
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-6">
       <div className="w-full max-w-3xl bg-white rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
@@ -465,7 +591,8 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {onSaveBytes && (imageIsEditable || (entry.kind === 'document' && !isBinaryDocument)) && (
+            {onSaveBytes &&
+              (imageIsEditable || (entry.kind === 'document' && !isTorrentFile && !isBinaryDocument)) && (
               <button
                 type="button"
                 onClick={() => {
@@ -671,7 +798,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             />
           )}
 
-          {entry.kind === 'document' && !isBinaryDocument && (
+          {entry.kind === 'document' && !isTorrentFile && !isBinaryDocument && (
             <div className="space-y-3">
               {isHtmlOrSvg && (
                 <div className="flex items-center justify-between gap-2">
@@ -757,7 +884,303 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </div>
           )}
 
-          {entry.kind === 'document' && isBinaryDocument && (
+          {isTorrentFile && (
+            <div className="space-y-4">
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-start gap-4">
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                    <Magnet className="w-7 h-7" />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="text-base font-semibold text-slate-900 break-words">
+                      {torrentMeta?.name || entry.name}
+                    </p>
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      Fichier BitTorrent (.torrent) · {formatBytes(entry.size)}
+                      {torrentMeta
+                        ? ` · Contenu : ${formatBytes(torrentMeta.totalSize)} · ${torrentMeta.files.length} fichier${
+                            torrentMeta.files.length > 1 ? 's' : ''
+                          }`
+                        : ''}
+                    </p>
+                    {torrentMeta && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-600">
+                        <span className="font-medium text-emerald-700">
+                          {torrentMeta.trackers.length} tracker
+                          {torrentMeta.trackers.length > 1 ? 's' : ''}
+                        </span>
+                        {torrentMeta.pieceCount > 0 && (
+                          <span className="text-slate-400">·</span>
+                        )}
+                        {torrentMeta.pieceCount > 0 && (
+                          <span className="tabular-nums">
+                            {torrentMeta.pieceCount} pièce{torrentMeta.pieceCount > 1 ? 's' : ''} (
+                            {formatBytes(torrentMeta.pieceLength)})
+                          </span>
+                        )}
+                        {torrentMeta.isPrivate && (
+                          <>
+                            <span className="text-slate-400">·</span>
+                            <span className="font-semibold text-amber-700">Torrent privé</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={
+                      torrentLaunching ||
+                      (!openCapabilities.androidNative &&
+                        !openCapabilities.desktopBridge &&
+                        !torrentMeta?.magnetUri)
+                    }
+                    onClick={() =>
+                      void handleOpenTorrentExternally(
+                        !openCapabilities.androidNative &&
+                          !openCapabilities.desktopBridge &&
+                          torrentMeta?.magnetUri
+                          ? 'magnet'
+                          : 'open'
+                      )
+                    }
+                    className="h-10 px-4 rounded-xl bg-emerald-600 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors flex items-center gap-2 shadow-xs"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    {torrentLaunching
+                      ? 'Ouverture…'
+                      : openCapabilities.androidNative
+                      ? 'Ouvrir avec une app torrent'
+                      : openCapabilities.desktopBridge
+                      ? 'Ouvrir avec le programme torrent'
+                      : 'Ouvrir avec un client torrent (Magnet)'}
+                  </button>
+
+                  {openCapabilities.desktopBridge &&
+                    openCapabilities.desktopPlatform === 'win32' && (
+                      <button
+                        type="button"
+                        disabled={torrentLaunching}
+                        onClick={() => void handleOpenTorrentExternally('openWith')}
+                        className="h-10 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs sm:text-sm font-medium hover:bg-slate-50 disabled:opacity-50 transition-colors flex items-center gap-1.5"
+                      >
+                        Choisir le programme…
+                      </button>
+                    )}
+
+                  {torrentMeta?.magnetUri &&
+                    (openCapabilities.androidNative || openCapabilities.desktopBridge) && (
+                      <button
+                        type="button"
+                        disabled={torrentLaunching}
+                        onClick={() => void handleOpenTorrentExternally('magnet')}
+                        className="h-10 px-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs sm:text-sm font-medium hover:bg-emerald-100 disabled:opacity-50 transition-colors flex items-center gap-1.5"
+                      >
+                        <Magnet className="w-4 h-4" />
+                        Lien Magnet
+                      </button>
+                    )}
+
+                  {torrentMeta?.magnetUri && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyTorrentValue(torrentMeta.magnetUri, 'magnet')}
+                      className="h-10 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 transition-colors flex items-center gap-1.5"
+                    >
+                      {copiedField === 'magnet' ? (
+                        <Check className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                      {copiedField === 'magnet' ? 'Lien Magnet copié' : 'Copier le Magnet'}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => onDownload(entry, bytes)}
+                    className="h-10 px-3.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs sm:text-sm font-medium hover:bg-slate-50 transition-colors flex items-center gap-1.5"
+                  >
+                    <Download className="w-4 h-4" />
+                    Télécharger (.torrent)
+                  </button>
+                </div>
+
+                {!openCapabilities.androidNative && !openCapabilities.desktopBridge && (
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Depuis le navigateur web, utilisez le bouton Magnet pour lancer votre client
+                    torrent (qBittorrent, Transmission, µTorrent, Deluge, Flud…) ou téléchargez le
+                    fichier <span className="font-mono">.torrent</span>.
+                  </p>
+                )}
+
+                {torrentActionMsg && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                    {torrentActionMsg}
+                  </div>
+                )}
+
+                {torrentActionErr && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
+                  >
+                    {torrentActionErr}
+                  </div>
+                )}
+              </div>
+
+              {torrentLoading && (
+                <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+                  Analyse des métadonnées du fichier torrent…
+                </div>
+              )}
+
+              {!torrentLoading && torrentMeta && (
+                <>
+                  <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                      <span className="text-xs sm:text-sm font-semibold text-slate-900">
+                        Contenu du torrent ({torrentMeta.files.length} fichier
+                        {torrentMeta.files.length > 1 ? 's' : ''})
+                      </span>
+                      <span className="text-xs font-medium text-slate-500 tabular-nums">
+                        {formatBytes(torrentMeta.totalSize)}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100 max-h-[34vh] overflow-y-auto">
+                      {torrentMeta.files.map((file, idx) => (
+                        <div
+                          key={`${file.path}-${idx}`}
+                          className="px-4 py-2.5 flex items-center justify-between gap-3"
+                        >
+                          <span className="text-xs font-mono text-slate-800 truncate">
+                            {file.path}
+                          </span>
+                          <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                            {formatBytes(file.length)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {(torrentMeta.infoHash ||
+                    torrentMeta.createdBy ||
+                    torrentMeta.comment ||
+                    torrentMeta.creationDate) && (
+                    <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5 text-xs">
+                      {torrentMeta.infoHash && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 shrink-0">Info Hash (SHA-1)</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <code className="font-mono text-[11px] text-slate-800 truncate">
+                              {torrentMeta.infoHash}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopyTorrentValue(torrentMeta.infoHash, 'hash')
+                              }
+                              aria-label="Copier l’Info Hash"
+                              className="p-1 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 shrink-0"
+                            >
+                              {copiedField === 'hash' ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {torrentMeta.createdBy && (
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-slate-500 shrink-0">Créé avec</span>
+                          <span className="text-slate-800 truncate">{torrentMeta.createdBy}</span>
+                        </div>
+                      )}
+                      {torrentMeta.creationDate && (
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-slate-500 shrink-0">Date de création</span>
+                          <span className="text-slate-800 tabular-nums">
+                            {new Date(torrentMeta.creationDate).toLocaleDateString('fr-FR', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                            })}
+                          </span>
+                        </div>
+                      )}
+                      {torrentMeta.comment && (
+                        <div className="pt-1 border-t border-slate-100 space-y-1">
+                          <span className="text-slate-500 block">Commentaire</span>
+                          <p className="text-slate-700 break-words">{torrentMeta.comment}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {torrentMeta.trackers.length > 0 && (
+                    <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setTorrentShowTrackers((v) => !v)}
+                        className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+                      >
+                        <span className="text-xs sm:text-sm font-semibold text-slate-900 flex items-center gap-2">
+                          <Globe className="w-4 h-4 text-slate-500" />
+                          Trackers ({torrentMeta.trackers.length})
+                        </span>
+                        <span className="text-xs font-medium text-sky-600">
+                          {torrentShowTrackers ? 'Masquer' : 'Afficher'}
+                        </span>
+                      </button>
+                      {torrentShowTrackers && (
+                        <div className="border-t border-slate-100 divide-y divide-slate-100 max-h-48 overflow-y-auto">
+                          {torrentMeta.trackers.map((tr) => (
+                            <div
+                              key={tr}
+                              className="px-4 py-2 text-[11px] font-mono text-slate-700 break-all"
+                            >
+                              {tr}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setTorrentShowHex((v) => !v)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+                >
+                  <span className="text-xs font-medium text-slate-600">
+                    Inspecteur binaire hexadécimal ({formatBytes(bytes.byteLength)})
+                  </span>
+                  <span className="text-xs font-medium text-sky-600">
+                    {torrentShowHex ? 'Masquer' : 'Afficher'}
+                  </span>
+                </button>
+                {torrentShowHex && (
+                  <div className="border-t border-slate-100 p-3">
+                    <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-[40vh] leading-relaxed">
+                      {hexDump || 'Fichier vide.'}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {entry.kind === 'document' && !isTorrentFile && isBinaryDocument && (
             <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">

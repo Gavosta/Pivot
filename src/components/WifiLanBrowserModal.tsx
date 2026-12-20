@@ -708,6 +708,12 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
     loadingFolders: boolean;
   } | null>(null);
 
+  // Unified destination chooser (Copier / Déplacer → Mobile, Dossier serveur, ou Autre serveur / Cloud)
+  const [destinationPickerState, setDestinationPickerState] = useState<{
+    items: LanRemoteItem[];
+    mode: 'copy' | 'move';
+  } | null>(null);
+
   // Transfer Server -> Other Server / Cloud modal
   const [serverTransferState, setServerTransferState] = useState<{
     items: LanRemoteItem[];
@@ -3063,79 +3069,39 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                 Annuler
               </button>
             </div>
-            <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-1.5 w-full">
+            <div className="grid grid-cols-3 gap-2 w-full">
               <button
                 type="button"
                 onClick={() =>
-                  setMobileTransferState({
+                  setDestinationPickerState({
                     items: selectedItems,
-                    deleteFromServer: false,
+                    mode: 'copy',
                   })
                 }
-                className="h-9 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                className="h-10 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
-                <span>Copier → Mobile</span>
+                <Copy className="w-4 h-4 shrink-0" />
+                <span>Copier</span>
               </button>
               <button
                 type="button"
                 onClick={() =>
-                  setMobileTransferState({
+                  setDestinationPickerState({
                     items: selectedItems,
-                    deleteFromServer: true,
+                    mode: 'move',
                   })
                 }
-                className="h-9 px-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                className="h-10 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <FolderInput className="w-3.5 h-3.5 shrink-0" />
-                <span>Déplacer → Mobile</span>
-              </button>
-              {supportsFolderAndMove && (
-                <button
-                  type="button"
-                  onClick={() => void openServerMoveBrowser(selectedItems)}
-                  className="h-9 px-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                >
-                  <Folder className="w-3.5 h-3.5 shrink-0" />
-                  <span>Déplacer (Serveur)</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setServerTransferState({
-                    items: selectedItems,
-                    deleteFromServer: false,
-                  });
-                  setTransferTarget(null);
-                  setTransferTargetPath('');
-                }}
-                className="h-9 px-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <Copy className="w-3.5 h-3.5 shrink-0" />
-                <span>Copier → Serveur</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setServerTransferState({
-                    items: selectedItems,
-                    deleteFromServer: true,
-                  });
-                  setTransferTarget(null);
-                  setTransferTargetPath('');
-                }}
-                className="h-9 px-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
-                <span>Déplacer → Serveur</span>
+                <FolderInput className="w-4 h-4 shrink-0" />
+                <span>Déplacer</span>
               </button>
               <button
                 type="button"
                 onClick={() => setDeleteConfirmItems(selectedItems)}
-                className="h-9 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                className="h-10 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <Trash2 className="w-4 h-4 shrink-0" />
                 <span>Supprimer</span>
               </button>
             </div>
@@ -3186,12 +3152,12 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   onClick={() => {
                     const target = actionSheetItem;
                     setActionSheetItem(null);
-                    setMobileTransferState({ items: [target], deleteFromServer: true });
+                    setDestinationPickerState({ items: [target], mode: 'copy' });
                   }}
                   className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
                 >
-                  <FolderInput className="w-4 h-4 text-sky-600" />
-                  Déplacer vers un dossier du mobile
+                  <Copy className="w-4 h-4 text-emerald-600" />
+                  Copier
                 </button>
 
                 <button
@@ -3199,28 +3165,13 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   onClick={() => {
                     const target = actionSheetItem;
                     setActionSheetItem(null);
-                    setMobileTransferState({ items: [target], deleteFromServer: false });
+                    setDestinationPickerState({ items: [target], mode: 'move' });
                   }}
                   className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
                 >
-                  <Download className="w-4 h-4 text-emerald-600" />
-                  Copier vers un dossier du mobile
+                  <FolderInput className="w-4 h-4 text-sky-600" />
+                  Déplacer
                 </button>
-
-                {supportsFolderAndMove && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = actionSheetItem;
-                      setActionSheetItem(null);
-                      void openServerMoveBrowser([target]);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 text-slate-900 hover:bg-slate-100 text-sm font-medium flex items-center gap-2.5"
-                  >
-                    <Folder className="w-4 h-4 text-amber-600" />
-                    Déplacer vers un autre dossier du serveur
-                  </button>
-                )}
 
                 {supportsFolderAndMove && (
                   <button
@@ -3243,42 +3194,124 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
                   onClick={() => {
                     const target = actionSheetItem;
                     setActionSheetItem(null);
-                    setServerTransferState({ items: [target], deleteFromServer: false });
-                    setTransferTarget(null);
-                    setTransferTargetPath('');
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
-                >
-                  <Copy className="w-4 h-4 text-indigo-600" />
-                  Copier vers un autre serveur / Cloud
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
-                    setServerTransferState({ items: [target], deleteFromServer: true });
-                    setTransferTarget(null);
-                    setTransferTargetPath('');
-                  }}
-                  className="w-full h-11 px-3.5 rounded-xl bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-sm font-semibold flex items-center gap-2.5"
-                >
-                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                  Déplacer vers un autre serveur / Cloud
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = actionSheetItem;
-                    setActionSheetItem(null);
                     setDeleteConfirmItems([target]);
                   }}
                   className="w-full h-11 px-3.5 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 text-sm font-semibold flex items-center gap-2.5"
                 >
                   <Trash2 className="w-4 h-4" />
-                  Effacer du serveur
+                  Supprimer
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Unified Destination Picker (Mobile / Dossier serveur / Autre serveur ou Cloud) */}
+        {destinationPickerState && (
+          <div
+            className="absolute inset-0 z-40 bg-slate-950/50 backdrop-blur-[1px] flex items-end justify-center"
+            onClick={() => setDestinationPickerState(null)}
+          >
+            <div
+              className="w-full bg-white rounded-t-3xl shadow-2xl p-4 pb-6 space-y-2.5 border-t border-slate-100"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                <div className="min-w-0 pr-2">
+                  <p className="text-sm font-semibold text-slate-900">
+                    {destinationPickerState.mode === 'copy' ? 'Copier vers…' : 'Déplacer vers…'}
+                  </p>
+                  <p className="text-xs text-slate-500 truncate">
+                    {destinationPickerState.items.length === 1
+                      ? destinationPickerState.items[0].name
+                      : `${destinationPickerState.items.length} éléments sélectionnés`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDestinationPickerState(null)}
+                  className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { items, mode } = destinationPickerState;
+                    setDestinationPickerState(null);
+                    setMobileTransferState({ items, deleteFromServer: mode === 'move' });
+                  }}
+                  className="w-full px-3.5 py-3 rounded-xl bg-slate-50 hover:bg-slate-100 text-left flex items-center justify-between gap-3 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                      <Smartphone className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900">Mobile / Dossier local</p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Choisir un dossier sur l’appareil
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
+
+                {destinationPickerState.mode === 'move' && supportsFolderAndMove && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const { items } = destinationPickerState;
+                      setDestinationPickerState(null);
+                      void openServerMoveBrowser(items);
+                    }}
+                    className="w-full px-3.5 py-3 rounded-xl bg-slate-50 hover:bg-slate-100 text-left flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                        <Folder className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900">
+                          Dossier sur {activeConn.name}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate">
+                          Choisir un autre dossier de ce serveur
+                        </p>
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { items, mode } = destinationPickerState;
+                    setDestinationPickerState(null);
+                    setServerTransferState({ items, deleteFromServer: mode === 'move' });
+                    setTransferTarget(null);
+                    setTransferTargetPath('');
+                  }}
+                  className="w-full px-3.5 py-3 rounded-xl bg-slate-50 hover:bg-slate-100 text-left flex items-center justify-between gap-3 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                      <Server className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900">
+                        Serveur / Cloud
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Choisir un serveur LAN, NAS ou Cloud
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                 </button>
               </div>
             </div>

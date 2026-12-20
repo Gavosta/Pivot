@@ -871,6 +871,152 @@ export async function uninstallDesktopApp(app: InstalledAppEntry): Promise<void>
   }
 }
 
+export interface ExternalOpenPlatformInfo {
+  androidNative: boolean;
+  desktopBridge: boolean;
+  desktopPlatform: string;
+}
+
+export async function detectExternalOpenCapabilities(): Promise<ExternalOpenPlatformInfo> {
+  if (Capacitor.isNativePlatform()) {
+    return {
+      androidNative: true,
+      desktopBridge: false,
+      desktopPlatform: 'android',
+    };
+  }
+  const hasDesktop = isElectronDesktop() || (await probeDesktopBridgeAvailability());
+  if (hasDesktop) {
+    try {
+      const res = await fetch('/__pivot_desktop/capabilities', { cache: 'no-store' });
+      if (res.ok) {
+        const cap = (await res.json()) as { available?: boolean; platform?: string };
+        if (cap.available) {
+          return {
+            androidNative: false,
+            desktopBridge: true,
+            desktopPlatform: cap.platform || 'desktop',
+          };
+        }
+      }
+    } catch {
+      // Ignore probe failures
+    }
+  }
+  return {
+    androidNative: false,
+    desktopBridge: false,
+    desktopPlatform: 'web',
+  };
+}
+
+export interface OpenExternalFileOptions {
+  fileName: string;
+  bytes?: Uint8Array;
+  filePath?: string;
+  fileUri?: string;
+  mimeType?: string;
+  magnetUri?: string;
+  action?: 'open' | 'openWith' | 'magnet';
+  chooserTitle?: string;
+}
+
+export interface OpenExternalFileResult {
+  opened: boolean;
+  mode: 'android' | 'desktop-open' | 'desktop-open-with' | 'desktop-magnet' | 'web-magnet' | 'unsupported';
+}
+
+export async function openFileWithExternalProgram(
+  options: OpenExternalFileOptions
+): Promise<OpenExternalFileResult> {
+  const action = options.action || 'open';
+  const mimeType = options.mimeType || 'application/octet-stream';
+
+  // Android native (Capacitor APK)
+  if (Capacitor.isNativePlatform()) {
+    if (action === 'magnet' && options.magnetUri) {
+      if (PivotDeviceSync.openExternalUri) {
+        await PivotDeviceSync.openExternalUri({ url: options.magnetUri });
+        return { opened: true, mode: 'android' };
+      }
+    }
+    if (PivotDeviceSync.openFileWithSystem) {
+      const payload: {
+        path?: string;
+        uri?: string;
+        fileName?: string;
+        dataBase64?: string;
+        mimeType?: string;
+        chooserTitle?: string;
+        forceChooser?: boolean;
+      } = {
+        fileName: options.fileName,
+        mimeType,
+        chooserTitle: options.chooserTitle || 'Ouvrir avec un programme torrent',
+        forceChooser: true,
+      };
+      if (options.filePath) payload.path = options.filePath;
+      if (options.fileUri) payload.uri = options.fileUri;
+      // Provide base64 when file isn't directly backed by a device path/uri
+      if ((!options.filePath && !options.fileUri) && options.bytes && options.bytes.byteLength > 0) {
+        payload.dataBase64 = uint8ToBase64(options.bytes);
+      }
+      await PivotDeviceSync.openFileWithSystem(payload);
+      return { opened: true, mode: 'android' };
+    }
+  }
+
+  // Desktop loopback bridge (Electron or local server)
+  const hasDesktop = isElectronDesktop() || (await probeDesktopBridgeAvailability());
+  if (hasDesktop) {
+    const body: Record<string, unknown> = {
+      action,
+      fileName: options.fileName,
+      mimeType,
+    };
+    if (options.magnetUri) {
+      body.magnetUri = options.magnetUri;
+    }
+    if (options.filePath) {
+      body.filePath = options.filePath;
+    }
+    if (action !== 'magnet' && !options.filePath && options.bytes && options.bytes.byteLength > 0) {
+      body.dataBase64 = uint8ToBase64(options.bytes);
+    }
+    const res = await fetch('/__pivot_desktop/fs/open-external', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = (await res.json().catch(() => ({}))) as { error?: string; mode?: string };
+    if (!res.ok || json.error) {
+      throw new Error(json.error || 'Impossible d’ouvrir ce fichier avec un programme externe.');
+    }
+    return {
+      opened: true,
+      mode:
+        action === 'magnet'
+          ? 'desktop-magnet'
+          : action === 'openWith'
+          ? 'desktop-open-with'
+          : 'desktop-open',
+    };
+  }
+
+  // Web browser fallback: trigger magnet URI handler safely if available
+  if (options.magnetUri && /^magnet:\?/i.test(options.magnetUri)) {
+    const a = document.createElement('a');
+    a.href = options.magnetUri;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return { opened: true, mode: 'web-magnet' };
+  }
+
+  return { opened: false, mode: 'unsupported' };
+}
+
 export async function createDesktopFolder(dirPath: string): Promise<void> {
   const res = await fetch('/__pivot_desktop/fs/mkdir', {
     method: 'POST',

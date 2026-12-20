@@ -378,11 +378,74 @@ export default function App() {
   }, []);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [unavailableRecentIds, setUnavailableRecentIds] = useState<Set<string>>(() => new Set());
+  const RECENT_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000;
+  const RECENT_ACTIVITY_STORAGE_KEY = 'pivot_recent_activity_v1';
+  const [recentActivityMap, setRecentActivityMap] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_ACTIVITY_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const cutoff = Date.now() - RECENT_MAX_AGE_MS;
+      const cleaned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v >= cutoff) {
+          cleaned[k] = v;
+        }
+      }
+      return cleaned;
+    } catch {
+      return {};
+    }
+  });
   const [localBlobIds, setLocalBlobIds] = useState<Set<string> | null>(null);
   const lastVerifiedRecentKeyRef = useRef<string>('');
   const [signatures, setSignatures] = useState<SavedSignature[]>([]);
   const [networks, setNetworks] = useState<NetworkConnection[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const recordRecentActivity = useCallback(
+    (
+      target: Pick<FileEntry, 'id' | 'devicePath' | 'deviceUri'>,
+      timestamp = Date.now()
+    ) => {
+      if (!target) return;
+      setRecentActivityMap((prev) => {
+        const cutoff = Date.now() - RECENT_MAX_AGE_MS;
+        const next: Record<string, number> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v >= cutoff) next[k] = v;
+        }
+        if (target.id) next[target.id] = timestamp;
+        if (target.devicePath) next[`path::${target.devicePath}`] = timestamp;
+        if (target.deviceUri) next[`uri::${target.deviceUri}`] = timestamp;
+        try {
+          localStorage.setItem(RECENT_ACTIVITY_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    [RECENT_MAX_AGE_MS]
+  );
+
+  const getRecentTimestamp = useCallback(
+    (f: Pick<FileEntry, 'id' | 'modifiedAt' | 'devicePath' | 'deviceUri'>): number => {
+      let latest = Number.isFinite(f.modifiedAt) ? f.modifiedAt : 0;
+      const byId = recentActivityMap[f.id];
+      if (typeof byId === 'number' && byId > latest) latest = byId;
+      if (f.devicePath) {
+        const byPath = recentActivityMap[`path::${f.devicePath}`];
+        if (typeof byPath === 'number' && byPath > latest) latest = byPath;
+      }
+      if (f.deviceUri) {
+        const byUri = recentActivityMap[`uri::${f.deviceUri}`];
+        if (typeof byUri === 'number' && byUri > latest) latest = byUri;
+      }
+      return latest;
+    },
+    [recentActivityMap]
+  );
 
   const markEntriesUnavailable = useCallback((ids: string[]) => {
     if (ids.length === 0) return;
@@ -1738,6 +1801,7 @@ export default function App() {
       notify('Ce fichier n’est plus disponible sur l’appareil.');
       return;
     }
+    recordRecentActivity(entry);
     if (entry.kind === 'pdf') {
       setActivePdf({ entry, bytes });
     } else if (entry.kind === 'word') {
@@ -1754,7 +1818,7 @@ export default function App() {
     } else {
       setActivePreview({ entry, bytes });
     }
-  }, [markEntriesUnavailable, notify, refreshData]);
+  }, [markEntriesUnavailable, notify, recordRecentActivity, refreshData]);
 
   const clearHoldTimer = useCallback(() => {
     if (holdTimerRef.current !== null) {
@@ -2082,6 +2146,7 @@ export default function App() {
       confirmLabel: 'Renommer',
       onConfirm: async (val) => {
         await renameFileEntry(entry.id, val);
+        recordRecentActivity(entry);
         await refreshData();
         notify('Élément renommé.');
       },
@@ -3462,6 +3527,7 @@ export default function App() {
           mimeType: item.mimeType || 'application/octet-stream',
           dirPath: desktopDriveState.currentPath,
         });
+        recordRecentActivity(syntheticEntry);
         if (kind === 'audio') {
           const bytes = await readDesktopFileBytes(item.path);
           setActivePreview({ entry: syntheticEntry, bytes });
@@ -3496,7 +3562,7 @@ export default function App() {
         notify(err instanceof Error ? err.message : 'Impossible d’ouvrir ce fichier.');
       }
     },
-    [desktopDriveState, notify, openDesktopDrivePath]
+    [desktopDriveState, notify, openDesktopDrivePath, recordRecentActivity]
   );
 
   const handleDesktopImportChange = useCallback(
@@ -3810,6 +3876,7 @@ export default function App() {
           safTreeUri: mobileFolderState.safTreeUri,
           documentId: mobileFolderState.documentId,
         });
+        recordRecentActivity(syntheticEntry);
         const nativeUrl = getNativeMediaUrl(syntheticEntry);
         if (nativeUrl && (kind === 'image' || kind === 'video')) {
           setActivePreview({
@@ -3840,7 +3907,7 @@ export default function App() {
         notify(err instanceof Error ? err.message : 'Impossible d’ouvrir ce fichier.');
       }
     },
-    [mobileFolderState, notify]
+    [mobileFolderState, notify, recordRecentActivity]
   );
 
   const handleMobileFolderImportChange = useCallback(
@@ -4089,6 +4156,10 @@ export default function App() {
   const isRecentEntryAvailable = useCallback(
     (f: FileEntry): boolean => {
       if (unavailableRecentIds.has(f.id)) return false;
+      const effectiveTs = getRecentTimestamp(f);
+      if (effectiveTs <= 0 || Date.now() - effectiveTs > RECENT_MAX_AGE_MS) {
+        return false;
+      }
       const isDesktopEntry =
         f.source === 'desktop-device' || f.id.startsWith('desktop-fs::');
       if (isDesktopEntry) {
@@ -4109,7 +4180,7 @@ export default function App() {
       }
       return true;
     },
-    [localBlobIds, unavailableRecentIds, validSyncRootIds]
+    [RECENT_MAX_AGE_MS, getRecentTimestamp, localBlobIds, unavailableRecentIds, validSyncRootIds]
   );
 
   const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
@@ -4171,14 +4242,14 @@ export default function App() {
       }
     }
 
-    previewCandidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+    previewCandidates.sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a));
 
     return {
       folderChildCountMap: childCounts,
       categoryStats: stats,
       recentPreviewItems: previewCandidates.slice(0, 80),
     };
-  }, [files, isRecentEntryAvailable]);
+  }, [files, getRecentTimestamp, isRecentEntryAvailable]);
 
   // Verify existence of top recent device files on Windows & Android so unavailable files disappear immediately from Récents
   useEffect(() => {
@@ -4197,7 +4268,7 @@ export default function App() {
           !isCrucialDeviceOrSystemFile(f) &&
           isRecentEntryAvailable(f)
       )
-      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a))
       .slice(0, 150);
 
     if (candidates.length === 0) return;
@@ -4385,10 +4456,13 @@ export default function App() {
               !isCrucialDeviceOrSystemFile(f) &&
               isRecentEntryAvailable(f)
           )
-          .sort((a, b) => b.modifiedAt - a.modifiedAt)
+          .sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a))
           .slice(0, 150);
       }
     }
+
+    const isRecentCategoryView =
+      browseView.kind === 'category' && browseView.category === 'recent';
 
     return [...list].sort((a, b) => {
       if (a.kind === 'folder' && b.kind !== 'folder') return -1;
@@ -4398,9 +4472,12 @@ export default function App() {
       if (sortField === 'name') return a.name.localeCompare(b.name, 'fr') * factor;
       if (sortField === 'size') return (a.size - b.size) * factor;
       if (sortField === 'kind') return a.kind.localeCompare(b.kind) * factor;
+      if (isRecentCategoryView) {
+        return (getRecentTimestamp(a) - getRecentTimestamp(b)) * factor;
+      }
       return (a.modifiedAt - b.modifiedAt) * factor;
     });
-  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById, isRecentEntryAvailable]);
+  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById, getRecentTimestamp, isRecentEntryAvailable]);
 
   useEffect(() => {
     setVisibleLimit(60);
@@ -10039,6 +10116,9 @@ export default function App() {
                   <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
                     Aperçus récents ({recentPreviewItems.length})
                   </h2>
+                  <p className="text-[11px] text-slate-500">
+                    Ouverts ou modifiés au cours des 60 derniers jours
+                  </p>
                 </div>
                 <div className="flex items-center gap-3">
                   {recentPreviewItems.length > 0 && (
@@ -10100,7 +10180,7 @@ export default function App() {
               {recentPreviewItems.length === 0 ? (
                 <div className="py-12 px-4 rounded-2xl border border-dashed border-slate-200 bg-white text-center space-y-2">
                   <p className="text-sm font-medium text-slate-700">
-                    Aucun fichier affiché pour le moment
+                    Aucun fichier récent (60 derniers jours)
                   </p>
                   <p className="text-xs text-slate-500 max-w-md mx-auto">
                     {isElectronDesktop()
@@ -11952,6 +12032,7 @@ export default function App() {
               : async (id, newBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, newBytes);
+              recordRecentActivity(activePreview.entry);
               setActivePreview((prev) =>
                 prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
               );
@@ -11967,6 +12048,7 @@ export default function App() {
                 name: mobileFolderEditSession.name,
                 bytes: newBytes,
               });
+              recordRecentActivity(activePreview.entry);
               setActivePreview((prev) =>
                 prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
               );
@@ -11996,6 +12078,7 @@ export default function App() {
                 throw new Error('Impossible de modifier le fichier source sur cet appareil.');
               }
               setActivePreview({ entry: saved.entry, bytes: newBytes });
+              recordRecentActivity(saved.entry);
               await refreshData();
               notify(`Modifications enregistrées sur ${saved.entry.name}.`);
               return;
@@ -12015,6 +12098,7 @@ export default function App() {
               return;
             }
             const updated = await updateFileBlob(id, newBytes);
+            recordRecentActivity(updated || activePreview.entry);
             await refreshData();
             if (updated) {
               setActivePreview({ entry: updated, bytes: newBytes });
@@ -12083,6 +12167,7 @@ export default function App() {
           onOverwritePdf={async (id, updatedBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, updatedBytes);
+              recordRecentActivity(activePdf.entry);
               setActivePdf((prev) =>
                 prev
                   ? {
@@ -12103,6 +12188,7 @@ export default function App() {
                 name: mobileFolderEditSession.name,
                 bytes: updatedBytes,
               });
+              recordRecentActivity(activePdf.entry);
               setActivePdf((prev) =>
                 prev
                   ? {
@@ -12142,6 +12228,7 @@ export default function App() {
               return;
             }
             const updated = await updateFileBlob(id, updatedBytes);
+            recordRecentActivity(updated || activePdf.entry);
             await refreshData();
             if (updated) {
               setActivePdf({ entry: updated, bytes: updatedBytes });
@@ -12254,6 +12341,7 @@ export default function App() {
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {
             if (fileId && desktopEditSession && fileId === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, bytes);
+              recordRecentActivity({ id: fileId, devicePath: desktopEditSession.filePath });
               if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
@@ -12265,6 +12353,11 @@ export default function App() {
                 dirPath: mobileFolderEditSession.dirPath,
                 name: name || mobileFolderEditSession.name,
                 bytes,
+              });
+              recordRecentActivity({
+                id: fileId,
+                devicePath: mobileFolderEditSession.path,
+                deviceUri: mobileFolderEditSession.uri,
               });
               if (mobileFolderState) {
                 void openMobileFolderPath({
@@ -12290,6 +12383,7 @@ export default function App() {
             }
             if (fileId) {
               const updated = await updateFileBlob(fileId, bytes, name);
+              recordRecentActivity(updated || { id: fileId });
               await refreshData();
               if (updated) {
                 setActiveDoc((prev) =>

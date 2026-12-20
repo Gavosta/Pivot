@@ -69,6 +69,7 @@ const MIME_TYPES = {
   '.tar': 'application/x-tar',
   '.gz': 'application/gzip',
   '.apk': 'application/vnd.android.package-archive',
+  '.torrent': 'application/x-bittorrent',
 };
 
 const winSharedFileIndex = new Map();
@@ -6451,6 +6452,88 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     return true;
   }
 
+  if (pathname === '/__pivot_desktop/fs/open-external' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const action = String(payload?.action || 'open').trim();
+      const magnetUri = String(payload?.magnetUri || '').trim();
+
+      if (action === 'magnet' && magnetUri) {
+        if (!/^magnet:\?/i.test(magnetUri)) {
+          sendJson(res, 400, { error: 'Lien Magnet invalide.' });
+          return true;
+        }
+        if (typeof openExternal === 'function') {
+          await openExternal(magnetUri);
+        } else {
+          await openExternalTargetWithOs(magnetUri, true);
+        }
+        sendJson(res, 200, { opened: true, mode: 'magnet' });
+        return true;
+      }
+
+      let targetPath = '';
+      const rawFilePath = typeof payload?.filePath === 'string' ? payload.filePath.trim() : '';
+      if (rawFilePath && !rawFilePath.includes('\0') && !isMtpPath(rawFilePath)) {
+        const normalized = path.resolve(normalizeDesktopPath(rawFilePath));
+        if (fs.existsSync(normalized)) {
+          const st = fs.statSync(normalized);
+          if (st.isFile()) {
+            targetPath = normalized;
+          }
+        }
+      }
+
+      if (!targetPath && typeof payload?.dataBase64 === 'string' && payload.dataBase64.length > 0) {
+        const rawName = String(payload?.fileName || 'fichier.torrent');
+        const safeBase = path
+          .basename(rawName)
+          .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+          .trim() || 'fichier.torrent';
+        const openDir = path.join(os.tmpdir(), 'pivot-open-external');
+        await fs.promises.mkdir(openDir, { recursive: true });
+        const stagedPath = path.join(openDir, `${Date.now()}-${safeBase}`);
+        await fs.promises.writeFile(stagedPath, Buffer.from(payload.dataBase64, 'base64'));
+        targetPath = stagedPath;
+      }
+
+      if (!targetPath) {
+        sendJson(res, 400, { error: 'Fichier introuvable pour l’ouverture externe.' });
+        return true;
+      }
+
+      if (action === 'openWith' && process.platform === 'win32') {
+        const child = spawn(
+          'rundll32.exe',
+          ['shell32.dll,OpenAs_RunDLL', targetPath],
+          { detached: true, stdio: 'ignore' }
+        );
+        child.unref();
+        sendJson(res, 200, { opened: true, mode: 'openWith', path: targetPath });
+        return true;
+      }
+
+      if (typeof openPath === 'function') {
+        const errMsg = await openPath(targetPath);
+        if (errMsg && typeof errMsg === 'string') {
+          throw new Error(errMsg);
+        }
+      } else {
+        await openExternalTargetWithOs(targetPath, false);
+      }
+
+      sendJson(res, 200, { opened: true, mode: 'open', path: targetPath });
+    } catch (err) {
+      sendJson(res, 400, {
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible d’ouvrir ce fichier avec un programme externe.',
+      });
+    }
+    return true;
+  }
+
   if (pathname === '/__pivot_desktop/fs/mkdir' && req.method === 'POST') {
     const payload = await getJsonBody();
     if (!payload.path) {
@@ -7110,6 +7193,44 @@ async function uninstallWindowsApp({ uninstallString }) {
     `Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c','${escapePsSingleQuoted(raw)}')`,
     6000
   );
+}
+
+async function openExternalTargetWithOs(target, isUri) {
+  if (!target || typeof target !== 'string' || target.includes('\0')) {
+    throw new Error('Cible invalide.');
+  }
+  if (isUri && !/^magnet:\?/i.test(target)) {
+    throw new Error('Protocole externe non autorisé.');
+  }
+  let cmd = '';
+  let args = [];
+  if (process.platform === 'win32') {
+    cmd = 'rundll32.exe';
+    args = ['url.dll,FileProtocolHandler', target];
+  } else if (process.platform === 'darwin') {
+    cmd = 'open';
+    args = [target];
+  } else {
+    cmd = 'xdg-open';
+    args = [target];
+  }
+  await new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    let settled = false;
+    child.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    child.once('spawn', () => {
+      if (!settled) {
+        settled = true;
+        child.unref();
+        resolve();
+      }
+    });
+  });
 }
 
 module.exports = {

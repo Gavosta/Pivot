@@ -1393,6 +1393,103 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openFileWithSystem(PluginCall call) {
+        String path = call.getString("path");
+        String uriStr = call.getString("uri");
+        String fileName = call.getString("fileName", "fichier.torrent");
+        String dataBase64 = call.getString("dataBase64");
+        String mimeType = call.getString("mimeType", "application/x-bittorrent");
+        String chooserTitle = call.getString("chooserTitle", "Ouvrir avec…");
+        boolean forceChooser = Boolean.TRUE.equals(call.getBoolean("forceChooser", true));
+
+        try {
+            Uri targetUri = null;
+            if (dataBase64 != null && !dataBase64.isEmpty()) {
+                byte[] fileBytes = Base64.decode(dataBase64, Base64.DEFAULT);
+                File openDir = new File(getContext().getCacheDir(), "open");
+                if (!openDir.exists() && !openDir.mkdirs()) {
+                    throw new Exception("Impossible de préparer le cache d’ouverture.");
+                }
+                String safeName = new File(fileName).getName().replaceAll("[^a-zA-Z0-9._-]", "_");
+                if (safeName.isEmpty()) safeName = "fichier.torrent";
+                File targetFile = new File(openDir, safeName);
+                String dirCanonical = openDir.getCanonicalPath();
+                String fileCanonical = targetFile.getCanonicalPath();
+                if (!fileCanonical.startsWith(dirCanonical + File.separator)) {
+                    throw new Exception("Nom de fichier invalide.");
+                }
+                try (FileOutputStream stream = new FileOutputStream(targetFile)) {
+                    stream.write(fileBytes);
+                }
+                targetUri = FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    targetFile
+                );
+            } else if (path != null && !path.isEmpty()) {
+                File f = new File(path);
+                if (f.exists() && f.isFile()) {
+                    targetUri = FileProvider.getUriForFile(
+                        getContext(),
+                        getContext().getPackageName() + ".fileprovider",
+                        f
+                    );
+                }
+            }
+            if (targetUri == null && uriStr != null && !uriStr.isEmpty()) {
+                targetUri = Uri.parse(uriStr);
+            }
+            if (targetUri == null) {
+                call.reject("Fichier introuvable pour l’ouverture externe.");
+                return;
+            }
+
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(targetUri, mimeType != null && !mimeType.isEmpty() ? mimeType : "*/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            Intent launchIntent = forceChooser ? Intent.createChooser(intent, chooserTitle) : intent;
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(launchIntent);
+
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (android.content.ActivityNotFoundException ex) {
+            call.reject("Aucune application compatible n’est installée pour lire ce fichier (ex. Flud, LibreTorrent).");
+        } catch (Exception ex) {
+            call.reject("Impossible d’ouvrir ce fichier : " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void openExternalUri(PluginCall call) {
+        String rawUrl = call.getString("url");
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("URL requise.");
+            return;
+        }
+        String trimmed = rawUrl.trim();
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.startsWith("magnet:?") && !lower.startsWith("http://") && !lower.startsWith("https://")) {
+            call.reject("Protocole externe non autorisé.");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(trimmed));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (android.content.ActivityNotFoundException ex) {
+            call.reject("Aucune application compatible n’est installée pour ouvrir ce lien (ex. Flud, LibreTorrent).");
+        } catch (Exception ex) {
+            call.reject("Impossible d’ouvrir ce lien : " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
     public void readDeviceFile(PluginCall call) {
         String path = call.getString("path");
         String uriStr = call.getString("uri");
@@ -9176,7 +9273,7 @@ const clipboardXmlDir = path.resolve('android/app/src/main/res/xml');
 fs.mkdirSync(clipboardXmlDir, { recursive: true });
 fs.writeFileSync(
   path.join(clipboardXmlDir, 'pivot_file_paths.xml'),
-  '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="clipboard_images" path="clipboard/" />\n</paths>\n',
+  '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="clipboard_images" path="clipboard/" />\n    <cache-path name="open_files" path="open/" />\n    <external-path name="external_files" path="." />\n</paths>\n',
   'utf8'
 );
 
