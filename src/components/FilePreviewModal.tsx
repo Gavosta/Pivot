@@ -538,6 +538,16 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       });
       if (result.mode === 'android') {
         setTorrentActionMsg('Sélecteur d’applications Android ouvert.');
+      } else if (result.mode === 'android-share-fallback') {
+        setTorrentActionMsg(
+          'Menu de partage Android ouvert : choisissez votre application torrent (Flud, LibreTorrent, µTorrent…).'
+        );
+      } else if (result.mode === 'android-magnet-fallback') {
+        setTorrentActionMsg(
+          'Lien Magnet transmis à Android. Si aucune app ne s’ouvre, utilisez « Copier le Magnet » ou « Ouvrir avec une app torrent ».'
+        );
+      } else if (result.mode === 'android-cancelled') {
+        // User dismissed the Android chooser silently
       } else if (result.mode === 'desktop-open-with') {
         setTorrentActionMsg('Fenêtre « Ouvrir avec… » ouverte.');
       } else if (result.mode === 'desktop-open') {

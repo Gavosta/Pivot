@@ -1,4 +1,6 @@
 import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import type {
   DeepCleanCategory,
   DeepCleanDeleteResult,
@@ -921,9 +923,43 @@ export interface OpenExternalFileOptions {
   chooserTitle?: string;
 }
 
+function isUnimplementedPluginError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  return (
+    code.toUpperCase() === 'UNIMPLEMENTED' ||
+    /not implemented/i.test(msg) ||
+    /unimplemented/i.test(msg)
+  );
+}
+
+function isUserCancelledError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /cancel/i.test(msg);
+}
+
+function sanitizeSafeOpenFilename(name: string): string {
+  const base = (name || 'fichier.torrent').split(/[\\/]/).pop() || 'fichier.torrent';
+  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  return cleaned || 'fichier.torrent';
+}
+
 export interface OpenExternalFileResult {
   opened: boolean;
-  mode: 'android' | 'desktop-open' | 'desktop-open-with' | 'desktop-magnet' | 'web-magnet' | 'unsupported';
+  mode:
+    | 'android'
+    | 'android-share-fallback'
+    | 'android-magnet-fallback'
+    | 'android-cancelled'
+    | 'desktop-open'
+    | 'desktop-open-with'
+    | 'desktop-magnet'
+    | 'web-magnet'
+    | 'unsupported';
 }
 
 export async function openFileWithExternalProgram(
@@ -936,10 +972,25 @@ export async function openFileWithExternalProgram(
   if (Capacitor.isNativePlatform()) {
     if (action === 'magnet' && options.magnetUri) {
       if (PivotDeviceSync.openExternalUri) {
-        await PivotDeviceSync.openExternalUri({ url: options.magnetUri });
-        return { opened: true, mode: 'android' };
+        try {
+          await PivotDeviceSync.openExternalUri({ url: options.magnetUri });
+          return { opened: true, mode: 'android' };
+        } catch (err) {
+          if (!isUnimplementedPluginError(err)) {
+            throw err;
+          }
+        }
       }
+      // Fallback for already-installed APKs without openExternalUri compiled in
+      const a = document.createElement('a');
+      a.href = options.magnetUri;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return { opened: true, mode: 'android-magnet-fallback' };
     }
+
     if (PivotDeviceSync.openFileWithSystem) {
       const payload: {
         path?: string;
@@ -961,8 +1012,64 @@ export async function openFileWithExternalProgram(
       if ((!options.filePath && !options.fileUri) && options.bytes && options.bytes.byteLength > 0) {
         payload.dataBase64 = uint8ToBase64(options.bytes);
       }
-      await PivotDeviceSync.openFileWithSystem(payload);
-      return { opened: true, mode: 'android' };
+      try {
+        await PivotDeviceSync.openFileWithSystem(payload);
+        return { opened: true, mode: 'android' };
+      } catch (err) {
+        if (!isUnimplementedPluginError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    // Fallback for already-installed APKs without openFileWithSystem compiled in:
+    // use pre-compiled @capacitor/filesystem + @capacitor/share system sheet.
+    try {
+      let dataBase64 = '';
+      if (options.bytes && options.bytes.byteLength > 0) {
+        dataBase64 = uint8ToBase64(options.bytes);
+      } else if (options.filePath || options.fileUri) {
+        const readRes = await PivotDeviceSync.readDeviceFile({
+          path: options.filePath,
+          uri: options.fileUri,
+        });
+        dataBase64 = readRes.dataBase64 || '';
+      }
+
+      const safeName = sanitizeSafeOpenFilename(options.fileName);
+      if (dataBase64) {
+        const writeRes = await Filesystem.writeFile({
+          path: `PivotOpen/${safeName}`,
+          data: dataBase64,
+          directory: Directory.Cache,
+          recursive: true,
+        });
+        await Share.share({
+          title: safeName,
+          url: writeRes.uri,
+          dialogTitle: options.chooserTitle || 'Ouvrir avec une app torrent',
+        });
+        return { opened: true, mode: 'android-share-fallback' };
+      }
+
+      if (options.magnetUri && /^magnet:\?/i.test(options.magnetUri)) {
+        const a = document.createElement('a');
+        a.href = options.magnetUri;
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return { opened: true, mode: 'android-magnet-fallback' };
+      }
+
+      throw new Error(
+        'Impossible de lire le fichier pour le partager vers une application torrent.'
+      );
+    } catch (err) {
+      if (isUserCancelledError(err)) {
+        return { opened: false, mode: 'android-cancelled' };
+      }
+      throw err;
     }
   }
 
