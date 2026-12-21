@@ -10,11 +10,14 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import type { NetworkConnection } from '../types/files';
 import {
   type DiscoveredLanHost,
   type LanScanProgress,
   getWifiStatus,
+  isElectronDesktop,
+  isTailscaleTarget,
   normalizeLanUrl,
   parseNetworkHostInput,
   scanLocalWifiNetwork,
@@ -123,6 +126,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const [password, setPassword] = useState('');
   const [shareName, setShareName] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [selectedPresetLabel, setSelectedPresetLabel] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [scanning, setScanning] = useState(false);
@@ -203,6 +208,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
     setProtocol(p);
+    setSelectedPresetLabel(null);
+    setFormError(null);
     const match = PROTOCOLS.find((item) => item.id === p);
     if (match) setPort(match.defaultPort);
   };
@@ -226,6 +233,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const handleQuickConnectDiscovered = async (item: DiscoveredLanHost) => {
     setSaving(true);
+    setFormError(null);
     try {
       await onAddConnection({
         id: `net-${crypto.randomUUID()}`,
@@ -240,12 +248,20 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         lastSyncedAt: Date.now(),
       });
       onClose();
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’enregistrer cette connexion.'
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleApplyPreset = (preset: (typeof HOME_PRESETS)[number]) => {
+    setSelectedPresetLabel(preset.label);
+    setFormError(null);
     setProtocol(preset.protocol);
     setPort(preset.port);
     setName(preset.defaultName);
@@ -259,6 +275,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const handleHostChange = (val: string) => {
     setHost(val);
+    setFormError(null);
     const trimmed = val.trim();
     const lower = trimmed.toLowerCase();
     if (lower === 'localhost' || lower === '127.0.0.1') {
@@ -285,16 +302,21 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!host.trim()) return;
+    setFormError(null);
+    const rawHost = host.trim();
+    if (!rawHost) {
+      setFormError('Veuillez saisir une adresse IP ou un nom de serveur.');
+      return;
+    }
     setSaving(true);
     try {
       const parsed = parseNetworkHostInput(
-        host.trim(),
+        rawHost,
         protocol,
         Number.parseInt(port, 10) || undefined
       );
       const effectiveProtocol = parsed.protocol || protocol;
-      const cleanHost = parsed.host || host.trim();
+      const cleanHost = (parsed.host || rawHost).trim();
       const effectivePort =
         parsed.port ||
         Number.parseInt(port, 10) ||
@@ -329,6 +351,12 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         lastSyncedAt: Date.now(),
       });
       onClose();
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’enregistrer cette connexion.'
+      );
     } finally {
       setSaving(false);
     }
@@ -337,6 +365,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const trimmedHost = host.trim();
   const isLocalhostHost =
     trimmedHost.toLowerCase() === 'localhost' || trimmedHost === '127.0.0.1';
+  const isTailscaleMode =
+    selectedPresetLabel === 'Tailscale (SMB)' || isTailscaleTarget(trimmedHost);
+  const isWebBrowserOnly =
+    !Capacitor.isNativePlatform() && !isElectronDesktop();
   const parsedPort = Number.parseInt(port, 10) || 80;
   const webPortalUrl =
     trimmedHost && protocol !== 'SMB' && protocol !== 'FTP' && protocol !== 'SFTP'
@@ -369,7 +401,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+        <form onSubmit={handleSubmit} noValidate className="flex flex-col flex-1 min-h-0">
+          <div className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* Discovered Wi-Fi Devices & Home Servers */}
           <div className="rounded-xl bg-sky-50 border border-sky-100 p-3.5 text-xs text-slate-700 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
@@ -465,10 +498,12 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             </p>
             <div className="grid grid-cols-2 gap-2">
               {HOME_PRESETS.map((preset) => {
-                const active =
-                  protocol === preset.protocol &&
-                  port === preset.port &&
-                  (!preset.defaultHost || host === preset.defaultHost);
+                const active = selectedPresetLabel
+                  ? selectedPresetLabel === preset.label
+                  : protocol === preset.protocol &&
+                    port === preset.port &&
+                    preset.label !== 'Tailscale (SMB)' &&
+                    (!preset.defaultHost || host === preset.defaultHost);
                 return (
                   <button
                     key={preset.label}
@@ -546,6 +581,77 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   </a>
                 )}
               </div>
+              {isTailscaleMode && (
+                <div className="mt-2 rounded-xl border border-indigo-200 bg-indigo-50/80 p-3 text-[11px] leading-relaxed text-indigo-950 space-y-2">
+                  <p className="font-semibold text-indigo-900">
+                    Connexion via Tailscale ({trimmedHost || '100.x.y.z'})
+                  </p>
+                  <p>
+                    Assurez-vous que Tailscale VPN est actif sur les deux appareils. Choisissez le bon protocole selon le partage actif sur la machine cible :
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('Wi-Fi (LAN)');
+                        setPort('8765');
+                        setAnonymous(true);
+                        if (!name.trim() || name === 'Tailscale PC / NAS') {
+                          setName('Tailscale Pivot');
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+                        protocol === 'Wi-Fi (LAN)' && port === '8765'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                      }`}
+                    >
+                      Appareil Pivot (8765)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('SMB');
+                        setPort('445');
+                        if (!name.trim() || name === 'Tailscale Pivot') {
+                          setName('Tailscale PC / NAS');
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+                        protocol === 'SMB'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                      }`}
+                    >
+                      PC / NAS SMB (445)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProtocol('WebDAV');
+                        setPort('5005');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+                        protocol === 'WebDAV'
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                      }`}
+                    >
+                      WebDAV (5005)
+                    </button>
+                  </div>
+                  {protocol === 'SMB' && (
+                    <p className="text-indigo-900/90">
+                      Windows 10/11 : le pare-feu bloque souvent le port <strong>445</strong> sur l’interface Tailscale (« réseau public »), et l’accès anonyme SMB est désactivé par défaut — utilisez votre compte Windows (mot de passe, pas code PIN) si la connexion est refusée.
+                    </p>
+                  )}
+                  {protocol === 'SMB' && isWebBrowserOnly && (
+                    <p className="font-semibold text-amber-800">
+                      Navigateur web détecté : SMB (445) fonctionne uniquement dans l’application Android (APK) ou Windows Pivot.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {protocol === 'SMB' && (
@@ -663,15 +769,28 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   <input
                     type="number"
                     value={port}
-                    onChange={(e) => setPort(e.target.value)}
+                    onChange={(e) => {
+                      setPort(e.target.value);
+                      setSelectedPresetLabel(null);
+                    }}
                     className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-sky-500"
                   />
                 </div>
               </div>
             )}
+
+            {formError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
+              >
+                {formError}
+              </div>
+            )}
+          </div>
           </div>
 
-          <div className="flex items-center gap-3 pt-2">
+          <div className="flex items-center gap-3 px-5 py-3.5 border-t border-slate-100 bg-white shrink-0">
             <button
               type="button"
               onClick={onClose}
@@ -681,8 +800,8 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={saving || !host.trim()}
-              className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50"
+              disabled={saving || !trimmedHost}
+              className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 active:bg-sky-800 disabled:opacity-50"
             >
               {saving ? 'Connexion...' : `Connecter (${protocol})`}
             </button>

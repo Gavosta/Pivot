@@ -3617,6 +3617,37 @@ public class PivotDeviceSyncPlugin extends Plugin {
         return null;
     }
 
+    private Network findTailscaleVpnNetwork() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= 23) {
+                Network[] allNets = cm.getAllNetworks();
+                Network vpnFallback = null;
+                if (allNets != null) {
+                    for (Network net : allNets) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                        if (vpnFallback == null) vpnFallback = net;
+                        LinkProperties lp = cm.getLinkProperties(net);
+                        if (lp != null) {
+                            for (LinkAddress la : lp.getLinkAddresses()) {
+                                InetAddress addr = la.getAddress();
+                                if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                                    if (isTailscaleCgnatIpv4(addr.getHostAddress())) {
+                                        return net;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return vpnFallback;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private NetworkInterface findWifiNetworkInterface(String localIp) {
         if (localIp != null && !localIp.isEmpty()) {
             try {
@@ -5752,7 +5783,26 @@ public class PivotDeviceSyncPlugin extends Plugin {
     ) throws Exception {
         String host = sanitizeRemoteHost(rawHost);
         int targetPort = port > 0 ? port : 445;
-        if (wifiNet != null && isPrivateLanIpv4(host)) {
+        boolean isTailscaleHost =
+            isTailscaleCgnatIpv4(host) ||
+            host.toLowerCase(Locale.ROOT).endsWith(".ts.net");
+        if (isTailscaleHost) {
+            Network tsNet = findTailscaleVpnNetwork();
+            if (tsNet != null) {
+                SMBClient tsClient = null;
+                try {
+                    SmbConfig tsCfg = buildSmbConfig(soTimeoutSec, dialectMode, tsNet.getSocketFactory());
+                    tsClient = new SMBClient(tsCfg);
+                    Connection conn = tsClient.connect(host, targetPort);
+                    outClient[0] = tsClient;
+                    return conn;
+                } catch (Exception firstEx) {
+                    if (tsClient != null) {
+                        try { tsClient.close(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        } else if (wifiNet != null && isPrivateLanIpv4(host)) {
             SMBClient wifiClient = null;
             try {
                 // Use a fast 3s connect timeout when VPN (e.g. Tailscale subnet router) is active so remote subnet routes fall back immediately
