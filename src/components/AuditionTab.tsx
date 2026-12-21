@@ -102,6 +102,12 @@ import {
   trimBufferToRange,
   uploadServerAudioFile,
 } from '../services/audioStudioEngine';
+import {
+  encodeFlacLocally,
+  encodeMp3Locally,
+  encodeMp4AacLocally,
+  resampleAndRemixBuffer,
+} from '../services/clientAudioEncoders';
 
 export interface AuditionTabProps {
   audioFiles: FileEntry[];
@@ -312,7 +318,6 @@ export function AuditionTab({
   const [viewEndSec, setViewEndSec] = useState(1);
   const [selStartSec, setSelStartSec] = useState<number | null>(null);
   const [selEndSec, setSelEndSec] = useState<number | null>(null);
-  const [showGainHud, setShowGainHud] = useState(true);
 
   // DSP Effects params
   const [effectGainDb, setEffectGainDb] = useState(0);
@@ -1296,33 +1301,83 @@ export function AuditionTab({
     const needsBakedWav = session.dirty || hasLiveGain;
 
     if (capabilities?.ffmpeg) {
-      const inputBytes = needsBakedWav
-        ? encodeAudioBufferToWav(preparedBuffer, 32)
-        : session.sourceBytes;
-      const converted = await convertAudioOnServer({
-        sourceBytes: inputBytes,
-        filename: session.item.name,
-        format: exportFormat,
-        bitrateKbps: exportBitrate,
-        sampleRate: exportSampleRate,
-        channels: exportChannels,
-        wavBitDepth: exportWavDepth,
-      });
+      try {
+        const inputBytes = needsBakedWav
+          ? encodeAudioBufferToWav(preparedBuffer, 32)
+          : session.sourceBytes;
+        const converted = await convertAudioOnServer({
+          sourceBytes: inputBytes,
+          filename: session.item.name,
+          format: exportFormat,
+          bitrateKbps: exportBitrate,
+          sampleRate: exportSampleRate,
+          channels: exportChannels,
+          wavBitDepth: exportWavDepth,
+        });
+        return {
+          bytes: converted.bytes,
+          filename: converted.filename,
+          mimeType: converted.mimeType,
+          note: converted.note,
+        };
+      } catch (err) {
+        // If server conversion fails for an invalid combo (e.g. MP3 5.1), surface it;
+        // otherwise fall back seamlessly to local in-browser/on-device encoding.
+        if (exportFormat === 'mp3' && exportChannels > 2) {
+          throw err;
+        }
+      }
+    }
+
+    // Full local / offline conversion (works inside standalone Android APKs & without backend)
+    if (exportFormat === 'mp3') {
+      const encoded = encodeMp3Locally(
+        preparedBuffer,
+        exportBitrate,
+        exportSampleRate,
+        exportChannels
+      );
       return {
-        bytes: converted.bytes,
-        filename: converted.filename,
-        mimeType: converted.mimeType,
-        note: converted.note,
+        bytes: encoded.bytes,
+        filename: replaceFileExtension(session.item.name, 'mp3'),
+        mimeType: encoded.mimeType,
+        note: encoded.note,
       };
     }
 
-    // Offline fallback: WAV only
-    if (exportFormat !== 'wav') {
-      throw new Error(
-        'Le serveur de conversion ffmpeg est indisponible : exportez en WAV ou démarrez le serveur Pivot pour MP3/MP4/FLAC.'
+    if (exportFormat === 'flac') {
+      const flacDepth: 16 | 24 = exportWavDepth >= 24 ? 24 : 16;
+      const encoded = encodeFlacLocally(
+        preparedBuffer,
+        exportSampleRate,
+        exportChannels,
+        flacDepth
       );
+      return {
+        bytes: encoded.bytes,
+        filename: replaceFileExtension(session.item.name, 'flac'),
+        mimeType: encoded.mimeType,
+        note: encoded.note,
+      };
     }
-    const wavBytes = encodeAudioBufferToWav(preparedBuffer, exportWavDepth);
+
+    if (exportFormat === 'mp4') {
+      const encoded = await encodeMp4AacLocally(
+        preparedBuffer,
+        exportBitrate,
+        exportSampleRate,
+        exportChannels
+      );
+      return {
+        bytes: encoded.bytes,
+        filename: replaceFileExtension(session.item.name, 'mp4'),
+        mimeType: encoded.mimeType,
+        note: encoded.note,
+      };
+    }
+
+    const resampled = resampleAndRemixBuffer(preparedBuffer, exportSampleRate, exportChannels);
+    const wavBytes = encodeAudioBufferToWav(resampled, exportWavDepth);
     return {
       bytes: wavBytes,
       filename: replaceFileExtension(session.item.name, 'wav'),
@@ -2975,12 +3030,6 @@ export function AuditionTab({
                     </p>
                   )}
 
-                  {!capabilities?.ffmpeg && exportFormat !== 'wav' && (
-                    <p className="text-[11px] text-amber-300 leading-4">
-                      Conversion {exportFormat.toUpperCase()} nécessite ffmpeg actif sur le serveur.
-                    </p>
-                  )}
-
                   <div className="space-y-1.5 pt-1">
                     <button
                       type="button"
@@ -3124,49 +3173,6 @@ export function AuditionTab({
                   aria-label="Éditeur de forme d’onde stéréo interactif"
                   className="w-full h-full block cursor-crosshair touch-none select-none"
                 />
-
-                {/* Floating Audition Gain Widget */}
-                {showGainHud && (
-                  <div className="absolute top-8 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#181B1F]/92 border border-[#2E343C] shadow-lg backdrop-blur-sm">
-                    <Sliders className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                    <input
-                      type="range"
-                      min={-24}
-                      max={24}
-                      step={0.5}
-                      value={liveGainDb}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setLiveGainDb(v);
-                        setEffectGainDb(v);
-                      }}
-                      aria-label="Ajustement du gain en direct"
-                      className="w-24 sm:w-32 accent-[#0DF29E]"
-                    />
-                    <span className="font-mono text-xs font-semibold text-[#38BDF8] w-14 text-right tabular-nums">
-                      {liveGainDb >= 0 ? `+${liveGainDb.toFixed(1)}` : liveGainDb.toFixed(1)} dB
-                    </span>
-                    {Math.abs(liveGainDb) >= 0.05 && (
-                      <button
-                        type="button"
-                        onClick={() => handleApplyGain(liveGainDb)}
-                        title="Appliquer le gain à la piste"
-                        className="h-6 px-2 rounded bg-[#0DF29E] text-[#06130E] text-[10px] font-bold inline-flex items-center gap-1"
-                      >
-                        <Check className="w-3 h-3" />
-                        Appliquer
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setShowGainHud((v) => !v)}
-                  className="absolute bottom-2 left-2 px-2 py-1 rounded bg-[#181B1F]/80 border border-[#2E343C] text-[10px] text-slate-300 hover:text-white"
-                >
-                  {showGainHud ? 'Masquer Gain HUD' : 'Afficher Gain HUD'}
-                </button>
               </>
             ) : (
               <div className="h-full min-h-[340px] flex flex-col items-center justify-center p-6 text-center space-y-4">
@@ -3294,119 +3300,6 @@ export function AuditionTab({
                 <Repeat className="w-3.5 h-3.5" />
               </button>
             </div>
-
-            {/* Volume & Zoom controls */}
-            <div className="flex items-center gap-3">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setMuted((m) => !m)}
-                  aria-label={muted ? 'Activer le son' : 'Couper le son'}
-                  className="text-slate-400 hover:text-white"
-                >
-                  {muted || monitorVolume === 0 ? (
-                    <VolumeX className="w-4 h-4" />
-                  ) : (
-                    <Volume2 className="w-4 h-4" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={muted ? 0 : monitorVolume}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setMonitorVolume(v);
-                    if (v > 0 && muted) setMuted(false);
-                  }}
-                  aria-label="Volume d’écoute"
-                  className="w-16 sm:w-20 accent-[#38BDF8]"
-                />
-              </div>
-
-              <div className="flex items-center gap-0.5 pl-2 border-l border-[#2B313A]">
-                <button
-                  type="button"
-                  disabled={!session || viewEndSec - viewStartSec >= session.buffer.duration - 0.01}
-                  onClick={() => handlePan(-1)}
-                  title="Défiler à gauche"
-                  aria-label="Défiler à gauche"
-                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-30"
-                >
-                  <SkipBack className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  disabled={!session}
-                  onClick={() => handleZoom(0.55)}
-                  title="Zoom avant (+)"
-                  aria-label="Zoom avant"
-                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] inline-flex items-center gap-1 text-[11px] font-medium text-slate-200 disabled:opacity-35"
-                >
-                  <ZoomIn className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Zoom</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!session}
-                  onClick={() => handleZoom(1.8)}
-                  title="Zoom arrière (-)"
-                  aria-label="Zoom arrière"
-                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] inline-flex items-center gap-1 text-[11px] font-medium text-slate-200 disabled:opacity-35"
-                >
-                  <ZoomOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Dézoom</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!session || viewEndSec - viewStartSec >= session.buffer.duration - 0.01}
-                  onClick={() => handlePan(1)}
-                  title="Défiler à droite"
-                  aria-label="Défiler à droite"
-                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-30"
-                >
-                  <SkipForward className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  disabled={!session}
-                  onClick={handleZoomFit}
-                  title="Ajuster toute la piste"
-                  aria-label="Ajuster toute la piste"
-                  className="h-7 px-1.5 rounded hover:bg-[#2B313A] text-[10px] font-mono text-slate-300 disabled:opacity-35"
-                >
-                  Tout
-                </button>
-                <button
-                  type="button"
-                  disabled={!session || !normalizedSel}
-                  onClick={handleZoomSelection}
-                  title="Zoomer sur la sélection"
-                  aria-label="Zoomer sur la sélection"
-                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
-                >
-                  <Maximize2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Quiet Status Footer (Strictly Real Values) */}
-          <div className="px-3 py-1 bg-[#14171A] border-t border-[#23272D] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
-            <span>{busyAction || statusText}</span>
-            {session ? (
-              <span className="tabular-nums">
-                {session.buffer.sampleRate} Hz ·{' '}
-                {session.probe?.bitDepth ? `${session.probe.bitDepth}-bit` : '32-bit (float)'} ·{' '}
-                {formatChannelLabel(session.buffer.numberOfChannels)} ·{' '}
-                {formatBytes(session.sourceBytes.byteLength)} ·{' '}
-                {formatTimecode(session.buffer.duration)}
-              </span>
-            ) : (
-              <span>{capabilities?.ffmpeg ? 'Moteur MP3 / MP4 / WAV / FLAC prêt' : 'Mode WAV local'}</span>
-            )}
           </div>
         </div>
       </div>
