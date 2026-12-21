@@ -116,19 +116,95 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const defaultPort =
     PROTOCOLS.find((p) => p.id === initialProtocol)?.defaultPort || '8765';
 
-  const [name, setName] = useState(initialName);
+  const DRAFT_KEY = 'pivot_network_modal_draft_v1';
+  const loadDraft = () => {
+    try {
+      const raw = sessionStorage.getItem(DRAFT_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as Partial<{
+        name: string;
+        protocol: NetworkConnection['protocol'];
+        host: string;
+        port: string;
+        anonymous: boolean;
+        shareName: string;
+        selectedPresetLabel: string | null;
+      }>;
+    } catch {
+      return null;
+    }
+  };
+  const savedDraft = useRef(initialHost ? null : loadDraft()).current;
+
+  const [name, setName] = useState(initialName || savedDraft?.name || '');
   const [protocol, setProtocol] =
-    useState<NetworkConnection['protocol']>(initialProtocol);
-  const [host, setHost] = useState(initialHost);
-  const [port, setPort] = useState(defaultPort);
-  const [anonymous, setAnonymous] = useState(true);
+    useState<NetworkConnection['protocol']>(
+      savedDraft?.protocol || initialProtocol
+    );
+  const [host, setHost] = useState(initialHost || savedDraft?.host || '');
+  const [port, setPort] = useState(savedDraft?.port || defaultPort);
+  const [anonymous, setAnonymous] = useState(
+    typeof savedDraft?.anonymous === 'boolean' ? savedDraft.anonymous : true
+  );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [shareName, setShareName] = useState('');
+  const [shareName, setShareName] = useState(savedDraft?.shareName || '');
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [selectedPresetLabel, setSelectedPresetLabel] = useState<string | null>(null);
+  const [selectedPresetLabel, setSelectedPresetLabel] = useState<string | null>(
+    savedDraft?.selectedPresetLabel ?? null
+  );
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const hostInputRef = useRef<HTMLInputElement | null>(null);
+  const hostValueRef = useRef<string>(initialHost || savedDraft?.host || '');
+
+  const clearDraft = useCallback(() => {
+    try {
+      sessionStorage.removeItem(DRAFT_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        DRAFT_KEY,
+        JSON.stringify({
+          name,
+          protocol,
+          host: hostValueRef.current || host,
+          port,
+          anonymous,
+          shareName,
+          selectedPresetLabel,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [name, protocol, host, port, anonymous, shareName, selectedPresetLabel]);
+
+  const applyHostProgrammatically = useCallback((nextVal: string) => {
+    hostValueRef.current = nextVal;
+    if (hostInputRef.current && hostInputRef.current.value !== nextVal) {
+      hostInputRef.current.value = nextVal;
+    }
+    setHost(nextVal);
+  }, []);
+
+  const preserveLiveDomHost = useCallback(() => {
+    const domVal = hostInputRef.current?.value;
+    if (typeof domVal === 'string' && domVal.length > 0 && domVal !== hostValueRef.current) {
+      hostValueRef.current = domVal;
+      setHost(domVal);
+    }
+  }, []);
+
+  const handleClose = useCallback(() => {
+    clearDraft();
+    onClose();
+  }, [clearDraft, onClose]);
 
   const [scanning, setScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<LanScanProgress | null>(
@@ -207,6 +283,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   }, []);
 
   const handleProtocolChange = (p: NetworkConnection['protocol']) => {
+    preserveLiveDomHost();
     setProtocol(p);
     setSelectedPresetLabel(null);
     setFormError(null);
@@ -216,7 +293,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
   const handleSelectDiscovered = (item: DiscoveredLanHost) => {
     setName(item.name);
-    setHost(item.host);
+    applyHostProgrammatically(item.host);
     if (item.shareAvailable === false) {
       if (item.deviceType === 'mobile') {
         setProtocol('Wi-Fi (LAN)');
@@ -247,6 +324,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         connected: true,
         lastSyncedAt: Date.now(),
       });
+      clearDraft();
       onClose();
     } catch (err) {
       setFormError(
@@ -260,20 +338,28 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   };
 
   const handleApplyPreset = (preset: (typeof HOME_PRESETS)[number]) => {
+    preserveLiveDomHost();
     setSelectedPresetLabel(preset.label);
     setFormError(null);
     setProtocol(preset.protocol);
     setPort(preset.port);
     setName(preset.defaultName);
     if (preset.defaultHost) {
-      setHost(preset.defaultHost);
+      applyHostProgrammatically(preset.defaultHost);
     }
     if (typeof preset.anonymous === 'boolean') {
       setAnonymous(preset.anonymous);
     }
   };
 
+  const handleToggleAnonymous = (checked: boolean) => {
+    preserveLiveDomHost();
+    setFormError(null);
+    setAnonymous(checked);
+  };
+
   const handleHostChange = (val: string) => {
+    hostValueRef.current = val;
     setHost(val);
     setFormError(null);
     const trimmed = val.trim();
@@ -303,9 +389,14 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    const rawHost = host.trim();
+    const rawHost = (
+      hostInputRef.current?.value ||
+      hostValueRef.current ||
+      host
+    ).trim();
     if (!rawHost) {
       setFormError('Veuillez saisir une adresse IP ou un nom de serveur.');
+      hostInputRef.current?.focus();
       return;
     }
     setSaving(true);
@@ -350,6 +441,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
         connected: true,
         lastSyncedAt: Date.now(),
       });
+      clearDraft();
       onClose();
     } catch (err) {
       setFormError(
@@ -393,7 +485,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Fermer"
             className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center rounded-full text-slate-500 hover:bg-slate-100"
           >
@@ -401,7 +493,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} noValidate className="flex flex-col flex-1 min-h-0">
+        <form onSubmit={handleSubmit} noValidate autoComplete="off" className="flex flex-col flex-1 min-h-0">
           <div className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* Discovered Wi-Fi Devices & Home Servers */}
           <div className="rounded-xl bg-sky-50 border border-sky-100 p-3.5 text-xs text-slate-700 space-y-2.5">
@@ -549,7 +641,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setHost('localhost');
+                      applyHostProgrammatically('localhost');
                       setAnonymous(true);
                       if (!name.trim()) setName('Localhost');
                     }}
@@ -561,10 +653,31 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <input
+                  ref={hostInputRef}
+                  id="pivot-network-host"
+                  name="pivot-network-host"
                   type="text"
-                  required
-                  value={host}
-                  onChange={(e) => handleHostChange(e.target.value)}
+                  inputMode="url"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  defaultValue={initialHost || savedDraft?.host || ''}
+                  onChange={(e) => handleHostChange(e.currentTarget.value)}
+                  onInput={(e) => handleHostChange(e.currentTarget.value)}
+                  onCompositionEnd={(e) => handleHostChange(e.currentTarget.value)}
+                  onKeyUp={(e) => handleHostChange(e.currentTarget.value)}
+                  onBlur={(e) => handleHostChange(e.currentTarget.value)}
+                  onPaste={() => {
+                    window.setTimeout(() => {
+                      if (hostInputRef.current) {
+                        handleHostChange(hostInputRef.current.value);
+                      }
+                    }, 0);
+                  }}
                   placeholder="Ex : 192.168.1.25, 100.x.y.z ou mon-pc.ts.net"
                   className="flex-1 h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
                 />
@@ -593,6 +706,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        preserveLiveDomHost();
                         setProtocol('Wi-Fi (LAN)');
                         setPort('8765');
                         setAnonymous(true);
@@ -611,6 +725,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        preserveLiveDomHost();
                         setProtocol('SMB');
                         setPort('445');
                         if (!name.trim() || name === 'Tailscale Pivot') {
@@ -628,6 +743,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        preserveLiveDomHost();
                         setProtocol('WebDAV');
                         setPort('5005');
                       }}
@@ -661,6 +777,11 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  name="pivot-smb-share"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   value={shareName}
                   onChange={(e) => setShareName(e.target.value)}
                   placeholder="Laisser vide pour lister tous les partages (ex : Public)"
@@ -695,7 +816,7 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
               <input
                 type="checkbox"
                 checked={anonymous}
-                onChange={(e) => setAnonymous(e.target.checked)}
+                onChange={(e) => handleToggleAnonymous(e.target.checked)}
                 className="w-4 h-4 accent-sky-600 rounded shrink-0"
               />
             </label>
@@ -714,6 +835,13 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   </label>
                   <input
                     type="text"
+                    name="pivot-net-user"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    data-lpignore="true"
+                    data-1p-ignore="true"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Ex : admin ou WORKGROUP\\user"
@@ -726,6 +854,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
                   </label>
                   <input
                     type="password"
+                    name="pivot-net-pass"
+                    autoComplete="new-password"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
@@ -737,7 +869,10 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
 
             <button
               type="button"
-              onClick={() => setShowAdvanced((v) => !v)}
+              onClick={() => {
+                preserveLiveDomHost();
+                setShowAdvanced((v) => !v);
+              }}
               className="w-full flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-600 hover:bg-slate-100"
             >
               <span>Nom affiché &amp; options avancées</span>
@@ -793,15 +928,17 @@ export const NetworkModal: React.FC<NetworkModalProps> = ({
           <div className="flex items-center gap-3 px-5 py-3.5 border-t border-slate-100 bg-white shrink-0">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               className="flex-1 h-11 rounded-xl border border-slate-200 text-slate-700 text-sm font-medium hover:bg-slate-50"
             >
               Annuler
             </button>
             <button
               type="submit"
-              disabled={saving || !trimmedHost}
-              className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 active:bg-sky-800 disabled:opacity-50"
+              disabled={saving}
+              className={`flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 active:bg-sky-800 disabled:opacity-50 ${
+                !trimmedHost ? 'opacity-85' : ''
+              }`}
             >
               {saving ? 'Connexion...' : `Connecter (${protocol})`}
             </button>
