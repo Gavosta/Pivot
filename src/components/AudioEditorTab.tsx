@@ -38,6 +38,7 @@ import {
   ROOT_IDS,
   renameAudioEntry,
   saveFileBytesToEntry,
+  saveNewFile,
   base64ToUint8,
   uint8ToBase64,
 } from '../services/fileStore';
@@ -50,6 +51,8 @@ import {
   getDesktopAdminStatus,
   readDesktopFileBytes,
   readMobileFileBytes,
+  writeDesktopFileBytes,
+  writeMobileFileBytes,
 } from '../services/deviceSyncService';
 import {
   coverBytesToDataUrl,
@@ -163,6 +166,22 @@ function buildTargetAudioFileName(currentFileName: string, titleValue: string): 
     return cleanTitle;
   }
   return `${cleanTitle}${ext}`;
+}
+
+type AudioSaveMode = 'overwrite' | 'copy';
+
+function buildUniqueCopyFileName(baseName: string, existingNames: Set<string>): string {
+  const dot = baseName.lastIndexOf('.');
+  const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+  const ext = dot > 0 ? baseName.slice(dot) : '';
+  const lowerExisting = new Set(Array.from(existingNames).map((n) => n.toLowerCase()));
+  let candidate = `${stem} (copie)${ext}`;
+  let idx = 2;
+  while (lowerExisting.has(candidate.toLowerCase())) {
+    candidate = `${stem} (copie ${idx})${ext}`;
+    idx += 1;
+  }
+  return candidate;
 }
 
 async function normalizeCoverImageBytes(file: Blob): Promise<{
@@ -331,6 +350,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const batchLoadSeqRef = useRef(0);
   const batchSelectionKeyRef = useRef('');
   const [syncFilenameWithTitle, setSyncFilenameWithTitle] = useState(true);
+  const [saveMode, setSaveMode] = useState<AudioSaveMode>('overwrite');
+  const saveModeRef = useRef<AudioSaveMode>('overwrite');
+  saveModeRef.current = saveMode;
   const [copiedCover, setCopiedCover] = useState<CopiedAudioCover | null>(
     () => sharedCopiedAudioCover
   );
@@ -920,8 +942,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       targetMeta: AudioMetadata,
       overrideForceAdmin?: boolean,
       forceRenameFromTitle = false,
-      notifyOnSuccess = false
+      notifyOnSuccess = false,
+      explicitMode?: AudioSaveMode
     ) => {
+      const mode: AudioSaveMode = explicitMode ?? saveModeRef.current;
       const trackId = targetEntry.id;
       let savedTrackId = trackId;
       const runSave = async () => {
@@ -935,6 +959,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         setSaveError(null);
         try {
           if (
+            mode === 'overwrite' &&
             isDesktopApp &&
             audioRef.current?.src &&
             !audioRef.current.src.startsWith('blob:')
@@ -946,6 +971,86 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             targetEntry.name,
             targetMeta
           );
+
+          if (mode === 'copy') {
+            const existingNames = new Set<string>();
+            for (const f of audioFiles) existingNames.add(f.name);
+            for (const f of sessionExtraEntries) existingNames.add(f.name);
+            const baseForCopy =
+              syncFilenameWithTitle && titleEditedRef.current && targetMeta.title.trim()
+                ? buildTargetAudioFileName(targetEntry.name, targetMeta.title)
+                : targetEntry.name;
+            const copyName = buildUniqueCopyFileName(baseForCopy, existingNames);
+            const nowTs = Date.now();
+            let copyEntry: FileEntry;
+
+            if (targetEntry.source === 'desktop-device' && targetEntry.devicePath) {
+              const sep = targetEntry.devicePath.includes('\\') ? '\\' : '/';
+              const lastSep = Math.max(
+                targetEntry.devicePath.lastIndexOf('/'),
+                targetEntry.devicePath.lastIndexOf('\\')
+              );
+              const dir = lastSep >= 0 ? targetEntry.devicePath.slice(0, lastSep) : '';
+              const copyPath = dir ? `${dir}${sep}${copyName}` : copyName;
+              await writeDesktopFileBytes(copyPath, updatedBytes, {
+                forceAdmin: overrideForceAdmin ?? forceAdminMode,
+              });
+              copyEntry = {
+                ...targetEntry,
+                id: `desktop-fs::${copyPath}`,
+                name: copyName,
+                size: updatedBytes.byteLength,
+                createdAt: nowTs,
+                modifiedAt: nowTs,
+                devicePath: copyPath,
+                deviceUri: undefined,
+              };
+              onDesktopAudioDiscovered([copyEntry]);
+            } else if (targetEntry.source === 'android-device' && targetEntry.devicePath) {
+              const dir = targetEntry.devicePath.replace(/\/[^/]+$/, '');
+              const written = await writeMobileFileBytes({
+                dirPath: dir,
+                name: copyName,
+                bytes: updatedBytes,
+              });
+              copyEntry = {
+                ...targetEntry,
+                id: `mobile-fs::${written.path || `${dir}/${copyName}`}`,
+                name: copyName,
+                size: written.size || updatedBytes.byteLength,
+                createdAt: nowTs,
+                modifiedAt: written.modifiedAt || nowTs,
+                devicePath: written.path || `${dir}/${copyName}`,
+                deviceUri: written.uri || undefined,
+              };
+              onDesktopAudioDiscovered([copyEntry]);
+            } else {
+              copyEntry = await saveNewFile({
+                name: copyName,
+                parentId: targetEntry.parentId || ROOT_IDS.MUSIC,
+                mimeType: targetEntry.mimeType || 'audio/mpeg',
+                kind: 'audio',
+                data: updatedBytes,
+              });
+            }
+
+            setSessionExtraEntries((prev) => [
+              copyEntry,
+              ...prev.filter((item) => item.id !== copyEntry.id),
+            ]);
+            titleEditedRef.current = false;
+
+            if (activeTrackIdRef.current === trackId) {
+              setSaveStatus('saved');
+              setLastSavedAt(Date.now());
+              setWasElevatedSave(false);
+            }
+            if (notifyOnSuccess) {
+              onNotify(`Copie créée avec vos modifications : ${copyEntry.name}`);
+            }
+            return;
+          }
+
           const result = await saveFileBytesToEntry(targetEntry, updatedBytes, {
             forceAdmin: overrideForceAdmin ?? forceAdminMode,
           });
@@ -1031,6 +1136,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       await saveChainRef.current;
 
       if (
+        mode === 'overwrite' &&
         activeTrackIdRef.current === savedTrackId &&
         latestMetaRef.current !== targetMeta &&
         debounceTimerRef.current === null &&
@@ -1039,24 +1145,42 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       ) {
         const queuedMeta = latestMetaRef.current;
         const queuedEntry = selectedEntryRef.current;
-        void performBinarySave(queuedEntry, queuedMeta, overrideForceAdmin, false, false);
+        void performBinarySave(queuedEntry, queuedMeta, overrideForceAdmin, false, false, 'overwrite');
       }
     },
-    [forceAdminMode, isDesktopApp, onEntryUpdated, onNotify, stopAudioPlayback, syncFilenameWithTitle]
+    [
+      audioFiles,
+      forceAdminMode,
+      isDesktopApp,
+      onDesktopAudioDiscovered,
+      onEntryUpdated,
+      onNotify,
+      sessionExtraEntries,
+      stopAudioPlayback,
+      syncFilenameWithTitle,
+    ]
   );
 
-  // Flush any pending debounced edits if component unmounts (e.g. tab switch)
+  // Flush any pending debounced edits if component unmounts (only in overwrite mode)
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
         if (
+          saveModeRef.current === 'overwrite' &&
           selectedEntryRef.current &&
           rawBytesRef.current &&
           latestMetaRef.current.writable
         ) {
-          void performBinarySave(selectedEntryRef.current, latestMetaRef.current);
+          void performBinarySave(
+            selectedEntryRef.current,
+            latestMetaRef.current,
+            undefined,
+            false,
+            false,
+            'overwrite'
+          );
         }
       }
       stopAudioPlayback();
@@ -1076,8 +1200,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       const entry = selectedEntryRef.current;
       if (!entry || !rawBytesRef.current || !nextMeta.writable) return;
 
+      // In copy mode, never overwrite the original source automatically
+      if (saveModeRef.current === 'copy') {
+        setSaveStatus('dirty');
+        return;
+      }
+
       if (immediate) {
-        void performBinarySave(entry, nextMeta);
+        void performBinarySave(entry, nextMeta, undefined, false, false, 'overwrite');
         return;
       }
 
@@ -1085,8 +1215,8 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
         const active = selectedEntryRef.current;
-        if (!active) return;
-        void performBinarySave(active, latestMetaRef.current);
+        if (!active || saveModeRef.current === 'copy') return;
+        void performBinarySave(active, latestMetaRef.current, undefined, false, false, 'overwrite');
       }, 450);
     },
     [performBinarySave]
@@ -1099,7 +1229,14 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
     const entry = selectedEntryRef.current;
     if (!entry) return;
-    await performBinarySave(entry, latestMetaRef.current, forceAdminMode, false, true);
+    await performBinarySave(
+      entry,
+      latestMetaRef.current,
+      forceAdminMode,
+      false,
+      true,
+      saveModeRef.current
+    );
   }, [forceAdminMode, performBinarySave]);
 
   const handleFieldChange = (
@@ -1542,10 +1679,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   };
 
   const handleSelectTrack = async (track: FileEntry) => {
-    if (selectedEntry && selectedEntry.id !== track.id && debounceTimerRef.current !== null) {
+    if (
+      saveModeRef.current === 'overwrite' &&
+      selectedEntry &&
+      selectedEntry.id !== track.id &&
+      debounceTimerRef.current !== null
+    ) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
-      await performBinarySave(selectedEntry, latestMetaRef.current);
+      await performBinarySave(selectedEntry, latestMetaRef.current, undefined, false, false, 'overwrite');
     }
     setSelectedEntry(track);
     setMobileEditingOpen(true);
@@ -2690,14 +2832,24 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     type="button"
                     disabled={saveStatus === 'loading' || saveStatus === 'saving' || !meta.writable}
                     onClick={() => void handleManualSave()}
-                    className="h-10 px-3 rounded-xl bg-[#0284C7] hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                    className={`h-10 px-3 rounded-xl disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${
+                      saveMode === 'copy'
+                        ? 'bg-[#0284C7] hover:bg-sky-500'
+                        : 'bg-emerald-600 hover:bg-emerald-500'
+                    }`}
                   >
                     {saveStatus === 'saving' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Save className="w-3.5 h-3.5" />
                     )}
-                    <span>{saveStatus === 'dirty' ? 'Enregistrer' : 'Sauver'}</span>
+                    <span>
+                      {saveMode === 'copy'
+                        ? 'Créer copie'
+                        : saveStatus === 'dirty'
+                        ? 'Enregistrer'
+                        : 'Sauver'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -2725,8 +2877,47 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 </div>
               )}
 
-              {/* Auto-Save Status + Cover Art Card */}
+              {/* Save Mode + Auto-Save Status + Cover Art Card */}
               <div className="p-4 border-b border-slate-100 bg-slate-50/60 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label
+                    className={`flex items-center gap-2.5 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer select-none transition-colors ${
+                      saveMode === 'overwrite'
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={saveMode === 'overwrite'}
+                      onChange={() => setSaveMode('overwrite')}
+                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <span className="truncate">Modifier et écraser</span>
+                  </label>
+                  <label
+                    className={`flex items-center gap-2.5 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer select-none transition-colors ${
+                      saveMode === 'copy'
+                        ? 'bg-sky-50 border-sky-400 text-sky-900'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={saveMode === 'copy'}
+                      onChange={() => {
+                        if (debounceTimerRef.current !== null) {
+                          window.clearTimeout(debounceTimerRef.current);
+                          debounceTimerRef.current = null;
+                        }
+                        setSaveMode('copy');
+                      }}
+                      className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    />
+                    <span className="truncate">Créer une copie</span>
+                  </label>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
                     {saveStatus === 'loading' && (
@@ -2737,20 +2928,31 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     )}
                     {saveStatus === 'dirty' && (
                       <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Modifications en attente d’enregistrement...
+                        {saveMode === 'copy' ? (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            Modifications prêtes — cliquez sur « Créer copie »
+                          </>
+                        ) : (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Modifications en attente d’enregistrement...
+                          </>
+                        )}
                       </span>
                     )}
                     {saveStatus === 'saving' && (
                       <span className="inline-flex items-center gap-1.5 text-sky-700 font-semibold">
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Sauvegarde dans le fichier...
+                        {saveMode === 'copy'
+                          ? 'Création de la copie audio...'
+                          : 'Sauvegarde dans le fichier...'}
                       </span>
                     )}
                     {saveStatus === 'saved' && (
                       <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
                         <Check className="w-3.5 h-3.5" />
-                        Enregistré
+                        {saveMode === 'copy' ? 'Copie enregistrée' : 'Enregistré'}
                         {lastSavedAt ? ` à ${new Date(lastSavedAt).toLocaleTimeString('fr-FR')}` : ''}
                         {wasElevatedSave ? ' · Admin UAC' : ''}
                       </span>
@@ -2758,7 +2960,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     {saveStatus === 'idle' && (
                       <span className="inline-flex items-center gap-1.5 text-slate-500 font-medium">
                         <Check className="w-3.5 h-3.5 text-emerald-600" />
-                        Sauvegarde automatique active à chaque modification
+                        {saveMode === 'copy'
+                          ? 'Mode copie — le fichier source ne sera pas modifié'
+                          : 'Sauvegarde directe dans le fichier source'}
                       </span>
                     )}
                     {(saveStatus === 'error' || saveStatus === 'permission_required' || saveStatus === 'readonly') && (
@@ -2782,7 +2986,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   {saveStatus === 'error' && (
                     <button
                       type="button"
-                      onClick={() => void performBinarySave(selectedEntry, latestMetaRef.current)}
+                      onClick={() =>
+                        void performBinarySave(
+                          selectedEntry,
+                          latestMetaRef.current,
+                          forceAdminMode,
+                          false,
+                          true,
+                          saveMode
+                        )
+                      }
                       className="h-8 px-3 rounded-lg bg-rose-600 text-white hover:bg-rose-700 text-xs font-semibold flex items-center gap-1 shrink-0"
                     >
                       <RefreshCw className="w-3 h-3" />
@@ -2950,7 +3163,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       />
                       Renommer aussi le fichier audio selon le titre
                     </label>
-                    {filenameDiffersFromTitle && (
+                    {filenameDiffersFromTitle && saveMode === 'overwrite' && (
                       <button
                         type="button"
                         onClick={() =>
@@ -2958,7 +3171,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                             selectedEntry,
                             latestMetaRef.current,
                             forceAdminMode,
-                            true
+                            true,
+                            true,
+                            'overwrite'
                           )
                         }
                         className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 hover:bg-sky-100 font-semibold truncate max-w-full"

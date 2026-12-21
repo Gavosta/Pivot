@@ -43,6 +43,7 @@ import {
   formatBytes,
   getFileBlob,
   isHiddenIniFilename,
+  saveNewFile,
   updateFileBlob,
 } from '../services/fileStore';
 import {
@@ -125,6 +126,21 @@ export interface AuditionTabProps {
 type TrackOrigin = 'library' | 'server' | 'remote-server' | 'local-upload';
 type SourceFilter = 'all' | 'device' | 'server';
 type BottomSideTab = 'effects' | 'export';
+type AudioSaveMode = 'overwrite' | 'copy';
+
+function buildUniqueCopyFileName(baseName: string, existingNames: Set<string>): string {
+  const dot = baseName.lastIndexOf('.');
+  const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+  const ext = dot > 0 ? baseName.slice(dot) : '';
+  const lowerExisting = new Set(Array.from(existingNames).map((n) => n.toLowerCase()));
+  let candidate = `${stem} (copie)${ext}`;
+  let idx = 2;
+  while (lowerExisting.has(candidate.toLowerCase())) {
+    candidate = `${stem} (copie ${idx})${ext}`;
+    idx += 1;
+  }
+  return candidate;
+}
 
 interface RemoteTrackRef {
   connection: NetworkConnection;
@@ -329,6 +345,7 @@ export function AuditionTab({
   const [exportSampleRate, setExportSampleRate] = useState<number>(48000);
   const [exportChannels, setExportChannels] = useState<number>(2);
   const [exportWavDepth, setExportWavDepth] = useState<16 | 24 | 32>(24);
+  const [saveMode, setSaveMode] = useState<AudioSaveMode>('overwrite');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<UnifiedTrackItem | null>(null);
   const [audioClipboard, setAudioClipboard] = useState<AudioBuffer | null>(null);
@@ -1577,6 +1594,96 @@ export function AuditionTab({
     loadRemoteServerFolder,
   ]);
 
+  // Save a NEW COPY with modifications (leaves the original file untouched)
+  const handleSaveCopy = useCallback(async () => {
+    if (!session) return;
+    setBusyAction('Création de la copie…');
+    setErrorMsg(null);
+    setStatusText('Enregistrement…');
+    try {
+      const out = await buildOutputAudio();
+      const item = session.item;
+      const existingNames = new Set<string>();
+      for (const f of audioFiles) existingNames.add(f.name);
+      for (const sf of serverFiles) existingNames.add(sf.name);
+      for (const r of remoteServerItems) existingNames.add(r.name);
+      existingNames.add(item.name);
+      const copyFilename = buildUniqueCopyFileName(out.filename, existingNames);
+
+      if (item.origin === 'server' && item.serverFile) {
+        await uploadServerAudioFile(copyFilename, out.bytes);
+        await loadServerList();
+      } else if (item.origin === 'remote-server' && item.remoteRef) {
+        const { connection, subPath } = item.remoteRef;
+        await uploadWifiLanFile(connection, subPath, copyFilename, out.bytes, out.mimeType);
+        if (activeFavoriteServer?.id === connection.id && serverSubPath === subPath) {
+          await loadRemoteServerFolder(connection, subPath);
+        }
+      } else if (item.origin === 'library' && item.entry) {
+        const entry = item.entry;
+        if (entry.source === 'desktop-device' && entry.devicePath) {
+          const sep = entry.devicePath.includes('\\') ? '\\' : '/';
+          const lastSep = Math.max(
+            entry.devicePath.lastIndexOf('/'),
+            entry.devicePath.lastIndexOf('\\')
+          );
+          const dir = lastSep >= 0 ? entry.devicePath.slice(0, lastSep) : '';
+          const copyPath = dir ? `${dir}${sep}${copyFilename}` : copyFilename;
+          await writeDesktopFileBytes(copyPath, out.bytes);
+        } else if (entry.source === 'android-device' && entry.devicePath) {
+          const dir = entry.devicePath.replace(/\/[^/]+$/, '');
+          await writeMobileFileBytes({ dirPath: dir, name: copyFilename, bytes: out.bytes });
+        } else {
+          await saveNewFile({
+            name: copyFilename,
+            parentId: entry.parentId || ROOT_IDS.MUSIC,
+            mimeType: out.mimeType,
+            kind: 'audio',
+            data: out.bytes,
+          });
+        }
+        await onRefreshLibrary();
+      } else {
+        triggerBrowserDownload(out.bytes, copyFilename, out.mimeType);
+      }
+
+      setStatusText('Copie créée');
+      onNotify(
+        out.note
+          ? `Copie créée : ${copyFilename} (${out.note})`
+          : `Copie créée sans écraser l’original : ${copyFilename}`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Erreur lors de la création de la copie audio.'
+      );
+      setStatusText('Erreur');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [
+    session,
+    buildOutputAudio,
+    audioFiles,
+    serverFiles,
+    remoteServerItems,
+    loadServerList,
+    activeFavoriteServer,
+    serverSubPath,
+    loadRemoteServerFolder,
+    onRefreshLibrary,
+    onNotify,
+  ]);
+
+  const handlePrimarySave = useCallback(() => {
+    if (!session) return;
+    if (saveMode === 'copy') {
+      void handleSaveCopy();
+    } else {
+      setConfirmOverwriteOpen(true);
+    }
+  }, [session, saveMode, handleSaveCopy]);
+
   // Delete an audio file
   const handleConfirmDeleteFile = useCallback(async () => {
     const target = confirmDeleteItem;
@@ -2331,12 +2438,16 @@ export function AuditionTab({
           </button>
           <button
             type="button"
-            onClick={() => setConfirmOverwriteOpen(true)}
-            disabled={!session || busyAction !== null}
-            className="h-8 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
+            onClick={handlePrimarySave}
+            disabled={!session || busyAction !== null || mp3SurroundBlocked}
+            className={`h-8 px-2.5 rounded-md text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40 ${
+              saveMode === 'copy'
+                ? 'bg-sky-600 hover:bg-sky-500'
+                : 'bg-emerald-600 hover:bg-emerald-500'
+            }`}
           >
-            <Save className="w-3.5 h-3.5" />
-            Remplacer source
+            {saveMode === 'copy' ? <Copy className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+            {saveMode === 'copy' ? 'Créer copie' : 'Écraser source'}
           </button>
           <button
             type="button"
@@ -3031,22 +3142,64 @@ export function AuditionTab({
                   )}
 
                   <div className="space-y-1.5 pt-1">
+                    <div className="space-y-1.5 pb-1">
+                      <label
+                        className={`flex items-center gap-2 px-2.5 py-2 rounded-md border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
+                          saveMode === 'overwrite'
+                            ? 'bg-emerald-950/60 border-emerald-500/70 text-[#0DF29E]'
+                            : 'bg-[#111315] border-[#2B313A] text-slate-300 hover:bg-[#1B1F24]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={saveMode === 'overwrite'}
+                          onChange={() => setSaveMode('overwrite')}
+                          className="rounded border-[#3B424D] bg-[#111315] text-emerald-500 focus:ring-emerald-500"
+                        />
+                        <span>Modifier et écraser</span>
+                      </label>
+                      <label
+                        className={`flex items-center gap-2 px-2.5 py-2 rounded-md border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
+                          saveMode === 'copy'
+                            ? 'bg-sky-950/60 border-sky-500/70 text-[#38BDF8]'
+                            : 'bg-[#111315] border-[#2B313A] text-slate-300 hover:bg-[#1B1F24]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={saveMode === 'copy'}
+                          onChange={() => setSaveMode('copy')}
+                          className="rounded border-[#3B424D] bg-[#111315] text-sky-500 focus:ring-sky-500"
+                        />
+                        <span>Créer une copie</span>
+                      </label>
+                    </div>
                     <button
                       type="button"
                       disabled={!session || busyAction !== null || mp3SurroundBlocked}
-                      onClick={() => setConfirmOverwriteOpen(true)}
-                      className="w-full h-9 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                      onClick={handlePrimarySave}
+                      className={`w-full h-9 rounded-md text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors ${
+                        saveMode === 'copy'
+                          ? 'bg-sky-600 hover:bg-sky-500'
+                          : 'bg-emerald-600 hover:bg-emerald-500'
+                      }`}
                     >
-                      <Save className="w-3.5 h-3.5" />
-                      Remplacer le fichier source
+                      {saveMode === 'copy' ? (
+                        <Copy className="w-3.5 h-3.5" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      {saveMode === 'copy'
+                        ? 'Enregistrer une copie'
+                        : 'Modifier et écraser la source'}
                     </button>
                     <button
                       type="button"
                       disabled={!session || busyAction !== null || mp3SurroundBlocked}
                       onClick={() => void handleExportDownload()}
-                      className="w-full h-8 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                      className="w-full h-8 rounded-md bg-[#252A31] hover:bg-[#303741] border border-[#323842] text-slate-200 font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
                       Télécharger ({exportFormat.toUpperCase()})
                     </button>
                   </div>
