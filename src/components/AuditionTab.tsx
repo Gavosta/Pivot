@@ -107,6 +107,8 @@ export interface AuditionTabProps {
   audioFiles: FileEntry[];
   folders?: FileEntry[];
   favoriteServers?: NetworkConnection[];
+  initialEntry?: FileEntry | null;
+  onClearInitialEntry?: () => void;
   onNotify: (message: string) => void;
   onRefreshLibrary: () => Promise<void>;
   onDeleteLibraryFile: (entry: FileEntry) => Promise<void>;
@@ -265,6 +267,8 @@ export function AuditionTab({
   audioFiles,
   folders = [],
   favoriteServers = [],
+  initialEntry = null,
+  onClearInitialEntry,
   onNotify,
   onRefreshLibrary,
   onDeleteLibraryFile,
@@ -795,6 +799,16 @@ export function AuditionTab({
             });
           } else {
             bytes = await getFileBlob(item.entry.id);
+            if (!bytes && (item.entry.devicePath || item.entry.deviceUri)) {
+              if (item.entry.source === 'desktop-device' && item.entry.devicePath) {
+                bytes = await readDesktopFileBytes(item.entry.devicePath);
+              } else {
+                bytes = await readMobileFileBytes({
+                  path: item.entry.devicePath,
+                  uri: item.entry.deviceUri,
+                });
+              }
+            }
           }
         }
 
@@ -860,6 +874,24 @@ export function AuditionTab({
     },
     [stopPlaybackNode]
   );
+
+  // Auto-open a track selected from Library / Mobile / Desktop via "Audition" button
+  useEffect(() => {
+    if (!initialEntry) return;
+    const item: UnifiedTrackItem = {
+      key: `library::${initialEntry.id}`,
+      origin: 'library',
+      id: initialEntry.id,
+      name: initialEntry.name,
+      size: initialEntry.size,
+      mimeType: initialEntry.mimeType || 'audio/mpeg',
+      modifiedAt: initialEntry.modifiedAt,
+      folderSegments: extractFolderSegmentsFromEntry(initialEntry, folderById),
+      entry: initialEntry,
+    };
+    onClearInitialEntry?.();
+    void openTrackItem(item);
+  }, [initialEntry, folderById, onClearInitialEntry, openTrackItem]);
 
   // Import file(s) from device / mobile (deduplicated so re-opening never duplicates the track)
   const handleFileImport = useCallback(

@@ -293,8 +293,10 @@ export default function App() {
   }>({ back: [], forward: [], current: null, replaying: false });
   const [editingAudioEntry, setEditingAudioEntry] = useState<FileEntry | null>(null);
   const [editingAudioEntries, setEditingAudioEntries] = useState<FileEntry[]>([]);
+  const [auditionEntry, setAuditionEntry] = useState<FileEntry | null>(null);
   const handleClearEditingAudioEntry = useCallback(() => setEditingAudioEntry(null), []);
   const handleClearEditingAudioEntries = useCallback(() => setEditingAudioEntries([]), []);
+  const handleClearAuditionEntry = useCallback(() => setAuditionEntry(null), []);
   const [importedDesktopAudio, setImportedDesktopAudio] = useState<FileEntry[]>(() => {
     try {
       const raw = localStorage.getItem('pivot_imported_desktop_audio_v1');
@@ -1723,12 +1725,19 @@ export default function App() {
     lastPivotSelectedIndexRef.current = null;
   }, []);
 
+  const isSelectableAudioEntry = useCallback((entry: FileEntry | null | undefined): entry is FileEntry => {
+    if (!entry || entry.trashed || entry.kind === 'folder') return false;
+    if (entry.kind === 'audio') return true;
+    if (detectKindFromFilename(entry.name, entry.mimeType) === 'audio') return true;
+    return /\.(mp3|wav|flac|m4a|aac|ogg|opus|wma|aiff?|alac)$/i.test(entry.name);
+  }, []);
+
   const openAudioEntriesInEditor = useCallback(
     (entries: FileEntry[]) => {
       const seen = new Set<string>();
       const audioOnly: FileEntry[] = [];
       for (const entry of entries) {
-        if (!entry || entry.trashed || entry.kind !== 'audio' || seen.has(entry.id)) continue;
+        if (!isSelectableAudioEntry(entry) || seen.has(entry.id)) continue;
         seen.add(entry.id);
         audioOnly.push(entry);
       }
@@ -1744,7 +1753,22 @@ export default function App() {
       setActiveTab('audio_edit');
       setBrowseView({ kind: 'home' });
     },
-    [clearSelection]
+    [clearSelection, isSelectableAudioEntry]
+  );
+
+  const openAudioEntryInAudition = useCallback(
+    (entry: FileEntry) => {
+      if (!isSelectableAudioEntry(entry)) return;
+      clearSelection();
+      const normalized: FileEntry =
+        entry.id.startsWith('mobile-fs::') && !entry.source
+          ? { ...entry, source: 'android-device' }
+          : entry;
+      setAuditionEntry(normalized);
+      setActiveTab('audition');
+      setBrowseView({ kind: 'home' });
+    },
+    [clearSelection, isSelectableAudioEntry]
   );
 
   useEffect(() => {
@@ -11963,6 +11987,8 @@ export default function App() {
             })()}
             folders={files.filter((f) => !f.trashed && f.kind === 'folder')}
             favoriteServers={networks}
+            initialEntry={auditionEntry}
+            onClearInitialEntry={handleClearAuditionEntry}
             onNotify={notify}
             onRefreshLibrary={async () => {
               await refreshData();
@@ -12878,23 +12904,32 @@ export default function App() {
               const selectedAudioEntries = files.filter(
                 (f) =>
                   selectedIds.has(f.id) &&
-                  !f.trashed &&
-                  f.kind === 'audio' &&
+                  isSelectableAudioEntry(f) &&
                   !isCrucialDeviceOrSystemFile(f)
               );
               if (selectedAudioEntries.length === 0) return null;
               return (
-                <button
-                  type="button"
-                  onClick={() => openAudioEntriesInEditor(selectedAudioEntries)}
-                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
-                >
-                  <Music className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Audio Edit
-                    {selectedAudioEntries.length > 1 ? ` (${selectedAudioEntries.length})` : ''}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntriesInEditor(selectedAudioEntries)}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <Music className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Audio Edit
+                      {selectedAudioEntries.length > 1 ? ` (${selectedAudioEntries.length})` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntryInAudition(selectedAudioEntries[0])}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-[#0B3B2B] hover:bg-[#0F4E39] border border-[#0DF29E]/40 active:scale-[0.98] text-[#0DF29E] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
+                    <span>Audition</span>
+                  </button>
+                </>
               );
             })()}
             <button
@@ -12981,22 +13016,33 @@ export default function App() {
                   (i) =>
                     selectedDesktopPaths.has(i.path) &&
                     !i.isDirectory &&
-                    detectKindFromFilename(i.name, i.mimeType) === 'audio'
+                    (detectKindFromFilename(i.name, i.mimeType) === 'audio' ||
+                      /\.(mp3|wav|flac|m4a|aac|ogg|opus|wma|aiff?|alac)$/i.test(i.name))
                 )
                 .map(desktopItemToEntry);
               if (chosenAudio.length === 0) return null;
               return (
-                <button
-                  type="button"
-                  onClick={() => openAudioEntriesInEditor(chosenAudio)}
-                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
-                >
-                  <Music className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Audio Edit
-                    {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntriesInEditor(chosenAudio)}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <Music className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Audio Edit
+                      {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntryInAudition(chosenAudio[0])}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-[#0B3B2B] hover:bg-[#0F4E39] border border-[#0DF29E]/40 active:scale-[0.98] text-[#0DF29E] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
+                    <span>Audition</span>
+                  </button>
+                </>
               );
             })()}
             <button
@@ -13166,22 +13212,32 @@ export default function App() {
           </div>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full">
             {(() => {
-              const chosenAudio = buildChosenMobileEntries().filter(
-                (entry) => entry.kind === 'audio'
+              const chosenAudio = buildChosenMobileEntries().filter((entry) =>
+                isSelectableAudioEntry(entry)
               );
               if (chosenAudio.length === 0) return null;
               return (
-                <button
-                  type="button"
-                  onClick={() => openAudioEntriesInEditor(chosenAudio)}
-                  className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
-                >
-                  <Music className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Audio Edit
-                    {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntriesInEditor(chosenAudio)}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <Music className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Audio Edit
+                      {chosenAudio.length > 1 ? ` (${chosenAudio.length})` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAudioEntryInAudition(chosenAudio[0])}
+                    className="h-10 sm:h-9 px-3 rounded-xl bg-[#0B3B2B] hover:bg-[#0F4E39] border border-[#0DF29E]/40 active:scale-[0.98] text-[#0DF29E] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                  >
+                    <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
+                    <span>Audition</span>
+                  </button>
+                </>
               );
             })()}
             <button
@@ -13688,20 +13744,33 @@ export default function App() {
                   <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
                   <span>Ouvrir</span>
                 </button>
-                {!isDirectory && entry.kind === 'audio' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setContextMenuState(null);
-                      setEditingAudioEntry(entry);
-                      setActiveTab('audio_edit');
-                      setBrowseView({ kind: 'home' });
-                    }}
-                    className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
-                  >
-                    <Music className="w-3.5 h-3.5" />
-                    <span>Éditer tags audio</span>
-                  </button>
+                {!isDirectory && isSelectableAudioEntry(entry) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        setEditingAudioEntry(entry);
+                        setActiveTab('audio_edit');
+                        setBrowseView({ kind: 'home' });
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-teal-50 hover:text-teal-700 flex items-center gap-2.5 font-semibold text-teal-700"
+                    >
+                      <Music className="w-3.5 h-3.5" />
+                      <span>Audio Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        openAudioEntryInAudition(entry);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2.5 font-semibold text-emerald-700"
+                    >
+                      <AudioWaveform className="w-3.5 h-3.5" />
+                      <span>Audition</span>
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
