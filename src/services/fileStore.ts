@@ -1230,10 +1230,28 @@ export async function renameAudioEntry(
   return { entry: updated };
 }
 
-export async function renameFileEntry(id: string, newName: string): Promise<void> {
+function sanitizeRenameFilename(raw: string): string {
+  const cleaned = (raw || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\.+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return '';
+  return cleaned;
+}
+
+export async function renameFileEntry(
+  id: string,
+  newName: string
+): Promise<FileEntry | null> {
   const item = await idbGetOne<FileEntry>('files', id);
-  const clean = newName.trim();
-  if (!item || !clean) return;
+  const clean = sanitizeRenameFilename(newName);
+  if (!item) return null;
+  if (!clean) {
+    throw new Error('Nom de fichier invalide.');
+  }
+  if (clean === item.name) return item;
   let nextDevicePath = item.devicePath;
   let nextDeviceUri = item.deviceUri;
   if (
@@ -1248,8 +1266,12 @@ export async function renameFileEntry(id: string, newName: string): Promise<void
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fromPath: item.devicePath, toPath: nextPath }),
     });
-    if (!res.ok) {
-      throw new Error('Impossible de renommer ce fichier sur le PC.');
+    const json = (await res.json().catch(() => ({}))) as {
+      renamed?: boolean;
+      error?: string;
+    };
+    if (!res.ok || json.error) {
+      throw new Error(json.error || 'Impossible de renommer ce fichier sur le PC.');
     }
     nextDevicePath = nextPath;
   } else if (
@@ -1262,20 +1284,26 @@ export async function renameFileEntry(id: string, newName: string): Promise<void
       uri: item.deviceUri,
       newName: clean,
     });
-    if (!res.renamed) {
-      throw new Error('Impossible de renommer ce fichier sur le mobile.');
+    if (!res?.renamed) {
+      throw new Error(
+        res?.needsAllFilesAccess
+          ? 'Autorisez la gestion de tous les fichiers sur le mobile pour renommer cet élément.'
+          : 'Impossible de renommer ce fichier sur le mobile.'
+      );
     }
     nextDevicePath = res.newPath || item.devicePath;
     nextDeviceUri = res.newUri || item.deviceUri;
   }
-  await idbPut('files', {
+  const updated: FileEntry = {
     ...item,
     name: clean,
     devicePath: nextDevicePath,
     deviceUri: nextDeviceUri,
     modifiedAt: Date.now(),
-  });
+  };
+  await idbPut('files', updated);
   schedulePersistentBackup();
+  return updated;
 }
 
 export async function moveFileEntry(id: string, newParentId: string): Promise<void> {

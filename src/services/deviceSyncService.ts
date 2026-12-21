@@ -1140,12 +1140,16 @@ export async function renameDesktopPath(
   fromPath: string,
   toPath: string
 ): Promise<void> {
+  if (!fromPath || !toPath || fromPath === toPath) return;
   const res = await fetch('/__pivot_desktop/fs/rename', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ fromPath, toPath }),
   });
-  const json = (await res.json()) as { renamed?: boolean; error?: string };
+  const json = (await res.json().catch(() => ({}))) as {
+    renamed?: boolean;
+    error?: string;
+  };
   if (!res.ok || json.error) {
     throw new Error(json.error || 'Impossible de renommer cet élément.');
   }

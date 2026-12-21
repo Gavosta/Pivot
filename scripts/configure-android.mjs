@@ -2582,43 +2582,129 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
     @PluginMethod
     public void renameDeviceFile(PluginCall call) {
-        String path = call.getString("path");
+        String rawPath = call.getString("path");
         String uriStr = call.getString("uri");
         String newNameRaw = call.getString("newName");
         if (newNameRaw == null || newNameRaw.trim().isEmpty()) {
             call.reject("Nouveau nom requis.");
             return;
         }
-        String newName = newNameRaw.replace("/", "_").replace("\\\\", "_").trim();
+        String newName = newNameRaw
+            .replaceAll("[\\\\/:*?\\"<>|\\\\x00-\\\\x1f]+", " ")
+            .replaceAll("\\\\s+", " ")
+            .trim();
+        while (newName.endsWith(".")) {
+            newName = newName.substring(0, newName.length() - 1).trim();
+        }
+        if (newName.isEmpty() || ".".equals(newName) || "..".equals(newName)) {
+            call.reject("Nom de fichier invalide.");
+            return;
+        }
+        final String safeNewName = newName;
+        final String path = (rawPath != null && rawPath.startsWith("file://"))
+            ? Uri.parse(rawPath).getPath()
+            : rawPath;
         new Thread(() -> {
             try {
+                Context ctx = getContext();
+                if (ctx == null) {
+                    call.reject("Contexte Android indisponible pour renommer.");
+                    return;
+                }
                 boolean renamed = false;
                 String newPath = "";
                 String newUri = "";
                 if (path != null && !path.isEmpty()) {
                     File src = new File(path);
-                    if (src.exists() && src.getParentFile() != null) {
-                        File dst = new File(src.getParentFile(), newName);
-                        renamed = src.renameTo(dst);
+                    File parentDir = src.getParentFile();
+                    if (src.exists() && parentDir != null) {
+                        if (safeNewName.equals(src.getName())) {
+                            JSObject sameRes = new JSObject();
+                            sameRes.put("renamed", true);
+                            sameRes.put("newPath", src.getAbsolutePath());
+                            sameRes.put("newUri", uriStr != null && !uriStr.isEmpty() ? uriStr : Uri.fromFile(src).toString());
+                            sameRes.put("needsAllFilesAccess", false);
+                            call.resolve(sameRes);
+                            return;
+                        }
+                        File dst = new File(parentDir, safeNewName);
+                        boolean isCaseOnlyRename = safeNewName.equalsIgnoreCase(src.getName());
+                        if (!isCaseOnlyRename && dst.exists()) {
+                            call.reject("Un élément portant déjà ce nom existe dans ce dossier.");
+                            return;
+                        }
+                        if (isCaseOnlyRename) {
+                            File tmp = new File(parentDir, ".pivot_ren_" + System.currentTimeMillis() + "_" + safeNewName);
+                            if (src.renameTo(tmp)) {
+                                if (tmp.renameTo(dst)) {
+                                    renamed = true;
+                                } else {
+                                    tmp.renameTo(src);
+                                }
+                            }
+                        } else {
+                            renamed = src.renameTo(dst);
+                        }
                         if (renamed) {
                             newPath = dst.getAbsolutePath();
                             newUri = Uri.fromFile(dst).toString();
-                            MediaScannerConnection.scanFile(
-                                getContext(),
-                                new String[] { src.getAbsolutePath(), dst.getAbsolutePath() },
-                                null,
-                                null
-                            );
+                            try {
+                                MediaScannerConnection.scanFile(
+                                    ctx,
+                                    new String[] { src.getAbsolutePath(), dst.getAbsolutePath() },
+                                    null,
+                                    null
+                                );
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
                 }
                 if (!renamed && uriStr != null && uriStr.startsWith("content://")) {
-                    Uri parsed = Uri.parse(uriStr);
-                    if (DocumentsContract.isDocumentUri(getContext(), parsed)) {
-                        Uri resUri = DocumentsContract.renameDocument(getContext().getContentResolver(), parsed, newName);
-                        if (resUri != null) {
-                            renamed = true;
-                            newUri = resUri.toString();
+                    Uri parsed = null;
+                    try {
+                        parsed = Uri.parse(uriStr);
+                    } catch (Throwable ignored) {
+                    }
+                    if (parsed != null) {
+                        try {
+                            if (DocumentsContract.isDocumentUri(ctx, parsed)) {
+                                Uri resUri = DocumentsContract.renameDocument(ctx.getContentResolver(), parsed, safeNewName);
+                                if (resUri != null) {
+                                    renamed = true;
+                                    newUri = resUri.toString();
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (!renamed && uriStr.startsWith("content://media/")) {
+                            try {
+                                ContentValues values = new ContentValues();
+                                values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeNewName);
+                                int updatedRows = ctx.getContentResolver().update(parsed, values, null, null);
+                                if (updatedRows > 0) {
+                                    renamed = true;
+                                    newUri = uriStr;
+                                    if (path != null && !path.isEmpty()) {
+                                        File oldFile = new File(path);
+                                        if (oldFile.getParentFile() != null) {
+                                            newPath = new File(oldFile.getParentFile(), safeNewName).getAbsolutePath();
+                                        }
+                                    }
+                                    try {
+                                        if (!newPath.isEmpty()) {
+                                            MediaScannerConnection.scanFile(
+                                                ctx,
+                                                new String[] { path != null ? path : "", newPath },
+                                                null,
+                                                null
+                                            );
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
                 }
@@ -2628,8 +2714,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 res.put("newUri", newUri);
                 res.put("needsAllFilesAccess", !renamed && Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager());
                 call.resolve(res);
-            } catch (Exception ex) {
-                call.reject("Impossible de renommer sur le mobile : " + ex.getMessage());
+            } catch (Throwable ex) {
+                String msg = ex.getMessage();
+                call.reject("Impossible de renommer sur le mobile : " + (msg != null && !msg.isEmpty() ? msg : ex.getClass().getSimpleName()));
             }
         }).start();
     }
@@ -5273,6 +5360,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
             call.reject("Chemins FTP requis pour renommer ou déplacer.");
             return;
         }
+        if (fromPath.contains("\\r") || fromPath.contains("\\n") || toPath.contains("\\r") || toPath.contains("\\n")) {
+            call.reject("Nom de fichier FTP invalide.");
+            return;
+        }
         new Thread(() -> {
             Socket ctrl = null;
             try {
@@ -5299,8 +5390,11 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Erreur renommage FTP"));
+            } catch (Throwable ex) {
+                String msg = ex.getMessage();
+                call.reject("Erreur renommage FTP : " + (msg != null && !msg.isEmpty() ? msg : ex.getClass().getSimpleName()));
             } finally {
-                if (ctrl != null) try { ctrl.close(); } catch (Exception ignored) {}
+                if (ctrl != null) try { ctrl.close(); } catch (Throwable ignored) {}
             }
         }).start();
     }
@@ -6368,6 +6462,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String shareName = fromParts[0];
         String relFrom = fromParts[1].replace('/', '\\\\');
         String relTo = toParts[1].replace('/', '\\\\');
+        if (relFrom.equals(relTo)) {
+            JSObject sameRes = new JSObject();
+            sameRes.put("renamed", true);
+            call.resolve(sameRes);
+            return;
+        }
+        final boolean replaceIfExist = relFrom.equalsIgnoreCase(relTo);
 
         new Thread(() -> {
             Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
@@ -6405,7 +6506,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             SMB2CreateDisposition.FILE_OPEN,
                             null
                         )) {
-                            smbDir.rename(relTo, true);
+                            smbDir.rename(relTo, replaceIfExist);
                         }
                     } else {
                         try (com.hierynomus.smbj.share.File smbFile = diskShare.openFile(
@@ -6416,7 +6517,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                             SMB2CreateDisposition.FILE_OPEN,
                             null
                         )) {
-                            smbFile.rename(relTo, true);
+                            smbFile.rename(relTo, replaceIfExist);
                         }
                     }
                 }
@@ -6425,12 +6526,15 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception ex) {
                 call.reject(formatLanConnectionError(ex, host, port, "Erreur déplacement / renommage SMB"));
+            } catch (Throwable ex) {
+                String msg = ex.getMessage();
+                call.reject("Erreur déplacement / renommage SMB : " + (msg != null && !msg.isEmpty() ? msg : ex.getClass().getSimpleName()));
             } finally {
                 if (connHolder[0] != null) {
-                    try { connHolder[0].close(); } catch (Exception ignored) {}
+                    try { connHolder[0].close(); } catch (Throwable ignored) {}
                 }
                 if (clientHolder[0] != null) {
-                    try { clientHolder[0].close(); } catch (Exception ignored) {}
+                    try { clientHolder[0].close(); } catch (Throwable ignored) {}
                 }
             }
         }).start();

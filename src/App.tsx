@@ -2172,10 +2172,39 @@ export default function App() {
       initialValue: entry.name,
       confirmLabel: 'Renommer',
       onConfirm: async (val) => {
-        await renameFileEntry(entry.id, val);
-        recordRecentActivity(entry);
-        await refreshData();
-        notify('Élément renommé.');
+        const clean = val
+          .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/\.+$/g, '')
+          .trim();
+        if (!clean || clean === '.' || clean === '..') {
+          notify('Nom de fichier invalide.');
+          return;
+        }
+        if (clean === entry.name) return;
+        if (activePreview?.entry.id === entry.id) {
+          setActivePreview(null);
+        }
+        if (holdPreview?.entry.id === entry.id) {
+          setHoldPreview(null);
+        }
+        try {
+          const updated = await renameFileEntry(entry.id, clean);
+          if (!updated) {
+            notify('Élément introuvable pour le renommage.');
+            return;
+          }
+          recordRecentActivity(updated);
+          await refreshData();
+          notify('Élément renommé.');
+        } catch (err) {
+          notify(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Impossible de renommer cet élément.'
+          );
+        }
       },
     });
   };
@@ -3749,16 +3778,43 @@ export default function App() {
         initialValue: item.name,
         confirmLabel: 'Renommer',
         onConfirm: async (val) => {
-          const clean = val.trim();
-          if (!clean || !desktopDriveState || clean === item.name) return;
-          const destPath = joinDesktopPath(desktopDriveState.currentPath, clean);
-          await renameDesktopPath(item.path, destPath);
-          await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
-          notify('Élément renommé.');
+          const clean = val
+            .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/\.+$/g, '')
+            .trim();
+          if (!desktopDriveState || !clean || clean === '.' || clean === '..') {
+            if (desktopDriveState) notify('Nom de fichier invalide.');
+            return;
+          }
+          if (clean === item.name) return;
+          if (activePreview?.entry.devicePath === item.path) {
+            setActivePreview(null);
+          }
+          if (holdPreview?.entry.devicePath === item.path) {
+            setHoldPreview(null);
+          }
+          const isMtp = /^mtp:\/\//i.test(item.path);
+          const parentDir = isMtp
+            ? desktopDriveState.currentPath
+            : item.path.replace(/[\\/][^\\/]+$/, '') || desktopDriveState.currentPath;
+          const destPath = joinDesktopPath(parentDir, clean);
+          try {
+            await renameDesktopPath(item.path, destPath);
+            await openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
+            notify('Élément renommé.');
+          } catch (err) {
+            notify(
+              err instanceof Error && err.message
+                ? err.message
+                : 'Impossible de renommer cet élément.'
+            );
+          }
         },
       });
     },
-    [desktopDriveState, joinDesktopPath, notify, openDesktopDrivePath]
+    [activePreview, desktopDriveState, holdPreview, joinDesktopPath, notify, openDesktopDrivePath]
   );
 
   const handleDeleteDesktopItem = useCallback(
@@ -4001,24 +4057,61 @@ export default function App() {
         initialValue: item.name,
         confirmLabel: 'Renommer',
         onConfirm: async (val) => {
-          const clean = val.trim();
-          if (!clean || !mobileFolderState || clean === item.name) return;
-          await renameMobilePath({
-            path: item.path,
-            uri: item.uri,
-            newName: clean,
-          });
-          await openMobileFolderPath({
-            dirPath: mobileFolderState.listing.currentPath,
-            safTreeUri: mobileFolderState.safTreeUri,
-            documentId: mobileFolderState.documentId,
-            rootLabel: mobileFolderState.rootLabel,
-          });
-          notify('Élément renommé.');
+          const clean = val
+            .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/\.+$/g, '')
+            .trim();
+          if (!mobileFolderState || !clean || clean === '.' || clean === '..') {
+            if (mobileFolderState) notify('Nom de fichier invalide.');
+            return;
+          }
+          if (clean === item.name) return;
+          if (
+            (item.path && activePreview?.entry.devicePath === item.path) ||
+            (item.uri && activePreview?.entry.deviceUri === item.uri)
+          ) {
+            setActivePreview(null);
+          }
+          if (
+            (item.path && holdPreview?.entry.devicePath === item.path) ||
+            (item.uri && holdPreview?.entry.deviceUri === item.uri)
+          ) {
+            setHoldPreview(null);
+          }
+          try {
+            const res = await renameMobilePath({
+              path: item.path,
+              uri: item.uri,
+              newName: clean,
+            });
+            if (!res?.renamed) {
+              notify(
+                res?.needsAllFilesAccess
+                  ? 'Autorisez la gestion de tous les fichiers pour renommer cet élément.'
+                  : 'Impossible de renommer cet élément sur le mobile.'
+              );
+              return;
+            }
+            await openMobileFolderPath({
+              dirPath: mobileFolderState.listing.currentPath,
+              safTreeUri: mobileFolderState.safTreeUri,
+              documentId: mobileFolderState.documentId,
+              rootLabel: mobileFolderState.rootLabel,
+            });
+            notify('Élément renommé.');
+          } catch (err) {
+            notify(
+              err instanceof Error && err.message
+                ? err.message
+                : 'Impossible de renommer cet élément sur le mobile.'
+            );
+          }
         },
       });
     },
-    [mobileFolderState, notify, openMobileFolderPath]
+    [activePreview, holdPreview, mobileFolderState, notify, openMobileFolderPath]
   );
 
   const handleDeleteMobileFolderItem = useCallback(
@@ -12539,8 +12632,19 @@ export default function App() {
                 e.preventDefault();
                 const fn = promptDialog.onConfirm;
                 const val = promptInput;
+                if (typeof document !== 'undefined') {
+                  (document.activeElement as HTMLElement | null)?.blur?.();
+                }
                 setPromptDialog(null);
-                await fn(val);
+                try {
+                  await fn(val);
+                } catch (err) {
+                  notify(
+                    err instanceof Error && err.message
+                      ? err.message
+                      : 'Opération impossible.'
+                  );
+                }
               }}
               className="space-y-4"
             >
