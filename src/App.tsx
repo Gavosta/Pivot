@@ -11961,6 +11961,8 @@ export default function App() {
               });
               return [...extras, ...baseAudio];
             })()}
+            folders={files.filter((f) => !f.trashed && f.kind === 'folder')}
+            favoriteServers={networks}
             onNotify={notify}
             onRefreshLibrary={async () => {
               await refreshData();

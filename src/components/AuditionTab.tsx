@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AudioWaveform,
   Check,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
   Copy,
   Crop,
   Download,
   FastForward,
+  Folder,
   FolderOpen,
   HardDrive,
   Maximize2,
@@ -14,6 +17,7 @@ import {
   Play,
   Plus,
   Redo2,
+  RefreshCw,
   Repeat,
   Rewind,
   Save,
@@ -24,6 +28,7 @@ import {
   SkipForward,
   Sliders,
   Square,
+  Star,
   Trash2,
   Undo2,
   Upload,
@@ -32,8 +37,24 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { FileEntry } from '../types/files';
-import { formatBytes, getFileBlob, updateFileBlob } from '../services/fileStore';
+import type { FileEntry, NetworkConnection } from '../types/files';
+import {
+  ROOT_IDS,
+  formatBytes,
+  getFileBlob,
+  isHiddenIniFilename,
+  updateFileBlob,
+} from '../services/fileStore';
+import {
+  type LanRemoteItem,
+  browseFtpShare,
+  browseSmbShare,
+  browseWifiLanShare,
+  deleteRemoteItem,
+  downloadRemoteItemBytes,
+  getLanUrlSubpath,
+  uploadWifiLanFile,
+} from '../services/lanWifiService';
 import {
   deleteDesktopPath,
   deleteMobilePath,
@@ -84,6 +105,8 @@ import {
 
 export interface AuditionTabProps {
   audioFiles: FileEntry[];
+  folders?: FileEntry[];
+  favoriteServers?: NetworkConnection[];
   onNotify: (message: string) => void;
   onRefreshLibrary: () => Promise<void>;
   onDeleteLibraryFile: (entry: FileEntry) => Promise<void>;
@@ -91,9 +114,15 @@ export interface AuditionTabProps {
   onOpenNetwork?: () => void;
 }
 
-type TrackOrigin = 'library' | 'server' | 'local-upload';
+type TrackOrigin = 'library' | 'server' | 'remote-server' | 'local-upload';
 type SourceFilter = 'all' | 'device' | 'server';
 type BottomSideTab = 'effects' | 'export';
+
+interface RemoteTrackRef {
+  connection: NetworkConnection;
+  item: LanRemoteItem;
+  subPath: string;
+}
 
 interface UnifiedTrackItem {
   key: string;
@@ -103,8 +132,10 @@ interface UnifiedTrackItem {
   size: number;
   mimeType: string;
   modifiedAt: number;
+  folderSegments?: string[];
   entry?: FileEntry;
   serverFile?: ServerAudioFile;
+  remoteRef?: RemoteTrackRef;
   rawBytes?: Uint8Array;
 }
 
@@ -122,9 +153,118 @@ const DB_MARKS = [0, -3, -6, -12, -18];
 const WAVEFORM_GREEN = '#0DF29E';
 const BG_WAVE = '#050807';
 const MAX_UNDO_STEPS = 12;
+const STUDIO_SERVER_ID = '__studio_server__';
+const AUDIO_EXT_RE = /\.(mp3|wav|flac|m4a|mp4|aac|ogg|opus|wma|aiff?|alac|webm)$/i;
+
+const ROOT_LABELS: Record<string, string> = {
+  [ROOT_IDS.MUSIC]: 'Musique',
+  [ROOT_IDS.DOWNLOADS]: 'Téléchargements',
+  [ROOT_IDS.DOCUMENTS]: 'Documents',
+  [ROOT_IDS.VIDEOS]: 'Vidéos',
+  [ROOT_IDS.DCIM]: 'Images',
+  [ROOT_IDS.PRIMARY]: 'Stockage principal',
+};
+
+function normalizeTopFolderLabel(segment: string): string {
+  const lower = segment.toLowerCase();
+  if (lower === 'music') return 'Musique';
+  if (lower === 'download' || lower === 'downloads') return 'Téléchargements';
+  if (lower === 'documents' || lower === 'document') return 'Documents';
+  if (lower === 'movies' || lower === 'video' || lower === 'videos') return 'Vidéos';
+  if (lower === 'pictures' || lower === 'dcim') return 'Images';
+  return segment;
+}
+
+function extractFolderSegmentsFromEntry(
+  entry: FileEntry,
+  folderById: Map<string, FileEntry>
+): string[] {
+  // 1. Relative path from folder-sync / imported tree
+  if (entry.relativePath) {
+    const clean = entry.relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = clean.split('/').filter(Boolean);
+    if (parts.length > 1) {
+      const dirs = parts.slice(0, -1);
+      dirs[0] = normalizeTopFolderLabel(dirs[0]);
+      return dirs;
+    }
+  }
+
+  // 2. Real device filesystem path (Android or Windows)
+  if (entry.devicePath) {
+    let norm = entry.devicePath.replace(/\\/g, '/');
+    norm = norm.replace(/^\/storage\/emulated\/\d+\/?/i, '');
+    norm = norm.replace(/^\/sdcard\/?/i, '');
+    norm = norm.replace(/^[a-zA-Z]:\/Users\/[^/]+\/?/i, '');
+    norm = norm.replace(/^[a-zA-Z]:\/+/, '');
+    norm = norm.replace(/^\/+/, '');
+    const parts = norm.split('/').filter(Boolean);
+    if (parts.length > 1) {
+      const dirs = parts.slice(0, -1);
+      dirs[0] = normalizeTopFolderLabel(dirs[0]);
+      return dirs;
+    }
+  }
+
+  // 3. Walk parentId folder chain
+  const chain: string[] = [];
+  let cursor = entry.parentId;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    if (ROOT_LABELS[cursor]) {
+      chain.unshift(ROOT_LABELS[cursor]);
+      break;
+    }
+    const folder = folderById.get(cursor);
+    if (!folder) break;
+    chain.unshift(folder.name);
+    cursor = folder.parentId;
+  }
+  if (chain.length > 0) return chain;
+
+  // 4. Fallback parentFolderName
+  if (entry.parentFolderName && entry.parentFolderName.trim()) {
+    return [normalizeTopFolderLabel(entry.parentFolderName.trim())];
+  }
+  return [];
+}
+
+function buildRemoteSubPathForDir(
+  conn: NetworkConnection,
+  currentSubPath: string,
+  item: LanRemoteItem
+): string {
+  if (conn.protocol === 'SMB' && item.smbPath) {
+    return item.smbPath.replace(/^\/+/, '');
+  }
+  if (conn.protocol === 'FTP' && item.ftpPath) {
+    return item.ftpPath.replace(/^\/+/, '');
+  }
+  const relFromBase = getLanUrlSubpath(conn.host, conn.port, item.url);
+  if (relFromBase) return relFromBase;
+  return currentSubPath ? `${currentSubPath.replace(/\/$/, '')}/${item.name}` : item.name;
+}
+
+function getRemoteItemKey(item: LanRemoteItem): string {
+  return item.smbPath || item.ftpPath || item.url || item.name;
+}
+
+function guessAudioMimeFromName(name: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'wav') return 'audio/wav';
+  if (ext === 'flac') return 'audio/flac';
+  if (ext === 'm4a' || ext === 'aac' || ext === 'mp4') return 'audio/mp4';
+  if (ext === 'ogg' || ext === 'opus') return 'audio/ogg';
+  if (ext === 'webm') return 'audio/webm';
+  return 'audio/mpeg';
+}
 
 export function AuditionTab({
   audioFiles,
+  folders = [],
+  favoriteServers = [],
   onNotify,
   onRefreshLibrary,
   onDeleteLibraryFile,
@@ -140,6 +280,12 @@ export function AuditionTab({
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [bottomSideTab, setBottomSideTab] = useState<BottomSideTab>('effects');
+  const [deviceFolderPath, setDeviceFolderPath] = useState<string[]>([]);
+  const [activeServerId, setActiveServerId] = useState<string | null>(null);
+  const [serverSubPath, setServerSubPath] = useState('');
+  const [remoteServerItems, setRemoteServerItems] = useState<LanRemoteItem[]>([]);
+  const [loadingRemoteDir, setLoadingRemoteDir] = useState(false);
+  const [remoteDirError, setRemoteDirError] = useState<string | null>(null);
 
   // Session state
   const [session, setSession] = useState<ActiveSession | null>(null);
@@ -226,7 +372,15 @@ export function AuditionTab({
     void loadServerList();
   }, [loadServerList]);
 
-  // Combined unified track list
+  const folderById = useMemo(() => {
+    const map = new Map<string, FileEntry>();
+    for (const f of folders) {
+      map.set(f.id, f);
+    }
+    return map;
+  }, [folders]);
+
+  // Combined unified track list with resolved folder segments
   const allTracks = useMemo<UnifiedTrackItem[]>(() => {
     const libItems: UnifiedTrackItem[] = audioFiles.map((entry) => ({
       key: `library::${entry.id}`,
@@ -236,6 +390,7 @@ export function AuditionTab({
       size: entry.size,
       mimeType: entry.mimeType || 'audio/mpeg',
       modifiedAt: entry.modifiedAt,
+      folderSegments: extractFolderSegmentsFromEntry(entry, folderById),
       entry,
     }));
     const srvItems: UnifiedTrackItem[] = serverFiles.map((sf) => ({
@@ -246,20 +401,199 @@ export function AuditionTab({
       size: sf.size,
       mimeType: sf.mimeType || 'audio/mpeg',
       modifiedAt: sf.modifiedAt,
+      folderSegments: ['Serveur Studio'],
       serverFile: sf,
     }));
     return [...localImports, ...srvItems, ...libItems];
-  }, [audioFiles, serverFiles, localImports]);
+  }, [audioFiles, serverFiles, localImports, folderById]);
+
+  const activeFavoriteServer = useMemo(
+    () =>
+      activeServerId && activeServerId !== STUDIO_SERVER_ID
+        ? favoriteServers.find((c) => c.id === activeServerId) || null
+        : null,
+    [activeServerId, favoriteServers]
+  );
+
+  const loadRemoteServerFolder = useCallback(
+    async (conn: NetworkConnection, pathToLoad: string) => {
+      setLoadingRemoteDir(true);
+      setRemoteDirError(null);
+      try {
+        let rawItems: LanRemoteItem[] = [];
+        if (conn.protocol === 'SMB') {
+          const res = await browseSmbShare(conn, pathToLoad);
+          rawItems = res.items || [];
+        } else if (conn.protocol === 'FTP') {
+          rawItems = (await browseFtpShare(conn, pathToLoad)) || [];
+        } else if (conn.protocol === 'Wi-Fi (LAN)' || conn.protocol === 'WebDAV') {
+          rawItems =
+            (await browseWifiLanShare(
+              conn.host,
+              conn.port,
+              pathToLoad,
+              conn.username,
+              conn.password,
+              conn.anonymous
+            )) || [];
+        } else {
+          throw new Error(
+            `Le protocole ${conn.protocol} n’est pas encore pris en charge ici. Utilisez SMB, FTP, WebDAV ou Wi-Fi (LAN).`
+          );
+        }
+
+        const filtered = rawItems
+          .filter((item) => {
+            if (item.isDirectory) return true;
+            if (isHiddenIniFilename(item.name)) return false;
+            return AUDIO_EXT_RE.test(item.name);
+          })
+          .sort((a, b) => {
+            if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+            return a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' });
+          });
+
+        setRemoteServerItems(filtered);
+      } catch (err) {
+        setRemoteServerItems([]);
+        setRemoteDirError(
+          err instanceof Error ? err.message : 'Impossible d’ouvrir ce dossier serveur.'
+        );
+      } finally {
+        setLoadingRemoteDir(false);
+      }
+    },
+    []
+  );
+
+  const handleOpenFavoriteServer = useCallback(
+    (conn: NetworkConnection) => {
+      const initialPath =
+        conn.protocol === 'SMB' && conn.shareName
+          ? conn.shareName.replace(/^\/+|\/+$/g, '')
+          : '';
+      setActiveServerId(conn.id);
+      setServerSubPath(initialPath);
+      setSearchQuery('');
+      void loadRemoteServerFolder(conn, initialPath);
+    },
+    [loadRemoteServerFolder]
+  );
+
+  const handleRemoteNavigateBack = useCallback(() => {
+    if (!activeFavoriteServer) {
+      setActiveServerId(null);
+      setServerSubPath('');
+      setRemoteServerItems([]);
+      setRemoteDirError(null);
+      return;
+    }
+    const clean = serverSubPath.replace(/^\/+|\/+$/g, '');
+    const rootShare =
+      activeFavoriteServer.protocol === 'SMB' && activeFavoriteServer.shareName
+        ? activeFavoriteServer.shareName.replace(/^\/+|\/+$/g, '')
+        : '';
+    if (!clean || clean === rootShare) {
+      setActiveServerId(null);
+      setServerSubPath('');
+      setRemoteServerItems([]);
+      setRemoteDirError(null);
+      return;
+    }
+    const parts = clean.split('/').filter(Boolean);
+    parts.pop();
+    const parentPath = parts.join('/');
+    setServerSubPath(parentPath);
+    void loadRemoteServerFolder(activeFavoriteServer, parentPath);
+  }, [activeFavoriteServer, serverSubPath, loadRemoteServerFolder]);
 
   const filteredTracks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allTracks.filter((item) => {
-      if (sourceFilter === 'device' && item.origin === 'server') return false;
+      if (sourceFilter === 'device' && (item.origin === 'server' || item.origin === 'remote-server')) {
+        return false;
+      }
       if (sourceFilter === 'server' && item.origin !== 'server') return false;
       if (q && !item.name.toLowerCase().includes(q)) return false;
       return true;
     });
   }, [allTracks, sourceFilter, searchQuery]);
+
+  // Folder view computation for Tous & Mobile / PC
+  const deviceFolderView = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const sourceTracks = allTracks.filter((item) => {
+      if (sourceFilter === 'device' && (item.origin === 'server' || item.origin === 'remote-server')) {
+        return false;
+      }
+      if (sourceFilter === 'server') return false;
+      return true;
+    });
+
+    if (q) {
+      return {
+        folders: [] as Array<{ name: string; count: number }>,
+        tracks: sourceTracks.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            (item.folderSegments || []).some((s) => s.toLowerCase().includes(q))
+        ),
+        searching: true,
+      };
+    }
+
+    const folderCounts = new Map<string, number>();
+    const directTracks: UnifiedTrackItem[] = [];
+
+    for (const item of sourceTracks) {
+      const segs = item.folderSegments || [];
+      if (segs.length < deviceFolderPath.length) continue;
+      let matchesPrefix = true;
+      for (let i = 0; i < deviceFolderPath.length; i += 1) {
+        if (segs[i].toLowerCase() !== deviceFolderPath[i].toLowerCase()) {
+          matchesPrefix = false;
+          break;
+        }
+      }
+      if (!matchesPrefix) continue;
+
+      if (segs.length > deviceFolderPath.length) {
+        const nextFolder = segs[deviceFolderPath.length];
+        folderCounts.set(nextFolder, (folderCounts.get(nextFolder) || 0) + 1);
+      } else {
+        directTracks.push(item);
+      }
+    }
+
+    const folderRows = Array.from(folderCounts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }));
+
+    directTracks.sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }));
+
+    return {
+      folders: folderRows,
+      tracks: directTracks,
+      searching: false,
+    };
+  }, [allTracks, sourceFilter, searchQuery, deviceFolderPath]);
+
+  const filteredRemoteItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return remoteServerItems;
+    return remoteServerItems.filter((item) => item.name.toLowerCase().includes(q));
+  }, [remoteServerItems, searchQuery]);
+
+  const filteredFavoriteServers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return favoriteServers;
+    return favoriteServers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.host.toLowerCase().includes(q) ||
+        c.protocol.toLowerCase().includes(q)
+    );
+  }, [favoriteServers, searchQuery]);
 
   const hasSelection =
     selStartSec !== null && selEndSec !== null && Math.abs(selEndSec - selStartSec) > 0.02;
@@ -440,6 +774,12 @@ export function AuditionTab({
         let bytes: Uint8Array | null = null;
         if (item.origin === 'server' && item.serverFile) {
           bytes = await fetchServerAudioBytes(item.serverFile.id);
+        } else if (item.origin === 'remote-server' && item.remoteRef) {
+          const downloaded = await downloadRemoteItemBytes(
+            item.remoteRef.connection,
+            item.remoteRef.item
+          );
+          bytes = downloaded.bytes;
         } else if (item.origin === 'local-upload' && item.rawBytes) {
           bytes = item.rawBytes;
         } else if (item.entry) {
@@ -1026,6 +1366,43 @@ export function AuditionTab({
           probe,
           dirty: false,
         });
+      } else if (item.origin === 'remote-server' && item.remoteRef) {
+        const { connection, item: remoteItem, subPath } = item.remoteRef;
+        await uploadWifiLanFile(connection, subPath, out.filename, out.bytes, out.mimeType);
+        if (out.filename !== remoteItem.name) {
+          await deleteRemoteItem(connection, remoteItem).catch(() => {});
+        }
+        if (activeFavoriteServer?.id === connection.id && serverSubPath === subPath) {
+          await loadRemoteServerFolder(connection, subPath);
+        }
+        const [buffer, probe] = await Promise.all([
+          decodeAudioBytes(out.bytes),
+          probeAudioBytesOnServer(out.bytes),
+        ]);
+        setSession({
+          item: {
+            ...item,
+            name: out.filename,
+            size: out.bytes.byteLength,
+            mimeType: out.mimeType,
+            modifiedAt: Date.now(),
+            remoteRef: {
+              connection,
+              subPath,
+              item: {
+                ...remoteItem,
+                name: out.filename,
+                size: out.bytes.byteLength,
+              },
+            },
+          },
+          sourceBytes: out.bytes,
+          buffer,
+          undoStack: [],
+          redoStack: [],
+          probe,
+          dirty: false,
+        });
       } else if (item.origin === 'library' && item.entry) {
         const entry = item.entry;
         if (entry.source === 'desktop-device' && entry.devicePath) {
@@ -1102,7 +1479,16 @@ export function AuditionTab({
     } finally {
       setBusyAction(null);
     }
-  }, [session, buildOutputAudio, loadServerList, onRefreshLibrary, onNotify]);
+  }, [
+    session,
+    buildOutputAudio,
+    loadServerList,
+    onRefreshLibrary,
+    onNotify,
+    activeFavoriteServer,
+    serverSubPath,
+    loadRemoteServerFolder,
+  ]);
 
   // Delete an audio file
   const handleConfirmDeleteFile = useCallback(async () => {
@@ -1116,6 +1502,14 @@ export function AuditionTab({
       if (target.origin === 'server' && target.serverFile) {
         await deleteServerAudioFile(target.serverFile.id);
         await loadServerList();
+      } else if (target.origin === 'remote-server' && target.remoteRef) {
+        await deleteRemoteItem(target.remoteRef.connection, target.remoteRef.item);
+        if (
+          activeFavoriteServer?.id === target.remoteRef.connection.id &&
+          serverSubPath === target.remoteRef.subPath
+        ) {
+          await loadRemoteServerFolder(target.remoteRef.connection, target.remoteRef.subPath);
+        }
       } else if (target.origin === 'library' && target.entry) {
         if (target.entry.source === 'desktop-device' && target.entry.devicePath) {
           await deleteDesktopPath(target.entry.devicePath, false);
@@ -1141,7 +1535,17 @@ export function AuditionTab({
     } finally {
       setBusyAction(null);
     }
-  }, [confirmDeleteItem, loadServerList, onDeleteLibraryFile, session, stopPlaybackNode, onNotify]);
+  }, [
+    confirmDeleteItem,
+    loadServerList,
+    onDeleteLibraryFile,
+    session,
+    stopPlaybackNode,
+    onNotify,
+    activeFavoriteServer,
+    serverSubPath,
+    loadRemoteServerFolder,
+  ]);
 
   // Zoom controls (with optional cursor anchor)
   const handleZoomAt = useCallback(
@@ -1888,7 +2292,13 @@ export function AuditionTab({
             <div className="flex items-center justify-between px-3 py-2 border-b border-[#2B313A] bg-[#1D2126]">
               <span className="text-xs font-semibold text-slate-100">Fichiers</span>
               <span className="text-[10px] font-mono text-slate-500 tabular-nums">
-                {filteredTracks.length}
+                {sourceFilter === 'server'
+                  ? activeServerId === STUDIO_SERVER_ID
+                    ? filteredTracks.length
+                    : activeFavoriteServer
+                    ? filteredRemoteItems.length
+                    : filteredFavoriteServers.length + (serverFiles.length > 0 ? 1 : 0)
+                  : deviceFolderView.folders.length + deviceFolderView.tracks.length}
               </span>
             </div>
 
@@ -1905,7 +2315,12 @@ export function AuditionTab({
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() => setSourceFilter(f.id)}
+                    onClick={() => {
+                      setSourceFilter(f.id);
+                      if (f.id === 'server') {
+                        setDeviceFolderPath([]);
+                      }
+                    }}
                     className={`py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors ${
                       sourceFilter === f.id
                         ? 'bg-[#2B313A] text-white'
@@ -1925,7 +2340,11 @@ export function AuditionTab({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filtrer les pistes..."
+                    placeholder={
+                      sourceFilter === 'server' && !activeServerId
+                        ? 'Filtrer les serveurs...'
+                        : 'Filtrer dossiers et pistes...'
+                    }
                     className="w-full h-7 pl-7 pr-2 rounded bg-[#111315] border border-[#2B313A] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#38BDF8]"
                   />
                 </div>
@@ -1950,47 +2369,336 @@ export function AuditionTab({
                 </button>
               </div>
 
-              {/* Compact File List */}
-              <div className="max-h-56 overflow-y-auto divide-y divide-[#23272D] bg-[#111315] rounded border border-[#23272D]">
-                {loadingServerList && sourceFilter === 'server' ? (
-                  <p className="p-3 text-xs text-slate-500 text-center">Chargement serveur…</p>
-                ) : filteredTracks.length === 0 ? (
+              {/* Folder / Server Breadcrumb Bar */}
+              {sourceFilter === 'server' && activeServerId && (
+                <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#1D2126] border border-[#2B313A]">
+                  <button
+                    type="button"
+                    onClick={handleRemoteNavigateBack}
+                    className="min-w-0 flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] hover:text-white truncate"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {activeServerId === STUDIO_SERVER_ID
+                        ? 'Serveurs / Studio'
+                        : serverSubPath
+                        ? `${activeFavoriteServer?.name || 'Serveur'} / ${serverSubPath.split('/').filter(Boolean).slice(-1)[0] || ''}`
+                        : `Serveurs / ${activeFavoriteServer?.name || ''}`}
+                    </span>
+                  </button>
+                  {activeFavoriteServer && (
+                    <button
+                      type="button"
+                      onClick={() => void loadRemoteServerFolder(activeFavoriteServer, serverSubPath)}
+                      disabled={loadingRemoteDir}
+                      title="Actualiser le dossier"
+                      aria-label="Actualiser le dossier"
+                      className="p-0.5 text-slate-400 hover:text-white disabled:opacity-40 shrink-0"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingRemoteDir ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {sourceFilter !== 'server' && deviceFolderPath.length > 0 && !deviceFolderView.searching && (
+                <div className="flex items-center gap-1 px-2 py-1 rounded bg-[#1D2126] border border-[#2B313A] overflow-x-auto">
+                  <button
+                    type="button"
+                    onClick={() => setDeviceFolderPath((prev) => prev.slice(0, -1))}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#38BDF8] hover:text-white shrink-0"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    Retour
+                  </button>
+                  <span className="text-slate-600 text-[10px]">/</span>
+                  <div className="flex items-center gap-1 min-w-0 text-[11px] text-slate-300 truncate">
+                    {deviceFolderPath.map((seg, idx) => (
+                      <React.Fragment key={`${seg}-${idx}`}>
+                        {idx > 0 && <span className="text-slate-600">/</span>}
+                        <button
+                          type="button"
+                          onClick={() => setDeviceFolderPath((prev) => prev.slice(0, idx + 1))}
+                          className={`truncate hover:text-white ${
+                            idx === deviceFolderPath.length - 1 ? 'text-white font-semibold' : ''
+                          }`}
+                        >
+                          {seg}
+                        </button>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Compact File / Folder / Server Browser */}
+              <div className="max-h-64 overflow-y-auto divide-y divide-[#23272D] bg-[#111315] rounded border border-[#23272D]">
+                {sourceFilter === 'server' ? (
+                  activeServerId === null ? (
+                    /* Favorite Servers List */
+                    filteredFavoriteServers.length === 0 && serverFiles.length === 0 ? (
+                      <div className="p-3 text-center space-y-2">
+                        <p className="text-xs text-slate-400">Aucun serveur favori configuré.</p>
+                        {onOpenNetwork && (
+                          <button
+                            type="button"
+                            onClick={onOpenNetwork}
+                            className="h-7 px-3 rounded bg-[#252A31] hover:bg-[#303741] text-[11px] font-semibold text-[#0DF29E] inline-flex items-center gap-1.5"
+                          >
+                            <Server className="w-3 h-3" />
+                            Configurer un serveur
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        {filteredFavoriteServers.map((conn) => (
+                          <button
+                            key={conn.id}
+                            type="button"
+                            onClick={() => handleOpenFavoriteServer(conn)}
+                            className="w-full px-2.5 py-2 text-left flex items-center gap-2 hover:bg-[#1B1F24] text-slate-200 transition-colors"
+                          >
+                            <div className="w-6 h-6 rounded bg-[#0DF29E]/12 text-[#0DF29E] flex items-center justify-center shrink-0">
+                              <Star className="w-3 h-3" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium truncate">{conn.name}</p>
+                              <p className="text-[10px] text-slate-500 font-mono truncate">
+                                {conn.protocol} · {conn.host}:{conn.port}
+                              </p>
+                            </div>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                          </button>
+                        ))}
+                        {serverFiles.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveServerId(STUDIO_SERVER_ID);
+                              setSearchQuery('');
+                              void loadServerList();
+                            }}
+                            className="w-full px-2.5 py-2 text-left flex items-center gap-2 hover:bg-[#1B1F24] text-slate-200 transition-colors"
+                          >
+                            <div className="w-6 h-6 rounded bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                              <HardDrive className="w-3 h-3" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium truncate">Serveur Studio</p>
+                              <p className="text-[10px] text-slate-500 font-mono">
+                                {serverFiles.length} {serverFiles.length > 1 ? 'pistes' : 'piste'}
+                              </p>
+                            </div>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                          </button>
+                        )}
+                      </>
+                    )
+                  ) : activeServerId === STUDIO_SERVER_ID ? (
+                    /* Built-in Studio Server files */
+                    loadingServerList ? (
+                      <p className="p-3 text-xs text-slate-500 text-center">Chargement…</p>
+                    ) : filteredTracks.length === 0 ? (
+                      <p className="p-3 text-xs text-slate-500 text-center">
+                        Aucune piste dans le serveur studio.
+                      </p>
+                    ) : (
+                      filteredTracks.map((item) => {
+                        const active = session?.item.key === item.key;
+                        const isLoading = loadingTrackKey === item.key;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => void openTrackItem(item)}
+                            className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
+                              active
+                                ? 'bg-[#1D2D3A] text-[#38BDF8]'
+                                : 'hover:bg-[#1B1F24] text-slate-300'
+                            }`}
+                          >
+                            <AudioWaveform
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                active ? 'text-[#0DF29E]' : 'text-slate-500'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium truncate">{item.name}</p>
+                              <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                                {isLoading ? 'Décodage…' : `Studio · ${formatBytes(item.size)}`}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )
+                  ) : loadingRemoteDir ? (
+                    <p className="p-3 text-xs text-slate-500 text-center">
+                      Connexion au dossier serveur…
+                    </p>
+                  ) : remoteDirError ? (
+                    <div className="p-3 text-center space-y-2">
+                      <p className="text-xs text-rose-300 break-words">{remoteDirError}</p>
+                      {activeFavoriteServer && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void loadRemoteServerFolder(activeFavoriteServer, serverSubPath)
+                          }
+                          className="h-6 px-2.5 rounded bg-[#252A31] hover:bg-[#303741] text-[11px] text-slate-200"
+                        >
+                          Réessayer
+                        </button>
+                      )}
+                    </div>
+                  ) : filteredRemoteItems.length === 0 ? (
+                    <p className="p-3 text-xs text-slate-500 text-center">
+                      Aucun dossier ni fichier audio ici.
+                    </p>
+                  ) : (
+                    filteredRemoteItems.map((rItem) => {
+                      const rKey = `remote::${activeFavoriteServer?.id}::${getRemoteItemKey(rItem)}`;
+                      if (rItem.isDirectory) {
+                        return (
+                          <button
+                            key={rKey}
+                            type="button"
+                            onClick={() => {
+                              if (!activeFavoriteServer) return;
+                              const nextPath = buildRemoteSubPathForDir(
+                                activeFavoriteServer,
+                                serverSubPath,
+                                rItem
+                              );
+                              setServerSubPath(nextPath);
+                              setSearchQuery('');
+                              void loadRemoteServerFolder(activeFavoriteServer, nextPath);
+                            }}
+                            className="w-full px-2.5 py-2 text-left flex items-center gap-2 hover:bg-[#1B1F24] text-slate-200 transition-colors"
+                          >
+                            <Folder className="w-4 h-4 shrink-0 text-amber-400" />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium truncate">{rItem.name}</p>
+                              <p className="text-[10px] text-slate-500 font-mono">
+                                {rItem.isShare ? 'Partage SMB' : 'Dossier serveur'}
+                              </p>
+                            </div>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                          </button>
+                        );
+                      }
+
+                      const active = session?.item.key === rKey;
+                      const isLoading = loadingTrackKey === rKey;
+                      const trackItem: UnifiedTrackItem = {
+                        key: rKey,
+                        origin: 'remote-server',
+                        id: getRemoteItemKey(rItem),
+                        name: rItem.name,
+                        size: rItem.size || 0,
+                        mimeType: guessAudioMimeFromName(rItem.name),
+                        modifiedAt: Date.now(),
+                        remoteRef: activeFavoriteServer
+                          ? {
+                              connection: activeFavoriteServer,
+                              item: rItem,
+                              subPath: serverSubPath,
+                            }
+                          : undefined,
+                      };
+                      return (
+                        <button
+                          key={rKey}
+                          type="button"
+                          onClick={() => void openTrackItem(trackItem)}
+                          className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
+                            active
+                              ? 'bg-[#1D2D3A] text-[#38BDF8]'
+                              : 'hover:bg-[#1B1F24] text-slate-300'
+                          }`}
+                        >
+                          <AudioWaveform
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              active ? 'text-[#0DF29E]' : 'text-slate-500'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium truncate">{rItem.name}</p>
+                            <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                              {isLoading
+                                ? 'Téléchargement & décodage…'
+                                : `${activeFavoriteServer?.name || 'Serveur'}${
+                                    rItem.size ? ` · ${formatBytes(rItem.size)}` : ''
+                                  }`}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )
+                ) : deviceFolderView.folders.length === 0 && deviceFolderView.tracks.length === 0 ? (
                   <p className="p-3 text-xs text-slate-500 text-center">
                     Aucune piste audio disponible.
                   </p>
                 ) : (
-                  filteredTracks.map((item) => {
-                    const active = session?.item.key === item.key;
-                    const isLoading = loadingTrackKey === item.key;
-                    return (
+                  <>
+                    {deviceFolderView.folders.map((fld) => (
                       <button
-                        key={item.key}
+                        key={`folder::${fld.name}`}
                         type="button"
-                        onClick={() => void openTrackItem(item)}
-                        className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
-                          active
-                            ? 'bg-[#1D2D3A] text-[#38BDF8]'
-                            : 'hover:bg-[#1B1F24] text-slate-300'
-                        }`}
+                        onClick={() => setDeviceFolderPath((prev) => [...prev, fld.name])}
+                        className="w-full px-2.5 py-2 text-left flex items-center gap-2 hover:bg-[#1B1F24] text-slate-200 transition-colors"
                       >
-                        <AudioWaveform
-                          className={`w-3.5 h-3.5 shrink-0 ${
-                            active ? 'text-[#0DF29E]' : 'text-slate-500'
-                          }`}
-                        />
+                        <Folder className="w-4 h-4 shrink-0 text-amber-400" />
                         <div className="min-w-0 flex-1">
-                          <p className="text-xs font-medium truncate">{item.name}</p>
+                          <p className="text-xs font-medium truncate">{fld.name}</p>
                           <p className="text-[10px] text-slate-500 font-mono tabular-nums">
-                            {isLoading
-                              ? 'Décodage…'
-                              : `${item.origin === 'server' ? 'Serveur' : 'Appareil'} · ${formatBytes(
-                                  item.size
-                                )}`}
+                            {fld.count} {fld.count > 1 ? 'pistes audio' : 'piste audio'}
                           </p>
                         </div>
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                       </button>
-                    );
-                  })
+                    ))}
+                    {deviceFolderView.tracks.map((item) => {
+                      const active = session?.item.key === item.key;
+                      const isLoading = loadingTrackKey === item.key;
+                      const folderLabel =
+                        deviceFolderView.searching &&
+                        item.folderSegments &&
+                        item.folderSegments.length > 0
+                          ? item.folderSegments.join(' / ')
+                          : item.origin === 'server'
+                          ? 'Serveur'
+                          : 'Appareil';
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => void openTrackItem(item)}
+                          className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
+                            active
+                              ? 'bg-[#1D2D3A] text-[#38BDF8]'
+                              : 'hover:bg-[#1B1F24] text-slate-300'
+                          }`}
+                        >
+                          <AudioWaveform
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              active ? 'text-[#0DF29E]' : 'text-slate-500'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium truncate">{item.name}</p>
+                            <p className="text-[10px] text-slate-500 font-mono tabular-nums truncate">
+                              {isLoading
+                                ? 'Décodage…'
+                                : `${folderLabel} · ${formatBytes(item.size)}`}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </>
                 )}
               </div>
             </div>
@@ -2718,7 +3426,11 @@ export function AuditionTab({
             <p className="text-xs leading-5 text-slate-300">
               <strong className="font-mono text-white">{confirmDeleteItem.name}</strong> sera
               supprimé définitivement de{' '}
-              {confirmDeleteItem.origin === 'server' ? 'l’espace serveur' : 'votre bibliothèque'}.
+              {confirmDeleteItem.origin === 'server'
+                ? 'l’espace serveur'
+                : confirmDeleteItem.origin === 'remote-server'
+                ? `le serveur ${confirmDeleteItem.remoteRef?.connection.name || 'distant'}`
+                : 'votre bibliothèque'}.
             </p>
             <div className="flex items-center justify-end gap-2">
               <button
