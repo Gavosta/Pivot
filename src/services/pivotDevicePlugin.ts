@@ -452,6 +452,21 @@ export interface PivotDeviceSyncPlugin {
     dataText: string;
     dataBase64: string;
   }>;
+  requestNotificationPermission?(): Promise<{ granted: boolean }>;
+  updateTransferNotification?(options: {
+    id: string;
+    title: string;
+    text: string;
+    percent: number;
+    indeterminate?: boolean;
+  }): Promise<void>;
+  finishTransferNotification?(options: {
+    id: string;
+    title: string;
+    text: string;
+    isError?: boolean;
+  }): Promise<void>;
+  cancelTransferNotification?(options: { id: string }): Promise<void>;
   addListener(
     eventName: 'deviceFilesChanged',
     listenerFunc: (event: { granted: boolean; timestamp: number }) => void

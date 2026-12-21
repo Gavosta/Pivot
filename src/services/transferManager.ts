@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react';
+import { Capacitor } from '@capacitor/core';
 import type { BackgroundTransferTask } from '../types/files';
+import { PivotDeviceSync } from './pivotDevicePlugin';
 
 export interface TransferProgressReporter {
   taskId: string;
@@ -21,6 +23,148 @@ const inlineModalTaskIds = new Set<string>();
 let inlineIdsSnapshot: Set<string> = new Set();
 const listeners = new Set<() => void>();
 const autoCleanupTimers = new Map<string, number>();
+
+const lastNativeSyncById = new Map<string, number>();
+let notifPermissionChecked = false;
+let savedDocumentTitle: string | null = null;
+let lifecycleListenersBound = false;
+
+function formatShortBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 o';
+  if (bytes < 1024) return `${Math.round(bytes)} o`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} Ko`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} Mo`;
+  return `${(mb / 1024).toFixed(2)} Go`;
+}
+
+function buildNotificationText(task: BackgroundTransferTask): string {
+  const itemPart = task.currentItemName || task.destinationLabel || 'Transfert...';
+  const countPart =
+    task.totalItems > 1 ? `${task.completedItems}/${task.totalItems} · ` : '';
+  const sizePart =
+    task.totalBytes > 0
+      ? ` (${formatShortBytes(task.transferredBytes)} / ${formatShortBytes(task.totalBytes)})`
+      : '';
+  return `${countPart}${itemPart}${sizePart}`;
+}
+
+function ensureNativeNotifPermission(): void {
+  if (notifPermissionChecked) return;
+  notifPermissionChecked = true;
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    void PivotDeviceSync.requestNotificationPermission?.().catch(() => {});
+  } catch {
+    // Ignore on older platforms
+  }
+}
+
+function syncNativeProgressNotification(
+  task: BackgroundTransferTask,
+  force = false
+): void {
+  if (!Capacitor.isNativePlatform()) return;
+  const now = Date.now();
+  const prevMs = lastNativeSyncById.get(task.id) ?? 0;
+  if (!force && now - prevMs < 400) return;
+  lastNativeSyncById.set(task.id, now);
+  try {
+    const runningCount = Array.from(tasksById.values()).filter(
+      (t) => t.status === 'running'
+    ).length;
+    const title =
+      runningCount > 1
+        ? `${runningCount} transferts Pivot en cours`
+        : task.title || 'Transfert Pivot en cours';
+    void PivotDeviceSync.updateTransferNotification?.({
+      id: task.id,
+      title,
+      text: buildNotificationText(task),
+      percent: task.percent,
+      indeterminate: task.percent <= 0 && task.totalBytes <= 0,
+    }).catch(() => {});
+  } catch {
+    // Ignore notification bridge failures
+  }
+}
+
+function syncNativeFinishNotification(
+  task: BackgroundTransferTask,
+  isError: boolean
+): void {
+  lastNativeSyncById.delete(task.id);
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    const title = isError
+      ? 'Échec du transfert'
+      : task.title
+      ? `${task.title} — terminé`
+      : 'Transfert terminé';
+    const text = isError
+      ? task.errorMessage || 'Le transfert a échoué.'
+      : task.resultMessage || task.destinationLabel || 'Transfert effectué.';
+    void PivotDeviceSync.finishTransferNotification?.({
+      id: task.id,
+      title,
+      text,
+      isError,
+    }).catch(() => {});
+  } catch {
+    // Ignore
+  }
+}
+
+function syncNativeCancelNotification(taskId: string): void {
+  lastNativeSyncById.delete(taskId);
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    void PivotDeviceSync.cancelTransferNotification?.({ id: taskId }).catch(() => {});
+  } catch {
+    // Ignore
+  }
+}
+
+function syncDocumentTitle(): void {
+  if (typeof document === 'undefined' || Capacitor.isNativePlatform()) return;
+  const running = Array.from(tasksById.values()).filter((t) => t.status === 'running');
+  if (running.length > 0) {
+    if (savedDocumentTitle === null) {
+      savedDocumentTitle = document.title;
+    }
+    const primary = running[0];
+    document.title =
+      running.length > 1
+        ? `(${running.length}) ${primary.percent}% — Transfert Pivot`
+        : `${primary.percent}% — ${primary.title || 'Transfert Pivot'}`;
+  } else if (savedDocumentTitle !== null) {
+    document.title = savedDocumentTitle;
+    savedDocumentTitle = null;
+  }
+}
+
+function flushActiveNotifications(): void {
+  if (!Capacitor.isNativePlatform()) return;
+  for (const task of tasksById.values()) {
+    if (task.status === 'running') {
+      syncNativeProgressNotification(task, true);
+    }
+  }
+}
+
+function bindLifecycleListeners(): void {
+  if (lifecycleListenersBound || typeof window === 'undefined') return;
+  lifecycleListenersBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushActiveNotifications();
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    flushActiveNotifications();
+  });
+}
 
 function emitChange() {
   tasksSnapshot = Array.from(tasksById.values()).sort(
@@ -96,7 +240,12 @@ export function dismissTransferTask(taskId: string): void {
     autoCleanupTimers.delete(taskId);
   }
   inlineModalTaskIds.delete(taskId);
+  const removed = tasksById.get(taskId);
   if (tasksById.delete(taskId)) {
+    if (removed?.status === 'running') {
+      syncNativeCancelNotification(taskId);
+    }
+    syncDocumentTitle();
     emitChange();
   }
 }
@@ -130,7 +279,12 @@ export function startBackgroundTransfer(params: {
     startedAt: Date.now(),
   };
 
+  bindLifecycleListeners();
+  ensureNativeNotifPermission();
+
   tasksById.set(taskId, initialTask);
+  syncNativeProgressNotification(initialTask, true);
+  syncDocumentTitle();
   emitChange();
 
   const patchTask = (updater: (prev: BackgroundTransferTask) => BackgroundTransferTask) => {
@@ -139,6 +293,10 @@ export function startBackgroundTransfer(params: {
     const next = updater(prev);
     next.percent = computePercent(next);
     tasksById.set(taskId, next);
+    if (next.status === 'running') {
+      syncNativeProgressNotification(next, false);
+    }
+    syncDocumentTitle();
     emitChange();
   };
 
@@ -211,6 +369,8 @@ export function startBackgroundTransfer(params: {
           finishedAt: Date.now(),
         };
         tasksById.set(taskId, doneTask);
+        syncNativeFinishNotification(doneTask, false);
+        syncDocumentTitle();
         emitChange();
         scheduleAutoDismiss(taskId, 12000);
       }
@@ -225,6 +385,8 @@ export function startBackgroundTransfer(params: {
           finishedAt: Date.now(),
         };
         tasksById.set(taskId, failedTask);
+        syncNativeFinishNotification(failedTask, true);
+        syncDocumentTitle();
         emitChange();
       }
     }

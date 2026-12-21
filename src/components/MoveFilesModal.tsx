@@ -6,6 +6,8 @@ import {
   Cloud,
   Copy,
   Download,
+  File,
+  FileArchive,
   FileText,
   Folder,
   FolderInput,
@@ -16,6 +18,7 @@ import {
   Music,
   RefreshCw,
   Scissors,
+  Search,
   Server,
   ShieldAlert,
   Smartphone,
@@ -102,6 +105,67 @@ type ServerBrowseTarget =
 interface ServerFolderItem {
   name: string;
   path: string;
+}
+
+interface ServerFileItem {
+  name: string;
+  path: string;
+  size?: number;
+  mimeType?: string;
+}
+
+interface DeviceDirectFileItem {
+  name: string;
+  path: string;
+  size: number;
+  mimeType?: string;
+}
+
+function normalizeForSearch(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function isNoiseSystemFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return name.startsWith('.') || lower === 'desktop.ini' || lower === 'thumbs.db';
+}
+
+function renderDirectFileIcon(name: string, mimeType?: string) {
+  const lower = name.toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+  if (
+    mime.startsWith('video/') ||
+    /\.(mp4|mkv|avi|mov|webm|wmv|flv|m4v|ts|mpg|mpeg)$/i.test(lower)
+  ) {
+    return <Video className="w-4 h-4 text-violet-500 shrink-0" />;
+  }
+  if (
+    mime.startsWith('audio/') ||
+    /\.(mp3|flac|wav|aac|m4a|ogg|opus|wma)$/i.test(lower)
+  ) {
+    return <Music className="w-4 h-4 text-pink-500 shrink-0" />;
+  }
+  if (
+    mime.startsWith('image/') ||
+    /\.(jpg|jpeg|png|gif|webp|bmp|heic|svg|avif)$/i.test(lower)
+  ) {
+    return <ImageIcon className="w-4 h-4 text-emerald-500 shrink-0" />;
+  }
+  if (/\.(zip|rar|7z|tar|gz|bz2|xz|iso)$/i.test(lower)) {
+    return <FileArchive className="w-4 h-4 text-orange-500 shrink-0" />;
+  }
+  if (
+    mime.includes('pdf') ||
+    mime.includes('word') ||
+    mime.includes('text') ||
+    /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|md|json|xml|srt|sub)$/i.test(lower)
+  ) {
+    return <FileText className="w-4 h-4 text-sky-500 shrink-0" />;
+  }
+  return <File className="w-4 h-4 text-slate-400 shrink-0" />;
 }
 
 function resolveLanDirSubPath(
@@ -217,6 +281,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [parentPath, setParentPath] = useState('');
   const [allFilesAccess, setAllFilesAccess] = useState(true);
   const [deviceDirs, setDeviceDirs] = useState<DeviceDirectoryItem[]>([]);
+  const [deviceFiles, setDeviceFiles] = useState<DeviceDirectFileItem[]>([]);
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
 
@@ -226,6 +291,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [desktopPath, setDesktopPath] = useState<string>('');
   const [desktopParentPath, setDesktopParentPath] = useState<string | null>(null);
   const [desktopDirs, setDesktopDirs] = useState<DesktopFsItem[]>([]);
+  const [desktopFiles, setDesktopFiles] = useState<DesktopFsItem[]>([]);
   const [loadingDesktop, setLoadingDesktop] = useState(false);
   const [desktopError, setDesktopError] = useState<string | null>(null);
 
@@ -236,6 +302,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [selectedServer, setSelectedServer] = useState<ServerBrowseTarget | null>(null);
   const [serverSubPath, setServerSubPath] = useState('');
   const [serverFolders, setServerFolders] = useState<ServerFolderItem[]>([]);
+  const [serverFiles, setServerFiles] = useState<ServerFileItem[]>([]);
   const [serverTrail, setServerTrail] = useState<Array<{ path: string; label: string }>>([]);
   const [loadingServerFolders, setLoadingServerFolders] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -243,6 +310,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   const [probedHostOverrides, setProbedHostOverrides] = useState<
     Record<string, DiscoveredLanHost>
   >({});
+
+  // Search filter across current folder (subfolders + direct files) or servers list
+  const [searchQuery, setSearchQuery] = useState('');
 
   // Create subfolder inline input
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -374,11 +444,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
     async (pathToLoad: string, overrideRoot?: { path: string; label: string }) => {
       setLoadingDirs(true);
       setDirError(null);
+      setSearchQuery('');
       try {
         const [res, rootsRes] = await Promise.all([
-          PivotDeviceSync.listDeviceDirectories({
-            parentPath: pathToLoad || undefined,
-          }),
+          PivotDeviceSync.listDeviceDirectoryContents({
+            dirPath: pathToLoad || undefined,
+          }).catch(() =>
+            PivotDeviceSync.listDeviceDirectories({
+              parentPath: pathToLoad || undefined,
+            }).then((dirsOnly) => ({ ...dirsOnly, files: [] }))
+          ),
           getMobileStorageRoots().catch(() => null),
         ]);
         const discoveredRoots = rootsRes?.roots || [];
@@ -409,7 +484,19 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         setDeviceDirs(
           (res.directories || []).filter((d) => !d.name.startsWith('.'))
         );
+        setDeviceFiles(
+          (res.files || [])
+            .filter((f) => !isNoiseSystemFile(f.name))
+            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+            .map((f) => ({
+              name: f.name,
+              path: f.path || f.uri || f.name,
+              size: Number(f.size) || 0,
+              mimeType: f.mimeType,
+            }))
+        );
       } catch (err) {
+        setDeviceFiles([]);
         setDirError(
           err instanceof Error
             ? err.message
@@ -433,6 +520,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       setLoadingDesktop(true);
       setDesktopError(null);
       setCreatingFolder(false);
+      setSearchQuery('');
       try {
         const [drives, userFolders] = await Promise.all([
           listDesktopDrives(forceDriveRefresh),
@@ -446,6 +534,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             : desktopPathRef.current || userFolders[0]?.path || drives[0]?.rootPath || '';
         if (!nextPath) {
           setDesktopDirs([]);
+          setDesktopFiles([]);
           desktopPathRef.current = '';
           setDesktopPath('');
           setDesktopParentPath(null);
@@ -456,7 +545,13 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
         setDesktopPath(listing.path);
         setDesktopParentPath(listing.parentPath);
         setDesktopDirs(listing.items.filter((i) => i.isDirectory));
+        setDesktopFiles(
+          listing.items
+            .filter((i) => !i.isDirectory && !isNoiseSystemFile(i.name))
+            .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+        );
       } catch (err) {
+        setDesktopFiles([]);
         setDesktopError(
           err instanceof Error ? err.message : 'Impossible de lire ce disque PC.'
         );
@@ -487,6 +582,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       setLoadingServerFolders(true);
       setServerError(null);
       setCreatingFolder(false);
+      setSearchQuery('');
       try {
         if (target.kind === 'lan') {
           const list =
@@ -511,6 +607,16 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 path: resolveLanDirSubPath(target.conn, targetPath, item),
               }))
           );
+          setServerFiles(
+            list
+              .filter((item) => !item.isDirectory && !isNoiseSystemFile(item.name))
+              .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+              .map((item) => ({
+                name: item.name,
+                path: resolveLanDirSubPath(target.conn, targetPath, item),
+                size: typeof item.size === 'number' ? item.size : undefined,
+              }))
+          );
         } else {
           const list = await listCloudFolder(
             target.account,
@@ -526,9 +632,21 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 path: item.path,
               }))
           );
+          setServerFiles(
+            list
+              .filter((item) => !item.isDirectory && !isNoiseSystemFile(item.name))
+              .sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+              .map((item) => ({
+                name: item.name,
+                path: item.path,
+                size: typeof item.size === 'number' ? item.size : undefined,
+                mimeType: item.mimeType,
+              }))
+          );
         }
       } catch (err) {
         setServerFolders([]);
+        setServerFiles([]);
         setServerError(
           err instanceof Error
             ? err.message
@@ -650,6 +768,106 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
       )
       .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
   }, [allFiles, pivotParentId, movingFolderIds]);
+
+  const pivotDirectFiles = useMemo(() => {
+    return allFiles
+      .filter(
+        (f) =>
+          !f.trashed &&
+          f.kind !== 'folder' &&
+          f.parentId === pivotParentId &&
+          !isNoiseSystemFile(f.name)
+      )
+      .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  }, [allFiles, pivotParentId]);
+
+  const normalizedSearch = useMemo(
+    () => normalizeForSearch(searchQuery.trim()),
+    [searchQuery]
+  );
+  const isSearching = normalizedSearch.length > 0;
+
+  const filteredDeviceDirs = useMemo(() => {
+    if (!normalizedSearch) return deviceDirs;
+    return deviceDirs.filter((d) =>
+      normalizeForSearch(d.name).includes(normalizedSearch)
+    );
+  }, [deviceDirs, normalizedSearch]);
+
+  const filteredDeviceFiles = useMemo(() => {
+    if (!normalizedSearch) return deviceFiles;
+    return deviceFiles.filter((f) =>
+      normalizeForSearch(f.name).includes(normalizedSearch)
+    );
+  }, [deviceFiles, normalizedSearch]);
+
+  const filteredDesktopDirs = useMemo(() => {
+    if (!normalizedSearch) return desktopDirs;
+    return desktopDirs.filter((d) =>
+      normalizeForSearch(d.name).includes(normalizedSearch)
+    );
+  }, [desktopDirs, normalizedSearch]);
+
+  const filteredDesktopFiles = useMemo(() => {
+    if (!normalizedSearch) return desktopFiles;
+    return desktopFiles.filter((f) =>
+      normalizeForSearch(f.name).includes(normalizedSearch)
+    );
+  }, [desktopFiles, normalizedSearch]);
+
+  const filteredServerFolders = useMemo(() => {
+    if (!normalizedSearch) return serverFolders;
+    return serverFolders.filter((d) =>
+      normalizeForSearch(d.name).includes(normalizedSearch)
+    );
+  }, [serverFolders, normalizedSearch]);
+
+  const filteredServerFiles = useMemo(() => {
+    if (!normalizedSearch) return serverFiles;
+    return serverFiles.filter((f) =>
+      normalizeForSearch(f.name).includes(normalizedSearch)
+    );
+  }, [serverFiles, normalizedSearch]);
+
+  const filteredPivotSubfolders = useMemo(() => {
+    if (!normalizedSearch) return pivotSubfolders;
+    return pivotSubfolders.filter((d) =>
+      normalizeForSearch(d.name).includes(normalizedSearch)
+    );
+  }, [pivotSubfolders, normalizedSearch]);
+
+  const filteredPivotDirectFiles = useMemo(() => {
+    if (!normalizedSearch) return pivotDirectFiles;
+    return pivotDirectFiles.filter((f) =>
+      normalizeForSearch(f.name).includes(normalizedSearch)
+    );
+  }, [pivotDirectFiles, normalizedSearch]);
+
+  const filteredExtraDiscoveredHosts = useMemo(() => {
+    if (!normalizedSearch) return extraDiscoveredHosts;
+    return extraDiscoveredHosts.filter((h) =>
+      normalizeForSearch(`${h.name} ${h.host} ${h.protocol}`).includes(normalizedSearch)
+    );
+  }, [extraDiscoveredHosts, normalizedSearch]);
+
+  const filteredVisibleNetworks = useMemo(() => {
+    if (!normalizedSearch) return visibleNetworks;
+    return visibleNetworks.filter((n) =>
+      normalizeForSearch(`${n.name} ${n.host} ${n.protocol}`).includes(normalizedSearch)
+    );
+  }, [visibleNetworks, normalizedSearch]);
+
+  const filteredVisibleCloudAccounts = useMemo(() => {
+    if (!normalizedSearch) return visibleCloudAccounts;
+    return visibleCloudAccounts.filter((c) =>
+      normalizeForSearch(`${c.name} ${c.provider} ${c.email || ''}`).includes(normalizedSearch)
+    );
+  }, [visibleCloudAccounts, normalizedSearch]);
+
+  const filteredServerRootCount =
+    filteredExtraDiscoveredHosts.length +
+    filteredVisibleNetworks.length +
+    filteredVisibleCloudAccounts.length;
 
   const currentPivotFolder = useMemo(
     () => allFiles.find((f) => f.id === pivotParentId) || null,
@@ -947,6 +1165,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
               type="button"
               onClick={() => {
                 setCreatingFolder(false);
+                setSearchQuery('');
                 setBrowseTab('mobile');
               }}
               className={`flex-1 h-9 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
@@ -964,6 +1183,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
               type="button"
               onClick={() => {
                 setCreatingFolder(false);
+                setSearchQuery('');
                 setBrowseTab('desktop');
               }}
               className={`flex-1 h-9 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
@@ -980,6 +1200,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             type="button"
             onClick={() => {
               setCreatingFolder(false);
+              setSearchQuery('');
               setBrowseTab('servers');
             }}
             className={`flex-1 h-9 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
@@ -1053,6 +1274,37 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
             </div>
           </div>
         )}
+
+        {/* Search Bar for folders, direct files & servers */}
+        <div className="px-4 pt-2.5">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                browseTab === 'servers' && !selectedServer
+                  ? 'Rechercher un serveur ou appareil...'
+                  : 'Rechercher un sous-dossier ou fichier...'
+              }
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className="w-full h-9 pl-9 pr-8 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 focus:border-sky-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Effacer la recherche"
+                className="w-6 h-6 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 absolute right-2 top-1/2 -translate-y-1/2"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
 
         {/* Body */}
         <div className="p-4 overflow-y-auto flex-1 space-y-3">
@@ -1192,33 +1444,65 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 <div className="py-10 text-center text-xs text-slate-500">
                   Lecture des dossiers du mobile...
                 </div>
-              ) : deviceDirs.length === 0 ? (
+              ) : filteredDeviceDirs.length === 0 && filteredDeviceFiles.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {currentAndroidFolderName} ».
+                  {isSearching
+                    ? `Aucun dossier ni fichier correspondant à « ${searchQuery.trim()} ».`
+                    : `Aucun sous-dossier ni fichier ici. ${transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « ${currentAndroidFolderName} ».`}
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                  {deviceDirs.map((dir) => (
-                    <button
-                      key={dir.path}
-                      type="button"
-                      onClick={() => void loadAndroidDirectories(dir.path)}
-                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 truncate">
-                            {dir.name}
-                          </p>
-                          <p className="text-[11px] text-slate-500 tabular-nums">
-                            {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} · {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
-                          </p>
-                        </div>
+                <div className="space-y-3">
+                  {filteredDeviceDirs.length > 0 && (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                      {filteredDeviceDirs.map((dir) => (
+                        <button
+                          key={dir.path}
+                          type="button"
+                          onClick={() => void loadAndroidDirectories(dir.path)}
+                          className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">
+                                {dir.name}
+                              </p>
+                              <p className="text-[11px] text-slate-500 tabular-nums">
+                                {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} · {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
+                              </p>
+                            </div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {filteredDeviceFiles.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="px-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                        Fichiers dans ce dossier ({filteredDeviceFiles.length})
+                      </p>
+                      <div className="divide-y divide-slate-100 border border-slate-200/70 rounded-xl overflow-hidden bg-slate-50/40">
+                        {filteredDeviceFiles.map((file) => (
+                          <div
+                            key={file.path}
+                            className="flex items-center justify-between gap-2.5 px-3.5 py-2"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {renderDirectFileIcon(file.name, file.mimeType)}
+                              <span className="text-xs font-medium text-slate-700 truncate">
+                                {file.name}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                              {formatBytes(file.size)}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1436,28 +1720,60 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 <div className="py-10 text-center text-xs text-slate-500">
                   Lecture des dossiers du disque...
                 </div>
-              ) : desktopDirs.length === 0 ? (
+              ) : filteredDesktopDirs.length === 0 && filteredDesktopFiles.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {desktopCurrentLabel} ».
+                  {isSearching
+                    ? `Aucun dossier ni fichier correspondant à « ${searchQuery.trim()} ».`
+                    : `Aucun sous-dossier ni fichier ici. ${transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « ${desktopCurrentLabel} ».`}
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                  {desktopDirs.map((dir) => (
-                    <button
-                      key={dir.path}
-                      type="button"
-                      onClick={() => void loadDesktopDrivesAndDir(dir.path)}
-                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                        <span className="text-sm font-medium text-slate-900 truncate">
-                          {dir.name}
-                        </span>
+                <div className="space-y-3">
+                  {filteredDesktopDirs.length > 0 && (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                      {filteredDesktopDirs.map((dir) => (
+                        <button
+                          key={dir.path}
+                          type="button"
+                          onClick={() => void loadDesktopDrivesAndDir(dir.path)}
+                          className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <span className="text-sm font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </span>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {filteredDesktopFiles.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="px-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                        Fichiers dans ce dossier ({filteredDesktopFiles.length})
+                      </p>
+                      <div className="divide-y divide-slate-100 border border-slate-200/70 rounded-xl overflow-hidden bg-slate-50/40">
+                        {filteredDesktopFiles.map((file) => (
+                          <div
+                            key={file.path}
+                            className="flex items-center justify-between gap-2.5 px-3.5 py-2"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {renderDirectFileIcon(file.name, file.mimeType)}
+                              <span className="text-xs font-medium text-slate-700 truncate">
+                                {file.name}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                              {formatBytes(file.size || 0)}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1504,9 +1820,13 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                         Ouvrez Pivot sur votre téléphone (sur le même Wi-Fi ou partage de connexion) ou ajoutez un serveur SMB / FTP dans l’onglet « Réseau ».
                       </p>
                     </div>
+                  ) : filteredServerRootCount === 0 ? (
+                    <div className="py-8 px-4 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
+                      Aucun serveur ni appareil correspondant à « {searchQuery.trim()} ».
+                    </div>
                   ) : (
                     <div className="space-y-2">
-                      {extraDiscoveredHosts.map((item) => {
+                      {filteredExtraDiscoveredHosts.map((item) => {
                         const isPassive = item.shareAvailable === false;
                         const isMobileDevice = item.deviceType === 'mobile';
                         const isProbing = probingHostKey === item.id;
@@ -1575,7 +1895,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                         );
                       })}
 
-                      {visibleNetworks.map((conn) => (
+                      {filteredVisibleNetworks.map((conn) => (
                         <button
                           key={conn.id}
                           type="button"
@@ -1610,7 +1930,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                         </button>
                       ))}
 
-                      {visibleCloudAccounts.map((acc) => {
+                      {filteredVisibleCloudAccounts.map((acc) => {
                         const accMeta = getCloudProviderMeta(acc.provider);
                         return (
                           <button
@@ -1655,8 +1975,10 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                           setSelectedServer(null);
                           setServerSubPath('');
                           setServerTrail([]);
+                          setServerFiles([]);
                           setServerError(null);
                           setCreatingFolder(false);
+                          setSearchQuery('');
                         }}
                         aria-label="Changer de serveur"
                         className="h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 shrink-0"
@@ -1728,33 +2050,67 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     <div className="py-10 text-center text-xs text-slate-500">
                       Lecture des dossiers du serveur...
                     </div>
-                  ) : serverFolders.length === 0 ? (
+                  ) : filteredServerFolders.length === 0 && filteredServerFiles.length === 0 ? (
                     <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                      Aucun sous-dossier ici. Transférez directement dans « {serverCurrentLabel} ».
+                      {isSearching
+                        ? `Aucun dossier ni fichier correspondant à « ${searchQuery.trim()} ».`
+                        : `Aucun sous-dossier ni fichier ici. Transférez directement dans « ${serverCurrentLabel} ».`}
                     </div>
                   ) : (
-                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                      {serverFolders.map((dir) => (
-                        <button
-                          key={dir.path}
-                          type="button"
-                          onClick={() =>
-                            void loadServerDirectory(selectedServer, dir.path, [
-                              ...serverTrail,
-                              { path: dir.path, label: dir.name },
-                            ])
-                          }
-                          className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                            <span className="text-sm font-medium text-slate-900 truncate">
-                              {dir.name}
-                            </span>
+                    <div className="space-y-3">
+                      {filteredServerFolders.length > 0 && (
+                        <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                          {filteredServerFolders.map((dir) => (
+                            <button
+                              key={dir.path}
+                              type="button"
+                              onClick={() =>
+                                void loadServerDirectory(selectedServer, dir.path, [
+                                  ...serverTrail,
+                                  { path: dir.path, label: dir.name },
+                                ])
+                              }
+                              className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                                <span className="text-sm font-medium text-slate-900 truncate">
+                                  {dir.name}
+                                </span>
+                              </div>
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {filteredServerFiles.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="px-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                            Fichiers dans ce dossier ({filteredServerFiles.length})
+                          </p>
+                          <div className="divide-y divide-slate-100 border border-slate-200/70 rounded-xl overflow-hidden bg-slate-50/40">
+                            {filteredServerFiles.map((file) => (
+                              <div
+                                key={file.path}
+                                className="flex items-center justify-between gap-2.5 px-3.5 py-2"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {renderDirectFileIcon(file.name, file.mimeType)}
+                                  <span className="text-xs font-medium text-slate-700 truncate">
+                                    {file.name}
+                                  </span>
+                                </div>
+                                {typeof file.size === 'number' && file.size > 0 && (
+                                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                                    {formatBytes(file.size)}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
                           </div>
-                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                        </button>
-                      ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </>
@@ -1768,11 +2124,12 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                   {pivotParentId !== ROOT_IDS.PRIMARY && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setSearchQuery('');
                         setPivotParentId(
                           currentPivotFolder?.parentId || ROOT_IDS.PRIMARY
-                        )
-                      }
+                        );
+                      }}
                       aria-label="Dossier parent"
                       className="w-8 h-8 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-700 hover:bg-slate-100 shrink-0"
                     >
@@ -1816,28 +2173,63 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                 </form>
               )}
 
-              {pivotSubfolders.length === 0 ? (
+              {filteredPivotSubfolders.length === 0 && filteredPivotDirectFiles.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-100">
-                  Aucun sous-dossier ici. {transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « {currentPivotTitle} ».
+                  {isSearching
+                    ? `Aucun dossier ni fichier correspondant à « ${searchQuery.trim()} ».`
+                    : `Aucun sous-dossier ni fichier ici. ${transferMode === 'move' ? 'Déplacez' : 'Copiez'} directement dans « ${currentPivotTitle} ».`}
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-                  {pivotSubfolders.map((folder) => (
-                    <button
-                      key={folder.id}
-                      type="button"
-                      onClick={() => setPivotParentId(folder.id)}
-                      className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <Folder className="w-5 h-5 text-amber-500 shrink-0" />
-                        <span className="text-sm font-medium text-slate-900 truncate">
-                          {folder.name}
-                        </span>
+                <div className="space-y-3">
+                  {filteredPivotSubfolders.length > 0 && (
+                    <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+                      {filteredPivotSubfolders.map((folder) => (
+                        <button
+                          key={folder.id}
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setPivotParentId(folder.id);
+                          }}
+                          className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 hover:bg-slate-50 text-left transition-colors"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Folder className="w-5 h-5 text-amber-500 shrink-0" />
+                            <span className="text-sm font-medium text-slate-900 truncate">
+                              {folder.name}
+                            </span>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {filteredPivotDirectFiles.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="px-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                        Fichiers dans ce dossier ({filteredPivotDirectFiles.length})
+                      </p>
+                      <div className="divide-y divide-slate-100 border border-slate-200/70 rounded-xl overflow-hidden bg-slate-50/40">
+                        {filteredPivotDirectFiles.map((file) => (
+                          <div
+                            key={file.id}
+                            className="flex items-center justify-between gap-2.5 px-3.5 py-2"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {renderDirectFileIcon(file.name, file.mimeType)}
+                              <span className="text-xs font-medium text-slate-700 truncate">
+                                {file.name}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                              {formatBytes(file.size)}
+                            </span>
+                          </div>
+                        ))}
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                    </button>
-                  ))}
+                    </div>
+                  )}
                 </div>
               )}
             </>

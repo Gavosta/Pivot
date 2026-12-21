@@ -143,6 +143,18 @@ if (fs.existsSync(manifestPath)) {
     </application>`
     );
   }
+  // Register background transfer foreground service so active file transfers stay alive and visible in notifications
+  if (!manifest.includes('com.pivot.explorateur.PivotTransferService') && manifest.includes('</application>')) {
+    manifest = manifest.replace(
+      '</application>',
+      `        <service
+            android:name="com.pivot.explorateur.PivotTransferService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>`
+    );
+  }
   if (!manifest.includes('com.pivot.explorateur.fileprovider')) {
     manifest = manifest.replace(
       '</application>',
@@ -6607,15 +6619,55 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
     }
 
+    private interface StreamProgressListener {
+        void onProgress(long bytesDone, long totalBytes);
+    }
+
+    private static String extractTransferDisplayName(JSObject endpoint, String fallback) {
+        if (endpoint != null) {
+            String p = endpoint.optString("path", "");
+            if (p != null && !p.trim().isEmpty()) {
+                String clean = p.replace('\\\\', '/');
+                while (clean.endsWith("/") && clean.length() > 1) clean = clean.substring(0, clean.length() - 1);
+                int idx = clean.lastIndexOf('/');
+                String leaf = idx >= 0 ? clean.substring(idx + 1) : clean;
+                if (!leaf.trim().isEmpty()) return leaf.trim();
+            }
+            String u = endpoint.optString("url", "");
+            if (u != null && !u.trim().isEmpty()) {
+                try {
+                    String path = Uri.parse(u).getLastPathSegment();
+                    if (path != null && !path.trim().isEmpty()) return path.trim();
+                } catch (Throwable ignored) {}
+            }
+        }
+        return (fallback != null && !fallback.trim().isEmpty()) ? fallback.trim() : "Fichier";
+    }
+
     private long copyStreamChunks(InputStream in, OutputStream out) throws Exception {
+        return copyStreamChunks(in, out, null, -1L);
+    }
+
+    private long copyStreamChunks(InputStream in, OutputStream out, StreamProgressListener listener, long totalBytes) throws Exception {
         byte[] buf = new byte[65536];
         long total = 0;
+        long lastReportMs = 0;
         int n;
         while ((n = in.read(buf)) != -1) {
             out.write(buf, 0, n);
             total += n;
+            if (listener != null) {
+                long now = System.currentTimeMillis();
+                if (now - lastReportMs >= 450L) {
+                    lastReportMs = now;
+                    try { listener.onProgress(total, totalBytes); } catch (Throwable ignored) {}
+                }
+            }
         }
         out.flush();
+        if (listener != null) {
+            try { listener.onProgress(total, totalBytes); } catch (Throwable ignored) {}
+        }
         return total;
     }
 
@@ -6677,6 +6729,10 @@ public class PivotDeviceSyncPlugin extends Plugin {
     }
 
     private long streamToRemoteTarget(JSObject dst, InputStream sourceIn, long knownSize) throws Exception {
+        return streamToRemoteTarget(dst, sourceIn, knownSize, null);
+    }
+
+    private long streamToRemoteTarget(JSObject dst, InputStream sourceIn, long knownSize, StreamProgressListener progressListener) throws Exception {
         String protocol = dst.optString("protocol", "wifi-lan").toLowerCase(Locale.ROOT);
         Network wifiNet = isVpnActive() ? findWifiOrEthernetNetwork() : null;
 
@@ -6709,7 +6765,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         SMB2CreateDisposition.FILE_OVERWRITE_IF,
                         null
                     ); OutputStream os = smbFile.getOutputStream()) {
-                        return copyStreamChunks(sourceIn, os);
+                        return copyStreamChunks(sourceIn, os, progressListener, knownSize);
                     }
                 }
             } finally {
@@ -6739,7 +6795,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     oArr[0].flush();
                     String resp = readFtpResponse(rArr[0]);
                     if (resp.startsWith("5")) throw new Exception("Envoi FTP refusé : " + resp);
-                    written = copyStreamChunks(sourceIn, dataSock.getOutputStream());
+                    written = copyStreamChunks(sourceIn, dataSock.getOutputStream(), progressListener, knownSize);
                 }
                 readFtpResponse(rArr[0]);
                 return written;
@@ -6761,7 +6817,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         }
         long written;
         try (OutputStream os = conn.getOutputStream()) {
-            written = copyStreamChunks(sourceIn, os);
+            written = copyStreamChunks(sourceIn, os, progressListener, knownSize);
         }
         int status = conn.getResponseCode();
         conn.disconnect();
@@ -6780,19 +6836,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
             call.reject("Destination distante requise.");
             return;
         }
+        final Context appCtx = getContext() != null ? getContext().getApplicationContext() : null;
+        final String fallbackName = (sourcePath != null && !sourcePath.isEmpty()) ? new File(sourcePath).getName() : "Fichier";
+        final String displayName = extractTransferDisplayName(dst, fallbackName);
+        final String streamId = "stream-d2r-" + System.nanoTime();
         new Thread(() -> {
             InputStream is = null;
             long knownSize = -1L;
+            boolean streamStarted = false;
             try {
-                if (sourceUri != null && sourceUri.startsWith("content://")) {
+                if (sourceUri != null && sourceUri.startsWith("content://") && appCtx != null) {
                     Uri u = Uri.parse(sourceUri);
-                    is = getContext().getContentResolver().openInputStream(u);
-                    try (Cursor c = getContext().getContentResolver().query(u, new String[] { android.provider.OpenableColumns.SIZE }, null, null, null)) {
+                    is = appCtx.getContentResolver().openInputStream(u);
+                    try (Cursor c = appCtx.getContentResolver().query(u, new String[] { android.provider.OpenableColumns.SIZE }, null, null, null)) {
                         if (c != null && c.moveToFirst()) {
                             int idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
                             if (idx >= 0) knownSize = c.getLong(idx);
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Throwable ignored) {}
                 }
                 if (is == null && sourcePath != null && !sourcePath.isEmpty()) {
                     File f = new File(sourcePath);
@@ -6805,13 +6866,28 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     call.reject("Fichier mobile introuvable ou illisible.");
                     return;
                 }
-                long bytesSent = streamToRemoteTarget(dst, is, knownSize);
+                if (appCtx != null) {
+                    streamStarted = true;
+                    PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, 0L, knownSize);
+                }
+                final long totalRef = knownSize;
+                long bytesSent = streamToRemoteTarget(dst, is, knownSize, (done, total) -> {
+                    if (appCtx != null) {
+                        PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, done, total > 0 ? total : totalRef);
+                    }
+                });
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Transfert terminé", displayName, false);
+                }
                 JSObject res = new JSObject();
                 res.put("transferred", true);
                 res.put("bytes", bytesSent);
                 call.resolve(res);
-            } catch (Exception ex) {
-                call.reject("Erreur transfert mobile vers serveur : " + ex.getMessage());
+            } catch (Throwable ex) {
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Échec du transfert", displayName + (ex.getMessage() != null ? " · " + ex.getMessage() : ""), true);
+                }
+                call.reject("Erreur transfert mobile vers serveur : " + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName()));
             } finally {
                 if (is != null) try { is.close(); } catch (Exception ignored) {}
             }
@@ -6827,28 +6903,51 @@ public class PivotDeviceSyncPlugin extends Plugin {
             call.reject("Source distante requise.");
             return;
         }
+        final Context appCtx = getContext() != null ? getContext().getApplicationContext() : null;
+        final String displayName = extractTransferDisplayName(src, fileName);
+        final String streamId = "stream-r2d-" + System.nanoTime();
         new Thread(() -> {
+            boolean streamStarted = false;
             try {
                 File destDir = (targetDirPath == null || targetDirPath.trim().isEmpty())
                     ? new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pivot")
                     : new File(targetDirPath);
                 if (!destDir.exists()) destDir.mkdirs();
                 File destFile = resolveUniqueDestFile(destDir, fileName);
+                if (appCtx != null) {
+                    streamStarted = true;
+                    PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, 0L, -1L);
+                }
 
                 long bytesWritten = streamFromRemoteSource(src, (is, knownSize) -> {
+                    if (appCtx != null) {
+                        PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, 0L, knownSize);
+                    }
                     try (FileOutputStream fos = new FileOutputStream(destFile)) {
-                        return copyStreamChunks(is, fos);
+                        return copyStreamChunks(is, fos, (done, total) -> {
+                            if (appCtx != null) {
+                                PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, done, total);
+                            }
+                        }, knownSize);
                     }
                 });
-                MediaScannerConnection.scanFile(getContext(), new String[] { destFile.getAbsolutePath() }, null, null);
+                if (appCtx != null) {
+                    MediaScannerConnection.scanFile(appCtx, new String[] { destFile.getAbsolutePath() }, null, null);
+                }
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Transfert terminé", destFile.getName(), false);
+                }
                 JSObject res = new JSObject();
                 res.put("transferred", true);
                 res.put("path", destFile.getAbsolutePath());
                 res.put("uri", Uri.fromFile(destFile).toString());
                 res.put("bytes", bytesWritten);
                 call.resolve(res);
-            } catch (Exception ex) {
-                call.reject("Erreur transfert serveur vers mobile : " + ex.getMessage());
+            } catch (Throwable ex) {
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Échec du transfert", displayName + (ex.getMessage() != null ? " · " + ex.getMessage() : ""), true);
+                }
+                call.reject("Erreur transfert serveur vers mobile : " + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName()));
             }
         }).start();
     }
@@ -6962,15 +7061,38 @@ public class PivotDeviceSyncPlugin extends Plugin {
             call.reject("Source et destination requises.");
             return;
         }
+        final Context appCtx = getContext() != null ? getContext().getApplicationContext() : null;
+        final String displayName = extractTransferDisplayName(dst, extractTransferDisplayName(src, "Fichier"));
+        final String streamId = "stream-r2r-" + System.nanoTime();
         new Thread(() -> {
+            boolean streamStarted = false;
             try {
-                long bytes = streamFromRemoteSource(src, (in, knownSize) -> streamToRemoteTarget(dst, in, knownSize));
+                if (appCtx != null) {
+                    streamStarted = true;
+                    PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, 0L, -1L);
+                }
+                long bytes = streamFromRemoteSource(src, (in, knownSize) -> {
+                    if (appCtx != null) {
+                        PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, 0L, knownSize);
+                    }
+                    return streamToRemoteTarget(dst, in, knownSize, (done, total) -> {
+                        if (appCtx != null) {
+                            PivotTransferService.updateStreamProgress(appCtx, streamId, displayName, done, total > 0 ? total : knownSize);
+                        }
+                    });
+                });
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Transfert terminé", displayName, false);
+                }
                 JSObject res = new JSObject();
                 res.put("transferred", true);
                 res.put("bytes", bytes);
                 call.resolve(res);
-            } catch (Exception ex) {
-                call.reject("Erreur transfert serveur à serveur : " + ex.getMessage());
+            } catch (Throwable ex) {
+                if (streamStarted && appCtx != null) {
+                    PivotTransferService.finishStream(appCtx, streamId, "Échec du transfert", displayName + (ex.getMessage() != null ? " · " + ex.getMessage() : ""), true);
+                }
+                call.reject("Erreur transfert serveur à serveur : " + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName()));
             }
         }).start();
     }
@@ -7659,6 +7781,493 @@ public class PivotDeviceSyncPlugin extends Plugin {
             res.put("errors", errors);
             call.resolve(res);
         }).start();
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        JSObject res = new JSObject();
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                Context ctx = getContext();
+                if (ctx != null && ContextCompat.checkSelfPermission(ctx, "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    android.app.Activity act = getActivity();
+                    if (act != null) {
+                        android.content.SharedPreferences prefs = ctx.getSharedPreferences("pivot_notif_prefs", Context.MODE_PRIVATE);
+                        boolean alreadyAsked = prefs.getBoolean("asked_post_notif", false);
+                        if (!alreadyAsked) {
+                            prefs.edit().putBoolean("asked_post_notif", true).apply();
+                            act.runOnUiThread(() -> {
+                                try {
+                                    androidx.core.app.ActivityCompat.requestPermissions(act, new String[] { "android.permission.POST_NOTIFICATIONS" }, 4421);
+                                } catch (Throwable ignored) {}
+                            });
+                        }
+                    }
+                    res.put("granted", false);
+                    call.resolve(res);
+                    return;
+                }
+            }
+            res.put("granted", true);
+            call.resolve(res);
+        } catch (Throwable ex) {
+            res.put("granted", false);
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void updateTransferNotification(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                String id = call.getString("id", "default");
+                String title = call.getString("title", "Transfert Pivot en cours");
+                String text = call.getString("text", "Transfert...");
+                int percent = call.getInt("percent", 0);
+                boolean indeterminate = Boolean.TRUE.equals(call.getBoolean("indeterminate", false));
+                PivotTransferService.update(ctx.getApplicationContext(), id, title, text, percent, indeterminate);
+            }
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void finishTransferNotification(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                String id = call.getString("id", "default");
+                String title = call.getString("title", "Transfert terminé");
+                String text = call.getString("text", "");
+                boolean isError = Boolean.TRUE.equals(call.getBoolean("isError", false));
+                PivotTransferService.finish(ctx.getApplicationContext(), id, title, text, isError);
+            }
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void cancelTransferNotification(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                String id = call.getString("id", "default");
+                PivotTransferService.cancel(ctx.getApplicationContext(), id);
+            }
+        } catch (Throwable ignored) {}
+        call.resolve();
+    }
+}
+`;
+
+const pivotTransferServiceJava = `package com.pivot.explorateur;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+
+import androidx.core.content.ContextCompat;
+
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class PivotTransferService extends Service {
+    public static final String CHANNEL_PROGRESS = "pivot_transfers";
+    public static final String CHANNEL_DONE = "pivot_transfers_done";
+    private static final int ONGOING_NOTIF_ID = 2041;
+    private static final int DONE_NOTIF_ID = 2042;
+    private static final Object LOCK = new Object();
+
+    private static volatile PivotTransferService activeInstance;
+    private static volatile boolean taskWasRemoved = false;
+    private static PowerManager.WakeLock wakeLock;
+
+    private static final class TransferInfo {
+        final String id;
+        String title;
+        String text;
+        int percent;
+        boolean indeterminate;
+        long updatedAt;
+
+        TransferInfo(String id, String title, String text, int percent, boolean indeterminate) {
+            this.id = id;
+            this.title = title;
+            this.text = text;
+            this.percent = Math.max(0, Math.min(100, percent));
+            this.indeterminate = indeterminate;
+            this.updatedAt = System.currentTimeMillis();
+        }
+    }
+
+    private static final ConcurrentHashMap<String, TransferInfo> activeTransfers = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, TransferInfo> activeStreams = new ConcurrentHashMap<>();
+
+    private static void ensureChannels(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 26) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationChannel chProg = new NotificationChannel(
+                CHANNEL_PROGRESS,
+                "Transferts en cours",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            chProg.setDescription("Affiche la progression des copies et déplacements de fichiers Pivot");
+            chProg.setShowBadge(false);
+            chProg.enableVibration(false);
+            chProg.setSound(null, null);
+            nm.createNotificationChannel(chProg);
+
+            NotificationChannel chDone = new NotificationChannel(
+                CHANNEL_DONE,
+                "Transferts terminés",
+                NotificationManager.IMPORTANCE_DEFAULT
+            );
+            chDone.setDescription("Indique lorsqu'un transfert Pivot est terminé ou a échoué");
+            chDone.setShowBadge(true);
+            nm.createNotificationChannel(chDone);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void acquireWakeLock(Context ctx) {
+        synchronized (LOCK) {
+            try {
+                if (wakeLock == null && ctx != null) {
+                    PowerManager pm = (PowerManager) ctx.getApplicationContext().getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pivot::TransferWakeLock");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (wakeLock != null && !wakeLock.isHeld()) {
+                    wakeLock.acquire(2L * 60L * 60L * 1000L);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void releaseWakeLockIfIdle() {
+        synchronized (LOCK) {
+            try {
+                if (activeTransfers.isEmpty() && activeStreams.isEmpty() && wakeLock != null && wakeLock.isHeld()) {
+                    wakeLock.release();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static PendingIntent buildLaunchIntent(Context ctx, int reqCode) {
+        try {
+            Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+            if (launchIntent == null) return null;
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            return PendingIntent.getActivity(ctx, reqCode, launchIntent, piFlags);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int resolveSmallIcon(Context ctx) {
+        try {
+            int icon = ctx.getApplicationInfo().icon;
+            if (icon != 0) return icon;
+        } catch (Throwable ignored) {}
+        return android.R.drawable.stat_sys_download;
+    }
+
+    private static String formatBytesShort(long bytes) {
+        if (bytes < 1024L) return bytes + " o";
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) return String.format(Locale.FRANCE, "%.1f Ko", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) return String.format(Locale.FRANCE, "%.1f Mo", mb);
+        double gb = mb / 1024.0;
+        return String.format(Locale.FRANCE, "%.2f Go", gb);
+    }
+
+    private static TransferInfo pickPrimaryState() {
+        TransferInfo newestStream = null;
+        for (TransferInfo s : activeStreams.values()) {
+            if (newestStream == null || s.updatedAt > newestStream.updatedAt) {
+                newestStream = s;
+            }
+        }
+        TransferInfo newestTask = null;
+        for (TransferInfo t : activeTransfers.values()) {
+            if (newestTask == null || t.updatedAt > newestTask.updatedAt) {
+                newestTask = t;
+            }
+        }
+        if (newestTask != null && newestStream != null) {
+            String title = newestTask.title;
+            String text = newestStream.text;
+            int pct = newestStream.indeterminate ? newestTask.percent : newestStream.percent;
+            boolean ind = newestStream.indeterminate && newestTask.indeterminate;
+            return new TransferInfo(newestTask.id, title, text, pct, ind);
+        }
+        if (newestStream != null) return newestStream;
+        return newestTask;
+    }
+
+    private static Notification buildOngoingNotification(Context ctx, TransferInfo state) {
+        ensureChannels(ctx);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(ctx, CHANNEL_PROGRESS)
+            : new Notification.Builder(ctx);
+        String safeTitle = (state != null && state.title != null && !state.title.trim().isEmpty())
+            ? state.title.trim()
+            : "Transfert Pivot en cours";
+        String safeText = (state != null && state.text != null && !state.text.trim().isEmpty())
+            ? state.text.trim()
+            : "Préparation du transfert...";
+        int pct = state != null ? Math.max(0, Math.min(100, state.percent)) : 0;
+        boolean ind = state != null && state.indeterminate;
+
+        builder.setContentTitle(safeTitle)
+            .setContentText(safeText)
+            .setSmallIcon(resolveSmallIcon(ctx))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, pct, ind);
+        if (Build.VERSION.SDK_INT >= 24 && !ind) {
+            builder.setSubText(pct + " %");
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        PendingIntent pi = buildLaunchIntent(ctx, 204);
+        if (pi != null) builder.setContentIntent(pi);
+        return builder.build();
+    }
+
+    private static void postDoneNotification(Context ctx, String title, String text, boolean isError) {
+        if (ctx == null) return;
+        try {
+            ensureChannels(ctx);
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(ctx, CHANNEL_DONE)
+                : new Notification.Builder(ctx);
+            builder.setContentTitle(title != null && !title.trim().isEmpty() ? title.trim() : (isError ? "Échec du transfert" : "Transfert terminé"))
+                .setContentText(text != null ? text.trim() : "")
+                .setSmallIcon(isError ? android.R.drawable.stat_notify_error : android.R.drawable.stat_sys_download_done)
+                .setAutoCancel(true)
+                .setOngoing(false);
+            PendingIntent pi = buildLaunchIntent(ctx, 205);
+            if (pi != null) builder.setContentIntent(pi);
+            nm.notify(DONE_NOTIF_ID, builder.build());
+        } catch (Throwable ignored) {}
+    }
+
+    private static void ensureServiceRunningOrNotify(Context ctx) {
+        if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        TransferInfo state = pickPrimaryState();
+        if (state == null) return;
+        acquireWakeLock(appCtx);
+
+        PivotTransferService inst = activeInstance;
+        if (inst != null) {
+            try {
+                Notification notif = buildOngoingNotification(appCtx, state);
+                NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.notify(ONGOING_NOTIF_ID, notif);
+                }
+                return;
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            Intent svcIntent = new Intent(appCtx, PivotTransferService.class);
+            ContextCompat.startForegroundService(appCtx, svcIntent);
+        } catch (Throwable ignored) {
+            try {
+                Intent svcIntent = new Intent(appCtx, PivotTransferService.class);
+                appCtx.startService(svcIntent);
+            } catch (Throwable ignored2) {
+                try {
+                    NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) {
+                        nm.notify(ONGOING_NOTIF_ID, buildOngoingNotification(appCtx, state));
+                    }
+                } catch (Throwable ignored3) {}
+            }
+        }
+    }
+
+    private static void stopServiceIfIdle(Context ctx, String doneTitle, String doneText, boolean isError, boolean postDone) {
+        if (!activeTransfers.isEmpty() || !activeStreams.isEmpty()) {
+            ensureServiceRunningOrNotify(ctx);
+            return;
+        }
+        releaseWakeLockIfIdle();
+        PivotTransferService inst = activeInstance;
+        if (inst != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    inst.stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                } else {
+                    inst.stopForeground(true);
+                }
+                inst.stopSelf();
+            } catch (Throwable ignored) {}
+        } else if (ctx != null) {
+            try {
+                ctx.getApplicationContext().stopService(new Intent(ctx.getApplicationContext(), PivotTransferService.class));
+            } catch (Throwable ignored) {}
+        }
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(ONGOING_NOTIF_ID);
+                }
+            } catch (Throwable ignored) {}
+            if (postDone) {
+                postDoneNotification(ctx.getApplicationContext(), doneTitle, doneText, isError);
+            }
+        }
+    }
+
+    public static void update(Context ctx, String id, String title, String text, int percent, boolean indeterminate) {
+        if (ctx == null) return;
+        taskWasRemoved = false;
+        String key = (id != null && !id.trim().isEmpty()) ? id.trim() : "default";
+        TransferInfo info = activeTransfers.get(key);
+        if (info == null) {
+            info = new TransferInfo(key, title, text, percent, indeterminate);
+            activeTransfers.put(key, info);
+        } else {
+            info.title = title;
+            info.text = text;
+            info.percent = Math.max(0, Math.min(100, percent));
+            info.indeterminate = indeterminate;
+            info.updatedAt = System.currentTimeMillis();
+        }
+        ensureServiceRunningOrNotify(ctx);
+    }
+
+    public static void finish(Context ctx, String id, String title, String text, boolean isError) {
+        String key = (id != null && !id.trim().isEmpty()) ? id.trim() : "default";
+        activeTransfers.remove(key);
+        stopServiceIfIdle(ctx, title, text, isError, true);
+    }
+
+    public static void cancel(Context ctx, String id) {
+        String key = (id != null && !id.trim().isEmpty()) ? id.trim() : "default";
+        activeTransfers.remove(key);
+        stopServiceIfIdle(ctx, null, null, false, false);
+    }
+
+    public static void updateStreamProgress(Context ctx, String streamId, String fileName, long bytesDone, long totalBytes) {
+        if (ctx == null) return;
+        String key = (streamId != null && !streamId.trim().isEmpty()) ? streamId.trim() : "stream";
+        boolean ind = totalBytes <= 0L;
+        int pct = ind ? 0 : (int) Math.max(0L, Math.min(99L, Math.round((bytesDone * 100.0) / totalBytes)));
+        String label = (fileName != null && !fileName.trim().isEmpty()) ? fileName.trim() : "Fichier";
+        String text = ind
+            ? (label + " · " + formatBytesShort(bytesDone))
+            : (label + " · " + formatBytesShort(bytesDone) + " / " + formatBytesShort(totalBytes));
+        String title = activeTransfers.size() > 1
+            ? (activeTransfers.size() + " transferts en cours")
+            : ("Transfert Pivot · " + (ind ? "en cours" : (pct + " %")));
+        TransferInfo info = activeStreams.get(key);
+        if (info == null) {
+            info = new TransferInfo(key, title, text, pct, ind);
+            activeStreams.put(key, info);
+        } else {
+            info.title = title;
+            info.text = text;
+            info.percent = pct;
+            info.indeterminate = ind;
+            info.updatedAt = System.currentTimeMillis();
+        }
+        ensureServiceRunningOrNotify(ctx);
+    }
+
+    public static void finishStream(Context ctx, String streamId, String title, String text, boolean isError) {
+        String key = (streamId != null && !streamId.trim().isEmpty()) ? streamId.trim() : "stream";
+        activeStreams.remove(key);
+        if (taskWasRemoved && activeStreams.isEmpty()) {
+            // App Activity was swiped away from Recents: clear orphaned JS task states and notify completion
+            activeTransfers.clear();
+            taskWasRemoved = false;
+            stopServiceIfIdle(ctx, title, text, isError, true);
+            return;
+        }
+        stopServiceIfIdle(ctx, title, text, isError, true);
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        activeInstance = this;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        activeInstance = this;
+        Context appCtx = getApplicationContext();
+        TransferInfo state = pickPrimaryState();
+        try {
+            Notification notif = buildOngoingNotification(appCtx, state);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(ONGOING_NOTIF_ID, notif);
+            }
+        } catch (Throwable ignored) {}
+
+        if (state == null) {
+            stopServiceIfIdle(appCtx, null, null, false, false);
+        }
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (!activeTransfers.isEmpty() || !activeStreams.isEmpty()) {
+            taskWasRemoved = true;
+            try {
+                Context appCtx = getApplicationContext();
+                TransferInfo state = pickPrimaryState();
+                if (state != null) {
+                    Notification notif = buildOngoingNotification(appCtx, state);
+                    NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) {
+                        nm.notify(ONGOING_NOTIF_ID, notif);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        releaseWakeLockIfIdle();
+        super.onDestroy();
     }
 }
 `;
@@ -9453,6 +10062,7 @@ if (!fs.existsSync(mainActivityPath)) {
 }
 fs.mkdirSync(javaPkgDir, { recursive: true });
 fs.writeFileSync(path.join(javaPkgDir, 'PivotWifiShareService.java'), pivotWifiShareServiceJava, 'utf8');
+fs.writeFileSync(path.join(javaPkgDir, 'PivotTransferService.java'), pivotTransferServiceJava, 'utf8');
 fs.writeFileSync(path.join(javaPkgDir, 'PivotBootReceiver.java'), pivotBootReceiverJava, 'utf8');
 fs.writeFileSync(syncPluginPath, pivotDeviceSyncPluginJava, 'utf8');
 const clipboardXmlDir = path.resolve('android/app/src/main/res/xml');
