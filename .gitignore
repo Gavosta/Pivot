@@ -7,3 +7,4 @@ coverage/
 .env*
 !.env.example
 firebase-applet-config.json
+.pivot-server-audio/

@@ -258,7 +258,8 @@ export type ExplorerTab =
   | 'library'
   | 'audio_edit'
   | 'network'
-  | 'tailscale';
+  | 'tailscale'
+  | 'audition';
 
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';

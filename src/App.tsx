@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRightLeft,
   ArrowUpDown,
+  AudioWaveform,
   Calculator,
   CheckSquare,
   ChevronRight,
@@ -187,6 +188,7 @@ import { FilePreviewModal } from './components/FilePreviewModal';
 import { FileThumbnail } from './components/FileThumbnail';
 import { NetworkModal } from './components/NetworkModal';
 import { TailscaleTab } from './components/TailscaleTab';
+import { AuditionTab } from './components/AuditionTab';
 import {
   type RemoteEditPayload,
   type RemotePreviewPayload,
@@ -5908,7 +5910,7 @@ export default function App() {
       }
 
       if (mod && (key === 'c' || key === 'x')) {
-        if (activeTab === 'audio_edit') return;
+        if (activeTab === 'audio_edit' || activeTab === 'audition') return;
         const mode = key === 'x' ? 'cut' : 'copy';
         if (isDesktopDriveView && desktopDriveState && selectedDesktopPaths.size > 0) {
           e.preventDefault();
@@ -5925,7 +5927,7 @@ export default function App() {
       }
 
       if (mod && key === 'v') {
-        if (activeTab === 'audio_edit') return;
+        if (activeTab === 'audio_edit' || activeTab === 'audition') return;
         if (clipboardState && (isDesktopDriveView || browseView.kind === 'folder')) {
           e.preventDefault();
           void handlePasteClipboard();
@@ -6157,7 +6159,7 @@ export default function App() {
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
           className={`mx-auto grid ${
-            isElectronDesktop() ? 'grid-cols-5' : 'grid-cols-3 md:grid-cols-5'
+            isElectronDesktop() ? 'grid-cols-6' : 'grid-cols-3 md:grid-cols-6'
           } ${
             isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
@@ -6170,9 +6172,10 @@ export default function App() {
                 label: isElectronDesktop() ? 'Répertoire' : 'Bibliothèque',
                 icon: FolderOpen,
               },
-              { id: 'audio_edit', label: 'Musique', icon: Music },
+              { id: 'audio_edit', label: 'Audio Edit', icon: Music },
               { id: 'network', label: 'Réseau', icon: Wifi },
               { id: 'tailscale', label: 'Tailscale', icon: Cloud },
+              { id: 'audition', label: 'Audition', icon: AudioWaveform },
             ] as const
           )
             .map((tab) => {
@@ -6234,7 +6237,13 @@ export default function App() {
           selectedMobileKeys.size > 0
             ? 'pb-44 sm:pb-28'
             : 'pb-20'
-        } ${isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'}`}
+        } ${
+          activeTab === 'audition'
+            ? 'max-w-[1440px]'
+            : isElectronDesktop()
+            ? 'max-w-7xl'
+            : 'max-w-6xl'
+        }`}
       >
         {loading ? (
           <div className="py-16 text-center text-sm text-slate-500">
@@ -11930,6 +11939,94 @@ export default function App() {
               })}
             </div>
           </section>
+        ) : activeTab === 'audition' ? (
+          <AuditionTab
+            audioFiles={(() => {
+              const baseAudio = files.filter(
+                (f) => !f.trashed && f.kind === 'audio' && !isCrucialDeviceOrSystemFile(f)
+              );
+              if (importedDesktopAudio.length === 0) return baseAudio;
+              const seenIds = new Set(baseAudio.map((f) => f.id));
+              const seenPaths = new Set(
+                baseAudio
+                  .map((f) => f.devicePath?.replace(/\\/g, '/').toLowerCase())
+                  .filter((p): p is string => Boolean(p))
+              );
+              const extras = importedDesktopAudio.filter((f) => {
+                if (f.trashed || isCrucialDeviceOrSystemFile(f)) return false;
+                if (seenIds.has(f.id)) return false;
+                const normPath = f.devicePath?.replace(/\\/g, '/').toLowerCase();
+                if (normPath && seenPaths.has(normPath)) return false;
+                return true;
+              });
+              return [...extras, ...baseAudio];
+            })()}
+            onNotify={notify}
+            onRefreshLibrary={async () => {
+              await refreshData();
+            }}
+            onDeleteLibraryFile={async (entry) => {
+              await permanentlyDeleteMultipleFiles([entry.id], { syncToDevice: true });
+              await refreshData();
+            }}
+            onImportToLibrary={async (selectedFiles) => {
+              let lastSaved: FileEntry | null = null;
+              let didCreateNew = false;
+              for (const file of selectedFiles) {
+                const buf = new Uint8Array(await file.arrayBuffer());
+                const normName = file.name.trim().toLowerCase();
+                const candidates = files.filter(
+                  (f) =>
+                    !f.trashed &&
+                    f.kind === 'audio' &&
+                    f.name.trim().toLowerCase() === normName &&
+                    f.size === buf.byteLength
+                );
+                let matched: FileEntry | null = null;
+                for (const candidate of candidates) {
+                  const existingBytes = await getFileBlob(candidate.id).catch(() => null);
+                  if (!existingBytes) {
+                    matched = candidate;
+                    break;
+                  }
+                  if (existingBytes.byteLength === buf.byteLength) {
+                    const step =
+                      buf.byteLength > 2 * 1024 * 1024
+                        ? Math.max(1, Math.floor(buf.byteLength / 65536))
+                        : 1;
+                    let same = buf.byteLength === 0 || existingBytes[buf.byteLength - 1] === buf[buf.byteLength - 1];
+                    for (let i = 0; same && i < buf.byteLength; i += step) {
+                      if (existingBytes[i] !== buf[i]) same = false;
+                    }
+                    if (same) {
+                      matched = candidate;
+                      break;
+                    }
+                  }
+                }
+                if (matched) {
+                  lastSaved = matched;
+                  continue;
+                }
+                lastSaved = await saveNewFile({
+                  name: file.name,
+                  parentId: ROOT_IDS.MUSIC,
+                  mimeType: file.type || 'audio/mpeg',
+                  kind: 'audio',
+                  data: buf,
+                });
+                didCreateNew = true;
+              }
+              if (didCreateNew) {
+                await refreshData();
+              }
+              return lastSaved;
+            }}
+            onOpenNetwork={() => {
+              setActiveTab('network');
+              setBrowseView({ kind: 'home' });
+            }}
+          />
         ) : (
           <TailscaleTab onNotify={notify} />
         )}

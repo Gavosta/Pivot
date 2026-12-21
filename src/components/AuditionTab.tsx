@@ -1,0 +1,3008 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AudioWaveform,
+  Check,
+  ClipboardPaste,
+  Copy,
+  Crop,
+  Download,
+  FastForward,
+  FolderOpen,
+  HardDrive,
+  Maximize2,
+  Pause,
+  Play,
+  Plus,
+  Redo2,
+  Repeat,
+  Rewind,
+  Save,
+  Scissors,
+  Search,
+  Server,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Square,
+  Trash2,
+  Undo2,
+  Upload,
+  Volume2,
+  VolumeX,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type { FileEntry } from '../types/files';
+import { formatBytes, getFileBlob, updateFileBlob } from '../services/fileStore';
+import {
+  deleteDesktopPath,
+  deleteMobilePath,
+  readDesktopFileBytes,
+  readMobileFileBytes,
+  writeDesktopFileBytes,
+  writeMobileFileBytes,
+} from '../services/deviceSyncService';
+import {
+  type AudioCapabilities,
+  type AudioExportFormat,
+  type AudioProbeInfo,
+  BITRATE_OPTIONS,
+  CHANNEL_OPTIONS,
+  EXPORT_FORMATS,
+  SAMPLE_RATE_OPTIONS,
+  type ServerAudioFile,
+  WAV_DEPTH_OPTIONS,
+  applyGainToBuffer,
+  cloneAudioBuffer,
+  computeChannelPeaks,
+  convertAudioOnServer,
+  createAudioContext,
+  cutBufferRange,
+  decodeAudioBytes,
+  deleteServerAudioFile,
+  encodeAudioBufferToWav,
+  extractBufferRange,
+  fadeBufferRegion,
+  fetchAudioCapabilities,
+  fetchServerAudioBytes,
+  formatChannelLabel,
+  formatRulerTime,
+  formatTimecode,
+  insertBufferAt,
+  listServerAudioFiles,
+  measurePeakAmplitude,
+  normalizeBuffer,
+  probeAudioBytesOnServer,
+  replaceFileExtension,
+  replaceServerAudioFile,
+  reverseBufferRegion,
+  silenceBufferRegion,
+  triggerBrowserDownload,
+  trimBufferToRange,
+  uploadServerAudioFile,
+} from '../services/audioStudioEngine';
+
+export interface AuditionTabProps {
+  audioFiles: FileEntry[];
+  onNotify: (message: string) => void;
+  onRefreshLibrary: () => Promise<void>;
+  onDeleteLibraryFile: (entry: FileEntry) => Promise<void>;
+  onImportToLibrary?: (files: File[]) => Promise<FileEntry | null>;
+  onOpenNetwork?: () => void;
+}
+
+type TrackOrigin = 'library' | 'server' | 'local-upload';
+type SourceFilter = 'all' | 'device' | 'server';
+type BottomSideTab = 'effects' | 'export';
+
+interface UnifiedTrackItem {
+  key: string;
+  origin: TrackOrigin;
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  modifiedAt: number;
+  entry?: FileEntry;
+  serverFile?: ServerAudioFile;
+  rawBytes?: Uint8Array;
+}
+
+interface ActiveSession {
+  item: UnifiedTrackItem;
+  sourceBytes: Uint8Array;
+  buffer: AudioBuffer;
+  undoStack: AudioBuffer[];
+  redoStack: AudioBuffer[];
+  probe: AudioProbeInfo | null;
+  dirty: boolean;
+}
+
+const DB_MARKS = [0, -3, -6, -12, -18];
+const WAVEFORM_GREEN = '#0DF29E';
+const BG_WAVE = '#050807';
+const MAX_UNDO_STEPS = 12;
+
+export function AuditionTab({
+  audioFiles,
+  onNotify,
+  onRefreshLibrary,
+  onDeleteLibraryFile,
+  onImportToLibrary,
+  onOpenNetwork,
+}: AuditionTabProps) {
+  // Capabilities & Server library
+  const [capabilities, setCapabilities] = useState<AudioCapabilities | null>(null);
+  const [serverFiles, setServerFiles] = useState<ServerAudioFile[]>([]);
+  const [loadingServerList, setLoadingServerList] = useState(false);
+
+  // Sidebar navigation & filtering
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [bottomSideTab, setBottomSideTab] = useState<BottomSideTab>('effects');
+
+  // Session state
+  const [session, setSession] = useState<ActiveSession | null>(null);
+  const [localImports, setLocalImports] = useState<UnifiedTrackItem[]>([]);
+  const [loadingTrackKey, setLoadingTrackKey] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [statusText, setStatusText] = useState('Arrêté');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Transport & playback (Web Audio API for exact live gain & selection playback)
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [monitorVolume, setMonitorVolume] = useState(0.9);
+  const [liveGainDb, setLiveGainDb] = useState(0);
+
+  // Zoom & Selection
+  const [viewStartSec, setViewStartSec] = useState(0);
+  const [viewEndSec, setViewEndSec] = useState(1);
+  const [selStartSec, setSelStartSec] = useState<number | null>(null);
+  const [selEndSec, setSelEndSec] = useState<number | null>(null);
+  const [showGainHud, setShowGainHud] = useState(true);
+
+  // DSP Effects params
+  const [effectGainDb, setEffectGainDb] = useState(0);
+  const normalizeTargetDb = -0.1;
+
+  // Conversion / Export params
+  const [exportFormat, setExportFormat] = useState<AudioExportFormat>('mp3');
+  const [exportBitrate, setExportBitrate] = useState<number>(320);
+  const [exportSampleRate, setExportSampleRate] = useState<number>(48000);
+  const [exportChannels, setExportChannels] = useState<number>(2);
+  const [exportWavDepth, setExportWavDepth] = useState<16 | 24 | 32>(24);
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState<UnifiedTrackItem | null>(null);
+  const [audioClipboard, setAudioClipboard] = useState<AudioBuffer | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    clickSec: number;
+  } | null>(null);
+
+  // Refs
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const masterGainNodeRef = useRef<GainNode | null>(null);
+  const playStartCtxTimeRef = useRef(0);
+  const playStartOffsetSecRef = useRef(0);
+  const playLoopEndSecRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    anchorSec: number;
+    moved: boolean;
+  }>({ active: false, anchorSec: 0, moved: false });
+  const viewRangeRef = useRef({ start: 0, end: 1, duration: 0 });
+  const pinchStateRef = useRef<{ dist: number; midX: number } | null>(null);
+
+  useEffect(() => {
+    viewRangeRef.current = {
+      start: viewStartSec,
+      end: viewEndSec,
+      duration: session?.buffer.duration ?? 0,
+    };
+  }, [viewStartSec, viewEndSec, session]);
+
+  const loadServerList = useCallback(async () => {
+    setLoadingServerList(true);
+    try {
+      const list = await listServerAudioFiles();
+      setServerFiles(list);
+    } finally {
+      setLoadingServerList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchAudioCapabilities().then((caps) => setCapabilities(caps));
+    void loadServerList();
+  }, [loadServerList]);
+
+  // Combined unified track list
+  const allTracks = useMemo<UnifiedTrackItem[]>(() => {
+    const libItems: UnifiedTrackItem[] = audioFiles.map((entry) => ({
+      key: `library::${entry.id}`,
+      origin: 'library',
+      id: entry.id,
+      name: entry.name,
+      size: entry.size,
+      mimeType: entry.mimeType || 'audio/mpeg',
+      modifiedAt: entry.modifiedAt,
+      entry,
+    }));
+    const srvItems: UnifiedTrackItem[] = serverFiles.map((sf) => ({
+      key: `server::${sf.id}`,
+      origin: 'server',
+      id: sf.id,
+      name: sf.name,
+      size: sf.size,
+      mimeType: sf.mimeType || 'audio/mpeg',
+      modifiedAt: sf.modifiedAt,
+      serverFile: sf,
+    }));
+    return [...localImports, ...srvItems, ...libItems];
+  }, [audioFiles, serverFiles, localImports]);
+
+  const filteredTracks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allTracks.filter((item) => {
+      if (sourceFilter === 'device' && item.origin === 'server') return false;
+      if (sourceFilter === 'server' && item.origin !== 'server') return false;
+      if (q && !item.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allTracks, sourceFilter, searchQuery]);
+
+  const hasSelection =
+    selStartSec !== null && selEndSec !== null && Math.abs(selEndSec - selStartSec) > 0.02;
+  const normalizedSel = useMemo(() => {
+    if (!hasSelection || selStartSec === null || selEndSec === null) return null;
+    return {
+      start: Math.min(selStartSec, selEndSec),
+      end: Math.max(selStartSec, selEndSec),
+    };
+  }, [hasSelection, selStartSec, selEndSec]);
+
+  // Stop Web Audio playback cleanly
+  const stopPlaybackNode = useCallback((resetText = true) => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    const node = sourceNodeRef.current;
+    if (node) {
+      node.onended = null;
+      try {
+        node.stop();
+      } catch {
+        // Ignore already-stopped node
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore
+      }
+      sourceNodeRef.current = null;
+    }
+    setIsPlaying(false);
+    if (resetText) setStatusText('Arrêté');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopPlaybackNode(false);
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, [stopPlaybackNode]);
+
+  // Live gain & monitor volume updates
+  useEffect(() => {
+    const linear = Math.pow(10, liveGainDb / 20);
+    if (gainNodeRef.current && audioCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(linear, audioCtxRef.current.currentTime, 0.015);
+    }
+  }, [liveGainDb]);
+
+  useEffect(() => {
+    const vol = muted ? 0 : monitorVolume;
+    if (masterGainNodeRef.current && audioCtxRef.current) {
+      masterGainNodeRef.current.gain.setTargetAtTime(vol, audioCtxRef.current.currentTime, 0.015);
+    }
+  }, [monitorVolume, muted]);
+
+  const startPlaybackFrom = useCallback(
+    async (offsetSec: number) => {
+      if (!session) return;
+      stopPlaybackNode(false);
+
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = createAudioContext();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+
+      const buf = session.buffer;
+      const safeOffset = Math.max(0, Math.min(Math.max(0, buf.duration - 0.01), offsetSec));
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = Math.pow(10, liveGainDb / 20);
+
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = muted ? 0 : monitorVolume;
+
+      src.connect(gainNode);
+      gainNode.connect(masterGain);
+      masterGain.connect(ctx.destination);
+
+      sourceNodeRef.current = src;
+      gainNodeRef.current = gainNode;
+      masterGainNodeRef.current = masterGain;
+
+      const loopEnd = loopEnabled && normalizedSel ? normalizedSel.end : null;
+      const loopStart = loopEnabled && normalizedSel ? normalizedSel.start : 0;
+
+      if (loopEnabled && normalizedSel) {
+        src.loop = true;
+        src.loopStart = loopStart;
+        src.loopEnd = normalizedSel.end;
+      } else if (loopEnabled) {
+        src.loop = true;
+        src.loopStart = 0;
+        src.loopEnd = buf.duration;
+      }
+
+      playStartCtxTimeRef.current = ctx.currentTime;
+      playStartOffsetSecRef.current = safeOffset;
+      playLoopEndSecRef.current = loopEnd;
+
+      src.onended = () => {
+        if (sourceNodeRef.current === src) {
+          stopPlaybackNode(true);
+          setPlayheadSec(buf.duration);
+        }
+      };
+
+      src.start(0, safeOffset);
+      setIsPlaying(true);
+      setStatusText('Lecture');
+
+      const tick = () => {
+        if (!sourceNodeRef.current || sourceNodeRef.current !== src || !audioCtxRef.current) {
+          return;
+        }
+        const elapsed = audioCtxRef.current.currentTime - playStartCtxTimeRef.current;
+        let current = playStartOffsetSecRef.current + elapsed;
+        if (src.loop) {
+          const lStart = src.loopStart;
+          const lEnd = src.loopEnd || buf.duration;
+          const span = Math.max(0.01, lEnd - lStart);
+          if (current >= lEnd) {
+            current = lStart + ((current - lStart) % span);
+          }
+        } else if (current >= buf.duration) {
+          setPlayheadSec(buf.duration);
+          stopPlaybackNode(true);
+          return;
+        }
+        setPlayheadSec(current);
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    },
+    [session, stopPlaybackNode, liveGainDb, muted, monitorVolume, loopEnabled, normalizedSel]
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    if (!session) return;
+    if (isPlaying) {
+      stopPlaybackNode(true);
+      setStatusText('En pause');
+      return;
+    }
+    const startAt =
+      normalizedSel && (playheadSec < normalizedSel.start || playheadSec >= normalizedSel.end)
+        ? normalizedSel.start
+        : playheadSec >= session.buffer.duration - 0.05
+        ? 0
+        : playheadSec;
+    void startPlaybackFrom(startAt);
+  }, [session, isPlaying, stopPlaybackNode, startPlaybackFrom, normalizedSel, playheadSec]);
+
+  const handleStop = useCallback(() => {
+    stopPlaybackNode(true);
+    const target = normalizedSel ? normalizedSel.start : 0;
+    setPlayheadSec(target);
+  }, [stopPlaybackNode, normalizedSel]);
+
+  // Open a track from library, server, or local upload
+  const openTrackItem = useCallback(
+    async (item: UnifiedTrackItem) => {
+      stopPlaybackNode(false);
+      setLoadingTrackKey(item.key);
+      setErrorMsg(null);
+      setStatusText('Chargement…');
+      try {
+        let bytes: Uint8Array | null = null;
+        if (item.origin === 'server' && item.serverFile) {
+          bytes = await fetchServerAudioBytes(item.serverFile.id);
+        } else if (item.origin === 'local-upload' && item.rawBytes) {
+          bytes = item.rawBytes;
+        } else if (item.entry) {
+          if (item.entry.source === 'desktop-device' && item.entry.devicePath) {
+            bytes = await readDesktopFileBytes(item.entry.devicePath);
+          } else if (
+            item.entry.source === 'android-device' &&
+            (item.entry.devicePath || item.entry.deviceUri)
+          ) {
+            bytes = await readMobileFileBytes({
+              path: item.entry.devicePath,
+              uri: item.entry.deviceUri,
+            });
+          } else {
+            bytes = await getFileBlob(item.entry.id);
+          }
+        }
+
+        if (!bytes || bytes.byteLength === 0) {
+          throw new Error('Fichier audio vide ou inaccessible.');
+        }
+
+        const [buffer, probe] = await Promise.all([
+          decodeAudioBytes(bytes),
+          probeAudioBytesOnServer(bytes),
+        ]);
+
+        setSession({
+          item,
+          sourceBytes: bytes,
+          buffer,
+          undoStack: [],
+          redoStack: [],
+          probe,
+          dirty: false,
+        });
+        setPlayheadSec(0);
+        setViewStartSec(0);
+        setViewEndSec(buffer.duration);
+        setSelStartSec(null);
+        setSelEndSec(null);
+        setLiveGainDb(0);
+        setEffectGainDb(0);
+        setStatusText('Arrêté');
+
+        // Pre-fill export selectors from detected source metadata
+        const ext = item.name.split('.').pop()?.toLowerCase();
+        if (ext === 'mp3' || ext === 'mp4' || ext === 'wav' || ext === 'flac') {
+          setExportFormat(ext);
+        }
+        if (probe?.sampleRate) {
+          const validSr = SAMPLE_RATE_OPTIONS.find((o) => o.value === probe.sampleRate);
+          if (validSr) setExportSampleRate(validSr.value);
+        }
+        if (probe?.channels) {
+          const validCh = CHANNEL_OPTIONS.find((o) => o.value === probe.channels);
+          if (validCh) setExportChannels(validCh.value);
+        }
+        if (probe?.bitrateKbps) {
+          let closest: number = BITRATE_OPTIONS[0];
+          let minDiff = Math.abs(probe.bitrateKbps - closest);
+          for (const b of BITRATE_OPTIONS) {
+            const d = Math.abs(probe.bitrateKbps - b);
+            if (d < minDiff) {
+              minDiff = d;
+              closest = b;
+            }
+          }
+          setExportBitrate(closest);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Impossible de charger cette piste audio.';
+        setErrorMsg(msg);
+        setStatusText('Erreur');
+      } finally {
+        setLoadingTrackKey(null);
+      }
+    },
+    [stopPlaybackNode]
+  );
+
+  // Import file(s) from device / mobile (deduplicated so re-opening never duplicates the track)
+  const handleFileImport = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (files.length === 0) return;
+
+      const file = files[0];
+      setErrorMsg(null);
+      setStatusText('Importation…');
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const normalizedName = file.name.trim().toLowerCase();
+
+        const bytesMatch = (candidate: Uint8Array): boolean => {
+          if (candidate.byteLength !== bytes.byteLength) return false;
+          if (bytes.byteLength === 0) return true;
+          const step = bytes.byteLength > 2 * 1024 * 1024 ? Math.max(1, Math.floor(bytes.byteLength / 65536)) : 1;
+          for (let i = 0; i < bytes.byteLength; i += step) {
+            if (candidate[i] !== bytes[i]) return false;
+          }
+          return candidate[bytes.byteLength - 1] === bytes[bytes.byteLength - 1];
+        };
+
+        // 1. Check if the exact same audio track already exists in the library
+        let existingEntry: FileEntry | null = null;
+        const nameSizeCandidates = audioFiles.filter(
+          (entry) =>
+            entry.name.trim().toLowerCase() === normalizedName &&
+            (entry.size === bytes.byteLength || entry.size === file.size)
+        );
+        for (const candidate of nameSizeCandidates) {
+          try {
+            const existingBytes = await getFileBlob(candidate.id);
+            if (existingBytes) {
+              if (bytesMatch(existingBytes)) {
+                existingEntry = candidate;
+                break;
+              }
+            } else {
+              // Device-synced entry without local cached blob: match by exact name + size
+              existingEntry = candidate;
+              break;
+            }
+          } catch {
+            // Skip unreadable candidate and continue checking
+          }
+        }
+
+        if (existingEntry) {
+          const reusedItem: UnifiedTrackItem = {
+            key: `library::${existingEntry.id}`,
+            origin: 'library',
+            id: existingEntry.id,
+            name: existingEntry.name,
+            size: existingEntry.size,
+            mimeType: existingEntry.mimeType || file.type || 'audio/mpeg',
+            modifiedAt: existingEntry.modifiedAt,
+            entry: existingEntry,
+          };
+          await openTrackItem({ ...reusedItem, rawBytes: bytes });
+          onNotify(`Piste déjà présente ouverte : ${existingEntry.name}`);
+          return;
+        }
+
+        // 2. Check if already present in temporary local imports
+        const existingLocal = localImports.find(
+          (item) =>
+            item.name.trim().toLowerCase() === normalizedName &&
+            item.size === bytes.byteLength &&
+            (!item.rawBytes || bytesMatch(item.rawBytes))
+        );
+        if (existingLocal) {
+          await openTrackItem({ ...existingLocal, rawBytes: bytes });
+          onNotify(`Piste déjà ouverte : ${existingLocal.name}`);
+          return;
+        }
+
+        let targetItem: UnifiedTrackItem;
+
+        if (onImportToLibrary) {
+          const saved = await onImportToLibrary([file]);
+          if (saved) {
+            targetItem = {
+              key: `library::${saved.id}`,
+              origin: 'library',
+              id: saved.id,
+              name: saved.name,
+              size: saved.size,
+              mimeType: saved.mimeType || file.type || 'audio/mpeg',
+              modifiedAt: saved.modifiedAt,
+              entry: saved,
+            };
+            await onRefreshLibrary();
+          } else {
+            const localId = `local-${Date.now()}`;
+            targetItem = {
+              key: `local::${localId}`,
+              origin: 'local-upload',
+              id: localId,
+              name: file.name,
+              size: file.size,
+              mimeType: file.type || 'audio/mpeg',
+              modifiedAt: file.lastModified || Date.now(),
+              rawBytes: bytes,
+            };
+            setLocalImports((prev) => [targetItem, ...prev]);
+          }
+        } else {
+          const localId = `local-${Date.now()}`;
+          targetItem = {
+            key: `local::${localId}`,
+            origin: 'local-upload',
+            id: localId,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || 'audio/mpeg',
+            modifiedAt: file.lastModified || Date.now(),
+            rawBytes: bytes,
+          };
+          setLocalImports((prev) => [targetItem, ...prev]);
+        }
+
+        await openTrackItem({ ...targetItem, rawBytes: bytes });
+        onNotify(`Piste importée : ${file.name}`);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Erreur lors de l’importation.');
+        setStatusText('Arrêté');
+      }
+    },
+    [audioFiles, localImports, onImportToLibrary, onRefreshLibrary, openTrackItem, onNotify]
+  );
+
+  // Upload currently loaded track to server audio library
+  const handleSendToServer = useCallback(async () => {
+    if (!session) return;
+    setBusyAction('Envoi vers le serveur…');
+    setErrorMsg(null);
+    try {
+      const payloadBytes = session.dirty
+        ? encodeAudioBufferToWav(session.buffer, 24)
+        : session.sourceBytes;
+      const uploadName = session.dirty
+        ? replaceFileExtension(session.item.name, 'wav')
+        : session.item.name;
+      const created = await uploadServerAudioFile(uploadName, payloadBytes);
+      await loadServerList();
+      onNotify(`Envoyé sur le serveur : ${created.name}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Échec de l’envoi vers le serveur.');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [session, loadServerList, onNotify]);
+
+  // Apply DSP edit with Undo/Redo snapshot
+  const commitBufferEdit = useCallback(
+    (nextBuffer: AudioBuffer, message: string) => {
+      stopPlaybackNode(false);
+      setSession((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          buffer: nextBuffer,
+          undoStack: [...prev.undoStack.slice(-(MAX_UNDO_STEPS - 1)), cloneAudioBuffer(prev.buffer)],
+          redoStack: [],
+          dirty: true,
+        };
+      });
+      setViewStartSec((s) => Math.min(s, Math.max(0, nextBuffer.duration - 0.1)));
+      setViewEndSec((e) => Math.min(nextBuffer.duration, e > nextBuffer.duration ? nextBuffer.duration : e));
+      if (nextBuffer.duration < viewEndSec || viewEndSec <= viewStartSec) {
+        setViewStartSec(0);
+        setViewEndSec(nextBuffer.duration);
+      }
+      setPlayheadSec((p) => Math.min(p, nextBuffer.duration));
+      setStatusText('Modifié');
+      onNotify(message);
+    },
+    [stopPlaybackNode, onNotify, viewEndSec, viewStartSec]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!session || session.undoStack.length === 0) return;
+    stopPlaybackNode(false);
+    const previous = session.undoStack[session.undoStack.length - 1];
+    setSession({
+      ...session,
+      buffer: previous,
+      undoStack: session.undoStack.slice(0, -1),
+      redoStack: [...session.redoStack, cloneAudioBuffer(session.buffer)],
+      dirty: session.undoStack.length > 1,
+    });
+    setViewStartSec(0);
+    setViewEndSec(previous.duration);
+    setPlayheadSec((p) => Math.min(p, previous.duration));
+    setSelStartSec((s) => (s !== null ? Math.min(s, previous.duration) : null));
+    setSelEndSec((e) => (e !== null ? Math.min(e, previous.duration) : null));
+    setStatusText('Annulé');
+    onNotify('Action annulée — état précédent restauré.');
+  }, [session, stopPlaybackNode, onNotify]);
+
+  const handleRedo = useCallback(() => {
+    if (!session || session.redoStack.length === 0) return;
+    stopPlaybackNode(false);
+    const next = session.redoStack[session.redoStack.length - 1];
+    setSession({
+      ...session,
+      buffer: next,
+      undoStack: [...session.undoStack, cloneAudioBuffer(session.buffer)],
+      redoStack: session.redoStack.slice(0, -1),
+      dirty: true,
+    });
+    setViewStartSec(0);
+    setViewEndSec(next.duration);
+    setPlayheadSec((p) => Math.min(p, next.duration));
+    setSelStartSec((s) => (s !== null ? Math.min(s, next.duration) : null));
+    setSelEndSec((e) => (e !== null ? Math.min(e, next.duration) : null));
+    setStatusText('Rétabli');
+    onNotify('Action rétablie.');
+  }, [session, stopPlaybackNode, onNotify]);
+
+  const handleApplyGain = useCallback(
+    (gainDb: number) => {
+      if (!session || Math.abs(gainDb) < 0.01) return;
+      const next = applyGainToBuffer(
+        session.buffer,
+        gainDb,
+        normalizedSel?.start,
+        normalizedSel?.end
+      );
+      setLiveGainDb(0);
+      setEffectGainDb(0);
+      const scope = normalizedSel ? 'la sélection' : 'la piste';
+      commitBufferEdit(
+        next,
+        `Gain ${gainDb > 0 ? '+' : ''}${gainDb.toFixed(1)} dB appliqué sur ${scope}.`
+      );
+    },
+    [session, normalizedSel, commitBufferEdit]
+  );
+
+  const handleNormalize = useCallback(() => {
+    if (!session) return;
+    const { buffer, appliedDb } = normalizeBuffer(
+      session.buffer,
+      normalizeTargetDb,
+      normalizedSel?.start,
+      normalizedSel?.end
+    );
+    commitBufferEdit(
+      buffer,
+      `Normalisé à ${normalizeTargetDb.toFixed(1)} dB (${appliedDb >= 0 ? '+' : ''}${appliedDb.toFixed(1)} dB).`
+    );
+  }, [session, normalizeTargetDb, normalizedSel, commitBufferEdit]);
+
+  const handleSilence = useCallback(() => {
+    if (!session || !normalizedSel) {
+      onNotify('Sélectionnez d’abord une zone sur la forme d’onde.');
+      return;
+    }
+    const next = silenceBufferRegion(session.buffer, normalizedSel.start, normalizedSel.end);
+    commitBufferEdit(next, 'Silence appliqué sur la sélection.');
+  }, [session, normalizedSel, commitBufferEdit, onNotify]);
+
+  const handleFade = useCallback(
+    (direction: 'in' | 'out') => {
+      if (!session) return;
+      const start = normalizedSel?.start ?? (direction === 'in' ? 0 : Math.max(0, session.buffer.duration - 2));
+      const end = normalizedSel?.end ?? (direction === 'in' ? Math.min(session.buffer.duration, 2) : session.buffer.duration);
+      const next = fadeBufferRegion(session.buffer, direction, start, end);
+      commitBufferEdit(next, direction === 'in' ? 'Fondu d’entrée appliqué.' : 'Fondu de sortie appliqué.');
+    },
+    [session, normalizedSel, commitBufferEdit]
+  );
+
+  const handleReverse = useCallback(() => {
+    if (!session) return;
+    const next = reverseBufferRegion(session.buffer, normalizedSel?.start, normalizedSel?.end);
+    commitBufferEdit(next, 'Inversion audio appliquée.');
+  }, [session, normalizedSel, commitBufferEdit]);
+
+  const handleTrim = useCallback(() => {
+    if (!session || !normalizedSel) {
+      onNotify('Sélectionnez la zone à conserver sur la forme d’onde.');
+      return;
+    }
+    const next = trimBufferToRange(session.buffer, normalizedSel.start, normalizedSel.end);
+    setSelStartSec(null);
+    setSelEndSec(null);
+    setViewStartSec(0);
+    setViewEndSec(next.duration);
+    setPlayheadSec(0);
+    commitBufferEdit(next, 'Piste découpée selon la sélection.');
+  }, [session, normalizedSel, commitBufferEdit, onNotify]);
+
+  const handleCutSelection = useCallback(() => {
+    if (!session || !normalizedSel) {
+      onNotify('Sélectionnez la zone à effacer sur la forme d’onde.');
+      return;
+    }
+    try {
+      const next = cutBufferRange(session.buffer, normalizedSel.start, normalizedSel.end);
+      setSelStartSec(null);
+      setSelEndSec(null);
+      setViewStartSec(0);
+      setViewEndSec(next.duration);
+      setPlayheadSec(Math.min(normalizedSel.start, next.duration));
+      commitBufferEdit(next, 'Sélection supprimée de la piste.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Impossible de supprimer la sélection.');
+    }
+  }, [session, normalizedSel, commitBufferEdit, onNotify]);
+
+  const handleCopySelection = useCallback(() => {
+    if (!session) return;
+    if (!normalizedSel) {
+      onNotify('Sélectionnez d’abord un extrait à copier.');
+      return;
+    }
+    try {
+      const clip = extractBufferRange(session.buffer, normalizedSel.start, normalizedSel.end);
+      setAudioClipboard(clip);
+      onNotify(`Extrait copié (${formatTimecode(clip.duration)}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Impossible de copier la sélection.');
+    }
+  }, [session, normalizedSel, onNotify]);
+
+  const handleCutToClipboard = useCallback(() => {
+    if (!session) return;
+    if (!normalizedSel) {
+      onNotify('Sélectionnez d’abord un extrait à couper.');
+      return;
+    }
+    try {
+      const clip = extractBufferRange(session.buffer, normalizedSel.start, normalizedSel.end);
+      const next = cutBufferRange(session.buffer, normalizedSel.start, normalizedSel.end);
+      setAudioClipboard(clip);
+      setSelStartSec(null);
+      setSelEndSec(null);
+      setViewStartSec(0);
+      setViewEndSec(next.duration);
+      setPlayheadSec(Math.min(normalizedSel.start, next.duration));
+      commitBufferEdit(next, `Extrait coupé (${formatTimecode(clip.duration)}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Impossible de couper la sélection.');
+    }
+  }, [session, normalizedSel, commitBufferEdit, onNotify]);
+
+  const handlePasteAtPlayhead = useCallback(() => {
+    if (!session) return;
+    if (!audioClipboard) {
+      onNotify('Aucun extrait dans le presse-papiers audio.');
+      return;
+    }
+    try {
+      let base = session.buffer;
+      let insertAt = playheadSec;
+      if (normalizedSel) {
+        insertAt = normalizedSel.start;
+        if (normalizedSel.end - normalizedSel.start < session.buffer.duration - 0.001) {
+          base = cutBufferRange(base, normalizedSel.start, normalizedSel.end);
+        } else {
+          // Replacing whole track with clipboard
+          const nextWhole = cloneAudioBuffer(audioClipboard);
+          setSelStartSec(0);
+          setSelEndSec(nextWhole.duration);
+          setViewStartSec(0);
+          setViewEndSec(nextWhole.duration);
+          setPlayheadSec(0);
+          commitBufferEdit(nextWhole, `Extrait collé (${formatTimecode(audioClipboard.duration)}).`);
+          return;
+        }
+      }
+      const next = insertBufferAt(base, audioClipboard, insertAt);
+      const pasteEnd = insertAt + audioClipboard.duration;
+      setSelStartSec(insertAt);
+      setSelEndSec(pasteEnd);
+      setPlayheadSec(pasteEnd);
+      commitBufferEdit(next, `Extrait collé (${formatTimecode(audioClipboard.duration)}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Impossible de coller l’extrait.');
+    }
+  }, [session, audioClipboard, playheadSec, normalizedSel, commitBufferEdit, onNotify]);
+
+  // Build final encoded bytes (uses ffmpeg on server for MP3/MP4/FLAC/surround/resampling, client WAV fallback)
+  const buildOutputAudio = useCallback(async (): Promise<{
+    bytes: Uint8Array;
+    filename: string;
+    mimeType: string;
+    note: string | null;
+  }> => {
+    if (!session) throw new Error('Aucune piste chargée.');
+
+    // If buffer was edited or live gain differs, bake it to a lossless float32 WAV before sending to ffmpeg
+    const hasLiveGain = Math.abs(liveGainDb) >= 0.05;
+    const preparedBuffer = hasLiveGain
+      ? applyGainToBuffer(session.buffer, liveGainDb)
+      : session.buffer;
+    const needsBakedWav = session.dirty || hasLiveGain;
+
+    if (capabilities?.ffmpeg) {
+      const inputBytes = needsBakedWav
+        ? encodeAudioBufferToWav(preparedBuffer, 32)
+        : session.sourceBytes;
+      const converted = await convertAudioOnServer({
+        sourceBytes: inputBytes,
+        filename: session.item.name,
+        format: exportFormat,
+        bitrateKbps: exportBitrate,
+        sampleRate: exportSampleRate,
+        channels: exportChannels,
+        wavBitDepth: exportWavDepth,
+      });
+      return {
+        bytes: converted.bytes,
+        filename: converted.filename,
+        mimeType: converted.mimeType,
+        note: converted.note,
+      };
+    }
+
+    // Offline fallback: WAV only
+    if (exportFormat !== 'wav') {
+      throw new Error(
+        'Le serveur de conversion ffmpeg est indisponible : exportez en WAV ou démarrez le serveur Pivot pour MP3/MP4/FLAC.'
+      );
+    }
+    const wavBytes = encodeAudioBufferToWav(preparedBuffer, exportWavDepth);
+    return {
+      bytes: wavBytes,
+      filename: replaceFileExtension(session.item.name, 'wav'),
+      mimeType: 'audio/wav',
+      note: null,
+    };
+  }, [
+    session,
+    liveGainDb,
+    capabilities,
+    exportFormat,
+    exportBitrate,
+    exportSampleRate,
+    exportChannels,
+    exportWavDepth,
+  ]);
+
+  // Export / download converted audio
+  const handleExportDownload = useCallback(async () => {
+    if (!session) return;
+    setBusyAction('Conversion & export…');
+    setErrorMsg(null);
+    setStatusText('Conversion…');
+    try {
+      const out = await buildOutputAudio();
+      triggerBrowserDownload(out.bytes, out.filename, out.mimeType);
+      setStatusText('Arrêté');
+      onNotify(
+        out.note
+          ? `Exporté : ${out.filename} (${out.note})`
+          : `Exporté : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur lors de l’exportation.');
+      setStatusText('Erreur');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [session, buildOutputAudio, onNotify]);
+
+  // Replace the source file IN PLACE (NO duplicate copy!)
+  const handleReplaceSourceInPlace = useCallback(async () => {
+    if (!session) return;
+    setConfirmOverwriteOpen(false);
+    setBusyAction('Remplacement du fichier source…');
+    setErrorMsg(null);
+    setStatusText('Enregistrement…');
+    try {
+      const out = await buildOutputAudio();
+      const item = session.item;
+
+      if (item.origin === 'server' && item.serverFile) {
+        const updated = await replaceServerAudioFile(item.serverFile.id, out.filename, out.bytes);
+        await loadServerList();
+        const refreshedItem: UnifiedTrackItem = {
+          ...item,
+          name: updated.name,
+          size: updated.size,
+          mimeType: updated.mimeType,
+          modifiedAt: updated.modifiedAt,
+          serverFile: updated,
+        };
+        const [buffer, probe] = await Promise.all([
+          decodeAudioBytes(out.bytes),
+          probeAudioBytesOnServer(out.bytes),
+        ]);
+        setSession({
+          item: refreshedItem,
+          sourceBytes: out.bytes,
+          buffer,
+          undoStack: [],
+          redoStack: [],
+          probe,
+          dirty: false,
+        });
+      } else if (item.origin === 'library' && item.entry) {
+        const entry = item.entry;
+        if (entry.source === 'desktop-device' && entry.devicePath) {
+          await writeDesktopFileBytes(entry.devicePath, out.bytes);
+          await updateFileBlob(entry.id, out.bytes, out.filename).catch(() => null);
+        } else if (entry.source === 'android-device' && entry.devicePath) {
+          const dir = entry.devicePath.replace(/\/[^/]+$/, '');
+          await writeMobileFileBytes({ dirPath: dir, name: out.filename, bytes: out.bytes });
+          if (out.filename !== entry.name) {
+            await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri }).catch(() => {});
+          }
+          await updateFileBlob(entry.id, out.bytes, out.filename).catch(() => null);
+        } else {
+          await updateFileBlob(entry.id, out.bytes, out.filename);
+        }
+        await onRefreshLibrary();
+        const [buffer, probe] = await Promise.all([
+          decodeAudioBytes(out.bytes),
+          probeAudioBytesOnServer(out.bytes),
+        ]);
+        setSession({
+          item: {
+            ...item,
+            name: out.filename,
+            size: out.bytes.byteLength,
+            mimeType: out.mimeType,
+            modifiedAt: Date.now(),
+          },
+          sourceBytes: out.bytes,
+          buffer,
+          undoStack: [],
+          redoStack: [],
+          probe,
+          dirty: false,
+        });
+      } else {
+        // Local browser upload (no persistent handle): trigger download & replace session buffer
+        triggerBrowserDownload(out.bytes, out.filename, out.mimeType);
+        const [buffer, probe] = await Promise.all([
+          decodeAudioBytes(out.bytes),
+          probeAudioBytesOnServer(out.bytes),
+        ]);
+        const updatedItem: UnifiedTrackItem = {
+          ...item,
+          name: out.filename,
+          size: out.bytes.byteLength,
+          mimeType: out.mimeType,
+          modifiedAt: Date.now(),
+          rawBytes: out.bytes,
+        };
+        setLocalImports((prev) => prev.map((x) => (x.key === item.key ? updatedItem : x)));
+        setSession({
+          item: updatedItem,
+          sourceBytes: out.bytes,
+          buffer,
+          undoStack: [],
+          redoStack: [],
+          probe,
+          dirty: false,
+        });
+      }
+
+      setLiveGainDb(0);
+      setEffectGainDb(0);
+      setStatusText('Enregistré');
+      onNotify(
+        out.note
+          ? `Fichier source remplacé : ${out.filename} (${out.note})`
+          : `Fichier source remplacé sans copie : ${out.filename}`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur lors du remplacement du fichier.');
+      setStatusText('Erreur');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [session, buildOutputAudio, loadServerList, onRefreshLibrary, onNotify]);
+
+  // Delete an audio file
+  const handleConfirmDeleteFile = useCallback(async () => {
+    const target = confirmDeleteItem;
+    setConfirmDeleteItem(null);
+    if (!target) return;
+
+    setBusyAction('Suppression…');
+    setErrorMsg(null);
+    try {
+      if (target.origin === 'server' && target.serverFile) {
+        await deleteServerAudioFile(target.serverFile.id);
+        await loadServerList();
+      } else if (target.origin === 'library' && target.entry) {
+        if (target.entry.source === 'desktop-device' && target.entry.devicePath) {
+          await deleteDesktopPath(target.entry.devicePath, false);
+        } else if (
+          target.entry.source === 'android-device' &&
+          (target.entry.devicePath || target.entry.deviceUri)
+        ) {
+          await deleteMobilePath({ path: target.entry.devicePath, uri: target.entry.deviceUri });
+        }
+        await onDeleteLibraryFile(target.entry);
+      } else {
+        setLocalImports((prev) => prev.filter((x) => x.key !== target.key));
+      }
+
+      if (session?.item.key === target.key) {
+        stopPlaybackNode(false);
+        setSession(null);
+        setStatusText('Arrêté');
+      }
+      onNotify(`Supprimé : ${target.name}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Impossible de supprimer ce fichier.');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [confirmDeleteItem, loadServerList, onDeleteLibraryFile, session, stopPlaybackNode, onNotify]);
+
+  // Zoom controls (with optional cursor anchor)
+  const handleZoomAt = useCallback(
+    (factor: number, anchorOverrideSec?: number) => {
+      if (!session) return;
+      const dur = session.buffer.duration;
+      const curSpan = Math.max(0.05, viewEndSec - viewStartSec);
+      const nextSpan = Math.max(Math.min(0.15, dur), Math.min(dur, curSpan * factor));
+      const anchor =
+        anchorOverrideSec !== undefined
+          ? anchorOverrideSec
+          : playheadSec >= viewStartSec && playheadSec <= viewEndSec
+          ? playheadSec
+          : viewStartSec + curSpan / 2;
+      const ratio = Math.max(0, Math.min(1, (anchor - viewStartSec) / curSpan));
+      let start = anchor - ratio * nextSpan;
+      let end = start + nextSpan;
+      if (start < 0) {
+        start = 0;
+        end = Math.min(dur, nextSpan);
+      }
+      if (end > dur) {
+        end = dur;
+        start = Math.max(0, dur - nextSpan);
+      }
+      setViewStartSec(start);
+      setViewEndSec(end);
+    },
+    [session, viewStartSec, viewEndSec, playheadSec]
+  );
+
+  const handleZoom = useCallback(
+    (factor: number) => handleZoomAt(factor),
+    [handleZoomAt]
+  );
+
+  const handlePan = useCallback(
+    (direction: -1 | 1) => {
+      if (!session) return;
+      const dur = session.buffer.duration;
+      const span = viewEndSec - viewStartSec;
+      if (span >= dur - 0.01) return;
+      const delta = span * 0.28 * direction;
+      let start = viewStartSec + delta;
+      let end = viewEndSec + delta;
+      if (start < 0) {
+        start = 0;
+        end = Math.min(dur, span);
+      }
+      if (end > dur) {
+        end = dur;
+        start = Math.max(0, dur - span);
+      }
+      setViewStartSec(start);
+      setViewEndSec(end);
+    },
+    [session, viewStartSec, viewEndSec]
+  );
+
+  const handleZoomFit = useCallback(() => {
+    if (!session) return;
+    setViewStartSec(0);
+    setViewEndSec(session.buffer.duration);
+  }, [session]);
+
+  const handleZoomSelection = useCallback(() => {
+    if (!session || !normalizedSel) return;
+    const pad = Math.max(0.05, (normalizedSel.end - normalizedSel.start) * 0.08);
+    setViewStartSec(Math.max(0, normalizedSel.start - pad));
+    setViewEndSec(Math.min(session.buffer.duration, normalizedSel.end + pad));
+  }, [session, normalizedSel]);
+
+  const handleSelectAll = useCallback(() => {
+    if (!session) return;
+    setSelStartSec(0);
+    setSelEndSec(session.buffer.duration);
+  }, [session]);
+
+  const handleClearSelection = useCallback(() => {
+    setSelStartSec(null);
+    setSelEndSec(null);
+  }, []);
+
+  const handleSetSelBoundAtPlayhead = useCallback(
+    (which: 'start' | 'end') => {
+      if (!session) return;
+      if (which === 'start') {
+        const end = selEndSec !== null && selEndSec > playheadSec ? selEndSec : session.buffer.duration;
+        setSelStartSec(playheadSec);
+        setSelEndSec(end);
+      } else {
+        const start = selStartSec !== null && selStartSec < playheadSec ? selStartSec : 0;
+        setSelStartSec(start);
+        setSelEndSec(playheadSec);
+      }
+    },
+    [session, playheadSec, selStartSec, selEndSec]
+  );
+
+  // Keyboard shortcuts for editing/zooming inside Audition
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!session) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && normalizedSel) {
+        e.preventDefault();
+        handleCutSelection();
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        handleZoom(0.6);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        handleZoom(1.6);
+      } else if (e.key === 'Escape') {
+        if (contextMenu) {
+          setContextMenu(null);
+        } else {
+          handleClearSelection();
+        }
+      } else if (mod && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        handleSelectAll();
+      } else if (mod && e.key.toLowerCase() === 'c') {
+        if (normalizedSel) {
+          e.preventDefault();
+          handleCopySelection();
+        }
+      } else if (mod && e.key.toLowerCase() === 'x') {
+        if (normalizedSel) {
+          e.preventDefault();
+          handleCutToClipboard();
+        }
+      } else if (mod && e.key.toLowerCase() === 'v') {
+        if (audioClipboard) {
+          e.preventDefault();
+          handlePasteAtPlayhead();
+        }
+      } else if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (
+        mod &&
+        (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))
+      ) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    session,
+    normalizedSel,
+    audioClipboard,
+    contextMenu,
+    handleTogglePlay,
+    handleCutSelection,
+    handleCopySelection,
+    handleCutToClipboard,
+    handlePasteAtPlayhead,
+    handleZoom,
+    handleClearSelection,
+    handleSelectAll,
+    handleUndo,
+    handleRedo,
+  ]);
+
+  // Dismiss context menu on outside click, resize, or page scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (contextMenuRef.current && contextMenuRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const handleDismiss = () => setContextMenu(null);
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('touchstart', handleOutside);
+    window.addEventListener('resize', handleDismiss);
+    window.addEventListener('scroll', handleDismiss, true);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('touchstart', handleOutside);
+      window.removeEventListener('resize', handleDismiss);
+      window.removeEventListener('scroll', handleDismiss, true);
+    };
+  }, [contextMenu]);
+
+  // Draw Main Dual-Channel (L/R) Adobe Audition Waveform Canvas
+  useEffect(() => {
+    const canvas = mainCanvasRef.current;
+    if (!canvas || !session) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const rulerTop = 24;
+    const rulerRight = 40;
+    const plotW = Math.max(40, w - rulerRight);
+    const plotH = Math.max(80, h - rulerTop);
+    const buf = session.buffer;
+    const isStereo = buf.numberOfChannels >= 2;
+    const laneCount = isStereo ? 2 : 1;
+    const laneH = plotH / laneCount;
+    const span = Math.max(0.01, viewEndSec - viewStartSec);
+    const gainLinear = Math.pow(10, liveGainDb / 20);
+
+    // Background fill
+    ctx.fillStyle = BG_WAVE;
+    ctx.fillRect(0, 0, w, h);
+
+    // Top Time Ruler background
+    ctx.fillStyle = '#181B1F';
+    ctx.fillRect(0, 0, w, rulerTop);
+    ctx.strokeStyle = '#2E343C';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, rulerTop - 0.5);
+    ctx.lineTo(w, rulerTop - 0.5);
+    ctx.stroke();
+
+    // Right dB Ruler background
+    ctx.fillStyle = '#14171A';
+    ctx.fillRect(plotW, rulerTop, rulerRight, plotH);
+    ctx.strokeStyle = '#2E343C';
+    ctx.beginPath();
+    ctx.moveTo(plotW + 0.5, rulerTop);
+    ctx.lineTo(plotW + 0.5, h);
+    ctx.stroke();
+
+    // Time ticks
+    const targetTicks = Math.max(4, Math.floor(plotW / 95));
+    const rawStep = span / targetTicks;
+    const niceSteps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+    const step = niceSteps.find((s) => s >= rawStep) || 600;
+    const firstTick = Math.ceil(viewStartSec / step) * step;
+    ctx.fillStyle = '#9CA3AF';
+    ctx.font = '11px "JetBrains Mono", monospace';
+    for (let t = firstTick; t <= viewEndSec; t += step) {
+      const tx = ((t - viewStartSec) / span) * plotW;
+      ctx.strokeStyle = '#3F4650';
+      ctx.beginPath();
+      ctx.moveTo(tx, rulerTop - 6);
+      ctx.lineTo(tx, rulerTop);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+      ctx.beginPath();
+      ctx.moveTo(tx, rulerTop);
+      ctx.lineTo(tx, h);
+      ctx.stroke();
+      ctx.fillText(formatRulerTime(t), tx + 4, 15);
+    }
+
+    // Selection highlight overlay + draggable edge handles
+    if (normalizedSel) {
+      const sx0 = Math.max(0, ((normalizedSel.start - viewStartSec) / span) * plotW);
+      const sx1 = Math.min(plotW, ((normalizedSel.end - viewStartSec) / span) * plotW);
+      if (sx1 > sx0) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.fillRect(sx0, rulerTop, sx1 - sx0, plotH);
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(sx0, rulerTop);
+        ctx.lineTo(sx0, h);
+        ctx.moveTo(sx1, rulerTop);
+        ctx.lineTo(sx1, h);
+        ctx.stroke();
+
+        // Top grip tabs for left/right selection boundaries
+        ctx.fillStyle = '#38BDF8';
+        ctx.fillRect(sx0, rulerTop, 6, 18);
+        ctx.fillRect(Math.max(0, sx1 - 6), rulerTop, 6, 18);
+      }
+    }
+
+    // Render each channel lane (L / R or M)
+    for (let lane = 0; lane < laneCount; lane += 1) {
+      const laneTop = rulerTop + lane * laneH;
+      const laneMid = laneTop + laneH / 2;
+
+      // dB horizontal guides
+      for (const db of DB_MARKS) {
+        const amp = Math.pow(10, db / 20);
+        const yUp = laneMid - amp * (laneH * 0.46);
+        const yDown = laneMid + amp * (laneH * 0.46);
+        ctx.strokeStyle = db === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.04)';
+        ctx.beginPath();
+        ctx.moveTo(0, yUp);
+        ctx.lineTo(plotW, yUp);
+        ctx.moveTo(0, yDown);
+        ctx.lineTo(plotW, yDown);
+        ctx.stroke();
+
+        // dB labels on right ruler (skip 0 and -18 to avoid overlapping the L/R channel badge)
+        if (db !== 0 && (db > -18 || laneH >= 230)) {
+          ctx.fillStyle = '#8B949E';
+          ctx.font = '10px "JetBrains Mono", monospace';
+          ctx.fillText(`${db}`, plotW + 6, yUp + 3);
+          ctx.fillText(`${db}`, plotW + 6, yDown + 3);
+        }
+      }
+
+      // Zero crossing center line
+      ctx.strokeStyle = 'rgba(13, 242, 158, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, laneMid);
+      ctx.lineTo(plotW, laneMid);
+      ctx.stroke();
+
+      // Waveform peaks
+      const peaks = computeChannelPeaks(buf, lane, viewStartSec, viewEndSec, plotW);
+      const maxH = laneH * 0.46;
+      for (let x = 0; x < peaks.max.length; x += 1) {
+        const rawHi = peaks.max[x] * gainLinear;
+        const rawLo = peaks.min[x] * gainLinear;
+        const clipped = rawHi > 1 || rawLo < -1;
+        const yTop = laneMid - Math.min(1, Math.max(0, rawHi)) * maxH;
+        const yBot = laneMid + Math.min(1, Math.max(0, -rawLo)) * maxH;
+        ctx.fillStyle = clipped ? '#F43F5E' : WAVEFORM_GREEN;
+        ctx.fillRect(x, yTop, 1, Math.max(1, yBot - yTop));
+      }
+
+      // Lane channel tag (Audition-style L / R)
+      const chLabel = isStereo ? (lane === 0 ? 'L' : 'R') : 'M';
+      ctx.fillStyle = '#263238';
+      ctx.fillRect(plotW + 8, laneMid - 11, 24, 22);
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(plotW + 8.5, laneMid - 10.5, 23, 21);
+      ctx.fillStyle = '#E2E8F0';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText(chLabel, plotW + (chLabel === 'M' ? 15 : 16), laneMid + 4);
+
+      // Lane separator
+      if (lane === 0 && laneCount === 2) {
+        ctx.strokeStyle = '#2E343C';
+        ctx.beginPath();
+        ctx.moveTo(0, laneTop + laneH - 0.5);
+        ctx.lineTo(w, laneTop + laneH - 0.5);
+        ctx.stroke();
+      }
+    }
+
+    // Playhead cursor
+    if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
+      const px = ((playheadSec - viewStartSec) / span) * plotW;
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, h);
+      ctx.stroke();
+      ctx.fillStyle = '#38BDF8';
+      ctx.beginPath();
+      ctx.moveTo(px - 6, 0);
+      ctx.lineTo(px + 6, 0);
+      ctx.lineTo(px, 9);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb]);
+
+  // Waveform mouse/touch selection handlers
+  const clientXToTime = useCallback(
+    (clientX: number): number => {
+      const canvas = mainCanvasRef.current;
+      if (!canvas || !session) return 0;
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(40, rect.width - 40);
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / plotW));
+      return viewStartSec + ratio * (viewEndSec - viewStartSec);
+    },
+    [session, viewStartSec, viewEndSec]
+  );
+
+  const dragModeRef = useRef<'new' | 'resize-start' | 'resize-end'>('new');
+  const hasActiveSession = Boolean(session);
+
+  // Native { passive: false } listeners for smooth wheel zoom/pan on Windows
+  // and 2-finger pinch-to-zoom + 2-finger pan on mobile without scrolling the page.
+  useEffect(() => {
+    const canvas = mainCanvasRef.current;
+    if (!canvas || !hasActiveSession) return;
+
+    const applyViewRange = (nextStart: number, nextEnd: number) => {
+      viewRangeRef.current = {
+        ...viewRangeRef.current,
+        start: nextStart,
+        end: nextEnd,
+      };
+      setViewStartSec(nextStart);
+      setViewEndSec(nextEnd);
+    };
+
+    const getCanvasTime = (clientX: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(40, rect.width - 40);
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / plotW));
+      const { start, end } = viewRangeRef.current;
+      return {
+        ratio,
+        plotW,
+        time: start + ratio * Math.max(0.01, end - start),
+      };
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const { start, end, duration } = viewRangeRef.current;
+      if (duration <= 0) return;
+      e.preventDefault();
+      setContextMenu(null);
+
+      const span = Math.max(0.05, end - start);
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        if (span >= duration - 0.005) return;
+        const deltaRaw = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        const shiftSec = (deltaRaw / 400) * span;
+        let nextStart = start + shiftSec;
+        let nextEnd = nextStart + span;
+        if (nextStart < 0) {
+          nextStart = 0;
+          nextEnd = Math.min(duration, span);
+        }
+        if (nextEnd > duration) {
+          nextEnd = duration;
+          nextStart = Math.max(0, duration - span);
+        }
+        applyViewRange(nextStart, nextEnd);
+      } else {
+        const { ratio, time: anchor } = getCanvasTime(e.clientX);
+        const factor = e.deltaY < 0 ? 0.78 : 1.28;
+        const minSpan = Math.min(0.15, duration);
+        const nextSpan = Math.max(minSpan, Math.min(duration, span * factor));
+        let nextStart = anchor - ratio * nextSpan;
+        let nextEnd = nextStart + nextSpan;
+        if (nextStart < 0) {
+          nextStart = 0;
+          nextEnd = Math.min(duration, nextSpan);
+        }
+        if (nextEnd > duration) {
+          nextEnd = duration;
+          nextStart = Math.max(0, duration - nextSpan);
+        }
+        applyViewRange(nextStart, nextEnd);
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        // Cancel any 1-finger selection drag initiated before the 2nd finger touched down
+        dragStateRef.current.active = false;
+        dragStateRef.current.moved = false;
+        dragModeRef.current = 'new';
+        setContextMenu(null);
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        pinchStateRef.current = { dist: Math.max(10, Math.hypot(dx, dy)), midX };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && pinchStateRef.current) {
+        e.preventDefault();
+        dragStateRef.current.active = false;
+        const { start, end, duration } = viewRangeRef.current;
+        if (duration <= 0) return;
+
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const curDist = Math.max(10, Math.hypot(dx, dy));
+        const curMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+
+        const prev = pinchStateRef.current;
+        const factor = Math.max(0.5, Math.min(2.0, prev.dist / curDist));
+        const curSpan = Math.max(0.05, end - start);
+        const minSpan = Math.min(0.15, duration);
+        const nextSpan = Math.max(minSpan, Math.min(duration, curSpan * factor));
+
+        const { ratio: prevRatio, plotW } = getCanvasTime(prev.midX);
+        const panPx = curMidX - prev.midX;
+        const anchorTime = start + prevRatio * curSpan;
+        const panSec = (panPx / plotW) * nextSpan;
+
+        let nextStart = anchorTime - prevRatio * nextSpan - panSec;
+        let nextEnd = nextStart + nextSpan;
+        if (nextStart < 0) {
+          nextStart = 0;
+          nextEnd = Math.min(duration, nextSpan);
+        }
+        if (nextEnd > duration) {
+          nextEnd = duration;
+          nextStart = Math.max(0, duration - nextSpan);
+        }
+
+        pinchStateRef.current = { dist: curDist, midX: curMidX };
+        applyViewRange(nextStart, nextEnd);
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        pinchStateRef.current = null;
+      }
+    };
+
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd);
+    canvas.addEventListener('touchcancel', onTouchEnd);
+
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('touchstart', onTouchStart);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('touchend', onTouchEnd);
+      canvas.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [hasActiveSession]);
+
+  const handleMainPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!session) return;
+    // Ignore right/middle click so the context menu preserves the active selection
+    if (e.button !== 0 || pinchStateRef.current) return;
+    if (contextMenu) setContextMenu(null);
+
+    const canvas = mainCanvasRef.current;
+    const t = clientXToTime(e.clientX);
+    let mode: 'new' | 'resize-start' | 'resize-end' = 'new';
+    let anchor = t;
+
+    if (canvas && normalizedSel) {
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(40, rect.width - 40);
+      const span = Math.max(0.01, viewEndSec - viewStartSec);
+      const startX = rect.left + ((normalizedSel.start - viewStartSec) / span) * plotW;
+      const endX = rect.left + ((normalizedSel.end - viewStartSec) / span) * plotW;
+      const distStart = Math.abs(e.clientX - startX);
+      const distEnd = Math.abs(e.clientX - endX);
+      if (distStart <= 14 && distStart <= distEnd) {
+        mode = 'resize-start';
+        anchor = normalizedSel.end;
+      } else if (distEnd <= 14) {
+        mode = 'resize-end';
+        anchor = normalizedSel.start;
+      }
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragModeRef.current = mode;
+    dragStateRef.current = { active: true, anchorSec: anchor, moved: mode !== 'new' };
+    if (mode === 'new') {
+      setPlayheadSec(t);
+    }
+  };
+
+  const handleMainPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pinchStateRef.current) {
+      dragStateRef.current.active = false;
+      return;
+    }
+    if (!dragStateRef.current.active || !session) return;
+    const t = clientXToTime(e.clientX);
+    if (dragModeRef.current === 'resize-start' || dragModeRef.current === 'resize-end') {
+      setSelStartSec(Math.min(dragStateRef.current.anchorSec, t));
+      setSelEndSec(Math.max(dragStateRef.current.anchorSec, t));
+      return;
+    }
+    if (Math.abs(t - dragStateRef.current.anchorSec) > 0.01) {
+      dragStateRef.current.moved = true;
+      setSelStartSec(dragStateRef.current.anchorSec);
+      setSelEndSec(t);
+    }
+  };
+
+  const handleMainPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragStateRef.current.active) return;
+    const { moved, anchorSec } = dragStateRef.current;
+    dragStateRef.current.active = false;
+    dragModeRef.current = 'new';
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (pinchStateRef.current) return;
+    if (!moved) {
+      setSelStartSec(null);
+      setSelEndSec(null);
+      setPlayheadSec(anchorSec);
+      if (isPlaying) {
+        void startPlaybackFrom(anchorSec);
+      }
+    }
+  };
+
+  const handleMainContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!session) return;
+    e.preventDefault();
+    const clickSec = clientXToTime(e.clientX);
+    const menuW = 248;
+    const menuH = 440;
+    const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
+    const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY));
+    setContextMenu({ x, y, clickSec });
+  };
+
+  // Real current peak dB readout
+  const peakReadoutDb = useMemo(() => {
+    if (!session) return null;
+    const peak = measurePeakAmplitude(session.buffer, normalizedSel?.start, normalizedSel?.end);
+    if (peak < 1e-6) return '-∞ dB';
+    return `${(20 * Math.log10(peak) + liveGainDb).toFixed(1)} dB`;
+  }, [session, normalizedSel, liveGainDb]);
+
+  const mp3SurroundBlocked = exportFormat === 'mp3' && exportChannels > 2;
+
+  return (
+    <section className="rounded-xl overflow-hidden border border-[#2B313A] bg-[#111315] text-slate-200 shadow-xl">
+      {/* Studio Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#1B1F24] border-b border-[#2B313A]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#0DF29E]/15 text-[#0DF29E]">
+            <AudioWaveform className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-display text-sm font-bold text-slate-100 whitespace-nowrap">
+                Audition
+              </span>
+              {session && (
+                <>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span className="text-xs text-slate-300 truncate max-w-[260px] sm:max-w-md font-mono">
+                    {session.item.name}
+                    {session.dirty ? ' *' : ''}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={busyAction !== null}
+            className="h-8 px-2.5 rounded-md bg-[#252A31] hover:bg-[#303741] text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
+          >
+            <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
+            Importer
+          </button>
+          {onOpenNetwork && (
+            <button
+              type="button"
+              onClick={onOpenNetwork}
+              className="h-8 px-2.5 rounded-md bg-[#252A31] hover:bg-[#303741] text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <Server className="w-3.5 h-3.5 text-[#0DF29E]" />
+              Serveurs LAN
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleSendToServer()}
+            disabled={!session || busyAction !== null}
+            className="h-8 px-2.5 rounded-md bg-[#252A31] hover:bg-[#303741] text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
+          >
+            <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+            Vers serveur
+          </button>
+          <button
+            type="button"
+            onClick={() => setConfirmOverwriteOpen(true)}
+            disabled={!session || busyAction !== null}
+            className="h-8 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
+          >
+            <Save className="w-3.5 h-3.5" />
+            Remplacer source
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExportDownload()}
+            disabled={!session || busyAction !== null || mp3SurroundBlocked}
+            className="h-8 px-2.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Exporter
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="audio/*,video/mp4"
+            onChange={(e) => void handleFileImport(e)}
+            className="hidden"
+          />
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="px-3.5 py-2 bg-rose-950/70 border-b border-rose-800/70 text-rose-200 text-xs flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="text-rose-300 hover:text-white text-xs font-semibold whitespace-nowrap"
+          >
+            Fermer
+          </button>
+        </div>
+      )}
+
+      {/* Main Studio Grid: Left Panels + Right Waveform Editor */}
+      <div className="grid grid-cols-1 lg:grid-cols-[292px_minmax(0,1fr)] min-h-[580px]">
+        {/* LEFT COLUMN */}
+        <aside className="bg-[#181B1F] border-b lg:border-b-0 lg:border-r border-[#2B313A] flex flex-col">
+          {/* Top-Left: Files */}
+          <div className="border-b border-[#2B313A]">
+            <div className="flex items-center justify-between px-3 py-2 border-b border-[#2B313A] bg-[#1D2126]">
+              <span className="text-xs font-semibold text-slate-100">Fichiers</span>
+              <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+                {filteredTracks.length}
+              </span>
+            </div>
+
+            <div className="p-2.5 space-y-2">
+              {/* Source filter segmented control */}
+              <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#111315] rounded-md">
+                {(
+                  [
+                    { id: 'all', label: 'Tous' },
+                    { id: 'device', label: 'Mobile / PC' },
+                    { id: 'server', label: 'Serveur' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setSourceFilter(f.id)}
+                    className={`py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors ${
+                      sourceFilter === f.id
+                        ? 'bg-[#2B313A] text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Search + Toolbar */}
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filtrer les pistes..."
+                    className="w-full h-7 pl-7 pr-2 rounded bg-[#111315] border border-[#2B313A] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#38BDF8]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Importer un audio"
+                  aria-label="Importer un audio"
+                  className="h-7 w-7 shrink-0 rounded bg-[#252A31] hover:bg-[#303741] flex items-center justify-center text-slate-300"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => session && setConfirmDeleteItem(session.item)}
+                  disabled={!session}
+                  title="Supprimer le fichier actif"
+                  aria-label="Supprimer le fichier actif"
+                  className="h-7 w-7 shrink-0 rounded bg-[#252A31] hover:bg-rose-900/60 flex items-center justify-center text-slate-300 hover:text-rose-300 disabled:opacity-35"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Compact File List */}
+              <div className="max-h-56 overflow-y-auto divide-y divide-[#23272D] bg-[#111315] rounded border border-[#23272D]">
+                {loadingServerList && sourceFilter === 'server' ? (
+                  <p className="p-3 text-xs text-slate-500 text-center">Chargement serveur…</p>
+                ) : filteredTracks.length === 0 ? (
+                  <p className="p-3 text-xs text-slate-500 text-center">
+                    Aucune piste audio disponible.
+                  </p>
+                ) : (
+                  filteredTracks.map((item) => {
+                    const active = session?.item.key === item.key;
+                    const isLoading = loadingTrackKey === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => void openTrackItem(item)}
+                        className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
+                          active
+                            ? 'bg-[#1D2D3A] text-[#38BDF8]'
+                            : 'hover:bg-[#1B1F24] text-slate-300'
+                        }`}
+                      >
+                        <AudioWaveform
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            active ? 'text-[#0DF29E]' : 'text-slate-500'
+                          }`}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-medium truncate">{item.name}</p>
+                          <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                            {isLoading
+                              ? 'Décodage…'
+                              : `${item.origin === 'server' ? 'Serveur' : 'Appareil'} · ${formatBytes(
+                                  item.size
+                                )}`}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom-Left: Effects & Gain | Conversion */}
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="flex items-center border-b border-[#2B313A] bg-[#1D2126]">
+              <button
+                type="button"
+                onClick={() => setBottomSideTab('effects')}
+                className={`flex-1 px-2.5 py-2 text-[11px] font-semibold whitespace-nowrap border-b-2 transition-colors ${
+                  bottomSideTab === 'effects'
+                    ? 'border-[#38BDF8] text-slate-100 bg-[#181B1F]'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Effets & Gain
+              </button>
+              <button
+                type="button"
+                onClick={() => setBottomSideTab('export')}
+                className={`flex-1 px-2.5 py-2 text-[11px] font-semibold whitespace-nowrap border-b-2 transition-colors ${
+                  bottomSideTab === 'export'
+                    ? 'border-[#38BDF8] text-slate-100 bg-[#181B1F]'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Conversion
+              </button>
+            </div>
+
+            <div className="p-3 overflow-y-auto flex-1 text-xs space-y-3">
+              {peakReadoutDb && bottomSideTab === 'effects' && (
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pb-2 border-b border-[#23272D]">
+                  <span className="font-sans">Niveau crête</span>
+                  <span className="text-[#0DF29E] tabular-nums">{peakReadoutDb}</span>
+                </div>
+              )}
+
+              {bottomSideTab === 'effects' && (
+                <div className="space-y-3">
+                  {/* Gain adjustment */}
+                  <div className="space-y-2 pb-3 border-b border-[#23272D]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                        <Sliders className="w-3.5 h-3.5 text-[#0DF29E]" />
+                        Gain (dB)
+                      </span>
+                      <span className="font-mono text-xs text-[#0DF29E] tabular-nums">
+                        {effectGainDb > 0 ? '+' : ''}
+                        {effectGainDb.toFixed(1)} dB
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-24}
+                      max={24}
+                      step={0.5}
+                      value={effectGainDb}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setEffectGainDb(v);
+                        setLiveGainDb(v);
+                      }}
+                      disabled={!session}
+                      className="w-full accent-[#0DF29E]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!session || Math.abs(effectGainDb) < 0.05}
+                      onClick={() => handleApplyGain(effectGainDb)}
+                      className="w-full h-8 rounded bg-[#0DF29E] hover:bg-[#09D88C] text-[#06130E] font-semibold text-xs disabled:opacity-35 transition-colors"
+                    >
+                      Appliquer le gain {normalizedSel ? '(sélection)' : '(piste)'}
+                    </button>
+                  </div>
+
+                  {/* Track Edit Actions */}
+                  <div className="space-y-1.5">
+                    <span className="font-semibold text-slate-300 block">Édition de piste</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!session || !normalizedSel}
+                        onClick={handleTrim}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-35"
+                      >
+                        <Scissors className="w-3 h-3" />
+                        Conserver
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!session || !normalizedSel}
+                        onClick={handleCutSelection}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-rose-900/60 text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-35"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Effacer zone
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!session || !normalizedSel}
+                        onClick={handleSilence}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 text-[11px] font-medium disabled:opacity-35"
+                      >
+                        Silence
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!session}
+                        onClick={handleReverse}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 text-[11px] font-medium disabled:opacity-35"
+                      >
+                        Inverser
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!session}
+                        onClick={() => handleFade('in')}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 text-[11px] font-medium disabled:opacity-35"
+                      >
+                        Fondu entrée
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!session}
+                        onClick={() => handleFade('out')}
+                        className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 text-[11px] font-medium disabled:opacity-35"
+                      >
+                        Fondu sortie
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {bottomSideTab === 'export' && (
+                <div className="space-y-3">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300">Format</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {EXPORT_FORMATS.map((fmt) => (
+                        <button
+                          key={fmt.id}
+                          type="button"
+                          onClick={() => {
+                            setExportFormat(fmt.id);
+                            if (fmt.id === 'mp3' && exportChannels > 2) setExportChannels(2);
+                          }}
+                          className={`h-8 rounded text-[11px] font-semibold transition-colors ${
+                            exportFormat === fmt.id
+                              ? 'bg-[#38BDF8] text-[#08121B]'
+                              : 'bg-[#252A31] text-slate-200 hover:bg-[#303741]'
+                          }`}
+                        >
+                          {fmt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </label>
+
+                  {(exportFormat === 'mp3' || exportFormat === 'mp4') && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        Débit (kbps)
+                      </span>
+                      <select
+                        value={exportBitrate}
+                        onChange={(e) => setExportBitrate(Number(e.target.value))}
+                        className="w-full h-8 rounded bg-[#111315] border border-[#2B313A] px-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#38BDF8]"
+                      >
+                        {BITRATE_OPTIONS.map((b) => (
+                          <option key={b} value={b}>
+                            {b} kbps{b === 320 ? ' (Qualité max)' : b === 192 ? ' (Standard)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {exportFormat === 'wav' && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        Profondeur WAV
+                      </span>
+                      <select
+                        value={exportWavDepth}
+                        onChange={(e) => setExportWavDepth(Number(e.target.value) as 16 | 24 | 32)}
+                        className="w-full h-8 rounded bg-[#111315] border border-[#2B313A] px-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#38BDF8]"
+                      >
+                        {WAV_DEPTH_OPTIONS.map((d) => (
+                          <option key={d.value} value={d.value}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300">
+                      Fréquence (Hz)
+                    </span>
+                    <select
+                      value={exportSampleRate}
+                      onChange={(e) => setExportSampleRate(Number(e.target.value))}
+                      className="w-full h-8 rounded bg-[#111315] border border-[#2B313A] px-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#38BDF8]"
+                    >
+                      {SAMPLE_RATE_OPTIONS.map((sr) => (
+                        <option key={sr.value} value={sr.value}>
+                          {sr.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300">Canaux</span>
+                    <select
+                      value={exportChannels}
+                      onChange={(e) => setExportChannels(Number(e.target.value))}
+                      className="w-full h-8 rounded bg-[#111315] border border-[#2B313A] px-2 text-xs text-slate-100 focus:outline-none focus:border-[#38BDF8]"
+                    >
+                      {CHANNEL_OPTIONS.map((ch) => (
+                        <option
+                          key={ch.value}
+                          value={ch.value}
+                          disabled={exportFormat === 'mp3' && ch.value > 2}
+                        >
+                          {ch.label}
+                          {exportFormat === 'mp3' && ch.value > 2 ? ' (non MP3)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {exportFormat === 'mp3' && exportSampleRate === 42000 && (
+                    <p className="text-[11px] text-amber-300 leading-4">
+                      Le format MP3 ajustera 42 000 Hz vers 44 100 Hz. Utilisez WAV ou FLAC pour
+                      conserver 42 000 Hz exact.
+                    </p>
+                  )}
+
+                  {!capabilities?.ffmpeg && exportFormat !== 'wav' && (
+                    <p className="text-[11px] text-amber-300 leading-4">
+                      Conversion {exportFormat.toUpperCase()} nécessite ffmpeg actif sur le serveur.
+                    </p>
+                  )}
+
+                  <div className="space-y-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={!session || busyAction !== null || mp3SurroundBlocked}
+                      onClick={() => setConfirmOverwriteOpen(true)}
+                      className="w-full h-9 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Remplacer le fichier source
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!session || busyAction !== null || mp3SurroundBlocked}
+                      onClick={() => void handleExportDownload()}
+                      className="w-full h-8 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Télécharger ({exportFormat.toUpperCase()})
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </aside>
+
+        {/* RIGHT COLUMN: WAVEFORM EDITOR */}
+        <div className="flex flex-col min-w-0 bg-[#111315]">
+
+          {/* Selection & Zoom Action Toolbar */}
+          {session && (
+            <div className="px-2.5 py-1.5 bg-[#1B1F24] border-b border-[#2B313A] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleSetSelBoundAtPlayhead('start')}
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 font-medium whitespace-nowrap"
+                  title="Fixer le début de la sélection au curseur"
+                >
+                  Début [
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSetSelBoundAtPlayhead('end')}
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 font-medium whitespace-nowrap"
+                  title="Fixer la fin de la sélection au curseur"
+                >
+                  ] Fin
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSelectAll}
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 font-medium whitespace-nowrap"
+                >
+                  Tout sél.
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={!session || session.undoStack.length === 0}
+                  title="Revenir en arrière (Ctrl+Z)"
+                  aria-label="Revenir en arrière"
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-100 font-medium inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-35 transition-colors"
+                >
+                  <Undo2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  <span>
+                    Revenir{session && session.undoStack.length > 0 ? ` (${session.undoStack.length})` : ''}
+                  </span>
+                </button>
+                {session && session.redoStack.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRedo}
+                    title="Rétablir (Ctrl+Y)"
+                    aria-label="Rétablir"
+                    className="h-7 w-7 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 inline-flex items-center justify-center"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {normalizedSel && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleClearSelection}
+                      className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-400 hover:text-white whitespace-nowrap"
+                    >
+                      Désél.
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCutSelection}
+                      className="h-7 px-2.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Effacer l’extrait
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleTrim}
+                      className="h-7 px-2.5 rounded bg-sky-600/90 hover:bg-sky-500 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Scissors className="w-3 h-3" />
+                      Conserver
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSilence}
+                      className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] text-slate-200 font-medium whitespace-nowrap"
+                    >
+                      Silence
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {normalizedSel ? (
+                  <span className="font-mono text-[#38BDF8] tabular-nums whitespace-nowrap">
+                    {formatTimecode(normalizedSel.start)} → {formatTimecode(normalizedSel.end)} ({formatTimecode(normalizedSel.end - normalizedSel.start)})
+                  </span>
+                ) : (
+                  <span className="text-slate-500 whitespace-nowrap">
+                    Glissez pour sélectionner · Molette / 2 doigts pour zoomer · Clic droit pour options
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Main Dual-Channel Waveform Viewport */}
+          <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] bg-[#050807]">
+            {session ? (
+              <>
+                <canvas
+                  ref={mainCanvasRef}
+                  onPointerDown={handleMainPointerDown}
+                  onPointerMove={handleMainPointerMove}
+                  onPointerUp={handleMainPointerUp}
+                  onContextMenu={handleMainContextMenu}
+                  aria-label="Éditeur de forme d’onde stéréo interactif"
+                  className="w-full h-full block cursor-crosshair touch-none select-none"
+                />
+
+                {/* Floating Audition Gain Widget */}
+                {showGainHud && (
+                  <div className="absolute top-8 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#181B1F]/92 border border-[#2E343C] shadow-lg backdrop-blur-sm">
+                    <Sliders className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                    <input
+                      type="range"
+                      min={-24}
+                      max={24}
+                      step={0.5}
+                      value={liveGainDb}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setLiveGainDb(v);
+                        setEffectGainDb(v);
+                      }}
+                      aria-label="Ajustement du gain en direct"
+                      className="w-24 sm:w-32 accent-[#0DF29E]"
+                    />
+                    <span className="font-mono text-xs font-semibold text-[#38BDF8] w-14 text-right tabular-nums">
+                      {liveGainDb >= 0 ? `+${liveGainDb.toFixed(1)}` : liveGainDb.toFixed(1)} dB
+                    </span>
+                    {Math.abs(liveGainDb) >= 0.05 && (
+                      <button
+                        type="button"
+                        onClick={() => handleApplyGain(liveGainDb)}
+                        title="Appliquer le gain à la piste"
+                        className="h-6 px-2 rounded bg-[#0DF29E] text-[#06130E] text-[10px] font-bold inline-flex items-center gap-1"
+                      >
+                        <Check className="w-3 h-3" />
+                        Appliquer
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowGainHud((v) => !v)}
+                  className="absolute bottom-2 left-2 px-2 py-1 rounded bg-[#181B1F]/80 border border-[#2E343C] text-[10px] text-slate-300 hover:text-white"
+                >
+                  {showGainHud ? 'Masquer Gain HUD' : 'Afficher Gain HUD'}
+                </button>
+              </>
+            ) : (
+              <div className="h-full min-h-[340px] flex flex-col items-center justify-center p-6 text-center space-y-4">
+                <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-[#0DF29E]/12 text-[#0DF29E] border border-[#0DF29E]/25">
+                  <AudioWaveform className="w-7 h-7" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="font-display text-lg font-bold text-slate-100">
+                    Studio audio prêt
+                  </h2>
+                  <p className="text-sm text-slate-400 max-w-md">
+                    Sélectionnez une piste depuis votre mobile, votre bibliothèque ou le serveur à
+                    gauche, ou importez un fichier MP3, MP4, WAV ou FLAC.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="h-9 px-4 rounded-md bg-[#0DF29E] hover:bg-[#09D88C] text-[#06130E] text-xs font-bold inline-flex items-center gap-2 transition-colors"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  Ouvrir un fichier audio
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Bottom Transport & Zoom Bar */}
+          <div className="px-3 py-2 bg-[#1B1F24] border-t border-[#2B313A] flex flex-wrap items-center justify-between gap-3">
+            {/* Big Cyan Timecode */}
+            <div className="font-mono text-lg font-semibold text-[#38BDF8] tabular-nums min-w-[104px]">
+              {formatTimecode(playheadSec)}
+            </div>
+
+            {/* Transport controls */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleStop}
+                disabled={!session}
+                aria-label="Arrêter"
+                className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-200 disabled:opacity-35"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+              <button
+                type="button"
+                onClick={handleTogglePlay}
+                disabled={!session}
+                aria-label={isPlaying ? 'Pause' : 'Lecture'}
+                className={`h-8 w-9 rounded flex items-center justify-center transition-colors disabled:opacity-35 ${
+                  isPlaying
+                    ? 'bg-[#38BDF8] text-[#08121B]'
+                    : 'bg-[#252A31] hover:bg-[#303741] text-white'
+                }`}
+              >
+                {isPlaying ? (
+                  <Pause className="w-4 h-4" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current" />
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={!session}
+                onClick={() => {
+                  setPlayheadSec(0);
+                  if (isPlaying) void startPlaybackFrom(0);
+                }}
+                aria-label="Retour au début"
+                className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!session}
+                onClick={() => {
+                  const next = Math.max(0, playheadSec - 5);
+                  setPlayheadSec(next);
+                  if (isPlaying) void startPlaybackFrom(next);
+                }}
+                aria-label="Reculer de 5 secondes"
+                className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
+              >
+                <Rewind className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!session}
+                onClick={() => {
+                  if (!session) return;
+                  const next = Math.min(session.buffer.duration, playheadSec + 5);
+                  setPlayheadSec(next);
+                  if (isPlaying) void startPlaybackFrom(next);
+                }}
+                aria-label="Avancer de 5 secondes"
+                className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
+              >
+                <FastForward className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!session}
+                onClick={() => {
+                  if (!session) return;
+                  setPlayheadSec(session.buffer.duration);
+                }}
+                aria-label="Aller à la fin"
+                className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoopEnabled((v) => !v)}
+                aria-label="Activer la boucle"
+                title="Lecture en boucle"
+                className={`h-8 w-8 rounded flex items-center justify-center transition-colors ${
+                  loopEnabled
+                    ? 'bg-[#0DF29E]/20 text-[#0DF29E]'
+                    : 'hover:bg-[#2B313A] text-slate-400'
+                }`}
+              >
+                <Repeat className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Volume & Zoom controls */}
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMuted((m) => !m)}
+                  aria-label={muted ? 'Activer le son' : 'Couper le son'}
+                  className="text-slate-400 hover:text-white"
+                >
+                  {muted || monitorVolume === 0 ? (
+                    <VolumeX className="w-4 h-4" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={muted ? 0 : monitorVolume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setMonitorVolume(v);
+                    if (v > 0 && muted) setMuted(false);
+                  }}
+                  aria-label="Volume d’écoute"
+                  className="w-16 sm:w-20 accent-[#38BDF8]"
+                />
+              </div>
+
+              <div className="flex items-center gap-0.5 pl-2 border-l border-[#2B313A]">
+                <button
+                  type="button"
+                  disabled={!session || viewEndSec - viewStartSec >= session.buffer.duration - 0.01}
+                  onClick={() => handlePan(-1)}
+                  title="Défiler à gauche"
+                  aria-label="Défiler à gauche"
+                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-30"
+                >
+                  <SkipBack className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!session}
+                  onClick={() => handleZoom(0.55)}
+                  title="Zoom avant (+)"
+                  aria-label="Zoom avant"
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] inline-flex items-center gap-1 text-[11px] font-medium text-slate-200 disabled:opacity-35"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Zoom</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!session}
+                  onClick={() => handleZoom(1.8)}
+                  title="Zoom arrière (-)"
+                  aria-label="Zoom arrière"
+                  className="h-7 px-2 rounded bg-[#252A31] hover:bg-[#303741] inline-flex items-center gap-1 text-[11px] font-medium text-slate-200 disabled:opacity-35"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Dézoom</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!session || viewEndSec - viewStartSec >= session.buffer.duration - 0.01}
+                  onClick={() => handlePan(1)}
+                  title="Défiler à droite"
+                  aria-label="Défiler à droite"
+                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-30"
+                >
+                  <SkipForward className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!session}
+                  onClick={handleZoomFit}
+                  title="Ajuster toute la piste"
+                  aria-label="Ajuster toute la piste"
+                  className="h-7 px-1.5 rounded hover:bg-[#2B313A] text-[10px] font-mono text-slate-300 disabled:opacity-35"
+                >
+                  Tout
+                </button>
+                <button
+                  type="button"
+                  disabled={!session || !normalizedSel}
+                  onClick={handleZoomSelection}
+                  title="Zoomer sur la sélection"
+                  aria-label="Zoomer sur la sélection"
+                  className="h-7 w-7 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Quiet Status Footer (Strictly Real Values) */}
+          <div className="px-3 py-1 bg-[#14171A] border-t border-[#23272D] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+            <span>{busyAction || statusText}</span>
+            {session ? (
+              <span className="tabular-nums">
+                {session.buffer.sampleRate} Hz ·{' '}
+                {session.probe?.bitDepth ? `${session.probe.bitDepth}-bit` : '32-bit (float)'} ·{' '}
+                {formatChannelLabel(session.buffer.numberOfChannels)} ·{' '}
+                {formatBytes(session.sourceBytes.byteLength)} ·{' '}
+                {formatTimecode(session.buffer.duration)}
+              </span>
+            ) : (
+              <span>{capabilities?.ffmpeg ? 'Moteur MP3 / MP4 / WAV / FLAC prêt' : 'Mode WAV local'}</span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Overwrite Source Confirmation Modal */}
+      {confirmOverwriteOpen && session && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-xl border border-[#2E343C] bg-[#181B1F] p-5 text-slate-100 shadow-2xl space-y-4">
+            <h3 className="font-display text-base font-bold">
+              Remplacer le fichier source sans copie ?
+            </h3>
+            <p className="text-xs leading-5 text-slate-300">
+              Le fichier{' '}
+              <strong className="font-mono text-white">{session.item.name}</strong> sera remplacé
+              directement par la version{' '}
+              <strong className="text-[#0DF29E] uppercase">{exportFormat}</strong> (
+              {exportFormat === 'mp3' || exportFormat === 'mp4'
+                ? `${exportBitrate} kbps · `
+                : exportFormat === 'wav'
+                ? `${exportWavDepth}-bit · `
+                : ''}
+              {exportSampleRate} Hz · {formatChannelLabel(exportChannels)}).
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmOverwriteOpen(false)}
+                className="h-9 px-3 rounded-md bg-[#252A31] hover:bg-[#303741] text-xs font-medium text-slate-200"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleReplaceSourceInPlace()}
+                className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+              >
+                Confirmer le remplacement
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete File Confirmation Modal */}
+      {confirmDeleteItem && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-xl border border-[#2E343C] bg-[#181B1F] p-5 text-slate-100 shadow-2xl space-y-4">
+            <h3 className="font-display text-base font-bold">Supprimer ce fichier audio ?</h3>
+            <p className="text-xs leading-5 text-slate-300">
+              <strong className="font-mono text-white">{confirmDeleteItem.name}</strong> sera
+              supprimé définitivement de{' '}
+              {confirmDeleteItem.origin === 'server' ? 'l’espace serveur' : 'votre bibliothèque'}.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteItem(null)}
+                className="h-9 px-3 rounded-md bg-[#252A31] hover:bg-[#303741] text-xs font-medium text-slate-200"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteFile()}
+                className="h-9 px-4 rounded-md bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white"
+              >
+                Supprimer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Waveform Right-Click Context Menu */}
+      {contextMenu && session && (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="Actions de la forme d’onde"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="fixed z-50 w-60 rounded-lg border border-[#2E343C] bg-[#181B1F]/98 py-1.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const t = contextMenu.clickSec;
+              setContextMenu(null);
+              if (isPlaying) {
+                stopPlaybackNode(true);
+              } else {
+                setPlayheadSec(t);
+                void startPlaybackFrom(t);
+              }
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              {isPlaying ? <Pause className="w-3.5 h-3.5 text-[#38BDF8]" /> : <Play className="w-3.5 h-3.5 text-[#0DF29E]" />}
+              {isPlaying ? 'Pause' : `Lire depuis ${formatTimecode(contextMenu.clickSec)}`}
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Espace</span>
+          </button>
+
+          <div className="my-1 border-t border-[#262C34]" />
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleCopySelection();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Copy className="w-3.5 h-3.5 text-slate-400" />
+              Copier l’extrait
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+C</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleCutToClipboard();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Scissors className="w-3.5 h-3.5 text-slate-400" />
+              Couper l’extrait
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+X</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!audioClipboard}
+            onClick={() => {
+              setContextMenu(null);
+              handlePasteAtPlayhead();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <ClipboardPaste className="w-3.5 h-3.5 text-[#0DF29E]" />
+              {audioClipboard
+                ? `Coller (${formatTimecode(audioClipboard.duration)})`
+                : 'Coller au curseur'}
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+V</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleCutSelection();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-200 text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+              Supprimer l’extrait
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Suppr</span>
+          </button>
+
+          <div className="my-1 border-t border-[#262C34]" />
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleTrim();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Crop className="w-3.5 h-3.5 text-slate-400" />
+              Conserver la sélection
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleSilence();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+              Silence
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null);
+              handleNormalize();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Sliders className="w-3.5 h-3.5 text-[#38BDF8]" />
+              Normaliser
+            </span>
+          </button>
+
+          <div className="my-1 border-t border-[#262C34]" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setContextMenu(null);
+              handleSelectAll();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] text-left"
+          >
+            <span>Tout sélectionner</span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+A</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!normalizedSel}
+            onClick={() => {
+              setContextMenu(null);
+              handleClearSelection();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span>Désélectionner</span>
+            <span className="text-[10px] text-slate-500 font-mono">Échap</span>
+          </button>
+
+          <div className="my-1 border-t border-[#262C34]" />
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={session.undoStack.length === 0}
+            onClick={() => {
+              setContextMenu(null);
+              handleUndo();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Undo2 className="w-3.5 h-3.5 text-slate-400" />
+              Revenir en arrière
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+Z</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={session.redoStack.length === 0}
+            onClick={() => {
+              setContextMenu(null);
+              handleRedo();
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#252A31] disabled:opacity-40 disabled:hover:bg-transparent text-left"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Redo2 className="w-3.5 h-3.5 text-slate-400" />
+              Rétablir
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">Ctrl+Y</span>
+          </button>
+
+          <div className="my-1 border-t border-[#262C34]" />
+
+          <div className="grid grid-cols-3 gap-1 px-2 pt-0.5">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                handleZoomAt(0.6, contextMenu.clickSec);
+              }}
+              className="h-7 rounded bg-[#22272E] hover:bg-[#2E353E] inline-flex items-center justify-center gap-1 text-[11px]"
+              title="Zoom avant"
+            >
+              <ZoomIn className="w-3 h-3" />+
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                handleZoomAt(1.6, contextMenu.clickSec);
+              }}
+              className="h-7 rounded bg-[#22272E] hover:bg-[#2E353E] inline-flex items-center justify-center gap-1 text-[11px]"
+              title="Zoom arrière"
+            >
+              <ZoomOut className="w-3 h-3" />-
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                if (normalizedSel) {
+                  handleZoomSelection();
+                } else {
+                  handleZoomFit();
+                }
+              }}
+              className="h-7 rounded bg-[#22272E] hover:bg-[#2E353E] inline-flex items-center justify-center gap-1 text-[11px]"
+              title={normalizedSel ? 'Zoom sur la sélection' : 'Afficher tout'}
+            >
+              <Maximize2 className="w-3 h-3" />
+              {normalizedSel ? 'Sél.' : 'Tout'}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

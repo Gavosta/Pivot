@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import { spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -962,6 +963,597 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Erreur vérification Nextcloud.',
       });
     }
+  });
+
+  // ============================================================================
+  // Audio Expertise Engine (ffmpeg / ffprobe + Confined Server Audio Library)
+  // ============================================================================
+  const AUDIO_ALLOWED_FORMATS = new Set(['mp3', 'mp4', 'wav', 'flac']);
+  const AUDIO_ALLOWED_BITRATES = new Set([64, 96, 128, 160, 192, 256, 320]);
+  const AUDIO_ALLOWED_SAMPLE_RATES = new Set([
+    16000, 22050, 32000, 42000, 44100, 48000, 88200, 96000,
+  ]);
+  const MP3_VALID_SAMPLE_RATES = [16000, 22050, 24000, 32000, 44100, 48000];
+  const AAC_VALID_SAMPLE_RATES = [
+    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
+  ];
+  const AUDIO_ALLOWED_CHANNELS = new Set([1, 2, 3, 6, 8]);
+  const AUDIO_ALLOWED_WAV_DEPTHS = new Set([16, 24, 32]);
+  const AUDIO_ALLOWED_EXTS = new Set([
+    '.mp3',
+    '.mp4',
+    '.m4a',
+    '.wav',
+    '.flac',
+    '.ogg',
+    '.opus',
+    '.aac',
+    '.aiff',
+    '.aif',
+    '.wma',
+    '.webm',
+  ]);
+  const AUDIO_MIME_BY_FORMAT: Record<string, string> = {
+    mp3: 'audio/mpeg',
+    mp4: 'audio/mp4',
+    m4a: 'audio/mp4',
+    wav: 'audio/wav',
+    flac: 'audio/flac',
+    ogg: 'audio/ogg',
+    opus: 'audio/opus',
+    aac: 'audio/aac',
+    aiff: 'audio/aiff',
+    aif: 'audio/aiff',
+    wma: 'audio/x-ms-wma',
+    webm: 'audio/webm',
+  };
+  const SERVER_AUDIO_DIR = path.resolve(__dirname, '.pivot-server-audio');
+  const SERVER_AUDIO_INDEX = path.join(SERVER_AUDIO_DIR, 'index.json');
+  const SERVER_AUDIO_ID_RE = /^[a-f0-9]{16,32}$/;
+
+  interface ServerAudioRecord {
+    id: string;
+    name: string;
+    storedFile: string;
+    size: number;
+    mimeType: string;
+    modifiedAt: number;
+    createdAt: number;
+  }
+
+  function ensureServerAudioDir(): void {
+    fs.mkdirSync(SERVER_AUDIO_DIR, { recursive: true });
+  }
+
+  function readServerAudioIndex(): ServerAudioRecord[] {
+    try {
+      ensureServerAudioDir();
+      if (!fs.existsSync(SERVER_AUDIO_INDEX)) return [];
+      const raw = JSON.parse(fs.readFileSync(SERVER_AUDIO_INDEX, 'utf8'));
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(
+        (item): item is ServerAudioRecord =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          SERVER_AUDIO_ID_RE.test(item.id) &&
+          typeof item.name === 'string' &&
+          typeof item.storedFile === 'string' &&
+          typeof item.size === 'number'
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  function writeServerAudioIndex(records: ServerAudioRecord[]): void {
+    ensureServerAudioDir();
+    fs.writeFileSync(SERVER_AUDIO_INDEX, JSON.stringify(records, null, 2), 'utf8');
+  }
+
+  function sanitizeAudioDisplayName(raw: string): string {
+    const base = path
+      .basename(String(raw || 'audio.wav'))
+      .replace(/[\x00-\x1f\x7f"\\/:*?<>|]/g, '_')
+      .trim();
+    return (base || 'audio.wav').slice(0, 180);
+  }
+
+  function resolveServerAudioPath(storedFile: string): string | null {
+    const clean = path.basename(storedFile);
+    const resolved = path.resolve(SERVER_AUDIO_DIR, clean);
+    if (!resolved.startsWith(SERVER_AUDIO_DIR + path.sep)) return null;
+    return resolved;
+  }
+
+  function runBinary(
+    bin: 'ffmpeg' | 'ffprobe',
+    args: string[],
+    timeoutMs = 120_000
+  ): Promise<{ code: number; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(bin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill('SIGKILL');
+          reject(new Error('Délai dépassé lors du traitement audio.'));
+        }
+      }, timeoutMs);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (stdout.length < 2_000_000) stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (stderr.length < 500_000) stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolve({ code: code ?? 1, stdout, stderr });
+        }
+      });
+    });
+  }
+
+  async function detectAudioBinary(bin: 'ffmpeg' | 'ffprobe'): Promise<boolean> {
+    try {
+      const res = await runBinary(bin, ['-version'], 5000);
+      return res.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function pickClosestRate(target: number, validRates: number[]): number {
+    let best = validRates[0];
+    let minDiff = Math.abs(target - best);
+    for (const r of validRates) {
+      const diff = Math.abs(target - r);
+      if (diff < minDiff) {
+        minDiff = diff;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  const audioRawParser = express.raw({
+    type: ['application/octet-stream', 'audio/*', 'video/mp4'],
+    limit: '100mb',
+  });
+
+  app.get('/api/audio/capabilities', async (_req: Request, res: Response) => {
+    const [ffmpeg, ffprobe] = await Promise.all([
+      detectAudioBinary('ffmpeg'),
+      detectAudioBinary('ffprobe'),
+    ]);
+    res.json({
+      ffmpeg,
+      ffprobe,
+      formats: ['mp3', 'mp4', 'wav', 'flac'],
+      bitrates: [64, 96, 128, 160, 192, 256, 320],
+      sampleRates: [16000, 22050, 32000, 42000, 44100, 48000, 88200, 96000],
+      channels: [1, 2, 3, 6, 8],
+    });
+  });
+
+  app.post('/api/audio/probe', audioRawParser, async (req: Request, res: Response) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Aucun flux audio reçu.' });
+      return;
+    }
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pivot-probe-'));
+    const inputPath = path.join(tmpDir, 'input.bin');
+    try {
+      await fs.promises.writeFile(inputPath, buf);
+      const out = await runBinary('ffprobe', [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        inputPath,
+      ]);
+      if (out.code !== 0) {
+        res.status(422).json({ error: 'Analyse audio impossible avec ffprobe.' });
+        return;
+      }
+      const parsed = JSON.parse(out.stdout) as {
+        format?: { format_name?: string; duration?: string; bit_rate?: string; size?: string };
+        streams?: Array<{
+          codec_type?: string;
+          codec_name?: string;
+          sample_rate?: string;
+          channels?: number;
+          channel_layout?: string;
+          bits_per_sample?: number;
+          bits_per_raw_sample?: string;
+          bit_rate?: string;
+          sample_fmt?: string;
+        }>;
+      };
+      const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+      if (!audioStream) {
+        res.status(422).json({ error: 'Aucune piste audio détectée dans ce fichier.' });
+        return;
+      }
+      const rawBitRate = Number(audioStream.bit_rate || parsed.format?.bit_rate || 0);
+      const bitDepth =
+        audioStream.bits_per_sample && audioStream.bits_per_sample > 0
+          ? audioStream.bits_per_sample
+          : Number(audioStream.bits_per_raw_sample || 0) ||
+            (audioStream.sample_fmt?.includes('flt') || audioStream.sample_fmt?.includes('f32')
+              ? 32
+              : audioStream.sample_fmt?.includes('s24')
+              ? 24
+              : audioStream.sample_fmt?.includes('s16')
+              ? 16
+              : null);
+      res.json({
+        formatName: parsed.format?.format_name || '',
+        codec: audioStream.codec_name || '',
+        sampleRate: Number(audioStream.sample_rate || 0) || null,
+        channels: audioStream.channels || null,
+        channelLayout: audioStream.channel_layout || '',
+        bitrateKbps: rawBitRate > 0 ? Math.round(rawBitRate / 1000) : null,
+        bitDepth,
+        sampleFormat: audioStream.sample_fmt || '',
+        duration: Number(parsed.format?.duration || 0) || null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de l’analyse audio.',
+      });
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  app.post('/api/audio/convert', audioRawParser, async (req: Request, res: Response) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Aucun fichier audio fourni.' });
+      return;
+    }
+
+    const format = String(req.query.format || 'mp3').toLowerCase();
+    if (!AUDIO_ALLOWED_FORMATS.has(format)) {
+      res.status(400).json({ error: 'Format non pris en charge (mp3, mp4, wav, flac).' });
+      return;
+    }
+
+    const reqBitrate = Number(req.query.bitrate || 192);
+    const bitrate = AUDIO_ALLOWED_BITRATES.has(reqBitrate) ? reqBitrate : 192;
+
+    const reqSampleRate = Number(req.query.sampleRate || 44100);
+    if (!AUDIO_ALLOWED_SAMPLE_RATES.has(reqSampleRate)) {
+      res.status(400).json({ error: 'Taux d’échantillonnage non pris en charge.' });
+      return;
+    }
+
+    const reqChannels = Number(req.query.channels || 2);
+    if (!AUDIO_ALLOWED_CHANNELS.has(reqChannels)) {
+      res.status(400).json({ error: 'Configuration de canaux non prise en charge.' });
+      return;
+    }
+
+    if (format === 'mp3' && reqChannels > 2) {
+      res.status(400).json({
+        error:
+          'Le format MP3 prend en charge Mono (1) ou Stéréo (2). Choisissez WAV, FLAC ou MP4 pour 2.1, 5.1 ou 7.1.',
+      });
+      return;
+    }
+
+    const reqWavDepth = Number(req.query.wavBitDepth || 24);
+    const wavBitDepth = AUDIO_ALLOWED_WAV_DEPTHS.has(reqWavDepth) ? reqWavDepth : 24;
+
+    const rawGainDb = Number(req.query.gainDb || 0);
+    const gainDb = Number.isFinite(rawGainDb) ? Math.max(-24, Math.min(24, rawGainDb)) : 0;
+
+    const rawTrimStart = req.query.trimStart !== undefined ? Number(req.query.trimStart) : null;
+    const rawTrimEnd = req.query.trimEnd !== undefined ? Number(req.query.trimEnd) : null;
+    const hasTrim =
+      rawTrimStart !== null &&
+      rawTrimEnd !== null &&
+      Number.isFinite(rawTrimStart) &&
+      Number.isFinite(rawTrimEnd) &&
+      rawTrimStart >= 0 &&
+      rawTrimEnd > rawTrimStart;
+
+    const rawFadeIn = Number(req.query.fadeInSec || 0);
+    const fadeInSec = Number.isFinite(rawFadeIn) ? Math.max(0, Math.min(30, rawFadeIn)) : 0;
+    const rawFadeOut = Number(req.query.fadeOutSec || 0);
+    const fadeOutSec = Number.isFinite(rawFadeOut) ? Math.max(0, Math.min(30, rawFadeOut)) : 0;
+    const rawFadeDuration = Number(req.query.duration || 0);
+    const trackDuration = Number.isFinite(rawFadeDuration) && rawFadeDuration > 0 ? rawFadeDuration : 0;
+
+    let actualSampleRate = reqSampleRate;
+    let audioNote = '';
+    if (format === 'mp3' && !MP3_VALID_SAMPLE_RATES.includes(reqSampleRate)) {
+      actualSampleRate = pickClosestRate(reqSampleRate, MP3_VALID_SAMPLE_RATES);
+      audioNote = `MP3 a ajusté ${reqSampleRate} Hz vers ${actualSampleRate} Hz (standard MPEG).`;
+    } else if (format === 'mp4' && !AAC_VALID_SAMPLE_RATES.includes(reqSampleRate)) {
+      actualSampleRate = pickClosestRate(reqSampleRate, AAC_VALID_SAMPLE_RATES);
+      audioNote = `AAC/MP4 a ajusté ${reqSampleRate} Hz vers ${actualSampleRate} Hz (standard AAC).`;
+    }
+
+    const baseName = sanitizeAudioDisplayName(String(req.query.filename || 'audio')).replace(
+      /\.[^.]+$/,
+      ''
+    );
+    const outputFileName = `${baseName || 'audio'}.${format}`;
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pivot-conv-'));
+    const inputPath = path.join(tmpDir, 'source.bin');
+    const outputPath = path.join(tmpDir, `output.${format}`);
+
+    try {
+      await fs.promises.writeFile(inputPath, buf);
+
+      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+      if (hasTrim) {
+        args.push('-ss', rawTrimStart!.toFixed(4), '-to', rawTrimEnd!.toFixed(4));
+      }
+      args.push('-i', inputPath, '-vn');
+
+      const filters: string[] = [];
+      if (Math.abs(gainDb) >= 0.01) {
+        filters.push(`volume=${gainDb.toFixed(2)}dB`);
+      }
+      if (fadeInSec > 0) {
+        filters.push(`afade=t=in:st=0:d=${fadeInSec.toFixed(3)}`);
+      }
+      if (fadeOutSec > 0 && trackDuration > 0) {
+        const effDuration = hasTrim ? rawTrimEnd! - rawTrimStart! : trackDuration;
+        if (effDuration > fadeOutSec) {
+          filters.push(
+            `afade=t=out:st=${(effDuration - fadeOutSec).toFixed(3)}:d=${fadeOutSec.toFixed(3)}`
+          );
+        }
+      }
+      if (reqChannels === 3) {
+        filters.push('aformat=channel_layouts=2.1');
+      } else if (reqChannels === 6) {
+        filters.push('aformat=channel_layouts=5.1');
+      } else if (reqChannels === 8) {
+        filters.push('aformat=channel_layouts=7.1');
+      }
+      if (filters.length > 0) {
+        args.push('-af', filters.join(','));
+      }
+
+      args.push('-ar', String(actualSampleRate), '-ac', String(reqChannels));
+
+      if (format === 'mp3') {
+        args.push('-c:a', 'libmp3lame', '-b:a', `${bitrate}k`);
+      } else if (format === 'mp4') {
+        args.push('-c:a', 'aac', '-b:a', `${bitrate}k`, '-movflags', '+faststart');
+      } else if (format === 'flac') {
+        args.push('-c:a', 'flac', '-compression_level', '6');
+      } else {
+        const pcmCodec =
+          wavBitDepth === 32 ? 'pcm_f32le' : wavBitDepth === 24 ? 'pcm_s24le' : 'pcm_s16le';
+        args.push('-c:a', pcmCodec);
+      }
+
+      args.push(outputPath);
+
+      const proc = await runBinary('ffmpeg', args);
+      if (proc.code !== 0 || !fs.existsSync(outputPath)) {
+        res.status(500).json({
+          error:
+            proc.stderr.trim().split('\n').slice(-1)[0] ||
+            'La conversion audio avec ffmpeg a échoué.',
+        });
+        return;
+      }
+
+      const outBytes = await fs.promises.readFile(outputPath);
+      res.setHeader('Content-Type', AUDIO_MIME_BY_FORMAT[format] || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${outputFileName.replace(/"/g, '_')}"`
+      );
+      res.setHeader('X-Actual-Sample-Rate', String(actualSampleRate));
+      res.setHeader('X-Output-Filename', encodeURIComponent(outputFileName));
+      if (audioNote) {
+        res.setHeader('X-Audio-Note', encodeURIComponent(audioNote));
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(outBytes);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de la conversion audio.',
+      });
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  app.get('/api/audio/server-files', (_req: Request, res: Response) => {
+    const records = readServerAudioIndex().filter((rec) => {
+      const target = resolveServerAudioPath(rec.storedFile);
+      return Boolean(target && fs.existsSync(target));
+    });
+    res.json({
+      files: records
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          size: r.size,
+          mimeType: r.mimeType,
+          createdAt: r.createdAt,
+          modifiedAt: r.modifiedAt,
+        }))
+        .sort((a, b) => b.modifiedAt - a.modifiedAt),
+    });
+  });
+
+  app.get('/api/audio/server-files/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SERVER_AUDIO_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Identifiant invalide.' });
+      return;
+    }
+    const rec = readServerAudioIndex().find((r) => r.id === id);
+    if (!rec) {
+      res.status(404).json({ error: 'Fichier introuvable sur le serveur.' });
+      return;
+    }
+    const resolved = resolveServerAudioPath(rec.storedFile);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Fichier manquant sur le disque serveur.' });
+      return;
+    }
+    res.setHeader('Content-Type', rec.mimeType || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(resolved);
+  });
+
+  app.post('/api/audio/server-files', audioRawParser, (req: Request, res: Response) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Fichier audio vide.' });
+      return;
+    }
+    const safeName = sanitizeAudioDisplayName(String(req.query.name || 'audio.mp3'));
+    const rawExt = path.extname(safeName).toLowerCase();
+    const ext = AUDIO_ALLOWED_EXTS.has(rawExt) ? rawExt : '.mp3';
+    const id = createHash('sha256')
+      .update(`${Date.now()}-${Math.random()}-${safeName}`)
+      .digest('hex')
+      .slice(0, 24);
+    const storedFile = `${id}${ext}`;
+    const resolved = resolveServerAudioPath(storedFile);
+    if (!resolved) {
+      res.status(400).json({ error: 'Chemin non autorisé.' });
+      return;
+    }
+    ensureServerAudioDir();
+    fs.writeFileSync(resolved, buf);
+    const now = Date.now();
+    const mimeKey = ext.slice(1);
+    const record: ServerAudioRecord = {
+      id,
+      name: safeName,
+      storedFile,
+      size: buf.length,
+      mimeType: AUDIO_MIME_BY_FORMAT[mimeKey] || 'audio/mpeg',
+      createdAt: now,
+      modifiedAt: now,
+    };
+    const records = readServerAudioIndex();
+    records.push(record);
+    writeServerAudioIndex(records);
+    res.status(201).json({
+      file: {
+        id: record.id,
+        name: record.name,
+        size: record.size,
+        mimeType: record.mimeType,
+        createdAt: record.createdAt,
+        modifiedAt: record.modifiedAt,
+      },
+    });
+  });
+
+  app.put('/api/audio/server-files/:id', audioRawParser, (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SERVER_AUDIO_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Identifiant invalide.' });
+      return;
+    }
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Contenu audio vide.' });
+      return;
+    }
+    const records = readServerAudioIndex();
+    const idx = records.findIndex((r) => r.id === id);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Fichier introuvable sur le serveur.' });
+      return;
+    }
+    const current = records[idx];
+    const nextName = req.query.name
+      ? sanitizeAudioDisplayName(String(req.query.name))
+      : current.name;
+    const rawExt = path.extname(nextName).toLowerCase();
+    const ext = AUDIO_ALLOWED_EXTS.has(rawExt) ? rawExt : path.extname(current.storedFile) || '.mp3';
+    const nextStoredFile = `${id}${ext}`;
+    const nextPath = resolveServerAudioPath(nextStoredFile);
+    const oldPath = resolveServerAudioPath(current.storedFile);
+    if (!nextPath) {
+      res.status(400).json({ error: 'Chemin non autorisé.' });
+      return;
+    }
+    ensureServerAudioDir();
+    fs.writeFileSync(nextPath, buf);
+    if (oldPath && oldPath !== nextPath && fs.existsSync(oldPath)) {
+      try {
+        fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    const updated: ServerAudioRecord = {
+      ...current,
+      name: nextName,
+      storedFile: nextStoredFile,
+      size: buf.length,
+      mimeType: AUDIO_MIME_BY_FORMAT[ext.slice(1)] || current.mimeType,
+      modifiedAt: Date.now(),
+    };
+    records[idx] = updated;
+    writeServerAudioIndex(records);
+    res.json({
+      file: {
+        id: updated.id,
+        name: updated.name,
+        size: updated.size,
+        mimeType: updated.mimeType,
+        createdAt: updated.createdAt,
+        modifiedAt: updated.modifiedAt,
+      },
+    });
+  });
+
+  app.delete('/api/audio/server-files/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SERVER_AUDIO_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Identifiant invalide.' });
+      return;
+    }
+    const records = readServerAudioIndex();
+    const target = records.find((r) => r.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Fichier introuvable sur le serveur.' });
+      return;
+    }
+    const resolved = resolveServerAudioPath(target.storedFile);
+    if (resolved && fs.existsSync(resolved)) {
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // Ignore unlink errors
+      }
+    }
+    writeServerAudioIndex(records.filter((r) => r.id !== id));
+    res.json({ deleted: true, id });
   });
 
   const httpServer = http.createServer(app);
