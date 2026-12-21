@@ -2589,10 +2589,31 @@ public class PivotDeviceSyncPlugin extends Plugin {
             call.reject("Nouveau nom requis.");
             return;
         }
-        String newName = newNameRaw
-            .replaceAll("[\\\\/:*?\\"<>|\\\\x00-\\\\x1f]+", " ")
-            .replaceAll("\\\\s+", " ")
-            .trim();
+        StringBuilder sb = new StringBuilder(newNameRaw.length());
+        boolean lastWasSpace = false;
+        for (int i = 0; i < newNameRaw.length(); i++) {
+            char ch = newNameRaw.charAt(i);
+            boolean invalid = ch < 32
+                || ch == '\\\\'
+                || ch == '/'
+                || ch == ':'
+                || ch == '*'
+                || ch == '?'
+                || ch == '"'
+                || ch == '<'
+                || ch == '>'
+                || ch == '|';
+            if (invalid || Character.isWhitespace(ch)) {
+                if (!lastWasSpace && sb.length() > 0) {
+                    sb.append(' ');
+                    lastWasSpace = true;
+                }
+            } else {
+                sb.append(ch);
+                lastWasSpace = false;
+            }
+        }
+        String newName = sb.toString().trim();
         while (newName.endsWith(".")) {
             newName = newName.substring(0, newName.length() - 1).trim();
         }
@@ -2601,11 +2622,18 @@ public class PivotDeviceSyncPlugin extends Plugin {
             return;
         }
         final String safeNewName = newName;
-        final String path = (rawPath != null && rawPath.startsWith("file://"))
-            ? Uri.parse(rawPath).getPath()
-            : rawPath;
         new Thread(() -> {
             try {
+                String path = rawPath;
+                if (rawPath != null && rawPath.startsWith("file://")) {
+                    try {
+                        String parsedPath = Uri.parse(rawPath).getPath();
+                        if (parsedPath != null && !parsedPath.isEmpty()) {
+                            path = parsedPath;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
                 Context ctx = getContext();
                 if (ctx == null) {
                     call.reject("Contexte Android indisponible pour renommer.");

@@ -530,6 +530,23 @@ export default function App() {
     useState<CloudAccount | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptInput, setPromptInput] = useState('');
+  const promptInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!promptDialog) return;
+    const t = window.setTimeout(() => {
+      try {
+        const el = promptInputRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          const len = el.value.length;
+          el.setSelectionRange?.(len, len);
+        }
+      } catch {
+        // Ignore focus errors on WebView
+      }
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [promptDialog]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Mobile device sync, multi-selection & installed apps state
@@ -2165,11 +2182,12 @@ export default function App() {
   };
 
   const handleRenameEntry = (entry: FileEntry) => {
-    setPromptInput(entry.name);
+    const currentName = entry.name || '';
+    setPromptInput(currentName);
     setPromptDialog({
       title: 'Renommer l’élément',
       placeholder: 'Nouveau nom',
-      initialValue: entry.name,
+      initialValue: currentName,
       confirmLabel: 'Renommer',
       onConfirm: async (val) => {
         const clean = val
@@ -12649,8 +12667,12 @@ export default function App() {
               className="space-y-4"
             >
               <input
+                ref={promptInputRef}
                 type="text"
-                autoFocus
+                enterKeyHint="done"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={promptInput}
                 onChange={(e) => setPromptInput(e.target.value)}
                 placeholder={promptDialog.placeholder}
@@ -12809,6 +12831,24 @@ export default function App() {
               <Server className="w-3.5 h-3.5 shrink-0" />
               <span>Serveur / Cloud</span>
             </button>
+            {(() => {
+              if (selectedIds.size !== 1) return null;
+              const singleEntry = files.find((f) => selectedIds.has(f.id));
+              if (!singleEntry || singleEntry.isSystem || singleEntry.trashed) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSelection();
+                    handleRenameEntry(singleEntry);
+                  }}
+                  className="col-span-2 sm:col-span-1 h-10 sm:h-9 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Pencil className="w-3.5 h-3.5 shrink-0" />
+                  <span>Renommer</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() => void handleDirectDelete(Array.from(selectedIds))}
@@ -12925,6 +12965,26 @@ export default function App() {
               <Server className="w-3.5 h-3.5 shrink-0" />
               <span>Serveur / Cloud</span>
             </button>
+            {(() => {
+              if (selectedDesktopPaths.size !== 1) return null;
+              const singleDesktopItem = sortedDesktopItems.find((i) =>
+                selectedDesktopPaths.has(i.path)
+              );
+              if (!singleDesktopItem) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSelection();
+                    handleRenameDesktopItem(singleDesktopItem);
+                  }}
+                  className="col-span-2 sm:col-span-1 h-10 sm:h-9 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Pencil className="w-3.5 h-3.5 shrink-0" />
+                  <span>Renommer</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() =>
@@ -13055,6 +13115,28 @@ export default function App() {
               <Server className="w-3.5 h-3.5 shrink-0" />
               <span>Serveur / Cloud</span>
             </button>
+            {(() => {
+              if (selectedMobileKeys.size !== 1 || mobileFolderState.safTreeUri) return null;
+              const singleMobileEntry = buildChosenMobileEntries()[0];
+              if (!singleMobileEntry) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSelection();
+                    handleRenameMobileFolderItem({
+                      name: singleMobileEntry.name || '',
+                      path: singleMobileEntry.devicePath,
+                      uri: singleMobileEntry.deviceUri,
+                    });
+                  }}
+                  className="col-span-2 sm:col-span-1 h-10 sm:h-9 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 active:scale-[0.98] text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+                >
+                  <Pencil className="w-3.5 h-3.5 shrink-0" />
+                  <span>Renommer</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() =>
