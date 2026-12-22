@@ -38,12 +38,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import type { FileEntry, NetworkConnection } from '../types/files';
 import {
   ROOT_IDS,
   formatBytes,
   getFileBlob,
   isHiddenIniFilename,
+  saveFileBytesToEntry,
   saveNewFile,
   updateFileBlob,
 } from '../services/fileStore';
@@ -62,7 +64,6 @@ import {
   deleteMobilePath,
   readDesktopFileBytes,
   readMobileFileBytes,
-  renameDesktopPath,
   writeDesktopFileBytes,
   writeMobileFileBytes,
 } from '../services/deviceSyncService';
@@ -120,6 +121,7 @@ export interface AuditionTabProps {
   onClearInitialEntry?: () => void;
   onNotify: (message: string) => void;
   onRefreshLibrary: () => Promise<void>;
+  onLibraryEntryUpdated?: (previousId: string, updated: FileEntry) => void;
   onDeleteLibraryFile: (entry: FileEntry) => Promise<void>;
   onImportToLibrary?: (files: File[]) => Promise<FileEntry | null>;
   onOpenNetwork?: () => void;
@@ -295,6 +297,7 @@ export function AuditionTab({
   onClearInitialEntry,
   onNotify,
   onRefreshLibrary,
+  onLibraryEntryUpdated,
   onDeleteLibraryFile,
   onImportToLibrary,
   onOpenNetwork,
@@ -1515,54 +1518,139 @@ export function AuditionTab({
           },
         };
       } else if (item.origin === 'library' && item.entry) {
-        let entry = item.entry;
-        if (entry.source === 'desktop-device' && entry.devicePath) {
-          let targetDiskPath = entry.devicePath;
-          if (out.filename !== entry.name) {
-            const sep = entry.devicePath.includes('\\') ? '\\' : '/';
-            const lastSep = Math.max(
-              entry.devicePath.lastIndexOf('/'),
-              entry.devicePath.lastIndexOf('\\')
-            );
-            const dir = lastSep >= 0 ? entry.devicePath.slice(0, lastSep) : '';
-            const nextDiskPath = dir ? `${dir}${sep}${out.filename}` : out.filename;
-            await renameDesktopPath(entry.devicePath, nextDiskPath);
-            targetDiskPath = nextDiskPath;
-            entry = { ...entry, devicePath: nextDiskPath };
-          }
-          await writeDesktopFileBytes(targetDiskPath, out.bytes);
-          await updateFileBlob(entry.id, out.bytes, out.filename, {
-            skipDeviceWrite: true,
-          }).catch(() => null);
-        } else if (entry.source === 'android-device' && entry.devicePath) {
-          const dir = entry.devicePath.replace(/\/[^/]+$/, '');
-          await writeMobileFileBytes({ dirPath: dir, name: out.filename, bytes: out.bytes });
-          if (out.filename !== entry.name) {
-            await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri }).catch(() => {});
-          }
-          entry = {
-            ...entry,
-            devicePath: `${dir}/${out.filename}`,
-          };
-          await updateFileBlob(entry.id, out.bytes, out.filename, {
-            skipDeviceWrite: true,
-          }).catch(() => null);
-        } else {
-          const updatedEntry = await updateFileBlob(entry.id, out.bytes, out.filename);
-          if (updatedEntry) {
-            entry = updatedEntry;
-          }
+        const originalEntry = item.entry;
+        const originalEntryId = originalEntry.id;
+        const originalName = originalEntry.name;
+        const originalDevicePath = originalEntry.devicePath;
+        const originalDeviceUri = originalEntry.deviceUri;
+        const isNativeAndroid = Capacitor.isNativePlatform();
+        const isDesktopSource =
+          (originalEntry.source === 'desktop-device' ||
+            originalEntry.id.startsWith('desktop-fs::')) &&
+          !isNativeAndroid &&
+          Boolean(originalDevicePath);
+        const isMobileSource =
+          (originalEntry.source === 'android-device' ||
+            originalEntry.id.startsWith('mobile-fs::')) &&
+          isNativeAndroid;
+        const nameChanged =
+          out.filename.toLowerCase() !== originalName.toLowerCase();
+
+        // Guard before writing so synthetic FS entries never fall through silently
+        if (
+          (originalEntry.id.startsWith('desktop-fs::') && !isDesktopSource) ||
+          (originalEntry.id.startsWith('mobile-fs::') && !isMobileSource)
+        ) {
+          throw new Error(
+            'Impossible d’écraser directement ce fichier externe depuis cet environnement.'
+          );
         }
-        nextItem = {
-          ...nextItem,
-          entry: {
-            ...entry,
+
+        let savedEntry: FileEntry = originalEntry;
+
+        if (isDesktopSource && originalDevicePath && nameChanged) {
+          // Write the converted file first, then remove the old file only after success
+          const sep = originalDevicePath.includes('\\') ? '\\' : '/';
+          const lastSep = Math.max(
+            originalDevicePath.lastIndexOf('/'),
+            originalDevicePath.lastIndexOf('\\')
+          );
+          const dir = lastSep >= 0 ? originalDevicePath.slice(0, lastSep) : '';
+          const nextDiskPath = dir ? `${dir}${sep}${out.filename}` : out.filename;
+          const targetEntry: FileEntry = {
+            ...originalEntry,
+            id: originalEntry.id.startsWith('desktop-fs::')
+              ? `desktop-fs::${nextDiskPath}`
+              : originalEntry.id,
+            name: out.filename,
+            mimeType: out.mimeType,
+            devicePath: nextDiskPath,
+          };
+          const saveRes = await saveFileBytesToEntry(targetEntry, out.bytes);
+          if (saveRes.saved === false) {
+            throw new Error(
+              saveRes.error || 'Le fichier source n’a pas pu être remplacé sur l’ordinateur.'
+            );
+          }
+          savedEntry = saveRes.entry;
+          if (nextDiskPath.toLowerCase() !== originalDevicePath.toLowerCase()) {
+            await deleteDesktopPath(originalDevicePath, false).catch(() => {});
+          }
+        } else if (isMobileSource && nameChanged && originalDevicePath) {
+          const dir = originalDevicePath.replace(/\/[^/]+$/, '');
+          const written = await writeMobileFileBytes({
+            dirPath: dir,
+            name: out.filename,
+            bytes: out.bytes,
+          });
+          if (written.needsAllFilesAccess) {
+            throw new Error(
+              'Autorisation « Accès à tous les fichiers » requise sur Android pour écraser ce fichier.'
+            );
+          }
+          if (written.saved === false || written.error) {
+            throw new Error(
+              written.error || 'Android n’a pas confirmé l’enregistrement du fichier audio.'
+            );
+          }
+          const savedPath = written.path || (dir ? `${dir}/${out.filename}` : out.filename);
+          const savedUri = written.uri || originalDeviceUri;
+          if (savedPath !== originalDevicePath) {
+            await deleteMobilePath({
+              path: originalDevicePath,
+              uri: originalDeviceUri,
+            }).catch(() => {});
+          }
+          savedEntry = {
+            ...originalEntry,
+            id: originalEntry.id.startsWith('mobile-fs::')
+              ? `mobile-fs::${savedPath}`
+              : originalEntry.id,
             name: out.filename,
             size: out.bytes.byteLength,
             mimeType: out.mimeType,
-            modifiedAt: Date.now(),
-          },
+            modifiedAt: written.modifiedAt || Date.now(),
+            devicePath: savedPath,
+            deviceUri: savedUri,
+          };
+          await updateFileBlob(originalEntry.id, out.bytes, out.filename, {
+            skipDeviceWrite: true,
+          }).catch(() => null);
+        } else {
+          const targetEntry: FileEntry = {
+            ...originalEntry,
+            name: out.filename,
+            mimeType: out.mimeType,
+          };
+          const saveRes = await saveFileBytesToEntry(targetEntry, out.bytes);
+          if (saveRes.needsAllFilesAccess) {
+            throw new Error(
+              'Autorisation « Accès à tous les fichiers » requise sur Android pour écraser ce fichier.'
+            );
+          }
+          if (saveRes.saved === false) {
+            throw new Error(
+              saveRes.error || 'Le fichier source n’a pas pu être remplacé.'
+            );
+          }
+          savedEntry = saveRes.entry;
+        }
+
+        savedEntry = {
+          ...savedEntry,
+          name: out.filename,
+          size: out.bytes.byteLength,
+          mimeType: out.mimeType,
+          modifiedAt: savedEntry.modifiedAt || Date.now(),
         };
+
+        nextItem = {
+          ...nextItem,
+          key: `library::${savedEntry.id}`,
+          id: savedEntry.id,
+          entry: savedEntry,
+        };
+        onLibraryEntryUpdated?.(originalEntryId, savedEntry);
         await onRefreshLibrary().catch(() => {});
       } else {
         // Local browser upload (no persistent handle): trigger download & replace session buffer
@@ -1626,6 +1714,7 @@ export function AuditionTab({
     buildOutputAudio,
     loadServerList,
     onRefreshLibrary,
+    onLibraryEntryUpdated,
     onNotify,
     activeFavoriteServer,
     serverSubPath,
@@ -3846,6 +3935,13 @@ export function AuditionTab({
                 : ''}
               {exportSampleRate} Hz · {formatChannelLabel(exportChannels)}).
             </p>
+            {session.item.origin === 'local-upload' && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-4 text-amber-200">
+                Ce fichier a été importé via le navigateur : pour des raisons de sécurité, le
+                navigateur ne peut pas écraser l’original sur votre disque. Le fichier modifié sera
+                téléchargé à la place.
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -3860,7 +3956,9 @@ export function AuditionTab({
                 onClick={() => void handleReplaceSourceInPlace()}
                 className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5"
               >
-                Confirmer le remplacement
+                {session.item.origin === 'local-upload'
+                  ? 'Télécharger la version modifiée'
+                  : 'Confirmer le remplacement'}
               </button>
             </div>
           </div>

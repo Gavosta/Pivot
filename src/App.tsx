@@ -11993,6 +11993,54 @@ export default function App() {
             onRefreshLibrary={async () => {
               await refreshData();
             }}
+            onLibraryEntryUpdated={(previousId, updated) => {
+              const normUpdatedPath = updated.devicePath?.replace(/\\/g, '/').toLowerCase();
+              setImportedDesktopAudio((previous) => {
+                let changed = false;
+                const next = previous.map((entry) => {
+                  const normEntryPath = entry.devicePath?.replace(/\\/g, '/').toLowerCase();
+                  const matches =
+                    entry.id === previousId ||
+                    entry.id === updated.id ||
+                    (Boolean(normUpdatedPath) && normEntryPath === normUpdatedPath);
+                  if (!matches) return entry;
+                  changed = true;
+                  return { ...entry, ...updated };
+                });
+                return changed ? next : previous;
+              });
+              const currentDrive = desktopDriveStateRef.current;
+              if (currentDrive && updated.devicePath) {
+                const normDir = currentDrive.currentPath
+                  .replace(/\\/g, '/')
+                  .replace(/\/+$/, '')
+                  .toLowerCase();
+                const normFile = updated.devicePath.replace(/\\/g, '/').toLowerCase();
+                const lastSlash = normFile.lastIndexOf('/');
+                const parentDir = lastSlash >= 0 ? normFile.slice(0, lastSlash) : '';
+                if (normDir && parentDir === normDir) {
+                  const refreshPath = currentDrive.currentPath;
+                  void listDesktopDirectory(refreshPath)
+                    .then((listing) => {
+                      setDesktopDriveState((prev) =>
+                        prev &&
+                        prev.currentPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() ===
+                          normDir
+                          ? {
+                              ...prev,
+                              currentPath: listing.path,
+                              parentPath: listing.parentPath,
+                              items: listing.items,
+                              loading: false,
+                              error: null,
+                            }
+                          : prev
+                      );
+                    })
+                    .catch(() => {});
+                }
+              }
+            }}
             onDeleteLibraryFile={async (entry) => {
               await permanentlyDeleteMultipleFiles([entry.id], { syncToDevice: true });
               await refreshData();

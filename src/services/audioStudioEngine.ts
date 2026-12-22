@@ -110,11 +110,41 @@ export function createAudioContext(): AudioContext {
   return new Ctx();
 }
 
+export function createMemoryAudioBuffer(
+  numberOfChannels: number,
+  length: number,
+  sampleRate: number
+): AudioBuffer {
+  const ch = Math.max(1, Math.round(numberOfChannels));
+  const len = Math.max(1, Math.round(length));
+  const sr = Math.max(3000, Math.min(768000, Math.round(sampleRate)));
+  if (typeof AudioBuffer === 'function') {
+    try {
+      return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr });
+    } catch {
+      // Fallback for older WebViews
+    }
+  }
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext;
+  return new OfflineCtx(ch, 1, sr).createBuffer(ch, len, sr);
+}
+
 export async function decodeAudioBytes(bytes: Uint8Array): Promise<AudioBuffer> {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext;
+  if (OfflineCtx) {
+    const offline = new OfflineCtx(1, 1, 44100);
+    return offline.decodeAudioData(copy);
+  }
   const ctx = createAudioContext();
   try {
-    const copy = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(copy).set(bytes);
     return await ctx.decodeAudioData(copy);
   } finally {
     void ctx.close().catch(() => {});
@@ -122,12 +152,14 @@ export async function decodeAudioBytes(bytes: Uint8Array): Promise<AudioBuffer> 
 }
 
 export function cloneAudioBuffer(source: AudioBuffer): AudioBuffer {
-  const ctx = createAudioContext();
-  const cloned = ctx.createBuffer(source.numberOfChannels, source.length, source.sampleRate);
+  const cloned = createMemoryAudioBuffer(
+    source.numberOfChannels,
+    source.length,
+    source.sampleRate
+  );
   for (let ch = 0; ch < source.numberOfChannels; ch += 1) {
     cloned.getChannelData(ch).set(source.getChannelData(ch));
   }
-  void ctx.close().catch(() => {});
   return cloned;
 }
 
@@ -269,12 +301,10 @@ export function trimBufferToRange(
 ): AudioBuffer {
   const { start, end } = getSampleRange(source, startSec, endSec);
   const nextLen = Math.max(1, end - start);
-  const ctx = createAudioContext();
-  const out = ctx.createBuffer(source.numberOfChannels, nextLen, source.sampleRate);
+  const out = createMemoryAudioBuffer(source.numberOfChannels, nextLen, source.sampleRate);
   for (let ch = 0; ch < source.numberOfChannels; ch += 1) {
     out.getChannelData(ch).set(source.getChannelData(ch).subarray(start, end));
   }
-  void ctx.close().catch(() => {});
   return out;
 }
 
@@ -289,15 +319,13 @@ export function cutBufferRange(
   if (nextLen <= 0) {
     throw new Error('Impossible de supprimer la totalité de la piste.');
   }
-  const ctx = createAudioContext();
-  const out = ctx.createBuffer(source.numberOfChannels, nextLen, source.sampleRate);
+  const out = createMemoryAudioBuffer(source.numberOfChannels, nextLen, source.sampleRate);
   for (let ch = 0; ch < source.numberOfChannels; ch += 1) {
     const src = source.getChannelData(ch);
     const dst = out.getChannelData(ch);
     dst.set(src.subarray(0, start), 0);
     dst.set(src.subarray(end), start);
   }
-  void ctx.close().catch(() => {});
   return out;
 }
 
@@ -323,8 +351,7 @@ export function insertBufferAt(
   const nextLen = target.length + clipFrames;
   const outChannels = target.numberOfChannels;
 
-  const ctx = createAudioContext();
-  const out = ctx.createBuffer(outChannels, nextLen, sampleRate);
+  const out = createMemoryAudioBuffer(outChannels, nextLen, sampleRate);
 
   for (let ch = 0; ch < outChannels; ch += 1) {
     const tgtData = target.getChannelData(ch);
@@ -349,7 +376,6 @@ export function insertBufferAt(
     dst.set(tgtData.subarray(insertFrame), insertFrame + clipFrames);
   }
 
-  void ctx.close().catch(() => {});
   return out;
 }
 

@@ -789,12 +789,12 @@ export async function writeDesktopFileBytes(
     headers: { 'Content-Type': 'application/octet-stream' },
     body,
   });
-  const json = (await res.json()) as {
+  const json = (await res.json().catch(() => ({}))) as {
     saved?: boolean;
     elevated?: boolean;
     error?: string;
   };
-  if (!res.ok || json.error) {
+  if (!res.ok || json.error || json.saved === false) {
     throw new Error(json.error || 'Impossible d’enregistrer le fichier sur le disque.');
   }
   return { elevated: Boolean(json.elevated) };
@@ -1409,14 +1409,26 @@ export async function writeMobileFileBytes(params: {
   dirPath: string;
   name: string;
   bytes: Uint8Array;
-}): Promise<{ path: string; uri: string; size: number; modifiedAt: number }> {
+  uri?: string;
+  overwriteOnly?: boolean;
+}): Promise<{
+  saved?: boolean;
+  path: string;
+  uri: string;
+  size: number;
+  modifiedAt: number;
+  needsAllFilesAccess?: boolean;
+  error?: string;
+}> {
   const cleanDir = params.dirPath.replace(/\/+$/, '');
   const fullPath = cleanDir ? `${cleanDir}/${params.name}` : undefined;
   return PivotDeviceSync.writeDeviceFile({
     path: fullPath,
+    uri: params.uri,
     folder: cleanDir || 'Documents/Pivot',
     name: params.name,
     dataBase64: uint8ToBase64(params.bytes),
+    overwriteOnly: params.overwriteOnly,
   });
 }
 

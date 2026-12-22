@@ -30,10 +30,26 @@ function snapSampleRate(target: number, allowed: number[]): number {
   return best;
 }
 
-function createAudioCtxForBuffer(): AudioContext {
-  const AudioCtx =
-    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  return new AudioCtx();
+function allocateMemoryAudioBuffer(
+  numberOfChannels: number,
+  length: number,
+  sampleRate: number
+): AudioBuffer {
+  const ch = Math.max(1, Math.round(numberOfChannels));
+  const len = Math.max(1, Math.round(length));
+  const sr = Math.max(3000, Math.min(768000, Math.round(sampleRate)));
+  if (typeof AudioBuffer === 'function') {
+    try {
+      return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr });
+    } catch {
+      // Fallback for older WebViews
+    }
+  }
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext;
+  return new OfflineCtx(ch, 1, sr).createBuffer(ch, len, sr);
 }
 
 /**
@@ -55,8 +71,7 @@ export function resampleAndRemixBuffer(
 
   const ratio = source.sampleRate / outSr;
   const outLength = Math.max(1, Math.round(source.length / ratio));
-  const ctx = createAudioCtxForBuffer();
-  const out = ctx.createBuffer(outCh, outLength, outSr);
+  const out = allocateMemoryAudioBuffer(outCh, outLength, outSr);
 
   const srcChCount = source.numberOfChannels;
   const srcChannels: Float32Array[] = [];
@@ -103,7 +118,6 @@ export function resampleAndRemixBuffer(
     }
   }
 
-  void ctx.close().catch(() => {});
   return out;
 }
 
