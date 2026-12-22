@@ -336,6 +336,18 @@ async function writeToFolderSyncHandle(
   return res.ok;
 }
 
+export async function writeFileToSyncRootRelativePath(
+  syncRootId: string,
+  relativePath: string,
+  bytes: Uint8Array
+): Promise<{ ok: boolean; error?: string }> {
+  const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', syncRootId);
+  if (!syncRoot?.handle) {
+    return { ok: false, error: 'Dossier synchronisé introuvable.' };
+  }
+  return writeToFolderSyncHandleDetailed(syncRoot.handle, relativePath, bytes);
+}
+
 async function deleteFromFolderSyncHandle(
   rootHandle: FileSystemDirectoryHandle,
   relativePath: string
