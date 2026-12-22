@@ -1130,7 +1130,7 @@ async function startServer() {
 
   const audioRawParser = express.raw({
     type: ['application/octet-stream', 'audio/*', 'video/mp4'],
-    limit: '100mb',
+    limit: '300mb',
   });
 
   app.get('/api/audio/capabilities', async (_req: Request, res: Response) => {
@@ -1364,9 +1364,14 @@ async function startServer() {
 
       const outBytes = await fs.promises.readFile(outputPath);
       res.setHeader('Content-Type', AUDIO_MIME_BY_FORMAT[format] || 'application/octet-stream');
+      const asciiFallback = outputFileName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^\x20-\x7E]/g, '_')
+        .replace(/["\\]/g, '_');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${outputFileName.replace(/"/g, '_')}"`
+        `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(outputFileName)}`
       );
       res.setHeader('X-Actual-Sample-Rate', String(actualSampleRate));
       res.setHeader('X-Output-Filename', encodeURIComponent(outputFileName));

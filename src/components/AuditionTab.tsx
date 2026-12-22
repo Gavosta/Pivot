@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   HardDrive,
+  Loader2,
   Maximize2,
   Pause,
   Play,
@@ -61,6 +62,7 @@ import {
   deleteMobilePath,
   readDesktopFileBytes,
   readMobileFileBytes,
+  renameDesktopPath,
   writeDesktopFileBytes,
   writeMobileFileBytes,
 } from '../services/deviceSyncService';
@@ -105,7 +107,7 @@ import {
 } from '../services/audioStudioEngine';
 import {
   encodeFlacLocally,
-  encodeMp3Locally,
+  encodeMp3LocallyAsync,
   encodeMp4AacLocally,
   resampleAndRemixBuffer,
 } from '../services/clientAudioEncoders';
@@ -318,6 +320,7 @@ export function AuditionTab({
   const [localImports, setLocalImports] = useState<UnifiedTrackItem[]>([]);
   const [loadingTrackKey, setLoadingTrackKey] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyProgress, setBusyProgress] = useState<number | null>(null);
   const [statusText, setStatusText] = useState('Arrêté');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -360,6 +363,13 @@ export function AuditionTab({
   // Refs
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const waveformContainerRef = useRef<HTMLDivElement | null>(null);
+  const overviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overviewDragRef = useRef<{
+    mode: 'pan' | 'resize-start' | 'resize-end';
+    startX: number;
+    initStart: number;
+    initEnd: number;
+  } | null>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1322,8 +1332,16 @@ export function AuditionTab({
 
     if (capabilities?.ffmpeg) {
       try {
+        // Use 16-bit PCM WAV for lossy targets (half payload size, much faster upload)
+        // and 24/32-bit for lossless targets.
+        const tempWavDepth: 16 | 24 | 32 =
+          exportFormat === 'wav' && exportWavDepth === 32
+            ? 32
+            : exportFormat === 'wav' || exportFormat === 'flac'
+            ? 24
+            : 16;
         const inputBytes = needsBakedWav
-          ? encodeAudioBufferToWav(preparedBuffer, 32)
+          ? encodeAudioBufferToWav(preparedBuffer, tempWavDepth)
           : session.sourceBytes;
         const converted = await convertAudioOnServer({
           sourceBytes: inputBytes,
@@ -1349,13 +1367,15 @@ export function AuditionTab({
       }
     }
 
-    // Full local / offline conversion (works inside standalone Android APKs & without backend)
+    // Full local / offline conversion (works inside standalone Android APKs & Windows Electron)
     if (exportFormat === 'mp3') {
-      const encoded = encodeMp3Locally(
+      setBusyProgress(0);
+      const encoded = await encodeMp3LocallyAsync(
         preparedBuffer,
         exportBitrate,
         exportSampleRate,
-        exportChannels
+        exportChannels,
+        (pct) => setBusyProgress(pct)
       );
       return {
         bytes: encoded.bytes,
@@ -1435,44 +1455,44 @@ export function AuditionTab({
       setStatusText('Erreur');
     } finally {
       setBusyAction(null);
+      setBusyProgress(null);
     }
   }, [session, buildOutputAudio, onNotify]);
 
   // Replace the source file IN PLACE (NO duplicate copy!)
   const handleReplaceSourceInPlace = useCallback(async () => {
     if (!session) return;
+    stopPlaybackNode(false);
     setConfirmOverwriteOpen(false);
     setBusyAction('Remplacement du fichier source…');
+    setBusyProgress(null);
     setErrorMsg(null);
     setStatusText('Enregistrement…');
+    // Yield a frame so the progress overlay paints immediately before encoding starts
+    await new Promise<void>((resolve) => setTimeout(resolve, 16));
+
     try {
       const out = await buildOutputAudio();
       const item = session.item;
+      let nextItem: UnifiedTrackItem = {
+        ...item,
+        name: out.filename,
+        size: out.bytes.byteLength,
+        mimeType: out.mimeType,
+        modifiedAt: Date.now(),
+      };
 
       if (item.origin === 'server' && item.serverFile) {
         const updated = await replaceServerAudioFile(item.serverFile.id, out.filename, out.bytes);
         await loadServerList();
-        const refreshedItem: UnifiedTrackItem = {
-          ...item,
+        nextItem = {
+          ...nextItem,
           name: updated.name,
           size: updated.size,
           mimeType: updated.mimeType,
           modifiedAt: updated.modifiedAt,
           serverFile: updated,
         };
-        const [buffer, probe] = await Promise.all([
-          decodeAudioBytes(out.bytes),
-          probeAudioBytesOnServer(out.bytes),
-        ]);
-        setSession({
-          item: refreshedItem,
-          sourceBytes: out.bytes,
-          buffer,
-          undoStack: [],
-          redoStack: [],
-          probe,
-          dirty: false,
-        });
       } else if (item.origin === 'remote-server' && item.remoteRef) {
         const { connection, item: remoteItem, subPath } = item.remoteRef;
         await uploadWifiLanFile(connection, subPath, out.filename, out.bytes, out.mimeType);
@@ -1482,112 +1502,127 @@ export function AuditionTab({
         if (activeFavoriteServer?.id === connection.id && serverSubPath === subPath) {
           await loadRemoteServerFolder(connection, subPath);
         }
-        const [buffer, probe] = await Promise.all([
-          decodeAudioBytes(out.bytes),
-          probeAudioBytesOnServer(out.bytes),
-        ]);
-        setSession({
-          item: {
-            ...item,
-            name: out.filename,
-            size: out.bytes.byteLength,
-            mimeType: out.mimeType,
-            modifiedAt: Date.now(),
-            remoteRef: {
-              connection,
-              subPath,
-              item: {
-                ...remoteItem,
-                name: out.filename,
-                size: out.bytes.byteLength,
-              },
+        nextItem = {
+          ...nextItem,
+          remoteRef: {
+            connection,
+            subPath,
+            item: {
+              ...remoteItem,
+              name: out.filename,
+              size: out.bytes.byteLength,
             },
           },
-          sourceBytes: out.bytes,
-          buffer,
-          undoStack: [],
-          redoStack: [],
-          probe,
-          dirty: false,
-        });
+        };
       } else if (item.origin === 'library' && item.entry) {
-        const entry = item.entry;
+        let entry = item.entry;
         if (entry.source === 'desktop-device' && entry.devicePath) {
-          await writeDesktopFileBytes(entry.devicePath, out.bytes);
-          await updateFileBlob(entry.id, out.bytes, out.filename).catch(() => null);
+          let targetDiskPath = entry.devicePath;
+          if (out.filename !== entry.name) {
+            const sep = entry.devicePath.includes('\\') ? '\\' : '/';
+            const lastSep = Math.max(
+              entry.devicePath.lastIndexOf('/'),
+              entry.devicePath.lastIndexOf('\\')
+            );
+            const dir = lastSep >= 0 ? entry.devicePath.slice(0, lastSep) : '';
+            const nextDiskPath = dir ? `${dir}${sep}${out.filename}` : out.filename;
+            await renameDesktopPath(entry.devicePath, nextDiskPath);
+            targetDiskPath = nextDiskPath;
+            entry = { ...entry, devicePath: nextDiskPath };
+          }
+          await writeDesktopFileBytes(targetDiskPath, out.bytes);
+          await updateFileBlob(entry.id, out.bytes, out.filename, {
+            skipDeviceWrite: true,
+          }).catch(() => null);
         } else if (entry.source === 'android-device' && entry.devicePath) {
           const dir = entry.devicePath.replace(/\/[^/]+$/, '');
           await writeMobileFileBytes({ dirPath: dir, name: out.filename, bytes: out.bytes });
           if (out.filename !== entry.name) {
             await deleteMobilePath({ path: entry.devicePath, uri: entry.deviceUri }).catch(() => {});
           }
-          await updateFileBlob(entry.id, out.bytes, out.filename).catch(() => null);
+          entry = {
+            ...entry,
+            devicePath: `${dir}/${out.filename}`,
+          };
+          await updateFileBlob(entry.id, out.bytes, out.filename, {
+            skipDeviceWrite: true,
+          }).catch(() => null);
         } else {
-          await updateFileBlob(entry.id, out.bytes, out.filename);
+          const updatedEntry = await updateFileBlob(entry.id, out.bytes, out.filename);
+          if (updatedEntry) {
+            entry = updatedEntry;
+          }
         }
-        await onRefreshLibrary();
-        const [buffer, probe] = await Promise.all([
-          decodeAudioBytes(out.bytes),
-          probeAudioBytesOnServer(out.bytes),
-        ]);
-        setSession({
-          item: {
-            ...item,
+        nextItem = {
+          ...nextItem,
+          entry: {
+            ...entry,
             name: out.filename,
             size: out.bytes.byteLength,
             mimeType: out.mimeType,
             modifiedAt: Date.now(),
           },
-          sourceBytes: out.bytes,
-          buffer,
-          undoStack: [],
-          redoStack: [],
-          probe,
-          dirty: false,
-        });
+        };
+        await onRefreshLibrary().catch(() => {});
       } else {
         // Local browser upload (no persistent handle): trigger download & replace session buffer
         triggerBrowserDownload(out.bytes, out.filename, out.mimeType);
-        const [buffer, probe] = await Promise.all([
+        nextItem = {
+          ...nextItem,
+          rawBytes: out.bytes,
+        };
+        setLocalImports((prev) => prev.map((x) => (x.key === item.key ? nextItem : x)));
+      }
+
+      // Re-decode & probe in a guarded block so a probe hiccup never falsely reports a failed save
+      let nextBuffer =
+        Math.abs(liveGainDb) >= 0.05
+          ? applyGainToBuffer(session.buffer, liveGainDb)
+          : session.buffer;
+      let nextProbe = session.probe;
+      try {
+        const [decoded, probed] = await Promise.all([
           decodeAudioBytes(out.bytes),
           probeAudioBytesOnServer(out.bytes),
         ]);
-        const updatedItem: UnifiedTrackItem = {
-          ...item,
-          name: out.filename,
-          size: out.bytes.byteLength,
-          mimeType: out.mimeType,
-          modifiedAt: Date.now(),
-          rawBytes: out.bytes,
-        };
-        setLocalImports((prev) => prev.map((x) => (x.key === item.key ? updatedItem : x)));
-        setSession({
-          item: updatedItem,
-          sourceBytes: out.bytes,
-          buffer,
-          undoStack: [],
-          redoStack: [],
-          probe,
-          dirty: false,
-        });
+        nextBuffer = decoded;
+        nextProbe = probed;
+      } catch {
+        // Keep current prepared buffer in memory; file is already saved
       }
+
+      setSession({
+        item: nextItem,
+        sourceBytes: out.bytes,
+        buffer: nextBuffer,
+        undoStack: [],
+        redoStack: [],
+        probe: nextProbe,
+        dirty: false,
+      });
 
       setLiveGainDb(0);
       setEffectGainDb(0);
       setStatusText('Enregistré');
-      onNotify(
-        out.note
-          ? `Fichier source remplacé : ${out.filename} (${out.note})`
-          : `Fichier source remplacé sans copie : ${out.filename}`
-      );
+      const successMsg = out.note
+        ? `Fichier source remplacé : ${out.filename} (${out.note})`
+        : item.origin === 'local-upload'
+        ? `Fichier modifié téléchargé : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
+        : `Fichier source remplacé sans copie : ${out.filename}`;
+      onNotify(successMsg);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erreur lors du remplacement du fichier.');
+      const msg = err instanceof Error ? err.message : 'Erreur lors du remplacement du fichier.';
+      setErrorMsg(msg);
       setStatusText('Erreur');
+      onNotify(`Échec du remplacement : ${msg}`);
     } finally {
       setBusyAction(null);
+      setBusyProgress(null);
     }
   }, [
     session,
+    liveGainDb,
+    stopPlaybackNode,
     buildOutputAudio,
     loadServerList,
     onRefreshLibrary,
@@ -1663,6 +1698,7 @@ export function AuditionTab({
       setStatusText('Erreur');
     } finally {
       setBusyAction(null);
+      setBusyProgress(null);
     }
   }, [
     session,
@@ -2138,6 +2174,123 @@ export function AuditionTab({
     }
   }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb, canvasSizeTick]);
 
+  // Draw Full-Track Overview Navigation Minimap (Adobe Audition style)
+  useEffect(() => {
+    const canvas = overviewCanvasRef.current;
+    if (!canvas || !session) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const buf = session.buffer;
+    const dur = Math.max(0.01, buf.duration);
+    const isStereo = buf.numberOfChannels >= 2;
+    const laneCount = isStereo ? 2 : 1;
+    const railH = 6;
+    const plotH = Math.max(24, h - railH);
+    const laneH = plotH / laneCount;
+    const gainScale = Math.pow(10, liveGainDb / 20);
+
+    // Background
+    ctx.fillStyle = '#050807';
+    ctx.fillRect(0, 0, w, h);
+
+    // Draw full-track waveform peaks
+    for (let lane = 0; lane < laneCount; lane += 1) {
+      const laneTop = lane * laneH;
+      const laneMid = laneTop + laneH / 2;
+      const maxAmpPx = laneH * 0.44;
+      const peaks = computeChannelPeaks(buf, lane, 0, dur, w);
+
+      // Subtle center line
+      ctx.strokeStyle = 'rgba(62, 232, 160, 0.2)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, Math.round(laneMid) + 0.5);
+      ctx.lineTo(w, Math.round(laneMid) + 0.5);
+      ctx.stroke();
+
+      ctx.fillStyle = '#3EE8A0';
+      for (let x = 0; x < w; x += 1) {
+        const mn = Math.max(-1, Math.min(1, peaks.min[x] * gainScale));
+        const mx = Math.max(-1, Math.min(1, peaks.max[x] * gainScale));
+        const y0 = laneMid - mx * maxAmpPx;
+        const y1 = laneMid - mn * maxAmpPx;
+        const barH = Math.max(1, y1 - y0);
+        ctx.fillRect(x, y0, 1, barH);
+      }
+    }
+
+    // Active selection overlay in overview
+    if (normalizedSel) {
+      const sx0 = Math.max(0, (normalizedSel.start / dur) * w);
+      const sx1 = Math.min(w, (normalizedSel.end / dur) * w);
+      if (sx1 > sx0) {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+        ctx.fillRect(sx0, 0, Math.max(2, sx1 - sx0), plotH);
+      }
+    }
+
+    // Viewport bracket window [viewStartSec, viewEndSec]
+    const rawX0 = (viewStartSec / dur) * w;
+    const rawX1 = (viewEndSec / dur) * w;
+    const minBoxW = 18;
+    let bx0 = Math.max(0, Math.min(w - minBoxW, rawX0));
+    let bx1 = Math.max(bx0 + minBoxW, Math.min(w, rawX1));
+    if (rawX1 - rawX0 >= w - 1) {
+      bx0 = 0;
+      bx1 = w;
+    }
+
+    // Darken areas outside visible viewport
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+    if (bx0 > 0) ctx.fillRect(0, 0, bx0, plotH);
+    if (bx1 < w) ctx.fillRect(bx1, 0, w - bx1, plotH);
+
+    // Bottom rail track background
+    ctx.fillStyle = '#181B1F';
+    ctx.fillRect(0, plotH, w, railH);
+
+    // Bottom connecting bar of the viewport bracket
+    ctx.fillStyle = '#6B7280';
+    ctx.fillRect(bx0, plotH + 1, bx1 - bx0, railH - 2);
+
+    // Subtle border around viewport window
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx0 + 0.5, 0.5, Math.max(1, bx1 - bx0 - 1), plotH - 1);
+
+    // Left & right draggable handle pills (matching Adobe Audition look)
+    const drawHandle = (hx: number) => {
+      const hw = 7;
+      const clampedX = Math.max(0, Math.min(w - hw, hx - hw / 2));
+      ctx.fillStyle = '#9CA3AF';
+      ctx.beginPath();
+      ctx.roundRect(clampedX, 1, hw, plotH - 2, 3);
+      ctx.fill();
+      ctx.fillStyle = '#1F2937';
+      ctx.fillRect(clampedX + 2.5, 6, 1, Math.max(4, plotH - 12));
+      ctx.fillRect(clampedX + 4.5, 6, 1, Math.max(4, plotH - 12));
+    };
+    drawHandle(bx0);
+    drawHandle(bx1);
+
+    // Red vertical playhead line across the whole track
+    const phX = Math.max(1, Math.min(w - 1, (playheadSec / dur) * w));
+    ctx.strokeStyle = '#EF4444';
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    ctx.moveTo(phX, 0);
+    ctx.lineTo(phX, plotH);
+    ctx.stroke();
+  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb, canvasSizeTick]);
+
   // Waveform mouse/touch selection handlers
   const clientXToTime = useCallback(
     (clientX: number): number => {
@@ -2374,6 +2527,130 @@ export function AuditionTab({
     }
   };
 
+  const handleMainDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!session || e.button !== 0) return;
+    e.preventDefault();
+    const dur = session.buffer.duration;
+    setSelStartSec(0);
+    setSelEndSec(dur);
+    setStatusText('Piste sélectionnée');
+    onNotify(`Piste complète sélectionnée (0:00.000 → ${formatTimecode(dur)}).`);
+  };
+
+  // Overview Navigation Bar pointer handlers (pan & resize window to reach both song extremities)
+  const handleOverviewPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!session || e.button !== 0) return;
+    const canvas = overviewCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, rect.width);
+    const dur = Math.max(0.01, session.buffer.duration);
+    const localX = Math.max(0, Math.min(w, e.clientX - rect.left));
+    const bx0 = (viewStartSec / dur) * w;
+    const bx1 = (viewEndSec / dur) * w;
+    const handleHit = 16;
+
+    let mode: 'pan' | 'resize-start' | 'resize-end' = 'pan';
+    let initStart = viewStartSec;
+    let initEnd = viewEndSec;
+
+    if (Math.abs(localX - bx0) <= handleHit && localX <= (bx0 + bx1) / 2) {
+      mode = 'resize-start';
+    } else if (Math.abs(localX - bx1) <= handleHit) {
+      mode = 'resize-end';
+    } else if (localX < bx0 || localX > bx1) {
+      // Jump window centered on click position
+      const span = Math.max(Math.min(0.15, dur), viewEndSec - viewStartSec);
+      const clickSec = (localX / w) * dur;
+      let nextStart = clickSec - span / 2;
+      let nextEnd = nextStart + span;
+      if (nextStart < 0) {
+        nextStart = 0;
+        nextEnd = Math.min(dur, span);
+      }
+      if (nextEnd > dur) {
+        nextEnd = dur;
+        nextStart = Math.max(0, dur - span);
+      }
+      setViewStartSec(nextStart);
+      setViewEndSec(nextEnd);
+      initStart = nextStart;
+      initEnd = nextEnd;
+      mode = 'pan';
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    overviewDragRef.current = { mode, startX: e.clientX, initStart, initEnd };
+  };
+
+  const handleOverviewPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = overviewDragRef.current;
+    const canvas = overviewCanvasRef.current;
+    if (!drag || !canvas || !session) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, rect.width);
+    const dur = Math.max(0.01, session.buffer.duration);
+    const minSpan = Math.min(0.15, dur);
+    const deltaSec = ((e.clientX - drag.startX) / w) * dur;
+
+    if (drag.mode === 'pan') {
+      const span = Math.max(minSpan, drag.initEnd - drag.initStart);
+      let nextStart = drag.initStart + deltaSec;
+      let nextEnd = nextStart + span;
+      if (nextStart < 0) {
+        nextStart = 0;
+        nextEnd = Math.min(dur, span);
+      }
+      if (nextEnd > dur) {
+        nextEnd = dur;
+        nextStart = Math.max(0, dur - span);
+      }
+      setViewStartSec(nextStart);
+      setViewEndSec(nextEnd);
+    } else if (drag.mode === 'resize-start') {
+      const nextStart = Math.max(0, Math.min(drag.initEnd - minSpan, drag.initStart + deltaSec));
+      setViewStartSec(nextStart);
+    } else {
+      const nextEnd = Math.min(dur, Math.max(drag.initStart + minSpan, drag.initEnd + deltaSec));
+      setViewEndSec(nextEnd);
+    }
+  };
+
+  const handleOverviewPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!overviewDragRef.current) return;
+    overviewDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleOverviewWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!session) return;
+    const canvas = overviewCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const anchorSec = ratio * session.buffer.duration;
+    handleZoomAt(e.deltaY < 0 ? 0.78 : 1.28, anchorSec);
+  };
+
+  const handleJumpToStart = useCallback(() => {
+    if (!session) return;
+    const span = Math.max(0.15, viewEndSec - viewStartSec);
+    setViewStartSec(0);
+    setViewEndSec(Math.min(session.buffer.duration, span));
+  }, [session, viewStartSec, viewEndSec]);
+
+  const handleJumpToEnd = useCallback(() => {
+    if (!session) return;
+    const dur = session.buffer.duration;
+    const span = Math.max(0.15, viewEndSec - viewStartSec);
+    setViewEndSec(dur);
+    setViewStartSec(Math.max(0, dur - span));
+  }, [session, viewStartSec, viewEndSec]);
+
   const handleMainContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session) return;
     e.preventDefault();
@@ -2411,9 +2688,22 @@ export function AuditionTab({
               {session && (
                 <>
                   <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-xs text-slate-300 truncate max-w-[260px] sm:max-w-md font-mono">
+                  <span className="text-xs text-slate-300 truncate max-w-[220px] sm:max-w-md font-mono">
                     {session.item.name}
                     {session.dirty ? ' *' : ''}
+                  </span>
+                  <span
+                    className={`hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap ${
+                      statusText === 'Erreur'
+                        ? 'bg-rose-900/60 text-rose-200'
+                        : statusText === 'Enregistré' || statusText === 'Copie créée'
+                        ? 'bg-emerald-900/60 text-emerald-200'
+                        : statusText === 'Modifié'
+                        ? 'bg-amber-900/60 text-amber-200'
+                        : 'bg-[#252A31] text-slate-300'
+                    }`}
+                  >
+                    {statusText}
                   </span>
                 </>
               )}
@@ -3320,10 +3610,46 @@ export function AuditionTab({
                   </span>
                 ) : (
                   <span className="text-slate-500 whitespace-nowrap">
-                    Glissez pour sélectionner · Molette / 2 doigts pour zoomer · Clic droit pour options
+                    Glissez pour sélectionner · Double-clic pour tout sélectionner · Molette / 2 doigts pour zoomer
                   </span>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Adobe Audition-style Overview Navigation Bar */}
+          {session && (
+            <div className="shrink-0 bg-[#0B0E11] border-b border-[#2B313A] px-1.5 py-1 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleJumpToStart}
+                title="Aller au tout début (0:00)"
+                aria-label="Aller au début de la chanson"
+                className="h-11 w-6 shrink-0 rounded bg-[#181B1F] hover:bg-[#252A31] border border-[#2B313A] flex items-center justify-center text-slate-300 hover:text-white transition-colors"
+              >
+                <SkipBack className="w-3 h-3" />
+              </button>
+              <canvas
+                ref={overviewCanvasRef}
+                onPointerDown={handleOverviewPointerDown}
+                onPointerMove={handleOverviewPointerMove}
+                onPointerUp={handleOverviewPointerUp}
+                onPointerCancel={handleOverviewPointerUp}
+                onWheel={handleOverviewWheel}
+                onDoubleClick={handleZoomFit}
+                title="Glissez la fenêtre pour naviguer · Poignées pour zoomer · Double-clic pour tout afficher"
+                aria-label="Barre de navigation globale de la piste audio"
+                className="flex-1 min-w-0 h-11 rounded border border-[#232830] block cursor-grab active:cursor-grabbing touch-none select-none"
+              />
+              <button
+                type="button"
+                onClick={handleJumpToEnd}
+                title="Aller à la toute fin de la chanson"
+                aria-label="Aller à la fin de la chanson"
+                className="h-11 w-6 shrink-0 rounded bg-[#181B1F] hover:bg-[#252A31] border border-[#2B313A] flex items-center justify-center text-slate-300 hover:text-white transition-colors"
+              >
+                <SkipForward className="w-3 h-3" />
+              </button>
             </div>
           )}
 
@@ -3339,10 +3665,37 @@ export function AuditionTab({
                   onPointerDown={handleMainPointerDown}
                   onPointerMove={handleMainPointerMove}
                   onPointerUp={handleMainPointerUp}
+                  onDoubleClick={handleMainDoubleClick}
                   onContextMenu={handleMainContextMenu}
                   aria-label="Éditeur de forme d’onde stéréo interactif"
                   className="w-full h-full block cursor-crosshair touch-none select-none"
                 />
+                {busyAction && (
+                  <div className="absolute inset-0 z-30 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+                    <div className="w-full max-w-xs rounded-xl border border-[#2E343C] bg-[#181B1F] px-5 py-4 shadow-2xl space-y-3 text-center">
+                      <div className="flex items-center justify-center gap-2 text-slate-100 text-sm font-semibold">
+                        <Loader2 className="w-4 h-4 text-[#0DF29E] animate-spin shrink-0" />
+                        <span>{busyAction}</span>
+                      </div>
+                      {busyProgress !== null && (
+                        <div className="space-y-1.5">
+                          <div className="h-1.5 w-full rounded-full bg-[#252A31] overflow-hidden">
+                            <div
+                              className="h-full bg-[#0DF29E] transition-all duration-150"
+                              style={{ width: `${Math.max(4, busyProgress)}%` }}
+                            />
+                          </div>
+                          <p className="text-[11px] font-mono text-slate-300 tabular-nums">
+                            {busyProgress}%
+                          </p>
+                        </div>
+                      )}
+                      <p className="text-[11px] text-slate-400">
+                        Veuillez patienter pendant l’enregistrement du fichier audio…
+                      </p>
+                    </div>
+                  </div>
+                )}
               </>
             ) : (
               <div className="h-full min-h-[300px] lg:min-h-0 flex flex-col items-center justify-center p-6 text-center space-y-4">
@@ -3503,8 +3856,9 @@ export function AuditionTab({
               </button>
               <button
                 type="button"
+                disabled={busyAction !== null || mp3SurroundBlocked}
                 onClick={() => void handleReplaceSourceInPlace()}
-                className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+                className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5"
               >
                 Confirmer le remplacement
               </button>

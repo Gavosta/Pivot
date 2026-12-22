@@ -171,6 +171,73 @@ export function encodeMp3Locally(
   };
 }
 
+/**
+ * Non-blocking pure-JS local MP3 encoder that yields periodically to the event loop
+ * so Electron / mobile UI stays responsive and displays live progress.
+ */
+export async function encodeMp3LocallyAsync(
+  source: AudioBuffer,
+  bitrateKbps: number,
+  targetSampleRate: number,
+  targetChannels: number,
+  onProgress?: (percent: number) => void
+): Promise<LocalEncodedResult> {
+  const safeChannels = Math.min(2, Math.max(1, targetChannels));
+  const actualRate = snapSampleRate(targetSampleRate || source.sampleRate, VALID_MP3_RATES);
+  const prepared = resampleAndRemixBuffer(source, actualRate, safeChannels);
+
+  const encoder = new Mp3EncoderCtor(safeChannels, actualRate, bitrateKbps || 192);
+  const blockSize = 1152;
+  const left = floatToInt16(prepared.getChannelData(0));
+  const right = safeChannels === 2 ? floatToInt16(prepared.getChannelData(1)) : undefined;
+  const chunks: Uint8Array[] = [];
+  const totalSamples = Math.max(1, left.length);
+
+  let blocksSinceYield = 0;
+  for (let i = 0; i < left.length; i += blockSize) {
+    const lChunk = left.subarray(i, i + blockSize);
+    const mp3buf =
+      safeChannels === 2 && right
+        ? encoder.encodeBuffer(lChunk, right.subarray(i, i + blockSize))
+        : encoder.encodeBuffer(lChunk);
+    if (mp3buf.length > 0) chunks.push(new Uint8Array(mp3buf));
+
+    blocksSinceYield += 1;
+    if (blocksSinceYield >= 32) {
+      blocksSinceYield = 0;
+      onProgress?.(Math.min(99, Math.round((i / totalSamples) * 100)));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+  const flushed = encoder.flush();
+  if (flushed.length > 0) chunks.push(new Uint8Array(flushed));
+  onProgress?.(100);
+
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.byteLength;
+  const bytes = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+
+  const notes: string[] = [];
+  if (actualRate !== targetSampleRate) {
+    notes.push(`${targetSampleRate} Hz → ${actualRate} Hz`);
+  }
+  if (targetChannels > 2) {
+    notes.push('MP3 limité à 2 canaux (stéréo)');
+  }
+
+  return {
+    bytes,
+    mimeType: 'audio/mpeg',
+    actualSampleRate: actualRate,
+    note: notes.length > 0 ? notes.join(' · ') : null,
+  };
+}
+
 // ---------- Pure-TS RFC 9639 Lossless FLAC Encoder ----------
 
 const FLAC_CRC8_TABLE = new Uint8Array(256);

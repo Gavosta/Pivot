@@ -913,7 +913,8 @@ export async function saveNewFile(params: {
 export async function updateFileBlob(
   id: string,
   data: Uint8Array,
-  newName?: string
+  newName?: string,
+  options?: { skipDeviceWrite?: boolean }
 ): Promise<FileEntry | null> {
   const target = await idbGetOne<FileEntry>('files', id);
   if (!target) return null;
@@ -926,7 +927,7 @@ export async function updateFileBlob(
     modifiedAt: Date.now(),
   };
 
-  if (Capacitor.isNativePlatform()) {
+  if (!options?.skipDeviceWrite && Capacitor.isNativePlatform()) {
     try {
       const written = await PivotDeviceSync.writeDeviceFile({
         path: target.devicePath,
@@ -946,7 +947,7 @@ export async function updateFileBlob(
     } catch {
       // Ignore if native permission declined
     }
-  } else if (target.source === 'desktop-device' && target.devicePath) {
+  } else if (!options?.skipDeviceWrite && target.source === 'desktop-device' && target.devicePath) {
     try {
       let targetDiskPath = target.devicePath;
       if (newName && newName !== target.name) {
