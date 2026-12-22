@@ -6052,7 +6052,11 @@ export default function App() {
   ]);
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
+    <div
+      className={`min-h-[100dvh] bg-[#F8FAFC] text-slate-900 flex flex-col ${
+        activeTab === 'audition' ? 'lg:h-[100dvh] lg:overflow-hidden' : ''
+      }`}
+    >
       <div
         aria-hidden="true"
         className="fixed top-0 inset-x-0 h-[env(safe-area-inset-top,0px)] bg-[#F8FAFC]/95 backdrop-blur-md z-30 pointer-events-none"
@@ -6157,7 +6161,7 @@ export default function App() {
 
       {updateCheckResult?.hasUpdate && (
         <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2.5">
-          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="w-full flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <DownloadCloud className="w-4 h-4 text-emerald-700 shrink-0" />
               <p className="text-xs sm:text-sm font-medium text-emerald-950 truncate">
@@ -6182,10 +6186,8 @@ export default function App() {
       {/* Primary navigation */}
       <nav className="sticky top-[env(safe-area-inset-top,0px)] z-20 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div
-          className={`mx-auto grid ${
+          className={`w-full grid ${
             isElectronDesktop() ? 'grid-cols-6' : 'grid-cols-3 md:grid-cols-6'
-          } ${
-            isElectronDesktop() ? 'max-w-7xl' : 'max-w-6xl'
           }`}
         >
           {(
@@ -6255,19 +6257,17 @@ export default function App() {
 
       {/* Main Content Area */}
       <main
-        className={`flex-1 w-full mx-auto px-4 sm:px-6 py-5 ${
-          selectedIds.size > 0 ||
-          selectedDesktopPaths.size > 0 ||
-          selectedMobileKeys.size > 0
-            ? 'pb-44 sm:pb-28'
-            : 'pb-20'
-        } ${
+        className={
           activeTab === 'audition'
-            ? 'max-w-[1440px]'
-            : isElectronDesktop()
-            ? 'max-w-7xl'
-            : 'max-w-6xl'
-        }`}
+            ? 'flex-1 w-full min-h-0 flex flex-col p-0'
+            : `flex-1 w-full px-3 sm:px-5 lg:px-6 py-4 sm:py-5 ${
+                selectedIds.size > 0 ||
+                selectedDesktopPaths.size > 0 ||
+                selectedMobileKeys.size > 0
+                  ? 'pb-44 sm:pb-28'
+                  : 'pb-20'
+              }`
+        }
       >
         {loading ? (
           <div className="py-16 text-center text-sm text-slate-500">

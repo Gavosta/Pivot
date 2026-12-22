@@ -355,8 +355,11 @@ export function AuditionTab({
     clickSec: number;
   } | null>(null);
 
+  const [canvasSizeTick, setCanvasSizeTick] = useState(0);
+
   // Refs
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const waveformContainerRef = useRef<HTMLDivElement | null>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1942,6 +1945,17 @@ export function AuditionTab({
     };
   }, [contextMenu]);
 
+  // Redraw waveform canvas when viewport resizes (maximize, split view, mobile rotation)
+  useEffect(() => {
+    const el = waveformContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      setCanvasSizeTick((t) => t + 1);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   // Draw Main Dual-Channel (L/R) Adobe Audition Waveform Canvas
   useEffect(() => {
     const canvas = mainCanvasRef.current;
@@ -2122,7 +2136,7 @@ export function AuditionTab({
       ctx.closePath();
       ctx.fill();
     }
-  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb]);
+  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb, canvasSizeTick]);
 
   // Waveform mouse/touch selection handlers
   const clientXToTime = useCallback(
@@ -2382,9 +2396,9 @@ export function AuditionTab({
   const mp3SurroundBlocked = exportFormat === 'mp3' && exportChannels > 2;
 
   return (
-    <section className="rounded-xl overflow-hidden border border-[#2B313A] bg-[#111315] text-slate-200 shadow-xl">
+    <section className="w-full flex-1 flex flex-col min-h-0 overflow-hidden bg-[#111315] text-slate-200 border-t border-[#2B313A]">
       {/* Studio Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#1B1F24] border-b border-[#2B313A]">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#1B1F24] border-b border-[#2B313A]">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#0DF29E]/15 text-[#0DF29E]">
             <AudioWaveform className="w-4 h-4" />
@@ -2469,7 +2483,7 @@ export function AuditionTab({
       </div>
 
       {errorMsg && (
-        <div className="px-3.5 py-2 bg-rose-950/70 border-b border-rose-800/70 text-rose-200 text-xs flex items-center justify-between gap-2">
+        <div className="shrink-0 px-3.5 py-2 bg-rose-950/70 border-b border-rose-800/70 text-rose-200 text-xs flex items-center justify-between gap-2">
           <span>{errorMsg}</span>
           <button
             type="button"
@@ -2482,9 +2496,9 @@ export function AuditionTab({
       )}
 
       {/* Main Studio Grid: Left Panels + Right Waveform Editor */}
-      <div className="grid grid-cols-1 lg:grid-cols-[292px_minmax(0,1fr)] min-h-[580px]">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[310px_minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)]">
         {/* LEFT COLUMN */}
-        <aside className="bg-[#181B1F] border-b lg:border-b-0 lg:border-r border-[#2B313A] flex flex-col">
+        <aside className="bg-[#181B1F] border-b lg:border-b-0 lg:border-r border-[#2B313A] flex flex-col min-h-0 lg:overflow-y-auto">
           {/* Top-Left: Files */}
           <div className="border-b border-[#2B313A]">
             <div className="flex items-center justify-between px-3 py-2 border-b border-[#2B313A] bg-[#1D2126]">
@@ -2630,7 +2644,7 @@ export function AuditionTab({
               )}
 
               {/* Compact File / Folder / Server Browser */}
-              <div className="max-h-64 overflow-y-auto divide-y divide-[#23272D] bg-[#111315] rounded border border-[#23272D]">
+              <div className="max-h-64 lg:max-h-[40vh] overflow-y-auto divide-y divide-[#23272D] bg-[#111315] rounded border border-[#23272D]">
                 {sourceFilter === 'server' ? (
                   activeServerId === null ? (
                     /* Favorite Servers List */
@@ -3210,11 +3224,11 @@ export function AuditionTab({
         </aside>
 
         {/* RIGHT COLUMN: WAVEFORM EDITOR */}
-        <div className="flex flex-col min-w-0 bg-[#111315]">
+        <div className="flex flex-col flex-1 min-w-0 min-h-0 bg-[#111315]">
 
           {/* Selection & Zoom Action Toolbar */}
           {session && (
-            <div className="px-2.5 py-1.5 bg-[#1B1F24] border-b border-[#2B313A] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="shrink-0 px-2.5 py-1.5 bg-[#1B1F24] border-b border-[#2B313A] flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
@@ -3314,7 +3328,10 @@ export function AuditionTab({
           )}
 
           {/* Main Dual-Channel Waveform Viewport */}
-          <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] bg-[#050807]">
+          <div
+            ref={waveformContainerRef}
+            className="relative flex-1 min-h-[300px] sm:min-h-[380px] lg:min-h-0 bg-[#050807]"
+          >
             {session ? (
               <>
                 <canvas
@@ -3328,7 +3345,7 @@ export function AuditionTab({
                 />
               </>
             ) : (
-              <div className="h-full min-h-[340px] flex flex-col items-center justify-center p-6 text-center space-y-4">
+              <div className="h-full min-h-[300px] lg:min-h-0 flex flex-col items-center justify-center p-6 text-center space-y-4">
                 <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-[#0DF29E]/12 text-[#0DF29E] border border-[#0DF29E]/25">
                   <AudioWaveform className="w-7 h-7" />
                 </div>
@@ -3354,7 +3371,7 @@ export function AuditionTab({
           </div>
 
           {/* Bottom Transport & Zoom Bar */}
-          <div className="px-3 py-2 bg-[#1B1F24] border-t border-[#2B313A] flex flex-wrap items-center justify-between gap-3">
+          <div className="shrink-0 px-3 py-2 bg-[#1B1F24] border-t border-[#2B313A] flex flex-wrap items-center justify-between gap-3">
             {/* Big Cyan Timecode */}
             <div className="font-mono text-lg font-semibold text-[#38BDF8] tabular-nums min-w-[104px]">
               {formatTimecode(playheadSec)}

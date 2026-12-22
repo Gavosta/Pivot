@@ -39,7 +39,7 @@ export function TailscaleTab({ onNotify }: TailscaleTabProps) {
   };
 
   return (
-    <section className="mx-auto max-w-4xl space-y-5 pt-1">
+    <section className="w-full space-y-5 pt-1">
       <header className="rounded-2xl bg-gradient-to-br from-sky-700 to-indigo-800 p-5 sm:p-7 text-white shadow-sm">
         <div className="flex items-start gap-4">
           <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/15">
@@ -70,7 +70,7 @@ export function TailscaleTab({ onNotify }: TailscaleTabProps) {
         </p>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {STEPS.map((step, index) => (
           <article
             key={step.title}

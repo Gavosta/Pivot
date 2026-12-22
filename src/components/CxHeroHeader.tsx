@@ -177,11 +177,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
           />
         )}
 
-        <div
-          className={`relative mx-auto px-4 sm:px-6 pt-safe ${
-            isDesktopApp ? 'max-w-7xl' : 'max-w-6xl'
-          }`}
-        >
+        <div className="relative w-full px-3 sm:px-5 lg:px-6 pt-safe">
           {/* Top App Bar */}
           <div className="flex items-center justify-between gap-4 h-14">
             {isDesktopApp ? (
@@ -198,7 +194,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 </div>
 
                 {/* Inline Desktop Search Bar */}
-                <div className="flex-1 max-w-md mx-2">
+                <div className="flex-1 max-w-xl mx-2">
                   <div className="flex items-center gap-2 bg-white/12 hover:bg-white/16 focus-within:bg-white/20 border border-white/20 rounded-lg px-3 h-9 transition-colors">
                     <Search className="w-4 h-4 text-white/75 shrink-0" />
                     <input
@@ -484,9 +480,9 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 />
               </div>
             ) : null
-          ) : (
+          ) : activeTab === 'audition' || activeTab === 'audio_edit' || activeTab === 'tailscale' ? null : (
             <div className="pt-2 pb-6 sm:pb-8">
-              <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-5 md:gap-8 max-w-3xl mx-auto">
+              <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-5 md:gap-8 max-w-5xl mx-auto">
                   {/* Storage Gauge Ring */}
                   <div className="md:col-span-5 flex items-center justify-center">
                     <div className="relative w-36 h-36 sm:w-40 sm:h-40 flex items-center justify-center">
@@ -570,7 +566,10 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
         </div>
 
         {/* Seamless Curved Wave Bottom Transition only on Mobile/Web */}
-        {!isDesktopApp && (
+        {!isDesktopApp &&
+          activeTab !== 'audition' &&
+          activeTab !== 'audio_edit' &&
+          activeTab !== 'tailscale' && (
           <div className="relative h-5 sm:h-7 w-full overflow-hidden">
             <svg
               viewBox="0 0 1440 60"
