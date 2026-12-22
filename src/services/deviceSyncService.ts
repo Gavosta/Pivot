@@ -475,10 +475,6 @@ async function collectFilesFromDirectoryHandle(
         if (isHiddenIniFilename(file.name)) continue;
         const kind = detectKindFromFilename(file.name, file.type);
         const entryId = `foldersync-${syncRootId}-${relPath}`;
-        let smallBlob: Uint8Array | undefined;
-        if (file.size <= 3 * 1024 * 1024) {
-          smallBlob = new Uint8Array(await file.arrayBuffer());
-        }
         results.push({
           entry: {
             id: entryId,
@@ -495,7 +491,6 @@ async function collectFilesFromDirectoryHandle(
             relativePath: relPath,
             parentFolderName: prefix || dirHandle.name,
           },
-          blob: smallBlob,
         });
       } catch {
         // Skip unreadable file
@@ -524,10 +519,6 @@ export async function linkAndSyncWebDeviceFolder(): Promise<{
 
   const collected = await collectFilesFromDirectoryHandle(handle, rootId);
   const entries = collected.map((c) => c.entry);
-  const blobs = new Map<string, Uint8Array>();
-  for (const item of collected) {
-    if (item.blob) blobs.set(item.entry.id, item.blob);
-  }
 
   await saveSyncRoot({
     id: rootId,
@@ -537,7 +528,7 @@ export async function linkAndSyncWebDeviceFolder(): Promise<{
     fileCount: entries.length,
   });
 
-  await upsertSyncedEntries(entries, blobs, { syncRootId: rootId });
+  await upsertSyncedEntries(entries, undefined, { syncRootId: rootId });
 
   return {
     linked: true,
@@ -572,12 +563,8 @@ export async function syncLinkedWebFolders(): Promise<{
 
       const collected = await collectFilesFromDirectoryHandle(root.handle, root.id);
       const entries = collected.map((c) => c.entry);
-      const blobs = new Map<string, Uint8Array>();
-      for (const item of collected) {
-        if (item.blob) blobs.set(item.entry.id, item.blob);
-      }
 
-      await upsertSyncedEntries(entries, blobs, { syncRootId: root.id });
+      await upsertSyncedEntries(entries, undefined, { syncRootId: root.id });
       await saveSyncRoot({
         ...root,
         lastSyncedAt: Date.now(),
@@ -1038,6 +1025,11 @@ export async function openFileWithExternalProgram(
 
       const safeName = sanitizeSafeOpenFilename(options.fileName);
       if (dataBase64) {
+        await Filesystem.rmdir({
+          path: 'PivotOpen',
+          directory: Directory.Cache,
+          recursive: true,
+        }).catch(() => {});
         const writeRes = await Filesystem.writeFile({
           path: `PivotOpen/${safeName}`,
           data: dataBase64,

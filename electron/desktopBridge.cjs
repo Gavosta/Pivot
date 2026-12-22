@@ -6010,6 +6010,37 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     const stateFilePath = path.join(resolvedUserDir, 'pivot-user-backup.json');
     const bakFilePath = path.join(resolvedUserDir, 'pivot-user-backup.json.bak');
 
+    const sanitizeBackupState = (raw) => {
+      if (!raw || typeof raw !== 'object') return { state: null, hadLegacyCopies: false };
+      const hadLegacyFiles = Array.isArray(raw.localFiles) && raw.localFiles.length > 0;
+      const hadLegacyBlobs =
+        raw.localBlobsBase64 &&
+        typeof raw.localBlobsBase64 === 'object' &&
+        Object.keys(raw.localBlobsBase64).length > 0;
+      return {
+        hadLegacyCopies: Boolean(hadLegacyFiles || hadLegacyBlobs),
+        state: {
+          ...raw,
+          localFiles: [],
+          localBlobsBase64: {},
+        },
+      };
+    };
+
+    const writeSanitizedStateFiles = async (cleanPayload) => {
+      await fs.promises.mkdir(resolvedUserDir, { recursive: true });
+      const serialized = JSON.stringify(cleanPayload);
+      const tmpFile = `${stateFilePath}.tmp-${process.pid}`;
+      await fs.promises.writeFile(tmpFile, serialized, 'utf8');
+      try {
+        await fs.promises.rename(tmpFile, stateFilePath);
+      } catch {
+        await fs.promises.copyFile(tmpFile, stateFilePath);
+        await fs.promises.unlink(tmpFile).catch(() => {});
+      }
+      await fs.promises.writeFile(bakFilePath, serialized, 'utf8').catch(() => {});
+    };
+
     if (req.method === 'GET') {
       const tryReadStateFile = async (filePath) => {
         if (!fs.existsSync(filePath)) return null;
@@ -6031,7 +6062,11 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
             parsed = null;
           }
         }
-        sendJson(res, 200, { ok: true, state: parsed });
+        const { state: cleanState, hadLegacyCopies } = sanitizeBackupState(parsed);
+        if (cleanState && hadLegacyCopies) {
+          await writeSanitizedStateFiles(cleanState).catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, state: cleanState });
       } catch {
         sendJson(res, 200, { ok: true, state: null });
       }
@@ -6041,18 +6076,8 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     if (req.method === 'POST') {
       try {
         const payload = await getJsonBody(32 * 1024 * 1024);
-        await fs.promises.mkdir(resolvedUserDir, { recursive: true });
-        if (fs.existsSync(stateFilePath)) {
-          await fs.promises.copyFile(stateFilePath, bakFilePath).catch(() => {});
-        }
-        const tmpFile = `${stateFilePath}.tmp-${process.pid}`;
-        await fs.promises.writeFile(tmpFile, JSON.stringify(payload), 'utf8');
-        try {
-          await fs.promises.rename(tmpFile, stateFilePath);
-        } catch {
-          await fs.promises.copyFile(tmpFile, stateFilePath);
-          await fs.promises.unlink(tmpFile).catch(() => {});
-        }
+        const { state: cleanPayload } = sanitizeBackupState(payload);
+        await writeSanitizedStateFiles(cleanPayload || { version: 1, localFiles: [], localBlobsBase64: {} });
         sendJson(res, 200, { ok: true, savedAt: Date.now() });
       } catch (err) {
         sendJson(res, 400, {
@@ -6503,6 +6528,20 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
           .trim() || 'fichier.torrent';
         const openDir = path.join(os.tmpdir(), 'pivot-open-external');
         await fs.promises.mkdir(openDir, { recursive: true });
+        // Clean previous staged temp files older than 10 minutes
+        try {
+          const oldItems = await fs.promises.readdir(openDir);
+          const nowTs = Date.now();
+          for (const oldName of oldItems) {
+            const oldPath = path.join(openDir, oldName);
+            const st = await fs.promises.stat(oldPath).catch(() => null);
+            if (st && nowTs - st.mtimeMs > 10 * 60 * 1000) {
+              await fs.promises.rm(oldPath, { recursive: true, force: true }).catch(() => {});
+            }
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
         const stagedPath = path.join(openDir, `${Date.now()}-${safeBase}`);
         await fs.promises.writeFile(stagedPath, Buffer.from(payload.dataBase64, 'base64'));
         targetPath = stagedPath;
@@ -6847,8 +6886,7 @@ function resolveSafeDragStagingPath(rawPath) {
   return resolved;
 }
 
-async function cleanupDragStagingDir(maxAgeMs = 0) {
-  const root = getDragStagingRoot();
+async function cleanupTempDir(root, maxAgeMs = 0) {
   try {
     if (!fs.existsSync(root)) return;
     if (maxAgeMs <= 0) {
@@ -6871,6 +6909,11 @@ async function cleanupDragStagingDir(maxAgeMs = 0) {
   } catch {
     // Ignore cleanup errors
   }
+}
+
+async function cleanupDragStagingDir(maxAgeMs = 0) {
+  await cleanupTempDir(getDragStagingRoot(), maxAgeMs);
+  await cleanupTempDir(path.join(os.tmpdir(), 'pivot-open-external'), maxAgeMs);
 }
 
 function readRequestBuffer(req) {

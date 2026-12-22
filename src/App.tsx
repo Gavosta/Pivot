@@ -84,6 +84,7 @@ import {
   listSavedSignatures,
   moveEntriesToDestination,
   permanentlyDeleteMultipleFiles,
+  purgeInternalBlobCopies,
   removeEntriesByIds,
   removeSyncedEntriesByDevicePaths,
   renameFileEntry,
@@ -1285,7 +1286,7 @@ export default function App() {
           const currentImportedAudio = importedDesktopAudioRef.current;
           const desktopAudioPaths = currentImportedAudio
             .map((entry) => entry.devicePath)
-            .filter((p): p is string => Boolean(p));
+            .filter((p): p is string => Boolean(p) && !/^mtp:\/\//i.test(p!));
           if (desktopAudioPaths.length > 0) {
             try {
               const existingItems = await statDesktopPaths(desktopAudioPaths);
@@ -1368,7 +1369,7 @@ export default function App() {
 
     restorePersistentStateIfNeeded()
       .catch(() => false)
-      .then((restored) => {
+      .then(async (restored) => {
         if (restored) {
           try {
             const rf = localStorage.getItem('pivot_ui_sort_field_v1');
@@ -1383,6 +1384,7 @@ export default function App() {
             // Ignore
           }
         }
+        await purgeInternalBlobCopies().catch(() => 0);
         return refreshData();
       })
       .then(async () => {
@@ -1427,7 +1429,7 @@ export default function App() {
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         const nowTs = Date.now();
-        if (nowTs - lastSilentSyncAtRef.current < 8_000) return;
+        if (nowTs - lastSilentSyncAtRef.current < 2_500) return;
         lastSilentSyncAtRef.current = nowTs;
         runDeviceSync({ silent: true, forceDesktopRefresh: true });
       }
@@ -1443,6 +1445,14 @@ export default function App() {
 
   const lastLocalTabDriveRefreshRef = useRef(0);
   useEffect(() => {
+    if (activeTab === 'audition' || activeTab === 'audio_edit') {
+      const nowTs = Date.now();
+      if (nowTs - lastSilentSyncAtRef.current >= 2_500) {
+        lastSilentSyncAtRef.current = nowTs;
+        void runDeviceSync({ silent: true, forceDesktopRefresh: true });
+      }
+      return;
+    }
     if (activeTab !== 'library' || !isElectronDesktop()) return;
     const nowTs = Date.now();
     if (nowTs - lastLocalTabDriveRefreshRef.current < 4_000) return;
@@ -1456,7 +1466,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeTab]);
+  }, [activeTab, runDeviceSync]);
 
   useEffect(() => {
     try {
@@ -4415,31 +4425,41 @@ export default function App() {
     };
   }, [files, getRecentTimestamp, isRecentEntryAvailable]);
 
-  // Verify existence of top recent device files on Windows & Android so unavailable files disappear immediately from Récents
+  // Verify existence of recent and audio device files on Windows & Android so unavailable files disappear automatically
   useEffect(() => {
+    const isViewingAudio = activeTab === 'audition' || activeTab === 'audio_edit';
     const isViewingRecents =
       activeTab === 'local' ||
       (browseView.kind === 'category' && browseView.category === 'recent');
-    if (!isViewingRecents) return;
+    if (!isViewingRecents && !isViewingAudio) return;
     if (!isElectronDesktop() && !isNativeAndroidDevice()) return;
 
-    const candidates = files
-      .filter(
-        (f) =>
-          !f.trashed &&
-          f.kind !== 'folder' &&
-          !isHiddenIniFilename(f.name) &&
-          !isCrucialDeviceOrSystemFile(f) &&
-          isRecentEntryAvailable(f)
-      )
-      .sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a))
-      .slice(0, 150);
+    const candidates = isViewingAudio
+      ? files.filter(
+          (f) =>
+            !f.trashed &&
+            f.kind === 'audio' &&
+            !isHiddenIniFilename(f.name) &&
+            !isCrucialDeviceOrSystemFile(f) &&
+            isRecentEntryAvailable(f)
+        )
+      : files
+          .filter(
+            (f) =>
+              !f.trashed &&
+              f.kind !== 'folder' &&
+              !isHiddenIniFilename(f.name) &&
+              !isCrucialDeviceOrSystemFile(f) &&
+              isRecentEntryAvailable(f)
+          )
+          .sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a))
+          .slice(0, 150);
 
     if (candidates.length === 0) return;
 
-    const verifyKey = candidates
+    const verifyKey = `${isViewingAudio ? 'audio' : 'recent'}::${candidates
       .map((c) => `${c.id}:${c.modifiedAt}:${c.devicePath || ''}`)
-      .join('|');
+      .join('|')}`;
     if (verifyKey === lastVerifiedRecentKeyRef.current) return;
 
     let cancelled = false;
@@ -4451,7 +4471,8 @@ export default function App() {
         const desktopCandidates = candidates.filter(
           (f) =>
             (f.source === 'desktop-device' || f.id.startsWith('desktop-fs::')) &&
-            Boolean(f.devicePath)
+            Boolean(f.devicePath) &&
+            !/^mtp:\/\//i.test(f.devicePath!)
         );
         const paths = desktopCandidates.map((f) => f.devicePath!);
         if (paths.length === 0) return;
@@ -5143,25 +5164,11 @@ export default function App() {
                       created.id
                     );
                   }
-                  if (isCut) await deleteDesktopPath(srcPath, true);
                   reporter.advance({ items: 1, bytes: 0, currentItemName: name });
                   return;
                 }
-                reporter.setCurrentItem(name);
-                const bytes = await readDesktopFileBytes(srcPath);
-                await saveNewFile({
-                  name,
-                  parentId: parentFolderId,
-                  mimeType,
-                  kind: detectKindFromFilename(name, mimeType),
-                  data: bytes,
-                });
-                if (isCut) await deleteDesktopPath(srcPath, false);
-                reporter.advance({
-                  items: 1,
-                  bytes: bytes.byteLength,
-                  currentItemName: name,
-                });
+                // Zero-copy policy: never copy disk files into Pivot's internal storage or delete the source.
+                reporter.advance({ items: 1, bytes: 0, currentItemName: name });
               };
 
               let processed = 0;
@@ -5176,9 +5183,8 @@ export default function App() {
                 processed += 1;
               }
               await refreshData();
-              const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
-                isCut ? 'déplacé(s)' : 'collé(s)'
-              }.`;
+              const summary =
+                'Mode sans copie actif : aucun fichier PC n’a été dupliqué ni supprimé.';
               notify(summary);
               return summary;
             }
@@ -5430,29 +5436,11 @@ export default function App() {
                   created.id
                 );
               }
-              if (!copyInsteadOfMove) {
-                await deleteDesktopPath(srcPath, true);
-              }
               reporter.advance({ items: 1, bytes: 0, currentItemName: name });
               return;
             }
-            reporter.setCurrentItem(name);
-            const bytes = await readDesktopFileBytes(srcPath);
-            await saveNewFile({
-              name,
-              parentId,
-              mimeType,
-              kind: detectKindFromFilename(name, mimeType),
-              data: bytes,
-            });
-            if (!copyInsteadOfMove) {
-              await deleteDesktopPath(srcPath, false);
-            }
-            reporter.advance({
-              items: 1,
-              bytes: bytes.byteLength,
-              currentItemName: name,
-            });
+            // Zero-copy policy: never copy disk files into Pivot's internal storage or delete the source.
+            reporter.advance({ items: 1, bytes: 0, currentItemName: name });
           };
 
           let processed = 0;
@@ -11353,26 +11341,15 @@ export default function App() {
                     continue;
                   }
 
-                  lastSaved = await saveNewFile({
-                    name: file.name,
-                    parentId: ROOT_IDS.MUSIC,
-                    mimeType: file.type,
-                    kind: 'audio',
-                    data: buf,
-                  });
-                  savedToIdb = true;
+                  notify(
+                    `Mode sans copie actif : « ${file.name} » n’a pas été copié dans Pivot (aucun dossier disque disponible).`
+                  );
                   continue;
                 }
 
-                const buf = new Uint8Array(await file.arrayBuffer());
-                lastSaved = await saveNewFile({
-                  name: file.name,
-                  parentId: ROOT_IDS.MUSIC,
-                  mimeType: file.type,
-                  kind: 'audio',
-                  data: buf,
-                });
-                savedToIdb = true;
+                notify(
+                  `Mode sans copie actif : ouvrez « ${file.name} » depuis un dossier lié ou le bureau PC pour éviter toute copie interne.`
+                );
               }
 
               if (importedDesktopBatch.length > 0) {
@@ -11991,7 +11968,26 @@ export default function App() {
             onClearInitialEntry={handleClearAuditionEntry}
             onNotify={notify}
             onRefreshLibrary={async () => {
-              await refreshData();
+              await runDeviceSync({ silent: true, forceDesktopRefresh: true });
+            }}
+            onRegisterDesktopAudio={(entries) => {
+              if (!entries || entries.length === 0) return;
+              setImportedDesktopAudio((previous) => {
+                const seen = new Set(
+                  entries.map((e) =>
+                    (e.devicePath || e.id).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                  )
+                );
+                return [
+                  ...entries,
+                  ...previous.filter(
+                    (p) =>
+                      !seen.has(
+                        (p.devicePath || p.id).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                      )
+                  ),
+                ];
+              });
             }}
             onLibraryEntryUpdated={(previousId, updated) => {
               const normUpdatedPath = updated.devicePath?.replace(/\\/g, '/').toLowerCase();
@@ -12043,6 +12039,23 @@ export default function App() {
             }}
             onDeleteLibraryFile={async (entry) => {
               await permanentlyDeleteMultipleFiles([entry.id], { syncToDevice: true });
+              const normTargetPath = entry.devicePath
+                ?.replace(/\\/g, '/')
+                .replace(/\/+$/, '')
+                .toLowerCase();
+              setImportedDesktopAudio((previous) =>
+                previous.filter((p) => {
+                  if (p.id === entry.id) return false;
+                  if (normTargetPath && p.devicePath) {
+                    const normP = p.devicePath
+                      .replace(/\\/g, '/')
+                      .replace(/\/+$/, '')
+                      .toLowerCase();
+                    if (normP === normTargetPath) return false;
+                  }
+                  return true;
+                })
+              );
               await refreshData();
             }}
             onImportToLibrary={async (selectedFiles) => {
@@ -12162,14 +12175,11 @@ export default function App() {
                   lastSaved = matched;
                   continue;
                 }
-                lastSaved = await saveNewFile({
-                  name: file.name,
-                  parentId: ROOT_IDS.MUSIC,
-                  mimeType: file.type || 'audio/mpeg',
-                  kind: 'audio',
-                  data: buf,
-                });
-                didCreateNew = true;
+                // Zero-copy policy: never store an internal copy in Pivot's IndexedDB.
+                notify(
+                  `Mode sans copie actif : « ${file.name} » est ouvert sans copie interne.`
+                );
+                continue;
               }
               if (importedDesktopBatch.length > 0) {
                 setImportedDesktopAudio((previous) => {
@@ -12282,15 +12292,14 @@ export default function App() {
             await refreshData();
           }}
           onImportRemoteFile={async (name, bytes, mimeType) => {
-            const saved = await saveNewFile({
+            await saveNewFile({
               name,
               parentId: ROOT_IDS.DOWNLOADS,
               mimeType,
               data: bytes,
             });
             await refreshData();
-            notify(`${name} importé via Wi-Fi dans Téléchargements.`);
-            await handleOpenFile(saved);
+            notify(`${name} téléchargé depuis le réseau Wi-Fi (aucune copie interne conservée).`);
           }}
           onEditRemoteFile={handleEditRemoteFile}
           onPreviewRemoteFile={handlePreviewRemoteFile}
@@ -12347,7 +12356,7 @@ export default function App() {
               data: bytes,
             });
             await refreshData();
-            notify(`${name} enregistré dans Téléchargements.`);
+            notify(`${name} téléchargé (aucune copie interne conservée).`);
           }}
           onMobileFilesChanged={refreshData}
           onRequestAllFilesAccess={async () => {

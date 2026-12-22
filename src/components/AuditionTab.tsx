@@ -62,8 +62,10 @@ import {
 import {
   deleteDesktopPath,
   deleteMobilePath,
+  listDesktopDirectory,
   readDesktopFileBytes,
   readMobileFileBytes,
+  statDesktopPaths,
   writeDesktopFileBytes,
   writeMobileFileBytes,
 } from '../services/deviceSyncService';
@@ -124,6 +126,7 @@ export interface AuditionTabProps {
   onLibraryEntryUpdated?: (previousId: string, updated: FileEntry) => void;
   onDeleteLibraryFile: (entry: FileEntry) => Promise<void>;
   onImportToLibrary?: (files: File[]) => Promise<FileEntry | null>;
+  onRegisterDesktopAudio?: (entries: FileEntry[]) => void;
   onOpenNetwork?: () => void;
 }
 
@@ -166,6 +169,7 @@ interface UnifiedTrackItem {
   remoteRef?: RemoteTrackRef;
   rawBytes?: Uint8Array;
   fileHandle?: FileSystemFileHandle;
+  parentDirHandle?: FileSystemDirectoryHandle;
 }
 
 interface FilePickerAcceptType {
@@ -183,6 +187,9 @@ interface WindowWithFilePickers {
     suggestedName?: string;
     types?: FilePickerAcceptType[];
   }) => Promise<FileSystemFileHandle>;
+  showDirectoryPicker?: (opts?: {
+    mode?: 'read' | 'readwrite';
+  }) => Promise<FileSystemDirectoryHandle>;
   pivotDesktop?: {
     isElectron?: boolean;
     getPathForFile?: (f: File) => string;
@@ -253,6 +260,28 @@ async function writeBytesToFileHandle(
   await writable.close();
 }
 
+async function ensureDirectoryReadWritePermission(
+  handle: FileSystemDirectoryHandle
+): Promise<boolean> {
+  const permHandle = handle as unknown as {
+    queryPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<string>;
+    requestPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<string>;
+  };
+  try {
+    if (typeof permHandle.queryPermission === 'function') {
+      const current = await permHandle.queryPermission({ mode: 'readwrite' });
+      if (current === 'granted') return true;
+    }
+    if (typeof permHandle.requestPermission === 'function') {
+      const requested = await permHandle.requestPermission({ mode: 'readwrite' });
+      return requested === 'granted';
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function hasRealEntryBacking(entry: FileEntry): boolean {
   return Boolean(
     ((entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
@@ -261,6 +290,171 @@ function hasRealEntryBacking(entry: FileEntry): boolean {
         (entry.devicePath || entry.deviceUri)) ||
       (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath)
   );
+}
+
+function hasDirectExportTarget(item: UnifiedTrackItem): boolean {
+  if (item.origin === 'server' && item.serverFile) return true;
+  if (item.origin === 'remote-server' && item.remoteRef) return true;
+  if (item.origin === 'direct-handle' && item.fileHandle) return true;
+  if (item.origin === 'library' && item.entry && hasRealEntryBacking(item.entry)) return true;
+  return false;
+}
+
+function getDirectExportPathLabel(item: UnifiedTrackItem): string {
+  if (item.origin === 'library' && item.entry) {
+    if (item.entry.devicePath) return item.entry.devicePath;
+    if (item.entry.relativePath) return item.entry.relativePath;
+    if (item.entry.deviceUri) return item.entry.deviceUri;
+  }
+  if (item.origin === 'direct-handle' && item.fileHandle) {
+    const segs = item.folderSegments?.filter(Boolean) || [];
+    return segs.length > 0 ? `${segs.join(' / ')} / ${item.name}` : item.name;
+  }
+  if (item.origin === 'remote-server' && item.remoteRef) {
+    const prefix = item.remoteRef.subPath ? `${item.remoteRef.subPath.replace(/\/$/, '')}/` : '';
+    return `${item.remoteRef.connection.name}: ${prefix}${item.name}`;
+  }
+  if (item.origin === 'server' && item.serverFile) {
+    return `Serveur Studio / ${item.serverFile.name}`;
+  }
+  return '';
+}
+
+interface WebkitFsEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (success: (file: File) => void, error?: () => void) => void;
+  createReader?: () => {
+    readEntries: (success: (entries: WebkitFsEntryLike[]) => void, error?: () => void) => void;
+  };
+}
+
+async function collectAudioFromDirectoryHandle(
+  dirHandle: FileSystemDirectoryHandle,
+  folderSegments: string[],
+  out: UnifiedTrackItem[],
+  depth = 0,
+  maxItems = 1000
+): Promise<void> {
+  if (depth > 8 || out.length >= maxItems) return;
+  const iterable = dirHandle as unknown as AsyncIterable<[string, FileSystemHandle]>;
+  for await (const [name, handle] of iterable) {
+    if (out.length >= maxItems) break;
+    if (!name || name.startsWith('.') || isHiddenIniFilename(name)) continue;
+    if (handle.kind === 'directory') {
+      await collectAudioFromDirectoryHandle(
+        handle as FileSystemDirectoryHandle,
+        [...folderSegments, name],
+        out,
+        depth + 1,
+        maxItems
+      );
+    } else if (handle.kind === 'file' && AUDIO_EXT_RE.test(name)) {
+      try {
+        const fh = handle as FileSystemFileHandle;
+        const file = await fh.getFile();
+        const relKey = [...folderSegments, file.name].join('/');
+        out.push({
+          key: `direct::${relKey}`,
+          origin: 'direct-handle',
+          id: `direct::${relKey}`,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || guessAudioMimeFromName(file.name),
+          modifiedAt: file.lastModified || Date.now(),
+          folderSegments: folderSegments.length > 0 ? folderSegments : ['Source directe'],
+          fileHandle: fh,
+          parentDirHandle: dirHandle,
+        });
+      } catch {
+        // Skip unreadable file
+      }
+    }
+  }
+}
+
+async function collectAudioFromDesktopDirectory(
+  dirPath: string,
+  folderSegments: string[],
+  out: FileEntry[],
+  depth = 0,
+  maxItems = 1000
+): Promise<void> {
+  if (depth > 8 || out.length >= maxItems) return;
+  try {
+    const listing = await listDesktopDirectory(dirPath);
+    for (const item of listing.items || []) {
+      if (out.length >= maxItems) break;
+      if (!item.name || item.name.startsWith('.') || isHiddenIniFilename(item.name)) continue;
+      if (item.isDirectory) {
+        await collectAudioFromDesktopDirectory(
+          item.path,
+          [...folderSegments, item.name],
+          out,
+          depth + 1,
+          maxItems
+        );
+      } else if (AUDIO_EXT_RE.test(item.name)) {
+        const nowTs = Date.now();
+        out.push({
+          id: `desktop-fs::${item.path}`,
+          name: item.name,
+          parentId: ROOT_IDS.MUSIC,
+          kind: 'audio',
+          size: item.size || 0,
+          mimeType: item.mimeType || guessAudioMimeFromName(item.name),
+          createdAt: item.modifiedAt || nowTs,
+          modifiedAt: item.modifiedAt || nowTs,
+          trashed: false,
+          source: 'desktop-device',
+          devicePath: item.path,
+          parentFolderName: folderSegments[folderSegments.length - 1] || 'PC',
+          relativePath: [...folderSegments, item.name].join('/'),
+        });
+      }
+    }
+  } catch {
+    // Skip inaccessible subfolder
+  }
+}
+
+async function collectAudioFromWebkitEntry(
+  entry: WebkitFsEntryLike,
+  folderSegments: string[],
+  out: Array<{ file: File; folderSegments: string[] }>,
+  depth = 0,
+  maxItems = 1000
+): Promise<void> {
+  if (depth > 8 || out.length >= maxItems) return;
+  if (entry.isDirectory && entry.createReader) {
+    const reader = entry.createReader();
+    const children: WebkitFsEntryLike[] = [];
+    while (true) {
+      const batch = await new Promise<WebkitFsEntryLike[]>((resolve) => {
+        reader.readEntries(
+          (res) => resolve(res || []),
+          () => resolve([])
+        );
+      });
+      if (batch.length === 0) break;
+      children.push(...batch);
+    }
+    const nextSegments = [...folderSegments, entry.name || 'Dossier'];
+    for (const child of children) {
+      await collectAudioFromWebkitEntry(child, nextSegments, out, depth + 1, maxItems);
+    }
+  } else if (entry.isFile && entry.file && AUDIO_EXT_RE.test(entry.name || '')) {
+    const file = await new Promise<File | null>((resolve) => {
+      entry.file!(
+        (f) => resolve(f),
+        () => resolve(null)
+      );
+    });
+    if (file) {
+      out.push({ file, folderSegments });
+    }
+  }
 }
 
 interface ActiveSession {
@@ -396,6 +590,7 @@ export function AuditionTab({
   onLibraryEntryUpdated,
   onDeleteLibraryFile,
   onImportToLibrary,
+  onRegisterDesktopAudio,
   onOpenNetwork,
 }: AuditionTabProps) {
   // Capabilities & Server library
@@ -450,6 +645,8 @@ export function AuditionTab({
   const [saveMode, setSaveMode] = useState<AudioSaveMode>('overwrite');
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<UnifiedTrackItem | null>(null);
+  const [refreshingDeviceList, setRefreshingDeviceList] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [audioClipboard, setAudioClipboard] = useState<AudioBuffer | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -461,7 +658,9 @@ export function AuditionTab({
 
   // Refs
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const linkSourceInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
   const waveformContainerRef = useRef<HTMLDivElement | null>(null);
   const overviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overviewDragRef = useRef<{
@@ -1038,24 +1237,79 @@ export function AuditionTab({
     void openTrackItem(item);
   }, [initialEntry, folderById, onClearInitialEntry, openTrackItem]);
 
-  // Import file(s) from device / mobile (deduplicated so re-opening never duplicates the track)
+  // Import file(s) or folder from input (deduplicated; preserves original native disk paths when available)
   const handleFileImport = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(e.target.files || []);
       e.target.value = '';
       if (files.length === 0) return;
 
-      const file = files[0];
+      const audioSelected = files.filter((f) => AUDIO_EXT_RE.test(f.name) || f.type.startsWith('audio/'));
+      const filesToProcess = audioSelected.length > 0 ? audioSelected : files;
+
       setErrorMsg(null);
       setStatusText('Importation…');
       try {
+        // Multi-file or folder selection with Electron/desktop native disk paths
+        const desktopEntries: FileEntry[] = [];
+        const getPath =
+          typeof window !== 'undefined'
+            ? (window as unknown as WindowWithFilePickers).pivotDesktop?.getPathForFile
+            : undefined;
+        if (getPath && filesToProcess.length > 1) {
+          for (const f of filesToProcess) {
+            const p = getPath(f) || '';
+            if (!p) continue;
+            const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+            const parentDir = p.replace(/[\\/][^\\/]+$/, '');
+            const parentFolderName = parentDir.split(/[\\/]/).filter(Boolean).pop() || 'PC';
+            desktopEntries.push({
+              id: `desktop-fs::${p}`,
+              name: f.name,
+              parentId: ROOT_IDS.MUSIC,
+              kind: 'audio',
+              size: f.size,
+              mimeType: f.type || guessAudioMimeFromName(f.name),
+              createdAt: f.lastModified || Date.now(),
+              modifiedAt: f.lastModified || Date.now(),
+              trashed: false,
+              source: 'desktop-device',
+              devicePath: p,
+              parentFolderName,
+              relativePath: rel || undefined,
+            });
+          }
+          if (desktopEntries.length > 0) {
+            onRegisterDesktopAudio?.(desktopEntries);
+            const firstRel = desktopEntries[0].relativePath || '';
+            const topSeg = firstRel.split(/[\\/]/).filter(Boolean)[0];
+            if (topSeg) {
+              setSourceFilter('device');
+              setDeviceFolderPath([topSeg]);
+            }
+            const first = desktopEntries[0];
+            await openTrackItem({
+              key: `library::${first.id}`,
+              origin: 'library',
+              id: first.id,
+              name: first.name,
+              size: first.size,
+              mimeType: first.mimeType,
+              modifiedAt: first.modifiedAt,
+              folderSegments: extractFolderSegmentsFromEntry(first, folderById),
+              entry: first,
+            });
+            onNotify(
+              `${desktopEntries.length} piste(s) liée(s) à leur chemin d’origine (écrasement direct activé).`
+            );
+            return;
+          }
+        }
+
+        const file = filesToProcess[0];
         const bytes = new Uint8Array(await file.arrayBuffer());
         const normalizedName = file.name.trim().toLowerCase();
-        const nativePath =
-          typeof window !== 'undefined'
-            ? (window as unknown as WindowWithFilePickers).pivotDesktop?.getPathForFile?.(file) ||
-              ''
-            : '';
+        const nativePath = getPath ? getPath(file) || '' : '';
 
         const bytesMatch = (candidate: Uint8Array): boolean => {
           if (candidate.byteLength !== bytes.byteLength) return false;
@@ -1116,15 +1370,13 @@ export function AuditionTab({
         }
 
         // 1. Check if the exact same audio track already exists with a REAL folder/disk backing.
-        // Never bind silently to an internal IndexedDB copy when looking for a source.
         let existingEntry: FileEntry | null = null;
-        const nameSizeCandidates = audioFiles
-          .filter(
-            (entry) =>
-              hasRealEntryBacking(entry) &&
-              entry.name.trim().toLowerCase() === normalizedName &&
-              (entry.size === bytes.byteLength || entry.size === file.size)
-          );
+        const nameSizeCandidates = audioFiles.filter(
+          (entry) =>
+            hasRealEntryBacking(entry) &&
+            entry.name.trim().toLowerCase() === normalizedName &&
+            (entry.size === bytes.byteLength || entry.size === file.size)
+        );
         for (const candidate of nameSizeCandidates) {
           try {
             const existingBytes = await getFileBlob(candidate.id);
@@ -1177,30 +1429,44 @@ export function AuditionTab({
         }
 
         // 3. Do NOT duplicate into Pivot's internal IndexedDB library when no real path exists.
-        const localId = `local-${Date.now()}`;
-        const targetItem: UnifiedTrackItem = {
-          key: `local::${localId}`,
-          origin: 'local-upload',
-          id: localId,
-          name: file.name,
-          size: file.size,
-          mimeType: file.type || 'audio/mpeg',
-          modifiedAt: file.lastModified || Date.now(),
-          folderSegments: ['Ouvert sans chemin'],
-          rawBytes: bytes,
-        };
-        setLocalImports((prev) => [targetItem, ...prev]);
+        const addedLocalItems: UnifiedTrackItem[] = filesToProcess.map((f, idx) => {
+          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+          const relSegs = rel ? rel.split(/[\\/]/).filter(Boolean).slice(0, -1) : [];
+          const localId = `local-${Date.now()}-${idx}`;
+          return {
+            key: `local::${localId}`,
+            origin: 'local-upload',
+            id: localId,
+            name: f.name,
+            size: f.size,
+            mimeType: f.type || guessAudioMimeFromName(f.name),
+            modifiedAt: f.lastModified || Date.now(),
+            folderSegments: relSegs.length > 0 ? relSegs : ['Ouvert sans chemin'],
+            rawBytes: idx === 0 ? bytes : undefined,
+          };
+        });
+        setLocalImports((prev) => [...addedLocalItems, ...prev]);
 
-        await openTrackItem({ ...targetItem, rawBytes: bytes });
+        await openTrackItem({ ...addedLocalItems[0], rawBytes: bytes });
         onNotify(
-          `Ouvert sans copie interne : ${file.name} (utilisez « Lier le fichier source… » pour écraser l’original)`
+          addedLocalItems.length > 1
+            ? `${addedLocalItems.length} piste(s) ouverte(s) sans chemin d’écriture. Utilisez Chrome/Edge ou le logiciel bureau pour écraser la source directement.`
+            : `Ouvert sans copie interne : ${file.name} (utilisez « Lier le fichier source… » pour écraser l’original)`
         );
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Erreur lors de l’importation.');
         setStatusText('Arrêté');
       }
     },
-    [audioFiles, folderById, localImports, onImportToLibrary, openTrackItem, onNotify]
+    [
+      audioFiles,
+      folderById,
+      localImports,
+      onImportToLibrary,
+      onRegisterDesktopAudio,
+      openTrackItem,
+      onNotify,
+    ]
   );
 
   // Open an audio file directly from disk via File System Access API (zero internal Pivot copy)
@@ -1244,10 +1510,274 @@ export function AuditionTab({
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      // Inside cross-origin iframes or restricted contexts, fall back gracefully to file input
       fileInputRef.current?.click();
     }
   }, [localImports, openTrackItem, onNotify]);
+
+  // Open an entire audio folder keeping its original directory handle / path for direct overwrite exports
+  const handleOpenAudioFolderTrigger = useCallback(async () => {
+    const win = window as unknown as WindowWithFilePickers;
+    if (isElectronDesktopBridge() || Capacitor.isNativePlatform() || typeof win.showDirectoryPicker !== 'function') {
+      folderInputRef.current?.click();
+      return;
+    }
+    try {
+      const dirHandle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      if (!dirHandle) return;
+      await ensureDirectoryReadWritePermission(dirHandle);
+      const collected: UnifiedTrackItem[] = [];
+      await collectAudioFromDirectoryHandle(dirHandle, [dirHandle.name || 'Dossier'], collected);
+      if (collected.length === 0) {
+        onNotify(`Aucune piste audio trouvée dans « ${dirHandle.name} ».`);
+        return;
+      }
+      setLocalImports((prev) => {
+        const seen = new Set(collected.map((c) => c.key));
+        return [...collected, ...prev.filter((x) => !seen.has(x.key))];
+      });
+      setSourceFilter('device');
+      setDeviceFolderPath([dirHandle.name || 'Dossier']);
+      await openTrackItem(collected[0]);
+      onNotify(
+        `${collected.length} piste(s) importée(s) depuis « ${dirHandle.name} » (export direct vers le dossier source activé).`
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      folderInputRef.current?.click();
+    }
+  }, [openTrackItem, onNotify]);
+
+  // Handle drag-and-drop of folders or audio tracks keeping original source paths / handles
+  const handleStudioDragEnter = useCallback((e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (!types.some((t) => t === 'Files' || t.toLowerCase() === 'files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  }, []);
+
+  const handleStudioDragOver = useCallback((e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (!types.some((t) => t === 'Files' || t.toLowerCase() === 'files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    if (!isDragOver) setIsDragOver(true);
+  }, [isDragOver]);
+
+  const handleStudioDragLeave = useCallback((e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  }, []);
+
+  const handleStudioDrop = useCallback(
+    async (e: React.DragEvent<HTMLElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepthRef.current = 0;
+      setIsDragOver(false);
+
+      const dt = e.dataTransfer;
+      if (!dt) return;
+
+      // Capture ALL synchronous DataTransfer data BEFORE any await
+      const rawFiles = Array.from(dt.files || []);
+      const rawItems = Array.from(dt.items || []);
+      const getPath =
+        typeof window !== 'undefined'
+          ? (window as unknown as WindowWithFilePickers).pivotDesktop?.getPathForFile
+          : undefined;
+      const nativePaths: string[] = [];
+      if (getPath) {
+        for (const f of rawFiles) {
+          const p = String(getPath(f) || '').trim();
+          if (p && !nativePaths.includes(p)) nativePaths.push(p);
+        }
+      }
+
+      const handlePromises: Array<Promise<FileSystemHandle | null>> = [];
+      const webkitEntries: WebkitFsEntryLike[] = [];
+      for (const item of rawItems) {
+        if (item.kind !== 'file') continue;
+        const withFs = item as DataTransferItem & {
+          getAsFileSystemHandle?: () => Promise<FileSystemHandle | null>;
+          webkitGetAsEntry?: () => WebkitFsEntryLike | null;
+        };
+        if (typeof withFs.getAsFileSystemHandle === 'function') {
+          try {
+            handlePromises.push(withFs.getAsFileSystemHandle());
+          } catch {
+            // Ignore
+          }
+        }
+        if (typeof withFs.webkitGetAsEntry === 'function') {
+          const entry = withFs.webkitGetAsEntry();
+          if (entry) webkitEntries.push(entry);
+        }
+      }
+
+      setErrorMsg(null);
+      setStatusText('Importation…');
+
+      try {
+        // Priority 1: Native desktop paths (Electron / Desktop Bridge) -> exact disk path preserved!
+        if (nativePaths.length > 0) {
+          const statted = await statDesktopPaths(nativePaths).catch(() => []);
+          const collectedDesktop: FileEntry[] = [];
+          const singleFolderNames: string[] = [];
+          for (const st of statted) {
+            if (st.isDirectory) {
+              const folderName = st.name || st.path.split(/[\\/]/).filter(Boolean).pop() || 'Dossier';
+              singleFolderNames.push(folderName);
+              await collectAudioFromDesktopDirectory(st.path, [folderName], collectedDesktop);
+            } else if (AUDIO_EXT_RE.test(st.name)) {
+              const parentDir = st.path.replace(/[\\/][^\\/]+$/, '');
+              const parentFolderName = parentDir.split(/[\\/]/).filter(Boolean).pop() || 'PC';
+              const nowTs = Date.now();
+              collectedDesktop.push({
+                id: `desktop-fs::${st.path}`,
+                name: st.name,
+                parentId: ROOT_IDS.MUSIC,
+                kind: 'audio',
+                size: st.size || 0,
+                mimeType: st.mimeType || guessAudioMimeFromName(st.name),
+                createdAt: st.modifiedAt || nowTs,
+                modifiedAt: st.modifiedAt || nowTs,
+                trashed: false,
+                source: 'desktop-device',
+                devicePath: st.path,
+                parentFolderName,
+              });
+            }
+          }
+          if (collectedDesktop.length > 0) {
+            onRegisterDesktopAudio?.(collectedDesktop);
+            if (singleFolderNames.length === 1 && statted.length === 1) {
+              setSourceFilter('device');
+              setDeviceFolderPath([singleFolderNames[0]]);
+            }
+            const first = collectedDesktop[0];
+            await openTrackItem({
+              key: `library::${first.id}`,
+              origin: 'library',
+              id: first.id,
+              name: first.name,
+              size: first.size,
+              mimeType: first.mimeType,
+              modifiedAt: first.modifiedAt,
+              folderSegments: extractFolderSegmentsFromEntry(first, folderById),
+              entry: first,
+            });
+            onNotify(
+              `${collectedDesktop.length} piste(s) liée(s) au chemin d’origine (export/écrasement direct activé).`
+            );
+            return;
+          }
+        }
+
+        // Priority 2: Chrome/Edge FileSystemHandle -> exact file & parent folder handle preserved!
+        if (handlePromises.length > 0) {
+          const resolvedHandles = (await Promise.all(handlePromises)).filter(
+            (h): h is FileSystemHandle => Boolean(h)
+          );
+          const collectedHandles: UnifiedTrackItem[] = [];
+          const droppedDirNames: string[] = [];
+          for (const handle of resolvedHandles) {
+            if (handle.kind === 'directory') {
+              const dirHandle = handle as FileSystemDirectoryHandle;
+              await ensureDirectoryReadWritePermission(dirHandle);
+              const dName = dirHandle.name || 'Dossier';
+              droppedDirNames.push(dName);
+              await collectAudioFromDirectoryHandle(dirHandle, [dName], collectedHandles);
+            } else if (handle.kind === 'file' && AUDIO_EXT_RE.test(handle.name)) {
+              const fh = handle as FileSystemFileHandle;
+              await ensureHandleReadWritePermission(fh);
+              const file = await fh.getFile();
+              const handleKey = `direct::${file.name}::${file.size}::${file.lastModified}`;
+              collectedHandles.push({
+                key: handleKey,
+                origin: 'direct-handle',
+                id: handleKey,
+                name: file.name,
+                size: file.size,
+                mimeType: file.type || guessAudioMimeFromName(file.name),
+                modifiedAt: file.lastModified || Date.now(),
+                folderSegments: ['Source directe'],
+                fileHandle: fh,
+              });
+            }
+          }
+          if (collectedHandles.length > 0) {
+            setLocalImports((prev) => {
+              const seen = new Set(collectedHandles.map((c) => c.key));
+              return [...collectedHandles, ...prev.filter((x) => !seen.has(x.key))];
+            });
+            if (droppedDirNames.length === 1 && resolvedHandles.length === 1) {
+              setSourceFilter('device');
+              setDeviceFolderPath([droppedDirNames[0]]);
+            }
+            await openTrackItem(collectedHandles[0]);
+            onNotify(
+              `${collectedHandles.length} piste(s) liée(s) à leur dossier source (export/écrasement direct activé).`
+            );
+            return;
+          }
+        }
+
+        // Priority 3: Fallback webkitGetAsEntry / raw files (no direct write handle)
+        const fallbackFiles: Array<{ file: File; folderSegments: string[] }> = [];
+        if (webkitEntries.length > 0) {
+          for (const entry of webkitEntries) {
+            await collectAudioFromWebkitEntry(entry, [], fallbackFiles);
+          }
+        } else {
+          for (const f of rawFiles) {
+            if (AUDIO_EXT_RE.test(f.name) || f.type.startsWith('audio/')) {
+              fallbackFiles.push({ file: f, folderSegments: ['Ouvert sans chemin'] });
+            }
+          }
+        }
+        if (fallbackFiles.length === 0) {
+          setStatusText('Arrêté');
+          onNotify('Aucune piste audio trouvée dans cet élément.');
+          return;
+        }
+        const firstBytes = new Uint8Array(await fallbackFiles[0].file.arrayBuffer());
+        const fallbackItems: UnifiedTrackItem[] = fallbackFiles.map(({ file, folderSegments }, idx) => {
+          const id = `local-${Date.now()}-${idx}`;
+          return {
+            key: `local::${id}`,
+            origin: 'local-upload',
+            id,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || guessAudioMimeFromName(file.name),
+            modifiedAt: file.lastModified || Date.now(),
+            folderSegments: folderSegments.length > 0 ? folderSegments : ['Ouvert sans chemin'],
+            rawBytes: idx === 0 ? firstBytes : undefined,
+          };
+        });
+        setLocalImports((prev) => [...fallbackItems, ...prev]);
+        await openTrackItem({ ...fallbackItems[0], rawBytes: firstBytes });
+        onNotify(
+          `${fallbackItems.length} piste(s) ouverte(s) (ce navigateur ne fournit pas de chemin d’écriture direct au glisser-déposer).`
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Erreur lors du dépôt du dossier audio.');
+        setStatusText('Arrêté');
+      }
+    },
+    [folderById, onRegisterDesktopAudio, openTrackItem, onNotify]
+  );
 
   // Link the currently open session (preserving all edits/undo/gain) directly to a real source file
   const handleLinkCurrentSessionToSource = useCallback(async () => {
@@ -1745,7 +2275,7 @@ export function AuditionTab({
     exportWavDepth,
   ]);
 
-  // Export / download converted audio
+  // Export / download converted audio (writes directly to original source path when available!)
   const handleExportDownload = useCallback(async () => {
     if (!session) return;
     setBusyAction('Conversion & export…');
@@ -1981,25 +2511,47 @@ export function AuditionTab({
         const srcExt = getFileExtensionLower(item.name);
         const outExt = getFileExtensionLower(out.filename);
         if (srcExt && outExt && srcExt !== outExt) {
-          const savePicker = (window as unknown as WindowWithFilePickers).showSaveFilePicker;
-          if (typeof savePicker === 'function') {
-            const nextHandle = await savePicker({
-              suggestedName: out.filename,
-              types: AUDIO_PICKER_TYPES,
+          if (item.parentDirHandle) {
+            const granted = await ensureDirectoryReadWritePermission(item.parentDirHandle);
+            if (!granted) {
+              throw new Error('Permission d’écriture refusée sur le dossier source.');
+            }
+            const nextHandle = await item.parentDirHandle.getFileHandle(out.filename, {
+              create: true,
             });
             await writeBytesToFileHandle(nextHandle, out.bytes);
-            const savedFile = await nextHandle.getFile();
+            if (out.filename.toLowerCase() !== item.name.toLowerCase()) {
+              await item.parentDirHandle.removeEntry(item.name).catch(() => {});
+            }
+            const savedFile = await nextHandle.getFile().catch(() => null);
             nextItem = {
               ...nextItem,
-              name: savedFile.name,
+              name: savedFile?.name || out.filename,
               fileHandle: nextHandle,
-              modifiedAt: savedFile.lastModified || Date.now(),
+              modifiedAt: savedFile?.lastModified || Date.now(),
             };
             setLocalImports((prev) => prev.map((x) => (x.key === item.key ? nextItem : x)));
           } else {
-            throw new Error(
-              `Pour écraser directement « ${item.name} », gardez le format .${srcExt.toUpperCase()} (ou ouvrez son dossier parent via « Répertoire »).`
-            );
+            const savePicker = (window as unknown as WindowWithFilePickers).showSaveFilePicker;
+            if (typeof savePicker === 'function') {
+              const nextHandle = await savePicker({
+                suggestedName: out.filename,
+                types: AUDIO_PICKER_TYPES,
+              });
+              await writeBytesToFileHandle(nextHandle, out.bytes);
+              const savedFile = await nextHandle.getFile();
+              nextItem = {
+                ...nextItem,
+                name: savedFile.name,
+                fileHandle: nextHandle,
+                modifiedAt: savedFile.lastModified || Date.now(),
+              };
+              setLocalImports((prev) => prev.map((x) => (x.key === item.key ? nextItem : x)));
+            } else {
+              throw new Error(
+                `Pour écraser directement « ${item.name} », gardez le format .${srcExt.toUpperCase()} (ou glissez son dossier parent).`
+              );
+            }
           }
         } else {
           await writeBytesToFileHandle(item.fileHandle, out.bytes);
@@ -2065,7 +2617,7 @@ export function AuditionTab({
         : nextItem.origin === 'direct-handle'
         ? `Fichier source écrasé directement : ${out.filename}`
         : nextItem.origin === 'library' && !savedTargetPath
-        ? `Copie interne Pivot mise à jour : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
+        ? `Fichier modifié téléchargé (aucune copie interne conservée) : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
         : `Fichier source écrasé : ${out.filename}${targetSuffix}`;
       onNotify(successMsg);
     } catch (err) {
@@ -2158,15 +2710,40 @@ export function AuditionTab({
         }
         await onRefreshLibrary();
       } else if (item.origin === 'direct-handle') {
-        const savePicker = (window as unknown as WindowWithFilePickers).showSaveFilePicker;
-        if (typeof savePicker === 'function') {
-          const copyHandle = await savePicker({
-            suggestedName: copyFilename,
-            types: AUDIO_PICKER_TYPES,
+        if (item.parentDirHandle) {
+          const granted = await ensureDirectoryReadWritePermission(item.parentDirHandle);
+          if (!granted) {
+            throw new Error('Permission d’écriture refusée sur le dossier source.');
+          }
+          const copyHandle = await item.parentDirHandle.getFileHandle(copyFilename, {
+            create: true,
           });
           await writeBytesToFileHandle(copyHandle, out.bytes);
+          const savedFile = await copyHandle.getFile().catch(() => null);
+          const copiedItem: UnifiedTrackItem = {
+            key: `direct::${[...(item.folderSegments || []), copyFilename].join('/')}`,
+            origin: 'direct-handle',
+            id: `direct::${[...(item.folderSegments || []), copyFilename].join('/')}`,
+            name: savedFile?.name || copyFilename,
+            size: savedFile?.size ?? out.bytes.byteLength,
+            mimeType: out.mimeType,
+            modifiedAt: savedFile?.lastModified || Date.now(),
+            folderSegments: item.folderSegments,
+            fileHandle: copyHandle,
+            parentDirHandle: item.parentDirHandle,
+          };
+          setLocalImports((prev) => [copiedItem, ...prev.filter((x) => x.key !== copiedItem.key)]);
         } else {
-          triggerBrowserDownload(out.bytes, copyFilename, out.mimeType);
+          const savePicker = (window as unknown as WindowWithFilePickers).showSaveFilePicker;
+          if (typeof savePicker === 'function') {
+            const copyHandle = await savePicker({
+              suggestedName: copyFilename,
+              types: AUDIO_PICKER_TYPES,
+            });
+            await writeBytesToFileHandle(copyHandle, out.bytes);
+          } else {
+            triggerBrowserDownload(out.bytes, copyFilename, out.mimeType);
+          }
         }
       } else {
         triggerBrowserDownload(out.bytes, copyFilename, out.mimeType);
@@ -2210,6 +2787,20 @@ export function AuditionTab({
     }
   }, [session, saveMode, handleSaveCopy]);
 
+  // Smart top-bar "Exporter": writes straight back to the original transferred path/folder without picking a file
+  const handleDirectExport = useCallback(() => {
+    if (!session) return;
+    if (hasDirectExportTarget(session.item)) {
+      if (saveMode === 'copy') {
+        void handleSaveCopy();
+      } else {
+        void handleReplaceSourceInPlace();
+      }
+      return;
+    }
+    void handleExportDownload();
+  }, [session, saveMode, handleSaveCopy, handleReplaceSourceInPlace, handleExportDownload]);
+
   // Delete an audio file
   const handleConfirmDeleteFile = useCallback(async () => {
     const target = confirmDeleteItem;
@@ -2232,12 +2823,25 @@ export function AuditionTab({
         }
       } else if (target.origin === 'library' && target.entry) {
         if (target.entry.source === 'desktop-device' && target.entry.devicePath) {
-          await deleteDesktopPath(target.entry.devicePath, false);
+          try {
+            await deleteDesktopPath(target.entry.devicePath, false);
+          } catch (diskErr) {
+            const stillExists = await statDesktopPaths([target.entry.devicePath]).catch(
+              () => null
+            );
+            if (stillExists && stillExists.length > 0) {
+              throw diskErr;
+            }
+          }
         } else if (
           target.entry.source === 'android-device' &&
           (target.entry.devicePath || target.entry.deviceUri)
         ) {
-          await deleteMobilePath({ path: target.entry.devicePath, uri: target.entry.deviceUri });
+          try {
+            await deleteMobilePath({ path: target.entry.devicePath, uri: target.entry.deviceUri });
+          } catch {
+            // If already missing on Android, continue to clean the Pivot library entry
+          }
         }
         await onDeleteLibraryFile(target.entry);
       } else {
@@ -3164,7 +3768,26 @@ export function AuditionTab({
   const mp3SurroundBlocked = exportFormat === 'mp3' && exportChannels > 2;
 
   return (
-    <section className="w-full flex-1 flex flex-col min-h-0 overflow-hidden bg-[#111315] text-slate-200 border-t border-[#2B313A]">
+    <section
+      onDragEnter={handleStudioDragEnter}
+      onDragOver={handleStudioDragOver}
+      onDragLeave={handleStudioDragLeave}
+      onDrop={(e) => void handleStudioDrop(e)}
+      className="relative w-full flex-1 flex flex-col min-h-0 overflow-hidden bg-[#111315] text-slate-200 border-t border-[#2B313A]"
+    >
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-0 z-50 bg-[#050807]/85 backdrop-blur-sm border-2 border-dashed border-[#0DF29E] flex items-center justify-center p-6">
+          <div className="text-center space-y-2 max-w-md">
+            <FolderOpen className="w-10 h-10 text-[#0DF29E] mx-auto" />
+            <p className="font-display text-base font-bold text-white">
+              Déposez un dossier ou des pistes audio
+            </p>
+            <p className="text-xs text-slate-300">
+              Le chemin d’origine est conservé pour exporter et écraser directement les fichiers sources sans les re-sélectionner.
+            </p>
+          </div>
+        </div>
+      )}
       {/* Studio Top Bar */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#1B1F24] border-b border-[#2B313A]">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -3212,6 +3835,16 @@ export function AuditionTab({
             <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
             Importer
           </button>
+          <button
+            type="button"
+            onClick={() => void handleOpenAudioFolderTrigger()}
+            disabled={busyAction !== null}
+            title="Importer un dossier audio en conservant le chemin d’origine"
+            className="h-8 px-2.5 rounded-md bg-[#252A31] hover:bg-[#303741] text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+            Dossier
+          </button>
           {onOpenNetwork && (
             <button
               type="button"
@@ -3246,8 +3879,13 @@ export function AuditionTab({
           </button>
           <button
             type="button"
-            onClick={() => void handleExportDownload()}
+            onClick={handleDirectExport}
             disabled={!session || busyAction !== null || mp3SurroundBlocked}
+            title={
+              session && hasDirectExportTarget(session.item)
+                ? `Exporter directement vers le chemin source : ${getDirectExportPathLabel(session.item)}`
+                : 'Exporter / télécharger le fichier converti'
+            }
             className="h-8 px-2.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40"
           >
             <Download className="w-3.5 h-3.5" />
@@ -3257,6 +3895,15 @@ export function AuditionTab({
             ref={fileInputRef}
             type="file"
             accept="audio/*,video/mp4"
+            onChange={(e) => void handleFileImport(e)}
+            className="hidden"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            accept="audio/*,video/mp4"
+            multiple
+            {...({ webkitdirectory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
             onChange={(e) => void handleFileImport(e)}
             className="hidden"
           />
@@ -3348,6 +3995,30 @@ export function AuditionTab({
                     className="w-full h-7 pl-7 pr-2 rounded bg-[#111315] border border-[#2B313A] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#38BDF8]"
                   />
                 </div>
+                {sourceFilter !== 'server' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (refreshingDeviceList) return;
+                      setRefreshingDeviceList(true);
+                      void onRefreshLibrary()
+                        .then(() => {
+                          onNotify('Liste audio synchronisée avec l’appareil.');
+                        })
+                        .finally(() => {
+                          setRefreshingDeviceList(false);
+                        });
+                    }}
+                    disabled={refreshingDeviceList}
+                    title="Actualiser et retirer les fichiers absents de l’appareil"
+                    aria-label="Actualiser la liste audio"
+                    className="h-7 w-7 shrink-0 rounded bg-[#252A31] hover:bg-[#303741] flex items-center justify-center text-slate-300 hover:text-white disabled:opacity-45"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${refreshingDeviceList ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleOpenAudioFileTrigger()}
@@ -3663,6 +4334,7 @@ export function AuditionTab({
                     {deviceFolderView.tracks.map((item) => {
                       const active = session?.item.key === item.key;
                       const isLoading = loadingTrackKey === item.key;
+                      const isInternalCopy = Boolean(item.entry && !hasRealEntryBacking(item.entry));
                       const folderLabel =
                         deviceFolderView.searching &&
                         item.folderSegments &&
@@ -3674,34 +4346,61 @@ export function AuditionTab({
                           ? 'Source directe'
                           : item.origin === 'local-upload'
                           ? 'Sans chemin source'
-                          : item.entry && !hasRealEntryBacking(item.entry)
+                          : isInternalCopy
                           ? 'Copie interne'
                           : 'Appareil';
                       return (
-                        <button
+                        <div
                           key={item.key}
-                          type="button"
-                          onClick={() => void openTrackItem(item)}
-                          className={`w-full px-2.5 py-2 text-left flex items-center gap-2 transition-colors ${
+                          className={`group w-full flex items-center transition-colors ${
                             active
                               ? 'bg-[#1D2D3A] text-[#38BDF8]'
                               : 'hover:bg-[#1B1F24] text-slate-300'
                           }`}
                         >
-                          <AudioWaveform
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              active ? 'text-[#0DF29E]' : 'text-slate-500'
-                            }`}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-medium truncate">{item.name}</p>
-                            <p className="text-[10px] text-slate-500 font-mono tabular-nums truncate">
-                              {isLoading
-                                ? 'Décodage…'
-                                : `${folderLabel} · ${formatBytes(item.size)}`}
-                            </p>
-                          </div>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => void openTrackItem(item)}
+                            title={
+                              isInternalCopy
+                                ? 'Copie stockée dans Pivot (non liée au disque). Supprimer l’original sur l’ordinateur ne la retire pas automatiquement.'
+                                : item.entry?.devicePath || item.name
+                            }
+                            className="flex-1 min-w-0 px-2.5 py-2 text-left flex items-center gap-2"
+                          >
+                            <AudioWaveform
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                active ? 'text-[#0DF29E]' : 'text-slate-500'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-medium truncate">{item.name}</p>
+                              <p className="text-[10px] text-slate-500 font-mono tabular-nums truncate">
+                                {isLoading
+                                  ? 'Décodage…'
+                                  : `${folderLabel} · ${formatBytes(item.size)}`}
+                              </p>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteItem(item);
+                            }}
+                            title={
+                              isInternalCopy
+                                ? 'Supprimer cette copie interne de Pivot'
+                                : item.origin === 'direct-handle' || item.origin === 'local-upload'
+                                ? 'Retirer de la liste'
+                                : 'Supprimer cette piste'
+                            }
+                            aria-label={`Supprimer ${item.name}`}
+                            className="mr-1.5 h-6 w-6 shrink-0 rounded flex items-center justify-center text-slate-500 hover:text-rose-300 hover:bg-rose-900/50 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       );
                     })}
                   </>
@@ -3950,6 +4649,14 @@ export function AuditionTab({
                   )}
 
                   <div className="space-y-1.5 pt-1">
+                    {session && hasDirectExportTarget(session.item) && (
+                      <p
+                        className="text-[10px] font-mono text-emerald-300/90 bg-emerald-950/40 border border-emerald-800/50 rounded px-2 py-1 truncate"
+                        title={getDirectExportPathLabel(session.item)}
+                      >
+                        Source directe : {getDirectExportPathLabel(session.item)}
+                      </p>
+                    )}
                     <div className="space-y-1.5 pb-1">
                       <label
                         className={`flex items-center gap-2 px-2.5 py-2 rounded-md border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
@@ -4453,6 +5160,12 @@ export function AuditionTab({
                   <strong className="font-mono text-white">{confirmDeleteItem.name}</strong> sera
                   retiré de la liste du studio. Le fichier source sur votre appareil ne sera pas
                   supprimé.
+                </>
+              ) : confirmDeleteItem.entry && !hasRealEntryBacking(confirmDeleteItem.entry) ? (
+                <>
+                  <strong className="font-mono text-white">{confirmDeleteItem.name}</strong> est
+                  une <strong>copie interne</strong> stockée dans Pivot (sans lien avec un fichier
+                  de votre ordinateur). Elle sera supprimée uniquement de Pivot.
                 </>
               ) : (
                 <>

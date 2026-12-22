@@ -94,24 +94,6 @@ function idbGetOne<T>(storeName: string, key: string): Promise<T | null> {
   );
 }
 
-function idbGetBlob(id: string): Promise<Uint8Array | null> {
-  return openDatabase().then(
-    (db) =>
-      new Promise((resolve, reject) => {
-        const tx = db.transaction('blobs', 'readonly');
-        const req = tx.objectStore('blobs').get(id);
-        req.onsuccess = () => {
-          const val = req.result;
-          if (!val) return resolve(null);
-          if (val instanceof Uint8Array) return resolve(val);
-          if (val instanceof ArrayBuffer) return resolve(new Uint8Array(val));
-          resolve(null);
-        };
-        req.onerror = () => reject(req.error);
-      })
-  );
-}
-
 function idbPut<T>(storeName: string, value: T, key?: string): Promise<void> {
   return openDatabase().then(
     (db) =>
@@ -171,6 +153,80 @@ export function listExistingBlobIds(): Promise<Set<string>> {
         }
       })
   );
+}
+
+export function hasRealDiskBacking(entry: FileEntry): boolean {
+  return Boolean(
+    ((entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+      entry.devicePath) ||
+      ((entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
+        (entry.devicePath || entry.deviceUri)) ||
+      (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath)
+  );
+}
+
+/**
+ * Purges all cached/copied file blobs and legacy internal-copy entries from Pivot's IndexedDB
+ * so Pivot never retains internal copies of user files.
+ */
+export async function purgeInternalBlobCopies(): Promise<number> {
+  const db = await openDatabase();
+  let removedEntries = 0;
+
+  // 1. Wipe the entire 'blobs' object store
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction('blobs', 'readwrite');
+      tx.objectStore('blobs').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+
+  // 2. Remove legacy non-folder file entries that have no real disk/device/folder-sync backing
+  try {
+    const allFiles = await idbGetAll<FileEntry>('files');
+    const orphanIds = allFiles
+      .filter((f) => !f.isSystem && f.kind !== 'folder' && !hasRealDiskBacking(f))
+      .map((f) => f.id);
+
+    if (orphanIds.length > 0) {
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction('files', 'readwrite');
+          const store = tx.objectStore('files');
+          for (const id of orphanIds) {
+            store.delete(id);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+      removedEntries = orphanIds.length;
+    }
+  } catch {
+    // Ignore read/delete errors
+  }
+
+  // 3. On native mobile (Android), also remove leftover temp share/open folders from app cache
+  if (Capacitor.isNativePlatform()) {
+    await Filesystem.rmdir({
+      path: 'Pivot',
+      directory: Directory.Cache,
+      recursive: true,
+    }).catch(() => {});
+    await Filesystem.rmdir({
+      path: 'PivotOpen',
+      directory: Directory.Cache,
+      recursive: true,
+    }).catch(() => {});
+  }
+
+  return removedEntries;
 }
 
 
@@ -499,11 +555,6 @@ export async function listAllFiles(): Promise<FileEntry[]> {
 }
 
 export async function getFileBlob(id: string): Promise<Uint8Array | null> {
-  const cached = await idbGetBlob(id);
-  if (cached && cached.byteLength > 0) {
-    return cached;
-  }
-
   const entry = await idbGetOne<FileEntry>('files', id);
   if (!entry) return null;
 
@@ -514,11 +565,7 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
         uri: entry.deviceUri,
       });
       if (res?.dataBase64) {
-        const bytes = base64ToUint8(res.dataBase64);
-        if (bytes.byteLength <= 6 * 1024 * 1024) {
-          await idbPut('blobs', bytes, entry.id).catch(() => {});
-        }
-        return bytes;
+        return base64ToUint8(res.dataBase64);
       }
     } catch {
       return null;
@@ -532,11 +579,7 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
         cache: 'no-store',
       });
       if (res.ok) {
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.byteLength <= 6 * 1024 * 1024) {
-          await idbPut('blobs', bytes, entry.id).catch(() => {});
-        }
-        return bytes;
+        return new Uint8Array(await res.arrayBuffer());
       }
     } catch {
       return null;
@@ -550,11 +593,7 @@ export async function getFileBlob(id: string): Promise<Uint8Array | null> {
         const fh = await resolveFolderSyncFileHandle(syncRoot.handle, entry.relativePath);
         if (fh) {
           const file = await fh.getFile();
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          if (bytes.byteLength <= 6 * 1024 * 1024) {
-            await idbPut('blobs', bytes, entry.id).catch(() => {});
-          }
-          return bytes;
+          return new Uint8Array(await file.arrayBuffer());
         }
       } catch {
         return null;
@@ -897,19 +936,7 @@ export async function saveNewFile(params: {
         };
       }
     } catch {
-      // Fall back to Capacitor Filesystem if custom plugin write unavailable
-      if (kind === 'pdf' || kind === 'word' || kind === 'document') {
-        try {
-          await Filesystem.writeFile({
-            path: `Pivot/${params.name}`,
-            data: uint8ToBase64(params.data),
-            directory: Directory.Documents,
-            recursive: true,
-          });
-        } catch {
-          // Ignore if permission not granted
-        }
-      }
+      // Zero-copy policy: do not silently drop a fallback copy in Documents/Pivot/.
     }
   } else {
     // Web: if parentId belongs to a synced folder (or user has linked a mobile folder), write directly to it
@@ -935,9 +962,14 @@ export async function saveNewFile(params: {
     }
   }
 
-  await idbPut('files', entry);
-  await idbPut('blobs', params.data, entry.id);
-  schedulePersistentBackup();
+  // Zero-copy policy: NEVER store file bytes in Pivot's internal IndexedDB blobs store.
+  // Only store lightweight metadata when the file exists on real device/folder-sync storage.
+  if (hasRealDiskBacking(entry)) {
+    await idbPut('files', entry);
+    schedulePersistentBackup();
+  } else {
+    await downloadOrShareFile(entry, params.data).catch(() => {});
+  }
   return entry;
 }
 
@@ -1010,9 +1042,12 @@ export async function updateFileBlob(
     }
   }
 
-  await idbPut('files', updated);
-  await idbPut('blobs', data, id);
-  schedulePersistentBackup();
+  // Zero-copy policy: never store a blob copy inside Pivot's IndexedDB.
+  if (hasRealDiskBacking(updated)) {
+    await idbPut('files', updated);
+    await idbDelete('blobs', id).catch(() => {});
+    schedulePersistentBackup();
+  }
   return updated;
 }
 
@@ -1141,17 +1176,14 @@ export async function saveFileBytesToEntry(
   }
 
   const existingInIdb = await idbGetOne<FileEntry>('files', entry.id);
-  const isLocalOnly = !isMobileSource && !isDesktopSource && entry.source !== 'folder-sync';
   const isSyntheticFsId =
     entry.id.startsWith('desktop-fs::') || entry.id.startsWith('mobile-fs::');
 
-  if (existingInIdb || entry.source === 'local' || (!entry.source && !isSyntheticFsId)) {
+  // Zero-copy policy: always ensure no blob copy remains in IndexedDB
+  await idbDelete('blobs', entry.id).catch(() => {});
+
+  if (hasRealDiskBacking(updated) && (existingInIdb || !isSyntheticFsId)) {
     await idbPut('files', updated);
-    if (isLocalOnly || data.byteLength <= 16 * 1024 * 1024) {
-      await idbPut('blobs', data, entry.id).catch(() => {});
-    } else if (existingInIdb) {
-      await idbDelete('blobs', entry.id).catch(() => {});
-    }
     schedulePersistentBackup();
   }
 
@@ -2124,9 +2156,6 @@ export async function saveBytesToDestination(params: {
           parentFolderName: params.destination.folderName,
         };
         await idbPut('files', entry);
-        if (params.bytes.byteLength <= 6 * 1024 * 1024) {
-          await idbPut('blobs', params.bytes, entry.id).catch(() => {});
-        }
         return entry;
       }
     } catch {
@@ -2408,11 +2437,7 @@ export async function upsertSyncedEntries(
     await idbDelete('blobs', staleId).catch(() => {});
   }
 
-  if (blobsById && blobsById.size > 0) {
-    for (const [id, data] of blobsById.entries()) {
-      await idbPut('blobs', data, id);
-    }
-  }
+  // Zero-copy policy: never store synced file bytes in IndexedDB blobs store.
 
   if (sourceToReconcile) {
     const validIds = new Set(entries.map((e) => e.id));
@@ -2503,6 +2528,12 @@ export async function deleteNetworkConnection(id: string): Promise<void> {
 export async function downloadOrShareFile(entry: FileEntry, bytes: Uint8Array): Promise<void> {
   if (Capacitor.isNativePlatform()) {
     try {
+      // Remove any previous temporary share copy before staging the current one
+      await Filesystem.rmdir({
+        path: 'Pivot',
+        directory: Directory.Cache,
+        recursive: true,
+      }).catch(() => {});
       const writeRes = await Filesystem.writeFile({
         path: `Pivot/${entry.name}`,
         data: uint8ToBase64(bytes),

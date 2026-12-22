@@ -4,15 +4,12 @@ import {
   copyDesktopPaths,
   createDesktopFolder,
   listDesktopDirectory,
-  readDesktopFileBytes,
   statDesktopPaths,
   writeDesktopFileBytes,
 } from './deviceSyncService';
 import {
   createFolder,
-  detectKindFromFilename,
   joinDesktopFsPath,
-  saveNewFile,
 } from './fileStore';
 import {
   ensureLanFolderPath,
@@ -516,7 +513,6 @@ export function dropExternalToPivotFolder(params: {
           if (item.isDirectory) {
             reporter.setCurrentItem(item.name);
             const created = await createFolder(item.name, parentId);
-            savedCount += 1;
             reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
             const listing = await listDesktopDirectory(item.path);
             for (const child of listing.items) {
@@ -524,22 +520,9 @@ export function dropExternalToPivotFolder(params: {
             }
             return;
           }
-          reporter.setCurrentItem(item.name);
-          const bytes = await readDesktopFileBytes(item.path);
-          const mimeType = item.mimeType || 'application/octet-stream';
-          await saveNewFile({
-            name: item.name,
-            parentId,
-            mimeType,
-            kind: detectKindFromFilename(item.name, mimeType),
-            data: bytes,
-          });
+          // Zero-copy policy: never duplicate disk files into Pivot's internal IndexedDB.
           savedCount += 1;
-          reporter.advance({
-            items: 1,
-            bytes: bytes.byteLength,
-            currentItemName: item.name,
-          });
+          reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
         };
 
         for (const it of nativeItems) {
@@ -548,48 +531,17 @@ export function dropExternalToPivotFolder(params: {
       }
 
       if (drop.entries.length > 0) {
-        const importWebNode = async (
-          node: ExternalDropTreeNode,
-          parentId: string
-        ) => {
-          if (node.isDirectory) {
-            reporter.setCurrentItem(node.name);
-            const created = await createFolder(node.name, parentId);
-            savedCount += 1;
-            reporter.advance({ items: 1, bytes: 0, currentItemName: node.name });
-            for (const ch of node.children) {
-              await importWebNode(ch, created.id);
-            }
-            return;
-          }
-          if (!node.file) return;
-          reporter.setCurrentItem(node.name);
-          const bytes = new Uint8Array(await node.file.arrayBuffer());
-          const mimeType = node.file.type || 'application/octet-stream';
-          await saveNewFile({
-            name: node.name,
-            parentId,
-            mimeType,
-            kind: detectKindFromFilename(node.name, mimeType),
-            data: bytes,
-          });
-          savedCount += 1;
-          reporter.advance({
-            items: 1,
-            bytes: bytes.byteLength,
-            currentItemName: node.name,
-          });
-        };
-
-        for (const node of drop.entries) {
-          await importWebNode(node, targetFolderId);
-        }
+        // Zero-copy policy: refuse copying web-dropped files into Pivot's internal IndexedDB.
+        const summary =
+          'Mode sans copie actif : déposez vos fichiers directement dans un dossier de votre appareil, disque PC, serveur ou Cloud.';
+        onNotify?.(summary);
+        return summary;
       }
 
       if (onRefresh) await onRefresh();
-      const summary = `${savedCount} élément${savedCount > 1 ? 's' : ''} importé${
+      const summary = `${savedCount} référence${savedCount > 1 ? 's' : ''} vérifiée${
         savedCount > 1 ? 's' : ''
-      } dans « ${destLabel} ».`;
+      } (aucune copie interne conservée).`;
       onNotify?.(summary);
       return summary;
     },

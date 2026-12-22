@@ -19,8 +19,6 @@ const PREF_KEYS = [
   'pivot_desktop_last_path_v1',
 ] as const;
 
-const MAX_INLINE_BACKUP_TOTAL_BYTES = 16 * 1024 * 1024;
-
 export interface PersistentUserBackupPayload {
   version: 1;
   updatedAt: number;
@@ -42,25 +40,6 @@ function isElectronEnv(): boolean {
   const w = window as unknown as { pivotDesktop?: { isElectron?: boolean } };
   if (w.pivotDesktop?.isElectron) return true;
   return typeof navigator !== 'undefined' && /electron/i.test(navigator.userAgent || '');
-}
-
-function uint8ToBase64Safe(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
-function base64ToUint8Safe(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
 }
 
 function openBackupDb(): Promise<IDBDatabase> {
@@ -98,44 +77,16 @@ function readAllStore<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
   });
 }
 
-function readBlobFromDb(db: IDBDatabase, id: string): Promise<Uint8Array | null> {
-  return new Promise((resolve) => {
-    const tx = db.transaction('blobs', 'readonly');
-    const req = tx.objectStore('blobs').get(id);
-    req.onsuccess = () => {
-      const val = req.result;
-      if (!val) return resolve(null);
-      if (val instanceof Uint8Array) return resolve(val);
-      if (val instanceof ArrayBuffer) return resolve(new Uint8Array(val));
-      resolve(null);
-    };
-    req.onerror = () => resolve(null);
-  });
-}
-
 async function buildCurrentSnapshot(): Promise<PersistentUserBackupPayload> {
   const db = await openBackupDb();
-  const [allFiles, networks, signatures] = await Promise.all([
-    readAllStore<FileEntry>(db, 'files'),
+  const [networks, signatures] = await Promise.all([
     readAllStore<NetworkConnection>(db, 'networks'),
     readAllStore<SavedSignature>(db, 'signatures'),
   ]);
 
-  const localFiles = allFiles.filter(
-    (f) => !f.isSystem && (f.source === 'local' || !f.source)
-  );
+  // Zero-copy policy: never back up or copy user files/blobs into Pivot state storage.
+  const localFiles: FileEntry[] = [];
   const localBlobsBase64: Record<string, string> = {};
-  let totalBlobBytes = 0;
-
-  for (const file of localFiles) {
-    if (file.kind === 'folder') continue;
-    if (totalBlobBytes + file.size > MAX_INLINE_BACKUP_TOTAL_BYTES) continue;
-    const blob = await readBlobFromDb(db, file.id);
-    if (blob && blob.byteLength > 0 && totalBlobBytes + blob.byteLength <= MAX_INLINE_BACKUP_TOTAL_BYTES) {
-      localBlobsBase64[file.id] = uint8ToBase64Safe(blob);
-      totalBlobBytes += blob.byteLength;
-    }
-  }
 
   let cloudAccounts: CloudAccount[] = [];
   try {
@@ -387,50 +338,47 @@ export async function restorePersistentStateIfNeeded(): Promise<boolean> {
         }
       }
 
-      // 3. Restore missing IndexedDB records (networks, signatures, local files & blobs)
+      // 3. Restore missing IndexedDB config records only (networks & signatures; zero file/blob copies!)
       const db = await openBackupDb();
-      const [existingNets, existingSigs, existingFiles] = await Promise.all([
+      const [existingNets, existingSigs] = await Promise.all([
         readAllStore<NetworkConnection>(db, 'networks'),
         readAllStore<SavedSignature>(db, 'signatures'),
-        readAllStore<FileEntry>(db, 'files'),
       ]);
 
       const netIds = new Set(existingNets.map((n) => n.id));
       const sigIds = new Set(existingSigs.map((s) => s.id));
-      const fileIds = new Set(existingFiles.map((f) => f.id));
 
       const missingNets = (snapshot.networks || []).filter((n) => n && n.id && !netIds.has(n.id));
       const missingSigs = (snapshot.signatures || []).filter((s) => s && s.id && !sigIds.has(s.id));
-      const missingFiles = (snapshot.localFiles || []).filter(
-        (f) => f && f.id && !f.isSystem && !fileIds.has(f.id)
-      );
 
-      if (missingNets.length > 0 || missingSigs.length > 0 || missingFiles.length > 0) {
+      if (missingNets.length > 0 || missingSigs.length > 0) {
         await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(['networks', 'signatures', 'files', 'blobs'], 'readwrite');
+          const tx = db.transaction(['networks', 'signatures'], 'readwrite');
           const netStore = tx.objectStore('networks');
           const sigStore = tx.objectStore('signatures');
-          const fileStore = tx.objectStore('files');
-          const blobStore = tx.objectStore('blobs');
 
           for (const net of missingNets) netStore.put(net);
           for (const sig of missingSigs) sigStore.put(sig);
-          for (const file of missingFiles) {
-            fileStore.put(file);
-            const b64 = snapshot.localBlobsBase64?.[file.id];
-            if (b64) {
-              try {
-                blobStore.put(base64ToUint8Safe(b64), file.id);
-              } catch {
-                // Ignore malformed blob
-              }
-            }
-          }
 
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
         });
         restoredSomething = true;
+      }
+
+      // 3. Immediately scrub any legacy Windows/Android backup that still stored file/blob copies
+      const hadLegacyBackupCopies =
+        (Array.isArray(snapshot.localFiles) && snapshot.localFiles.length > 0) ||
+        (snapshot.localBlobsBase64 &&
+          typeof snapshot.localBlobsBase64 === 'object' &&
+          Object.keys(snapshot.localBlobsBase64).length > 0);
+      if (hadLegacyBackupCopies) {
+        void writeSnapshotToDurableStorage({
+          ...snapshot,
+          updatedAt: Date.now(),
+          localFiles: [],
+          localBlobsBase64: {},
+        });
       }
 
       return restoredSomething;

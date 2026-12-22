@@ -35,6 +35,7 @@ import {
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
+  hasRealDiskBacking,
   ROOT_IDS,
   renameAudioEntry,
   saveFileBytesToEntry,
@@ -1025,13 +1026,26 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               };
               onDesktopAudioDiscovered([copyEntry]);
             } else {
-              copyEntry = await saveNewFile({
+              const saved = await saveNewFile({
                 name: copyName,
                 parentId: targetEntry.parentId || ROOT_IDS.MUSIC,
                 mimeType: targetEntry.mimeType || 'audio/mpeg',
                 kind: 'audio',
                 data: updatedBytes,
               });
+              if (!hasRealDiskBacking(saved)) {
+                titleEditedRef.current = false;
+                if (activeTrackIdRef.current === trackId) {
+                  setSaveStatus('saved');
+                  setLastSavedAt(Date.now());
+                  setWasElevatedSave(false);
+                }
+                if (notifyOnSuccess) {
+                  onNotify(`Copie téléchargée (aucune copie interne conservée) : ${saved.name}`);
+                }
+                return;
+              }
+              copyEntry = saved;
             }
 
             setSessionExtraEntries((prev) => [
