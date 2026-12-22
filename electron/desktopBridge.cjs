@@ -6335,8 +6335,19 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     try {
       const buf = await readRequestBuffer(req);
       const result = await writeDesktopFileWithPrivilegeFallback(targetPath, buf, { forceAdmin });
+      const stat = await fs.promises.stat(targetPath);
+      if (stat.size !== buf.length) {
+        throw new Error(
+          `Taille écrite incohérente (${stat.size} au lieu de ${buf.length} octets).`
+        );
+      }
       invalidateDesktopLibraryCache();
-      sendJson(res, 200, { saved: true, size: buf.length, elevated: result.elevated });
+      sendJson(res, 200, {
+        saved: true,
+        size: stat.size,
+        modifiedAt: stat.mtimeMs,
+        elevated: result.elevated,
+      });
     } catch (err) {
       sendJson(res, 403, {
         error: err instanceof Error ? err.message : 'Écriture refusée (droits administrateur requis).',
@@ -6944,32 +6955,49 @@ async function writeDesktopFileWithPrivilegeFallback(targetPath, buffer, options
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
 
   if (!forceAdmin) {
-    try {
-      await fs.promises.writeFile(targetPath, buffer);
-      return { elevated: false };
-    } catch (err) {
-      const code = err && err.code ? String(err.code) : '';
-      if (process.platform !== 'win32' || (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS')) {
-        throw err;
-      }
-      // Clear Windows Read-Only attribute and retry direct write first
-      if (fs.existsSync(targetPath)) {
-        try {
-          await fs.promises.chmod(targetPath, 0o666);
-        } catch {
-          // Ignore chmod error
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        await fs.promises.writeFile(targetPath, buffer);
+        return { elevated: false };
+      } catch (err) {
+        lastErr = err;
+        const code = err && err.code ? String(err.code) : '';
+        if (code === 'EBUSY' || code === 'EAGAIN' || code === 'ETXTBSY') {
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+            continue;
+          }
+          throw new Error(
+            'Le fichier source est verrouillé par une autre application. Fermez-la puis réessayez.'
+          );
         }
-        try {
-          await execPowerShellEncoded(
-            `Set-ItemProperty -LiteralPath '${escapePsSingleQuoted(targetPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue`,
-            4000
-          ).catch(() => {});
-          await fs.promises.writeFile(targetPath, buffer);
-          return { elevated: false };
-        } catch {
-          // Fall through to UAC RunAs elevation below
+        if (process.platform !== 'win32' || (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS')) {
+          throw err;
         }
+        // Clear Windows Read-Only attribute and retry direct write first
+        if (fs.existsSync(targetPath)) {
+          try {
+            await fs.promises.chmod(targetPath, 0o666);
+          } catch {
+            // Ignore chmod error
+          }
+          try {
+            await execPowerShellEncoded(
+              `Set-ItemProperty -LiteralPath '${escapePsSingleQuoted(targetPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue`,
+              4000
+            ).catch(() => {});
+            await fs.promises.writeFile(targetPath, buffer);
+            return { elevated: false };
+          } catch {
+            // Fall through to UAC RunAs elevation below
+          }
+        }
+        break;
       }
+    }
+    if (lastErr && process.platform !== 'win32') {
+      throw lastErr;
     }
   }
 

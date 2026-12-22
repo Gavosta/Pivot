@@ -12048,29 +12048,107 @@ export default function App() {
             onImportToLibrary={async (selectedFiles) => {
               let lastSaved: FileEntry | null = null;
               let didCreateNew = false;
+              const isDesktop =
+                isElectronDesktop() || (await probeDesktopBridgeAvailability());
+              const importedDesktopBatch: FileEntry[] = [];
+              const hasRealBacking = (f: FileEntry) =>
+                Boolean(
+                  (f.source === 'desktop-device' && f.devicePath) ||
+                    (f.id.startsWith('desktop-fs::') && f.devicePath) ||
+                    (f.source === 'android-device' && (f.devicePath || f.deviceUri)) ||
+                    (f.id.startsWith('mobile-fs::') && (f.devicePath || f.deviceUri)) ||
+                    (f.source === 'folder-sync' && f.syncRootId && f.relativePath)
+                );
+
               for (const file of selectedFiles) {
+                if (isDesktop) {
+                  const nativePath =
+                    typeof window !== 'undefined'
+                      ? window.pivotDesktop?.getPathForFile?.(file) || ''
+                      : '';
+                  if (nativePath) {
+                    const normNative = nativePath.replace(/\\/g, '/').toLowerCase();
+                    const existingIndexed =
+                      filesRef.current.find(
+                        (f) =>
+                          !f.trashed &&
+                          f.devicePath &&
+                          f.devicePath.replace(/\\/g, '/').toLowerCase() === normNative
+                      ) ||
+                      importedDesktopAudioRef.current.find(
+                        (f) =>
+                          !f.trashed &&
+                          f.devicePath &&
+                          f.devicePath.replace(/\\/g, '/').toLowerCase() === normNative
+                      );
+                    if (existingIndexed) {
+                      lastSaved =
+                        existingIndexed.kind === 'audio'
+                          ? existingIndexed
+                          : { ...existingIndexed, kind: 'audio' };
+                      importedDesktopBatch.push(lastSaved);
+                      continue;
+                    }
+
+                    const statted = await statDesktopPaths([nativePath]).catch(() => []);
+                    const info = statted[0];
+                    const nowTs = Date.now();
+                    const parentDir = nativePath.replace(/[\\/][^\\/]+$/, '');
+                    const parentFolderName =
+                      parentDir.split(/[\\/]/).filter(Boolean).pop() || parentDir;
+                    const desktopEntry: FileEntry = {
+                      id: `desktop-fs::${nativePath}`,
+                      name: info?.name || file.name,
+                      parentId: ROOT_IDS.MUSIC,
+                      kind: 'audio',
+                      size: info?.size ?? file.size,
+                      mimeType: info?.mimeType || file.type || 'audio/mpeg',
+                      createdAt: info?.modifiedAt || file.lastModified || nowTs,
+                      modifiedAt: info?.modifiedAt || file.lastModified || nowTs,
+                      trashed: false,
+                      source: 'desktop-device',
+                      devicePath: nativePath,
+                      parentFolderName,
+                    };
+                    importedDesktopBatch.push(desktopEntry);
+                    lastSaved = desktopEntry;
+                    continue;
+                  }
+                }
+
                 const buf = new Uint8Array(await file.arrayBuffer());
                 const normName = file.name.trim().toLowerCase();
-                const candidates = files.filter(
-                  (f) =>
-                    !f.trashed &&
-                    f.kind === 'audio' &&
-                    f.name.trim().toLowerCase() === normName &&
-                    f.size === buf.byteLength
-                );
+                const candidates = [
+                  ...importedDesktopAudioRef.current,
+                  ...filesRef.current,
+                ]
+                  .filter(
+                    (f) =>
+                      !f.trashed &&
+                      f.kind === 'audio' &&
+                      f.name.trim().toLowerCase() === normName &&
+                      f.size === buf.byteLength
+                  )
+                  .sort((a, b) => Number(hasRealBacking(b)) - Number(hasRealBacking(a)));
+
                 let matched: FileEntry | null = null;
                 for (const candidate of candidates) {
                   const existingBytes = await getFileBlob(candidate.id).catch(() => null);
                   if (!existingBytes) {
-                    matched = candidate;
-                    break;
+                    if (hasRealBacking(candidate)) {
+                      matched = candidate;
+                      break;
+                    }
+                    continue;
                   }
                   if (existingBytes.byteLength === buf.byteLength) {
                     const step =
                       buf.byteLength > 2 * 1024 * 1024
                         ? Math.max(1, Math.floor(buf.byteLength / 65536))
                         : 1;
-                    let same = buf.byteLength === 0 || existingBytes[buf.byteLength - 1] === buf[buf.byteLength - 1];
+                    let same =
+                      buf.byteLength === 0 ||
+                      existingBytes[buf.byteLength - 1] === buf[buf.byteLength - 1];
                     for (let i = 0; same && i < buf.byteLength; i += step) {
                       if (existingBytes[i] !== buf[i]) same = false;
                     }
@@ -12092,6 +12170,21 @@ export default function App() {
                   data: buf,
                 });
                 didCreateNew = true;
+              }
+              if (importedDesktopBatch.length > 0) {
+                setImportedDesktopAudio((previous) => {
+                  const seen = new Set(
+                    importedDesktopBatch.map((e) =>
+                      (e.devicePath || e.id).replace(/\\/g, '/').toLowerCase()
+                    )
+                  );
+                  return [
+                    ...importedDesktopBatch,
+                    ...previous.filter(
+                      (p) => !seen.has((p.devicePath || p.id).replace(/\\/g, '/').toLowerCase())
+                    ),
+                  ];
+                });
               }
               if (didCreateNew) {
                 await refreshData();

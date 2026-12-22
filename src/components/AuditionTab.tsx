@@ -825,10 +825,17 @@ export function AuditionTab({
         } else if (item.origin === 'local-upload' && item.rawBytes) {
           bytes = item.rawBytes;
         } else if (item.entry) {
-          if (item.entry.source === 'desktop-device' && item.entry.devicePath) {
+          const isDesktopEntry =
+            item.entry.source === 'desktop-device' ||
+            item.entry.id.startsWith('desktop-fs::');
+          const isMobileEntry =
+            item.entry.source === 'android-device' ||
+            item.entry.id.startsWith('mobile-fs::');
+          if (isDesktopEntry && item.entry.devicePath && !Capacitor.isNativePlatform()) {
             bytes = await readDesktopFileBytes(item.entry.devicePath);
           } else if (
-            item.entry.source === 'android-device' &&
+            isMobileEntry &&
+            Capacitor.isNativePlatform() &&
             (item.entry.devicePath || item.entry.deviceUri)
           ) {
             bytes = await readMobileFileBytes({
@@ -838,7 +845,7 @@ export function AuditionTab({
           } else {
             bytes = await getFileBlob(item.entry.id);
             if (!bytes && (item.entry.devicePath || item.entry.deviceUri)) {
-              if (item.entry.source === 'desktop-device' && item.entry.devicePath) {
+              if (isDesktopEntry && item.entry.devicePath) {
                 bytes = await readDesktopFileBytes(item.entry.devicePath);
               } else {
                 bytes = await readMobileFileBytes({
@@ -944,24 +951,91 @@ export function AuditionTab({
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const normalizedName = file.name.trim().toLowerCase();
+        const nativePath =
+          typeof window !== 'undefined'
+            ? (
+                window as unknown as {
+                  pivotDesktop?: { getPathForFile?: (f: File) => string };
+                }
+              ).pivotDesktop?.getPathForFile?.(file) || ''
+            : '';
+        const hasRealBacking = (entry: FileEntry): boolean =>
+          Boolean(
+            ((entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+              entry.devicePath) ||
+              ((entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
+                (entry.devicePath || entry.deviceUri)) ||
+              (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath)
+          );
 
         const bytesMatch = (candidate: Uint8Array): boolean => {
           if (candidate.byteLength !== bytes.byteLength) return false;
           if (bytes.byteLength === 0) return true;
-          const step = bytes.byteLength > 2 * 1024 * 1024 ? Math.max(1, Math.floor(bytes.byteLength / 65536)) : 1;
+          const step =
+            bytes.byteLength > 2 * 1024 * 1024
+              ? Math.max(1, Math.floor(bytes.byteLength / 65536))
+              : 1;
           for (let i = 0; i < bytes.byteLength; i += step) {
             if (candidate[i] !== bytes[i]) return false;
           }
           return candidate[bytes.byteLength - 1] === bytes[bytes.byteLength - 1];
         };
 
+        // 0. If Electron gives us the exact disk path, bind directly to that real source file!
+        if (nativePath) {
+          const normNative = nativePath.replace(/\\/g, '/').toLowerCase();
+          const exactDesktopMatch = audioFiles.find(
+            (entry) =>
+              entry.devicePath &&
+              entry.devicePath.replace(/\\/g, '/').toLowerCase() === normNative
+          );
+          if (exactDesktopMatch) {
+            const reusedItem: UnifiedTrackItem = {
+              key: `library::${exactDesktopMatch.id}`,
+              origin: 'library',
+              id: exactDesktopMatch.id,
+              name: exactDesktopMatch.name,
+              size: exactDesktopMatch.size,
+              mimeType: exactDesktopMatch.mimeType || file.type || 'audio/mpeg',
+              modifiedAt: exactDesktopMatch.modifiedAt,
+              folderSegments: extractFolderSegmentsFromEntry(exactDesktopMatch, folderById),
+              entry: exactDesktopMatch,
+            };
+            await openTrackItem({ ...reusedItem, rawBytes: bytes });
+            onNotify(`Piste source ouverte : ${nativePath}`);
+            return;
+          }
+          if (onImportToLibrary) {
+            const saved = await onImportToLibrary([file]);
+            if (saved) {
+              const boundItem: UnifiedTrackItem = {
+                key: `library::${saved.id}`,
+                origin: 'library',
+                id: saved.id,
+                name: saved.name,
+                size: saved.size,
+                mimeType: saved.mimeType || file.type || 'audio/mpeg',
+                modifiedAt: saved.modifiedAt,
+                folderSegments: extractFolderSegmentsFromEntry(saved, folderById),
+                entry: saved,
+              };
+              await openTrackItem({ ...boundItem, rawBytes: bytes });
+              onNotify(`Piste source ouverte : ${saved.devicePath || saved.name}`);
+              return;
+            }
+          }
+        }
+
         // 1. Check if the exact same audio track already exists in the library
+        // Always prefer entries backed by a real folder/disk path over IndexedDB-only copies.
         let existingEntry: FileEntry | null = null;
-        const nameSizeCandidates = audioFiles.filter(
-          (entry) =>
-            entry.name.trim().toLowerCase() === normalizedName &&
-            (entry.size === bytes.byteLength || entry.size === file.size)
-        );
+        const nameSizeCandidates = audioFiles
+          .filter(
+            (entry) =>
+              entry.name.trim().toLowerCase() === normalizedName &&
+              (entry.size === bytes.byteLength || entry.size === file.size)
+          )
+          .sort((a, b) => Number(hasRealBacking(b)) - Number(hasRealBacking(a)));
         for (const candidate of nameSizeCandidates) {
           try {
             const existingBytes = await getFileBlob(candidate.id);
@@ -970,7 +1044,7 @@ export function AuditionTab({
                 existingEntry = candidate;
                 break;
               }
-            } else {
+            } else if (hasRealBacking(candidate)) {
               // Device-synced entry without local cached blob: match by exact name + size
               existingEntry = candidate;
               break;
@@ -989,6 +1063,7 @@ export function AuditionTab({
             size: existingEntry.size,
             mimeType: existingEntry.mimeType || file.type || 'audio/mpeg',
             modifiedAt: existingEntry.modifiedAt,
+            folderSegments: extractFolderSegmentsFromEntry(existingEntry, folderById),
             entry: existingEntry,
           };
           await openTrackItem({ ...reusedItem, rawBytes: bytes });
@@ -1022,6 +1097,7 @@ export function AuditionTab({
               size: saved.size,
               mimeType: saved.mimeType || file.type || 'audio/mpeg',
               modifiedAt: saved.modifiedAt,
+              folderSegments: extractFolderSegmentsFromEntry(saved, folderById),
               entry: saved,
             };
             await onRefreshLibrary();
@@ -1061,7 +1137,7 @@ export function AuditionTab({
         setStatusText('Arrêté');
       }
     },
-    [audioFiles, localImports, onImportToLibrary, onRefreshLibrary, openTrackItem, onNotify]
+    [audioFiles, folderById, localImports, onImportToLibrary, onRefreshLibrary, openTrackItem, onNotify]
   );
 
   // Upload currently loaded track to server audio library
@@ -1617,12 +1693,30 @@ export function AuditionTab({
             skipDeviceWrite: true,
           }).catch(() => null);
         } else {
+          const isFolderSync =
+            originalEntry.source === 'folder-sync' &&
+            Boolean(originalEntry.syncRootId) &&
+            Boolean(originalEntry.relativePath);
+          const nextRelativePath =
+            isFolderSync && originalEntry.relativePath && nameChanged
+              ? (() => {
+                  const clean = originalEntry.relativePath.replace(/\\/g, '/');
+                  const lastSlash = clean.lastIndexOf('/');
+                  return lastSlash >= 0
+                    ? `${clean.slice(0, lastSlash)}/${out.filename}`
+                    : out.filename;
+                })()
+              : originalEntry.relativePath;
           const targetEntry: FileEntry = {
             ...originalEntry,
             name: out.filename,
             mimeType: out.mimeType,
+            relativePath: nextRelativePath,
           };
-          const saveRes = await saveFileBytesToEntry(targetEntry, out.bytes);
+          const saveRes = await saveFileBytesToEntry(targetEntry, out.bytes, {
+            previousRelativePath:
+              isFolderSync && nameChanged ? originalEntry.relativePath : undefined,
+          });
           if (saveRes.needsAllFilesAccess) {
             throw new Error(
               'Autorisation « Accès à tous les fichiers » requise sur Android pour écraser ce fichier.'
@@ -1692,11 +1786,18 @@ export function AuditionTab({
       setLiveGainDb(0);
       setEffectGainDb(0);
       setStatusText('Enregistré');
+      const savedTargetPath =
+        nextItem.origin === 'library'
+          ? nextItem.entry?.devicePath || nextItem.entry?.relativePath || ''
+          : '';
+      const targetSuffix = savedTargetPath ? ` (${savedTargetPath})` : '';
       const successMsg = out.note
-        ? `Fichier source remplacé : ${out.filename} (${out.note})`
+        ? `Fichier source remplacé : ${out.filename}${targetSuffix} (${out.note})`
         : item.origin === 'local-upload'
         ? `Fichier modifié téléchargé : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
-        : `Fichier source remplacé sans copie : ${out.filename}`;
+        : nextItem.origin === 'library' && !savedTargetPath
+        ? `Copie interne Pivot mise à jour : ${out.filename} (${formatBytes(out.bytes.byteLength)})`
+        : `Fichier source écrasé : ${out.filename}${targetSuffix}`;
       onNotify(successMsg);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erreur lors du remplacement du fichier.';
@@ -1748,7 +1849,13 @@ export function AuditionTab({
         }
       } else if (item.origin === 'library' && item.entry) {
         const entry = item.entry;
-        if (entry.source === 'desktop-device' && entry.devicePath) {
+        const isDesktopEntry =
+          (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+          !Capacitor.isNativePlatform();
+        const isMobileEntry =
+          (entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
+          Capacitor.isNativePlatform();
+        if (isDesktopEntry && entry.devicePath) {
           const sep = entry.devicePath.includes('\\') ? '\\' : '/';
           const lastSep = Math.max(
             entry.devicePath.lastIndexOf('/'),
@@ -1757,7 +1864,7 @@ export function AuditionTab({
           const dir = lastSep >= 0 ? entry.devicePath.slice(0, lastSep) : '';
           const copyPath = dir ? `${dir}${sep}${copyFilename}` : copyFilename;
           await writeDesktopFileBytes(copyPath, out.bytes);
-        } else if (entry.source === 'android-device' && entry.devicePath) {
+        } else if (isMobileEntry && entry.devicePath) {
           const dir = entry.devicePath.replace(/\/[^/]+$/, '');
           await writeMobileFileBytes({ dirPath: dir, name: copyFilename, bytes: out.bytes });
         } else {
@@ -3917,53 +4024,90 @@ export function AuditionTab({
       </div>
 
       {/* Overwrite Source Confirmation Modal */}
-      {confirmOverwriteOpen && session && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-xl border border-[#2E343C] bg-[#181B1F] p-5 text-slate-100 shadow-2xl space-y-4">
-            <h3 className="font-display text-base font-bold">
-              Remplacer le fichier source sans copie ?
-            </h3>
-            <p className="text-xs leading-5 text-slate-300">
-              Le fichier{' '}
-              <strong className="font-mono text-white">{session.item.name}</strong> sera remplacé
-              directement par la version{' '}
-              <strong className="text-[#0DF29E] uppercase">{exportFormat}</strong> (
-              {exportFormat === 'mp3' || exportFormat === 'mp4'
-                ? `${exportBitrate} kbps · `
-                : exportFormat === 'wav'
-                ? `${exportWavDepth}-bit · `
-                : ''}
-              {exportSampleRate} Hz · {formatChannelLabel(exportChannels)}).
-            </p>
-            {session.item.origin === 'local-upload' && (
-              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-4 text-amber-200">
-                Ce fichier a été importé via le navigateur : pour des raisons de sécurité, le
-                navigateur ne peut pas écraser l’original sur votre disque. Le fichier modifié sera
-                téléchargé à la place.
+      {confirmOverwriteOpen &&
+        session &&
+        (() => {
+          const targetItem = session.item;
+          const targetEntry = targetItem.entry;
+          const targetPath =
+            targetItem.origin === 'library' && targetEntry
+              ? targetEntry.devicePath ||
+                targetEntry.relativePath ||
+                targetEntry.deviceUri ||
+                ''
+              : targetItem.origin === 'remote-server' && targetItem.remoteRef
+              ? `${targetItem.remoteRef.connection.protocol}://${targetItem.remoteRef.connection.host}${
+                  targetItem.remoteRef.subPath ? `/${targetItem.remoteRef.subPath}` : ''
+                }/${targetItem.name}`
+              : targetItem.origin === 'server'
+              ? `Serveur Studio / ${targetItem.name}`
+              : '';
+          const isInternalCopyOnly =
+            targetItem.origin === 'library' && !targetPath;
+          return (
+            <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+              <div className="w-full max-w-md rounded-xl border border-[#2E343C] bg-[#181B1F] p-5 text-slate-100 shadow-2xl space-y-4">
+                <h3 className="font-display text-base font-bold">
+                  Remplacer le fichier source sans copie ?
+                </h3>
+                <p className="text-xs leading-5 text-slate-300">
+                  Le fichier{' '}
+                  <strong className="font-mono text-white">{session.item.name}</strong> sera
+                  remplacé directement par la version{' '}
+                  <strong className="text-[#0DF29E] uppercase">{exportFormat}</strong> (
+                  {exportFormat === 'mp3' || exportFormat === 'mp4'
+                    ? `${exportBitrate} kbps · `
+                    : exportFormat === 'wav'
+                    ? `${exportWavDepth}-bit · `
+                    : ''}
+                  {exportSampleRate} Hz · {formatChannelLabel(exportChannels)}).
+                </p>
+                {targetPath && (
+                  <div className="rounded-md border border-[#2E343C] bg-[#111315] px-3 py-2 text-[11px] leading-4 text-slate-300">
+                    <span className="block text-[10px] uppercase tracking-wider text-slate-500 mb-0.5">
+                      Cible qui sera écrasée
+                    </span>
+                    <span className="font-mono text-emerald-300 break-all">{targetPath}</span>
+                  </div>
+                )}
+                {isInternalCopyOnly && (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-4 text-amber-200">
+                    Cette piste est une copie interne dans Pivot (sans chemin sur votre dossier
+                    Windows/mobile). Seule la copie interne sera modifiée ; utilisez « Exporter »
+                    ou ouvrez le fichier directement depuis l’onglet « Répertoire » pour écraser
+                    le fichier du dossier.
+                  </div>
+                )}
+                {session.item.origin === 'local-upload' && (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-4 text-amber-200">
+                    Ce fichier a été importé via le navigateur : pour des raisons de sécurité, le
+                    navigateur ne peut pas écraser l’original sur votre disque. Le fichier modifié
+                    sera téléchargé à la place.
+                  </div>
+                )}
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmOverwriteOpen(false)}
+                    className="h-9 px-3 rounded-md bg-[#252A31] hover:bg-[#303741] text-xs font-medium text-slate-200"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || mp3SurroundBlocked}
+                    onClick={() => void handleReplaceSourceInPlace()}
+                    className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                  >
+                    {session.item.origin === 'local-upload'
+                      ? 'Télécharger la version modifiée'
+                      : 'Confirmer le remplacement'}
+                  </button>
+                </div>
               </div>
-            )}
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmOverwriteOpen(false)}
-                className="h-9 px-3 rounded-md bg-[#252A31] hover:bg-[#303741] text-xs font-medium text-slate-200"
-              >
-                Annuler
-              </button>
-              <button
-                type="button"
-                disabled={busyAction !== null || mp3SurroundBlocked}
-                onClick={() => void handleReplaceSourceInPlace()}
-                className="h-9 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5"
-              >
-                {session.item.origin === 'local-upload'
-                  ? 'Télécharger la version modifiée'
-                  : 'Confirmer le remplacement'}
-              </button>
             </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* Delete File Confirmation Modal */}
       {confirmDeleteItem && (

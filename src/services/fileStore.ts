@@ -278,11 +278,11 @@ async function resolveFolderSyncFileHandle(
   return dir.getFileHandle(parts[parts.length - 1]);
 }
 
-async function writeToFolderSyncHandle(
+async function writeToFolderSyncHandleDetailed(
   rootHandle: FileSystemDirectoryHandle,
   relativePath: string,
   bytes: Uint8Array
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const perm = await (
       rootHandle as unknown as {
@@ -296,11 +296,15 @@ async function writeToFolderSyncHandle(
           requestPermission?: (opts: { mode: string }) => Promise<string>;
         }
       ).requestPermission?.({ mode: 'readwrite' });
-      if (req !== 'granted') return false;
+      if (req !== 'granted') {
+        return { ok: false, error: 'Permission d’écriture refusée sur le dossier lié.' };
+      }
     }
 
     const parts = relativePath.split('/').filter(Boolean);
-    if (parts.length === 0) return false;
+    if (parts.length === 0) {
+      return { ok: false, error: 'Chemin relatif invalide dans le dossier lié.' };
+    }
     let dir: FileSystemDirectoryHandle = rootHandle;
     for (let i = 0; i < parts.length - 1; i += 1) {
       dir = await dir.getDirectoryHandle(parts[i], { create: true });
@@ -311,10 +315,25 @@ async function writeToFolderSyncHandle(
     copy.set(bytes);
     await writable.write(copy);
     await writable.close();
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’écrire le fichier dans le dossier lié.',
+    };
   }
+}
+
+async function writeToFolderSyncHandle(
+  rootHandle: FileSystemDirectoryHandle,
+  relativePath: string,
+  bytes: Uint8Array
+): Promise<boolean> {
+  const res = await writeToFolderSyncHandleDetailed(rootHandle, relativePath, bytes);
+  return res.ok;
 }
 
 async function deleteFromFolderSyncHandle(
@@ -988,7 +1007,7 @@ export async function updateFileBlob(
 export async function saveFileBytesToEntry(
   entry: FileEntry,
   data: Uint8Array,
-  options: { forceAdmin?: boolean } = {}
+  options: { forceAdmin?: boolean; previousRelativePath?: string } = {}
 ): Promise<{
   entry: FileEntry;
   elevated?: boolean;
@@ -1004,16 +1023,18 @@ export async function saveFileBytesToEntry(
   };
   let elevated = false;
 
-  const isMobileSource =
-    (entry.source === 'android-device' || entry.id.startsWith('mobile-fs::')) &&
-    Capacitor.isNativePlatform();
-  const isDesktopSource =
-    (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
-    !Capacitor.isNativePlatform() &&
-    Boolean(entry.devicePath);
+  const isMobileEntry =
+    entry.source === 'android-device' || entry.id.startsWith('mobile-fs::');
+  const isDesktopEntry =
+    entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::');
+  const isMobileSource = isMobileEntry && Capacitor.isNativePlatform();
+  const isDesktopSource = isDesktopEntry && !Capacitor.isNativePlatform();
 
   if (isMobileSource && !entry.devicePath && !entry.deviceUri) {
     throw new Error('Impossible d’enregistrer : chemin du fichier Android introuvable.');
+  }
+  if (isDesktopSource && !entry.devicePath) {
+    throw new Error('Impossible d’enregistrer : chemin du fichier PC introuvable.');
   }
 
   if (isMobileSource) {
@@ -1064,6 +1085,8 @@ export async function saveFileBytesToEntry(
     });
     const json = (await res.json().catch(() => ({}))) as {
       saved?: boolean;
+      size?: number;
+      modifiedAt?: number;
       elevated?: boolean;
       error?: string;
     };
@@ -1072,15 +1095,36 @@ export async function saveFileBytesToEntry(
         json.error || 'Le fichier audio n’a pas été enregistré sur l’ordinateur.'
       );
     }
+    if (typeof json.size === 'number' && json.size !== data.byteLength) {
+      throw new Error(
+        `Taille écrite incohérente sur le disque (${json.size} au lieu de ${data.byteLength} octets).`
+      );
+    }
+    updated = {
+      ...updated,
+      modifiedAt: json.modifiedAt || now,
+    };
     elevated = Boolean(json.elevated);
   } else if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', entry.syncRootId);
     if (!syncRoot?.handle) {
       throw new Error('Dossier synchronisé introuvable.');
     }
-    const ok = await writeToFolderSyncHandle(syncRoot.handle, entry.relativePath, data);
-    if (!ok) {
-      throw new Error('Permission d’écriture refusée sur le dossier lié.');
+    const writeRes = await writeToFolderSyncHandleDetailed(
+      syncRoot.handle,
+      entry.relativePath,
+      data
+    );
+    if (!writeRes.ok) {
+      throw new Error(writeRes.error || 'Permission d’écriture refusée sur le dossier lié.');
+    }
+    if (
+      options.previousRelativePath &&
+      options.previousRelativePath.toLowerCase() !== entry.relativePath.toLowerCase()
+    ) {
+      await deleteFromFolderSyncHandle(syncRoot.handle, options.previousRelativePath).catch(
+        () => false
+      );
     }
   }
 
