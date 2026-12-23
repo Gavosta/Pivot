@@ -24,6 +24,9 @@ import {
 import type { FileEntry } from '../types/files';
 import { formatBytes, getNativeMediaUrl } from '../services/fileStore';
 import { openFileWithExternalProgram, openVideoWithNativePlayer } from '../services/deviceSyncService';
+import { PivotDeviceSync } from '../services/pivotDevicePlugin';
+
+const LATEST_APK_RELEASE_URL = 'https://github.com/Gavosta/Pivot/releases/latest';
 
 interface VideoAudioTrack {
   index: number;
@@ -176,7 +179,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         entry.mimeType === 'video/x-msvideo'),
     [entry.devicePath, entry.deviceUri, entry.mimeType, entry.name, isNativeAndroid]
   );
-  const isDesktopBridgeFile = entry.source === 'desktop-device' && Boolean(entry.devicePath);
+  const nativeLibvlcMissingRef = useRef(false);
+  const nativeLibvlcErrorRef = useRef<string | null>(null);
+  const isDesktopBridgeFile =
+    (entry.source === 'desktop-device' || entry.id.startsWith('desktop-fs::')) &&
+    Boolean(entry.devicePath);
   const exceedsServerUploadLimit =
     !isDesktopBridgeFile && Math.max(entry.size || 0, bytes.byteLength || 0) > MAX_SERVER_UPLOAD_BYTES;
 
@@ -365,6 +372,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 setLoadingStage('buffering');
                 return;
               }
+              const errJson = await probeRes.json().catch(() => ({})) as { error?: string };
+              setLoadingStage('error');
+              setErrorMessage(
+                errJson.error ||
+                  'Impossible d’analyser ce fichier vidéo avec FFprobe sur cet ordinateur. Ouvrez-le avec VLC.'
+              );
+              return;
             } else {
               setFfmpegAvailable(false);
               setLoadingStage('error');
@@ -374,8 +388,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               return;
             }
           }
-        } catch {
-          // Fall through to server-side check or friendly error
+        } catch (desktopErr) {
+          setLoadingStage('error');
+          setErrorMessage(
+            desktopErr instanceof Error
+              ? desktopErr.message
+              : 'Impossible d’accéder au moteur vidéo local sur Windows. Mettez à jour Pivot Windows ou ouvrez la vidéo avec VLC.'
+          );
+          return;
         }
       }
 
@@ -392,7 +412,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }
 
       // 0) Embedded native Android LibVLC player (zero-copy 7+ GB MKV/H.265/10-bit/AC3/DTS/TrueHD)
-      if (isNativeAndroid && (entry.devicePath || entry.deviceUri)) {
+      if (isNativeAndroid && (entry.devicePath || entry.deviceUri) && !nativeLibvlcMissingRef.current) {
         const res = await openVideoWithNativePlayer({
           filePath: entry.devicePath,
           fileUri: entry.deviceUri,
@@ -402,12 +422,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         if (res.opened) {
           setNativeLibvlcLaunched(true);
           setNativeLibvlcMissing(false);
+          nativeLibvlcErrorRef.current = null;
           setLoadingStage('idle');
           setErrorMessage(null);
           return;
         }
         if (res.reason === 'unimplemented') {
+          nativeLibvlcMissingRef.current = true;
           setNativeLibvlcMissing(true);
+        } else if (res.reason === 'error' && res.message) {
+          nativeLibvlcErrorRef.current = res.message;
         }
       }
 
@@ -418,7 +442,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         setLoadingStage('error');
         setErrorMessage(
           isNativeAndroid
-            ? `Ce fichier (${formatBytes(knownFileSize)}) utilise un codec non pris en charge par le lecteur web Android (ex. AC3/DTS/10-bit). Mettez à jour l’APK Pivot pour activer le lecteur intégré LibVLC, ou ouvrez-le avec VLC.`
+            ? nativeLibvlcErrorRef.current
+              ? `Le lecteur intégré LibVLC a échoué : ${nativeLibvlcErrorRef.current}`
+              : `Ce fichier (${formatBytes(knownFileSize)}) utilise un codec non pris en charge par le lecteur web Android (ex. AC3/DTS/10-bit). Installez la dernière version APK de Pivot (la mise à jour OTA seule ne suffit pas) pour activer LibVLC, ou ouvrez-le avec VLC.`
             : `Fichier trop volumineux (${formatBytes(knownFileSize)}) pour le transcodage serveur (limite 2 Go). Ouvrez-le avec VLC ou l’application bureau Pivot.`
         );
         return;
@@ -582,6 +608,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setSelectedSubPos(null);
     setNativeLibvlcLaunched(false);
     setNativeLibvlcMissing(false);
+    nativeLibvlcMissingRef.current = false;
+    nativeLibvlcErrorRef.current = null;
     pendingAutoPlayRef.current = true;
 
     if (isNativeLibVlcPreferred) {
@@ -598,7 +626,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           return;
         }
         if (res.reason === 'unimplemented') {
+          nativeLibvlcMissingRef.current = true;
           setNativeLibvlcMissing(true);
+        } else if (res.reason === 'error' && res.message) {
+          nativeLibvlcErrorRef.current = res.message;
         }
         if (nativeDirectUrl) {
           setEngine('native');
@@ -782,6 +813,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       setExternalLaunchMsg('Impossible d’ouvrir le lecteur externe.');
     }
   }, [bytes, entry.devicePath, entry.deviceUri, entry.mimeType, entry.name]);
+
+  const handleOpenApkReleases = useCallback(async () => {
+    if (isNativeAndroid && PivotDeviceSync.openExternalUri) {
+      try {
+        await PivotDeviceSync.openExternalUri({ url: LATEST_APK_RELEASE_URL });
+        return;
+      } catch {
+        // Fall through to anchor click
+      }
+    }
+    const a = document.createElement('a');
+    a.href = LATEST_APK_RELEASE_URL;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, [isNativeAndroid]);
 
   const handleLocalSubtitleUpload = useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1047,11 +1096,21 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   Lire dans Pivot
                 </button>
               )}
+              {isNativeAndroid && nativeLibvlcMissing && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenApkReleases()}
+                  className="h-9 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Télécharger l’APK (LibVLC)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleOpenExternal()}
                 className={`h-9 px-3.5 rounded-lg text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                  isNativeAndroid && !nativeLibvlcMissing
+                  isNativeAndroid
                     ? 'bg-white/15 hover:bg-white/25'
                     : 'bg-sky-600 hover:bg-sky-500'
                 }`}

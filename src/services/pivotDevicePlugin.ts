@@ -13,6 +13,7 @@ export interface DeviceStorageStatusResult {
   sdkInt: number;
   totalBytes?: number;
   freeBytes?: number;
+  supportsLibVlc?: boolean;
 }
 
 export interface ScannedDeviceFile {

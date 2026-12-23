@@ -91,6 +91,7 @@ export interface UpdateCheckResult {
   winInstallerAsset?: RemoteReleaseAsset;
   winPortableAsset?: RemoteReleaseAsset;
   webRemoteBuildId?: string;
+  requiresApkInstall?: boolean;
   statusMessage: string;
 }
 
@@ -343,12 +344,42 @@ export async function checkForAppUpdate(options?: {
       a.name.toLowerCase().includes('portable')
   );
 
-  // 1. Native Android OTA check
+  // 1. Native Android OTA & native capability check
   if (current.isNative) {
     const latestTag = githubRelease?.tag_name || '';
     const newer = Boolean(
       latestTag && isRemoteTagNewer(latestTag, current.releaseTag, current.version)
     );
+    let apkSupportsLibVlc = false;
+    try {
+      const storageStatus = await PivotDeviceSync.getStorageStatus();
+      apkSupportsLibVlc = Boolean(storageStatus?.supportsLibVlc);
+    } catch {
+      apkSupportsLibVlc = false;
+    }
+
+    if (!apkSupportsLibVlc) {
+      const out: UpdateCheckResult = {
+        checkedAt,
+        current,
+        hasUpdate: true,
+        updateKind: 'ota-android',
+        requiresApkInstall: true,
+        latestVersionLabel: githubRelease?.name || latestTag || current.releaseTag || `v${current.version}`,
+        latestTag: latestTag || current.releaseTag,
+        releaseNotes: githubRelease?.body,
+        publishedAt: githubRelease?.published_at,
+        releaseHtmlUrl: githubRelease?.html_url,
+        otaAsset,
+        apkAsset,
+        winInstallerAsset,
+        winPortableAsset,
+        statusMessage:
+          'Mise à jour APK requise pour activer le lecteur vidéo intégré LibVLC (MKV, H.265, 10-bit, AC3/DTS). La mise à jour OTA seule ne peut pas ajouter de moteur natif.',
+      };
+      cachedUpdateCheck = { at: Date.now(), result: out };
+      return out;
+    }
 
     if (newer && otaAsset) {
       const out: UpdateCheckResult = {

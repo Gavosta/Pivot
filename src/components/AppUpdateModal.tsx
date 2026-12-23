@@ -16,6 +16,9 @@ import {
 } from '../services/appUpdateService';
 import { formatBytes } from '../services/fileStore';
 import { backupPersistentStateNow } from '../services/persistenceBackupService';
+import { PivotDeviceSync } from '../services/pivotDevicePlugin';
+
+const LATEST_RELEASE_FALLBACK_URL = 'https://github.com/Gavosta/Pivot/releases/latest';
 
 interface AppUpdateModalProps {
   initialCheckResult?: UpdateCheckResult | null;
@@ -92,8 +95,31 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     }
   }, [initialCheckResult, autoStart, runCheck]);
 
+  const handleDownloadApk = useCallback(async () => {
+    const targetUrl =
+      result?.apkAsset?.browserDownloadUrl ||
+      result?.releaseHtmlUrl ||
+      LATEST_RELEASE_FALLBACK_URL;
+    await backupPersistentStateNow().catch(() => false);
+    if (current.isNative && PivotDeviceSync.openExternalUri) {
+      try {
+        await PivotDeviceSync.openExternalUri({ url: targetUrl });
+        return;
+      } catch {
+        // Fall through to anchor click
+      }
+    }
+    const a = document.createElement('a');
+    a.href = targetUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, [current.isNative, result?.apkAsset?.browserDownloadUrl, result?.releaseHtmlUrl]);
+
   useEffect(() => {
-    if (autoStart && !checking && !updating && !error && result?.hasUpdate) {
+    if (autoStart && !checking && !updating && !error && result?.hasUpdate && !result?.requiresApkInstall) {
       if (!current.isNative || result.otaAsset) {
         void handleLaunchUpdate();
       }
@@ -101,11 +127,14 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   }, [autoStart, checking, updating, error, current.isNative, result, handleLaunchUpdate]);
 
   const activeCurrent = result?.current || current;
+  const requiresApkInstall = Boolean(activeCurrent.isNative && result?.requiresApkInstall);
   const isWindowsClient =
     Boolean(activeCurrent.isElectron) ||
     (typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent || ''));
 
-  const canApplyPrimaryUpdate = activeCurrent.isNative
+  const canApplyPrimaryUpdate = requiresApkInstall
+    ? true
+    : activeCurrent.isNative
     ? Boolean(result?.otaAsset)
     : activeCurrent.isElectron
     ? Boolean(result?.winInstallerAsset || result?.winPortableAsset || result?.otaAsset)
@@ -113,6 +142,8 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
   const primaryButtonLabel = updating
     ? 'Mise à jour...'
+    : requiresApkInstall
+    ? 'Télécharger l’APK'
     : result?.hasUpdate
     ? 'Mettre à jour'
     : activeCurrent.isNative
@@ -175,20 +206,24 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           ) : result ? (
             <div
               className={`rounded-xl border p-4 space-y-2.5 ${
-                result.hasUpdate
+                requiresApkInstall
+                  ? 'bg-amber-50 border-amber-200'
+                  : result.hasUpdate
                   ? 'bg-sky-50 border-sky-200'
                   : 'bg-emerald-50 border-emerald-200'
               }`}
             >
               <div className="flex items-start gap-2.5">
                 {result.hasUpdate ? (
-                  <Sparkles className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
+                  <Sparkles className={`w-5 h-5 shrink-0 mt-0.5 ${requiresApkInstall ? 'text-amber-600' : 'text-sky-600'}`} />
                 ) : (
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                 )}
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-semibold text-slate-900">
-                    {result.hasUpdate
+                    {requiresApkInstall
+                      ? 'Mise à jour APK requise (LibVLC)'
+                      : result.hasUpdate
                       ? `Mise à jour disponible : ${result.latestVersionLabel}`
                       : `Version la plus récente (${result.latestVersionLabel})`}
                   </p>
@@ -303,8 +338,12 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
             <button
               type="button"
               disabled={checking || updating || !canApplyPrimaryUpdate}
-              onClick={() => void handleLaunchUpdate()}
-              className="flex-1 h-11 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm"
+              onClick={() => void (requiresApkInstall ? handleDownloadApk() : handleLaunchUpdate())}
+              className={`flex-1 h-11 rounded-xl text-white text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2 shadow-sm ${
+                requiresApkInstall
+                  ? 'bg-amber-600 hover:bg-amber-700'
+                  : 'bg-sky-600 hover:bg-sky-700'
+              }`}
             >
               <DownloadCloud className="w-4 h-4" />
               {primaryButtonLabel}

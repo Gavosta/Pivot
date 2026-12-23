@@ -819,6 +819,7 @@ public class PivotDeviceSyncPlugin extends Plugin {
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         ret.put("totalBytes", totalBytes);
         ret.put("freeBytes", freeBytes);
+        ret.put("supportsLibVlc", true);
         call.resolve(ret);
     }
 
@@ -10292,6 +10293,8 @@ public class PivotVideoPlayerActivity extends Activity {
     private boolean fitCover = false;
     private boolean hasEnded = false;
     private boolean pausedByLifecycle = false;
+    private boolean usingHwDecoder = true;
+    private boolean triedSwFallback = false;
     private long totalDurationMs = 0L;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -10705,6 +10708,8 @@ public class PivotVideoPlayerActivity extends Activity {
                 showError("Impossible d’accéder au fichier vidéo sur l’appareil.");
                 return;
             }
+            usingHwDecoder = true;
+            triedSwFallback = false;
             media.setHWDecoderEnabled(true, false);
             mediaPlayer.setMedia(media);
             media.release();
@@ -10714,6 +10719,38 @@ public class PivotVideoPlayerActivity extends Activity {
             scheduleAutoHide();
         } catch (Throwable ex) {
             showError("Impossible d’initialiser le lecteur vidéo : " + (ex.getMessage() != null ? ex.getMessage() : "erreur interne"));
+        }
+    }
+
+    private boolean retryWithSoftwareDecoder() {
+        if (mediaPlayer == null || libVLC == null || triedSwFallback) {
+            return false;
+        }
+        triedSwFallback = true;
+        usingHwDecoder = false;
+        try {
+            mediaPlayer.stop();
+            try {
+                if (activePfd != null) {
+                    activePfd.close();
+                    activePfd = null;
+                }
+            } catch (Exception ignored) {
+            }
+            Media swMedia = createMediaFromSource();
+            if (swMedia == null) {
+                return false;
+            }
+            swMedia.setHWDecoderEnabled(false, false);
+            swMedia.addOption(":codec=avcodec,all");
+            mediaPlayer.setMedia(swMedia);
+            swMedia.release();
+            loadingSpinner.setVisibility(View.VISIBLE);
+            errorBox.setVisibility(View.GONE);
+            mediaPlayer.play();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -10795,6 +10832,10 @@ public class PivotVideoPlayerActivity extends Activity {
                 uiHandler.removeCallbacks(hideControlsRunnable);
                 break;
             case MediaPlayer.Event.EncounteredError:
+                if (usingHwDecoder && retryWithSoftwareDecoder()) {
+                    Toast.makeText(this, "Bascule en décodage logiciel…", Toast.LENGTH_SHORT).show();
+                    break;
+                }
                 loadingSpinner.setVisibility(View.GONE);
                 showError("Le lecteur intégré n’a pas pu décoder ce flux. Vous pouvez l’ouvrir en externe avec VLC.");
                 break;

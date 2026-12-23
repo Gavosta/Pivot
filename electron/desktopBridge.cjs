@@ -6572,10 +6572,16 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     if (useRemux) {
       args.push('-c:v', 'copy');
     } else {
-      const filters = ['format=yuv420p'];
-      if (quality === '1080p') filters.push("scale='min(1920,iw)':-2");
-      else if (quality === '720p') filters.push("scale='min(1280,iw)':-2");
-      else if (quality === '480p') filters.push("scale='min(854,iw)':-2");
+      const filters = [
+        quality === '1080p'
+          ? "scale='min(1920,iw)':-2"
+          : quality === '720p'
+          ? "scale='min(1280,iw)':-2"
+          : quality === '480p'
+          ? "scale='min(854,iw)':-2"
+          : 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+        'format=yuv420p',
+      ];
       args.push(
         '-vf', filters.join(','),
         '-c:v', 'libx264',
