@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   AlertTriangle,
   Captions,
@@ -75,6 +76,23 @@ interface VideoPlayerModalProps {
 }
 
 const FORCE_TRANSCODE_EXT_RE = /\.(mkv|avi|wmv|flv|f4v|ts|m2ts|mts|mpg|mpeg|vob|ogv|3gp|divx|asf|rmvb|h265|hevc)$/i;
+const MAX_SERVER_UPLOAD_BYTES = 1024 * 1024 * 1024 * 2; // 2 GiB (matches server.ts)
+
+async function parseJsonResponse<T>(res: Response, fallbackError: string): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new Error(fallbackError);
+  }
+  const text = await res.text();
+  if (!text || text.trimStart().startsWith('<')) {
+    throw new Error(fallbackError);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(fallbackError);
+  }
+}
 
 function formatTimecode(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -148,9 +166,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const subtitleInputRef = useRef<HTMLInputElement | null>(null);
   const pendingAutoPlayRef = useRef(true);
 
+  const isNativeAndroid = useMemo(() => Capacitor.isNativePlatform(), []);
+  const isDesktopBridgeFile = entry.source === 'desktop-device' && Boolean(entry.devicePath);
+  const exceedsServerUploadLimit =
+    !isDesktopBridgeFile && Math.max(entry.size || 0, bytes.byteLength || 0) > MAX_SERVER_UPLOAD_BYTES;
+
   const shouldPreferTranscode = useMemo(
-    () => FORCE_TRANSCODE_EXT_RE.test(entry.name) || entry.mimeType === 'video/x-matroska' || entry.mimeType === 'video/x-msvideo',
-    [entry.name, entry.mimeType]
+    () =>
+      !isNativeAndroid &&
+      !exceedsServerUploadLimit &&
+      (FORCE_TRANSCODE_EXT_RE.test(entry.name) ||
+        entry.mimeType === 'video/x-matroska' ||
+        entry.mimeType === 'video/x-msvideo'),
+    [entry.mimeType, entry.name, exceedsServerUploadLimit, isNativeAndroid]
   );
 
   const [engine, setEngine] = useState<PlaybackEngine>(shouldPreferTranscode ? 'server-ffmpeg' : 'native');
@@ -286,19 +314,25 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }
 
       // 1) Zero-upload path when running inside Electron desktop bridge
-      if (entry.source === 'desktop-device' && entry.devicePath) {
+      if (isDesktopBridgeFile && entry.devicePath) {
         setLoadingStage('probing');
         try {
           const capRes = await fetch('/__pivot_desktop/video/capabilities');
           if (capRes.ok) {
-            const caps = (await capRes.json()) as { ffmpeg?: boolean; ffprobe?: boolean };
+            const caps = await parseJsonResponse<{ ffmpeg?: boolean; ffprobe?: boolean }>(
+              capRes,
+              'Moteur vidéo local indisponible.'
+            );
             if (caps.ffmpeg && caps.ffprobe) {
               setFfmpegAvailable(true);
               const probeRes = await fetch(
                 `/__pivot_desktop/video/probe?path=${encodeURIComponent(entry.devicePath)}`
               );
               if (probeRes.ok) {
-                const probeData = (await probeRes.json()) as VideoProbeInfo;
+                const probeData = await parseJsonResponse<VideoProbeInfo>(
+                  probeRes,
+                  'Analyse vidéo locale invalide.'
+                );
                 setProbe(probeData);
                 setEngine('desktop-ffmpeg');
                 setSeekOffsetSec(0);
@@ -323,7 +357,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             }
           }
         } catch {
-          // Fall through to server-side session
+          // Fall through to server-side check or friendly error
         }
       }
 
@@ -339,17 +373,45 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
-      // 3) Server FFmpeg session (supports MKV, AVI, H.265, 10-bit -> H.264 8-bit yuv420p + AAC)
+      // 3) Guard oversized files before probing/uploading to the web server (2 GiB cap)
+      const knownFileSize = Math.max(entry.size || 0, bytes.byteLength || 0);
+      if (knownFileSize > MAX_SERVER_UPLOAD_BYTES) {
+        setFfmpegAvailable(false);
+        setLoadingStage('error');
+        setErrorMessage(
+          isNativeAndroid
+            ? `Ce fichier (${formatBytes(knownFileSize)}) ne peut pas être lu directement par le lecteur intégré Android (codec non supporté, ex. AC3/DTS/10-bit). Ouvrez-le avec VLC.`
+            : `Fichier trop volumineux (${formatBytes(knownFileSize)}) pour le transcodage serveur (limite 2 Go). Ouvrez-le avec VLC ou l’application bureau Pivot.`
+        );
+        return;
+      }
+
+      // 4) Server FFmpeg session (supports MKV, AVI, H.265, 10-bit -> H.264 8-bit yuv420p + AAC)
+      const unavailableMsg = isNativeAndroid
+        ? 'Ce format vidéo (MKV/H.265/audio AC3 ou DTS) n’est pas supporté directement par le lecteur intégré Android. Ouvrez la vidéo avec VLC.'
+        : 'Le décodeur universel (MKV/H.265/10-bit) n’est pas disponible sur cet appareil. Utilisez le bouton « Ouvrir en externe (VLC) ».';
+
       setLoadingStage('probing');
       try {
         const capRes = await fetch('/api/video/capabilities');
-        if (!capRes.ok) throw new Error('Moteur vidéo indisponible sur ce serveur.');
-        const caps = (await capRes.json()) as { ffmpeg?: boolean; ffprobe?: boolean };
-        setFfmpegAvailable(Boolean(caps.ffmpeg && caps.ffprobe));
-        if (!caps.ffmpeg || !caps.ffprobe) {
-          throw new Error(
-            'Le décodeur universel (MKV/H.265/10-bit) n’est pas disponible sur cet appareil. Utilisez le bouton « Ouvrir en externe (VLC) ».'
+        if (!capRes.ok) {
+          setFfmpegAvailable(false);
+          throw new Error(unavailableMsg);
+        }
+        let caps: { ffmpeg?: boolean; ffprobe?: boolean };
+        try {
+          caps = await parseJsonResponse<{ ffmpeg?: boolean; ffprobe?: boolean }>(
+            capRes,
+            unavailableMsg
           );
+        } catch {
+          setFfmpegAvailable(false);
+          throw new Error(unavailableMsg);
+        }
+        const hasServerFfmpeg = Boolean(caps.ffmpeg && caps.ffprobe);
+        setFfmpegAvailable(hasServerFfmpeg);
+        if (!hasServerFfmpeg) {
+          throw new Error(unavailableMsg);
         }
 
         // Prepare binary payload without duplicating full Uint8Array
@@ -364,6 +426,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             throw new Error('Impossible de lire le fichier vidéo source.');
           }
           payload = await fetchRes.blob();
+          if (payload.size > MAX_SERVER_UPLOAD_BYTES) {
+            throw new Error(
+              `Fichier trop volumineux (${formatBytes(payload.size)}) pour le transcodage serveur (limite 2 Go). Ouvrez-le avec VLC.`
+            );
+          }
         } else {
           throw new Error('Source vidéo introuvable.');
         }
@@ -388,15 +455,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             uploadXhrRef.current = null;
             if (xhr.status >= 200 && xhr.status < 300) {
               try {
-                resolve(JSON.parse(xhr.responseText));
+                const raw = xhr.responseText || '';
+                if (!raw || raw.trimStart().startsWith('<')) {
+                  reject(new Error(unavailableMsg));
+                  return;
+                }
+                resolve(JSON.parse(raw));
               } catch {
                 reject(new Error('Réponse invalide du moteur vidéo.'));
               }
             } else {
               let msg = 'Erreur lors de la préparation de la vidéo.';
               try {
-                const body = JSON.parse(xhr.responseText) as { error?: string };
-                if (body.error) msg = body.error;
+                const raw = xhr.responseText || '';
+                if (raw && !raw.trimStart().startsWith('<')) {
+                  const body = JSON.parse(raw) as { error?: string };
+                  if (body.error) msg = body.error;
+                }
               } catch {
                 // Keep default message
               }
@@ -448,7 +523,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       entry.devicePath,
       entry.mimeType,
       entry.name,
-      entry.source,
+      entry.size,
+      isDesktopBridgeFile,
+      isNativeAndroid,
       nativeDirectUrl,
       quality,
       streamMode,
@@ -749,7 +826,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         onMouseMove={pokeControls}
         onTouchStart={pokeControls}
         className={`relative w-full overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10 select-none ${
-          isFullscreen ? 'flex items-center justify-center h-screen rounded-none' : 'aspect-video min-h-[220px] max-h-[68vh]'
+          isFullscreen
+            ? 'flex items-center justify-center h-screen rounded-none'
+            : loadingStage === 'error'
+            ? 'min-h-[250px] max-h-[68vh] flex items-center justify-center'
+            : 'aspect-video min-h-[220px] max-h-[68vh]'
         }`}
       >
         {streamSrc && loadingStage !== 'error' && (
@@ -850,28 +931,44 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         {/* Error Overlay */}
         {loadingStage === 'error' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/95 px-6 text-center gap-3">
-            <AlertTriangle className="w-9 h-9 text-amber-400" />
-            <p className="text-sm font-semibold text-white max-w-md">
+          <div className="relative z-20 w-full flex flex-col items-center justify-center bg-slate-950/95 px-5 py-6 text-center gap-3">
+            <AlertTriangle className="w-8 h-8 text-amber-400 shrink-0" />
+            <p className="text-sm font-semibold text-white max-w-md leading-snug">
               {errorMessage || 'Lecture impossible dans le navigateur.'}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => void startTranscodeEngine('transcode')}
-                className="h-9 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Forcer H.264 8-bit
-              </button>
-              <button
-                type="button"
                 onClick={() => void handleOpenExternal()}
-                className="h-9 px-3.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                className="h-9 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Ouvrir en externe (VLC)
               </button>
+              {ffmpegAvailable !== false && !exceedsServerUploadLimit ? (
+                <button
+                  type="button"
+                  onClick={() => void startTranscodeEngine('transcode')}
+                  className="h-9 px-3.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Forcer H.264 8-bit
+                </button>
+              ) : nativeDirectUrl ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMessage(null);
+                    setEngine('native');
+                    setStreamSrc(nativeDirectUrl);
+                    setLoadingStage('buffering');
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Réessayer
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => onDownload(entry, bytes)}
@@ -897,6 +994,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         )}
 
         {/* Controls HUD */}
+        {loadingStage !== 'error' && (
         <div
           className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-200 ${
             showControls || !playing || settingsOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -1168,6 +1266,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </div>
           </div>
         </div>
+        )}
 
         <input
           ref={subtitleInputRef}
@@ -1191,37 +1290,41 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {engine === 'native' ? (
+        {loadingStage !== 'error' && (
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {engine === 'native' ? (
+              !exceedsServerUploadLimit && (
+                <button
+                  type="button"
+                  onClick={() => void startTranscodeEngine('transcode')}
+                  className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/18 text-slate-100 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                >
+                  Mode compatible (H.264 8-bit)
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setStreamMode('transcode');
+                  applyStreamReload(seekOffsetSec + currentTime, audioTrackPos, quality, 'transcode');
+                }}
+                className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/18 text-slate-100 text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Relancer H.264 8-bit
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void startTranscodeEngine('transcode')}
-              className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/18 text-slate-100 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              onClick={() => void handleOpenExternal()}
+              className="h-8 px-3 rounded-lg bg-sky-600/90 hover:bg-sky-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
             >
-              Mode compatible (H.264 8-bit)
+              <ExternalLink className="w-3.5 h-3.5" />
+              Ouvrir en externe (VLC)
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setStreamMode('transcode');
-                applyStreamReload(seekOffsetSec + currentTime, audioTrackPos, quality, 'transcode');
-              }}
-              className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/18 text-slate-100 text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Relancer H.264 8-bit
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleOpenExternal()}
-            className="h-8 px-3 rounded-lg bg-sky-600/90 hover:bg-sky-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            Ouvrir en externe (VLC)
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );
