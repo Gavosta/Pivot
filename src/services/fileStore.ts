@@ -264,7 +264,9 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
     return 'audio';
   }
   if (
-    /\.(mp4|mkv|webm|mov|avi|3gp|m4v|ts|m2ts|vob|wmv|flv|mpeg|mpg)$/.test(lower) ||
+    /\.(mp4|mkv|webm|mov|avi|3gp|m4v|ts|m2ts|mts|vob|wmv|flv|f4v|mpeg|mpg|h265|hevc|ogv|divx|asf|rmvb)$/.test(
+      lower
+    ) ||
     mimeType.startsWith('video/')
   ) {
     return 'video';

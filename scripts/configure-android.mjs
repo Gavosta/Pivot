@@ -151,6 +151,7 @@ if (fs.existsSync(manifestPath)) {
             android:name="com.pivot.explorateur.PivotTransferService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
     </application>`
     );
@@ -7876,7 +7877,9 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 String text = call.getString("text", "Transfert...");
                 int percent = call.getInt("percent", 0);
                 boolean indeterminate = Boolean.TRUE.equals(call.getBoolean("indeterminate", false));
-                PivotTransferService.update(ctx.getApplicationContext(), id, title, text, percent, indeterminate);
+                String speedText = call.getString("speedText", "");
+                String etaText = call.getString("etaText", "");
+                PivotTransferService.update(ctx.getApplicationContext(), id, title, text, percent, indeterminate, speedText, etaText);
             }
         } catch (Throwable ignored) {}
         call.resolve();
@@ -7945,16 +7948,20 @@ public class PivotTransferService extends Service {
         final String id;
         String title;
         String text;
+        String speedText;
+        String etaText;
         int percent;
         boolean indeterminate;
         long updatedAt;
 
-        TransferInfo(String id, String title, String text, int percent, boolean indeterminate) {
+        TransferInfo(String id, String title, String text, int percent, boolean indeterminate, String speedText, String etaText) {
             this.id = id;
             this.title = title;
             this.text = text;
             this.percent = Math.max(0, Math.min(100, percent));
             this.indeterminate = indeterminate;
+            this.speedText = speedText != null ? speedText : "";
+            this.etaText = etaText != null ? etaText : "";
             this.updatedAt = System.currentTimeMillis();
         }
     }
@@ -8064,7 +8071,7 @@ public class PivotTransferService extends Service {
             String text = newestStream.text;
             int pct = newestStream.indeterminate ? newestTask.percent : newestStream.percent;
             boolean ind = newestStream.indeterminate && newestTask.indeterminate;
-            return new TransferInfo(newestTask.id, title, text, pct, ind);
+            return new TransferInfo(newestTask.id, title, text, pct, ind, newestTask.speedText, newestTask.etaText);
         }
         if (newestStream != null) return newestStream;
         return newestTask;
@@ -8083,22 +8090,40 @@ public class PivotTransferService extends Service {
             : "Préparation du transfert...";
         int pct = state != null ? Math.max(0, Math.min(100, state.percent)) : 0;
         boolean ind = state != null && state.indeterminate;
+        String speed = (state != null && state.speedText != null) ? state.speedText.trim() : "";
+        String eta = (state != null && state.etaText != null) ? state.etaText.trim() : "";
+
+        StringBuilder sub = new StringBuilder();
+        if (!ind) {
+            sub.append(pct).append(" %");
+        }
+        if (!speed.isEmpty()) {
+            if (sub.length() > 0) sub.append(" · ");
+            sub.append(speed);
+        }
+        if (!eta.isEmpty()) {
+            if (sub.length() > 0) sub.append(" · ");
+            sub.append("Reste ").append(eta);
+        }
 
         builder.setContentTitle(safeTitle)
             .setContentText(safeText)
+            .setStyle(new Notification.BigTextStyle().bigText(safeText))
             .setSmallIcon(resolveSmallIcon(ctx))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, pct, ind);
-        if (Build.VERSION.SDK_INT >= 24 && !ind) {
-            builder.setSubText(pct + " %");
+        if (Build.VERSION.SDK_INT >= 24 && sub.length() > 0) {
+            builder.setSubText(sub.toString());
         }
         if (Build.VERSION.SDK_INT >= 31) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         PendingIntent pi = buildLaunchIntent(ctx, 204);
         if (pi != null) builder.setContentIntent(pi);
-        return builder.build();
+        Notification built = builder.build();
+        built.flags |= Notification.FLAG_NO_CLEAR | Notification.FLAG_ONGOING_EVENT;
+        return built;
     }
 
     private static void postDoneNotification(Context ctx, String title, String text, boolean isError) {
@@ -8193,18 +8218,24 @@ public class PivotTransferService extends Service {
     }
 
     public static void update(Context ctx, String id, String title, String text, int percent, boolean indeterminate) {
+        update(ctx, id, title, text, percent, indeterminate, "", "");
+    }
+
+    public static void update(Context ctx, String id, String title, String text, int percent, boolean indeterminate, String speedText, String etaText) {
         if (ctx == null) return;
         taskWasRemoved = false;
         String key = (id != null && !id.trim().isEmpty()) ? id.trim() : "default";
         TransferInfo info = activeTransfers.get(key);
         if (info == null) {
-            info = new TransferInfo(key, title, text, percent, indeterminate);
+            info = new TransferInfo(key, title, text, percent, indeterminate, speedText, etaText);
             activeTransfers.put(key, info);
         } else {
             info.title = title;
             info.text = text;
             info.percent = Math.max(0, Math.min(100, percent));
             info.indeterminate = indeterminate;
+            info.speedText = speedText != null ? speedText : "";
+            info.etaText = etaText != null ? etaText : "";
             info.updatedAt = System.currentTimeMillis();
         }
         ensureServiceRunningOrNotify(ctx);
@@ -8236,7 +8267,7 @@ public class PivotTransferService extends Service {
             : ("Transfert Pivot · " + (ind ? "en cours" : (pct + " %")));
         TransferInfo info = activeStreams.get(key);
         if (info == null) {
-            info = new TransferInfo(key, title, text, pct, ind);
+            info = new TransferInfo(key, title, text, pct, ind, "", "");
             activeStreams.put(key, info);
         } else {
             info.title = title;
@@ -8284,7 +8315,7 @@ public class PivotTransferService extends Service {
         if (state == null) {
             stopServiceIfIdle(appCtx, null, null, false, false);
         }
-        return START_NOT_STICKY;
+        return START_REDELIVER_INTENT;
     }
 
     @Override

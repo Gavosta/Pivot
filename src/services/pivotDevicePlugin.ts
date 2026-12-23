@@ -459,6 +459,8 @@ export interface PivotDeviceSyncPlugin {
     text: string;
     percent: number;
     indeterminate?: boolean;
+    speedText?: string;
+    etaText?: string;
   }): Promise<void>;
   finishTransferNotification?(options: {
     id: string;

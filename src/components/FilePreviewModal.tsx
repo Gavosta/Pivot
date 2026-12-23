@@ -36,6 +36,9 @@ import {
   type TorrentMetadata,
 } from '../services/torrentUtils';
 import { extractZipArchive, type ZipFileEntry } from '../services/zipExtractor';
+import { VideoPlayerModal } from './VideoPlayerModal';
+
+const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 
 interface FilePreviewModalProps {
   entry: FileEntry;
@@ -126,6 +129,9 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [penOpacity, setPenOpacity] = useState(90);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [textTruncated, setTextTruncated] = useState(false);
+  const [imagePreviewError, setImagePreviewError] = useState(false);
+  const [audioPreviewError, setAudioPreviewError] = useState(false);
   const imageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sourceImageRef = useRef<HTMLImageElement | null>(null);
   const activeImageStrokeRef = useRef<ImageStroke | null>(null);
@@ -173,23 +179,30 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     setImageEditMode(false);
     setImageEditError(null);
     setImageCanvasReady(false);
+    setImagePreviewError(false);
+    setAudioPreviewError(false);
+    setTextTruncated(false);
     imageStrokesRef.current = [];
     setImageStrokes([]);
 
-    if (entry.kind === 'image' || entry.kind === 'audio' || entry.kind === 'video') {
+    if (entry.kind === 'video') {
+      // VideoPlayerModal handles native URL, desktop bridge, and FFmpeg transcoding directly.
+      setObjectUrl(previewUrl || getNativeMediaUrl(entry) || '');
+      return;
+    }
+
+    if (entry.kind === 'image' || entry.kind === 'audio') {
       if (previewUrl) {
         setObjectUrl(previewUrl);
         return;
       }
       const nativeUrl = getNativeMediaUrl(entry);
-      if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'video' || entry.kind === 'audio')) {
+      if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'audio')) {
         setObjectUrl(nativeUrl);
         return;
       }
       if (bytes.byteLength > 0) {
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const blob = new Blob([copy.buffer], {
+        const blob = new Blob([bytes as BlobPart], {
           type: entry.mimeType || 'application/octet-stream',
         });
         const url = URL.createObjectURL(blob);
@@ -209,7 +222,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       const binary = isLikelyBinaryBytes(bytes);
       setIsBinaryDocument(binary);
       if (!binary) {
-        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        const slice =
+          bytes.byteLength > MAX_TEXT_PREVIEW_BYTES
+            ? bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES)
+            : bytes;
+        setTextTruncated(bytes.byteLength > MAX_TEXT_PREVIEW_BYTES);
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(slice);
         setTextContent(decoded);
       } else {
         setTextContent('');
@@ -297,10 +315,8 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     const loadImageSource = async () => {
       let sourceUrl = objectUrl;
       if (bytes.byteLength > 0) {
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
         temporaryUrl = URL.createObjectURL(
-          new Blob([copy.buffer], { type: entry.mimeType || 'application/octet-stream' })
+          new Blob([bytes as BlobPart], { type: entry.mimeType || 'application/octet-stream' })
         );
         sourceUrl = temporaryUrl;
       } else {
@@ -370,9 +386,9 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           : kind === 'audio'
           ? 'audio/mpeg'
           : 'video/mp4';
-      const copy = new Uint8Array(selectedZipChild.bytes.byteLength);
-      copy.set(selectedZipChild.bytes);
-      const url = URL.createObjectURL(new Blob([copy.buffer], { type: mime }));
+      const url = URL.createObjectURL(
+        new Blob([selectedZipChild.bytes as BlobPart], { type: mime })
+      );
       setZipChildUrl(url);
       return () => URL.revokeObjectURL(url);
     }
@@ -587,15 +603,39 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
   };
 
+  const isVideoModal = entry.kind === 'video';
+
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-6">
-      <div className="w-full max-w-3xl bg-white rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-        <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-slate-100">
+    <div
+      className={`fixed inset-0 z-50 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-6 ${
+        isVideoModal ? 'bg-slate-950/90' : 'bg-slate-950/70'
+      }`}
+    >
+      <div
+        className={`w-full rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh] ${
+          isVideoModal
+            ? 'max-w-5xl bg-slate-950 text-slate-100 ring-1 ring-white/10'
+            : 'max-w-3xl bg-white'
+        }`}
+      >
+        <div
+          className={`flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b ${
+            isVideoModal ? 'border-white/10 bg-slate-950' : 'border-slate-100'
+          }`}
+        >
           <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
+            <h2
+              className={`text-sm sm:text-base font-semibold truncate ${
+                isVideoModal ? 'text-white' : 'text-slate-900'
+              }`}
+            >
               {entry.name}
             </h2>
-            <p className="text-xs text-slate-500 tabular-nums truncate">
+            <p
+              className={`text-xs tabular-nums truncate ${
+                isVideoModal ? 'text-slate-400' : 'text-slate-500'
+              }`}
+            >
               {formatBytes(entry.size)} · {formatDateRelative(entry.modifiedAt)}
               {entry.parentFolderName ? ` · ${entry.parentFolderName}` : ''}
             </p>
@@ -629,7 +669,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 onClick={() => setConfirmDeleteOpen((v) => !v)}
                 aria-label="Supprimer le fichier"
                 title="Supprimer"
-                className="h-10 px-3 rounded-xl bg-rose-50 text-rose-700 hover:bg-rose-100 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                className={`h-10 px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  isVideoModal
+                    ? 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                    : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                }`}
               >
                 <Trash2 className="w-4 h-4" />
                 <span className="hidden sm:inline">Supprimer</span>
@@ -640,7 +684,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               onClick={() => onDownload(entry, bytes)}
               aria-label="Exporter ou partager"
               title="Exporter / Partager"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 transition-colors"
+              className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl transition-colors ${
+                isVideoModal
+                  ? 'text-slate-300 hover:bg-white/10'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
             >
               <Download className="w-4 h-4" />
             </button>
@@ -648,7 +696,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 transition-colors"
+              className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl transition-colors ${
+                isVideoModal
+                  ? 'text-slate-300 hover:bg-white/10'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
             >
               <X className="w-5 h-5" />
             </button>
@@ -681,7 +733,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           </div>
         )}
 
-        <div className="p-4 sm:p-5 overflow-y-auto flex-1 bg-slate-50/70">
+        <div
+          className={`p-3 sm:p-5 overflow-y-auto flex-1 ${
+            isVideoModal ? 'bg-slate-950' : 'bg-slate-50/70'
+          }`}
+        >
           {entry.kind === 'image' && objectUrl && (
             imageEditMode ? (
               <div className="space-y-3">
@@ -780,11 +836,23 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               </div>
             ) : (
               <div className="flex items-center justify-center">
-                <img
-                  src={objectUrl}
-                  alt={entry.name}
-                  className="max-h-[70vh] rounded-xl object-contain shadow-sm bg-white"
-                />
+                {imagePreviewError ? (
+                  <div className="rounded-xl bg-white border border-slate-200 px-6 py-10 text-center space-y-2">
+                    <p className="text-sm font-semibold text-slate-800">
+                      Impossible d’afficher cette image
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Le fichier est peut-être encore en cours de transfert ou dans un format non pris en charge.
+                    </p>
+                  </div>
+                ) : (
+                  <img
+                    src={objectUrl}
+                    alt={entry.name}
+                    onError={() => setImagePreviewError(true)}
+                    className="max-h-[70vh] rounded-xl object-contain shadow-sm bg-white"
+                  />
+                )}
               </div>
             )
           )}
@@ -794,17 +862,29 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               <p className="text-sm font-semibold text-slate-800 truncate max-w-full">
                 {entry.name}
               </p>
-              <audio controls autoPlay src={objectUrl} className="w-full max-w-md" />
+              {audioPreviewError ? (
+                <p className="text-xs text-rose-600 text-center">
+                  Lecture audio impossible pour le moment. Réessayez après la fin du transfert ou téléchargez le fichier.
+                </p>
+              ) : (
+                <audio
+                  controls
+                  autoPlay
+                  src={objectUrl}
+                  onError={() => setAudioPreviewError(true)}
+                  className="w-full max-w-md"
+                />
+              )}
             </div>
           )}
 
-          {entry.kind === 'video' && objectUrl && (
-            <video
-              controls
-              playsInline
-              autoPlay
-              src={objectUrl}
-              className="w-full max-h-[68vh] rounded-xl bg-black shadow-md"
+          {entry.kind === 'video' && (
+            <VideoPlayerModal
+              entry={entry}
+              bytes={bytes}
+              previewUrl={previewUrl}
+              onDownload={onDownload}
+              onClose={onClose}
             />
           )}
 
@@ -864,7 +944,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
               <div className="flex items-center justify-between">
                 <span className="text-xs text-emerald-600 font-medium">
-                  {savedNotice ? 'Modifications enregistrées.' : ''}
+                  {savedNotice
+                    ? 'Modifications enregistrées.'
+                    : textTruncated
+                    ? 'Aperçu limité aux 2 premiers Mo pour préserver la fluidité.'
+                    : ''}
                 </span>
                 {onSaveBytes && textEditMode && (
                   <div className="flex items-center gap-2">
@@ -872,7 +956,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                       type="button"
                       disabled={savingText}
                       onClick={() => {
-                        setTextContent(new TextDecoder('utf-8', { fatal: false }).decode(bytes));
+                        const slice =
+                          bytes.byteLength > MAX_TEXT_PREVIEW_BYTES
+                            ? bytes.subarray(0, MAX_TEXT_PREVIEW_BYTES)
+                            : bytes;
+                        setTextContent(new TextDecoder('utf-8', { fatal: false }).decode(slice));
                         setTextEditMode(false);
                       }}
                       className="h-10 rounded-xl border border-slate-200 px-3 text-sm font-medium text-slate-700 hover:bg-slate-50"

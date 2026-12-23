@@ -279,6 +279,10 @@ export interface BackgroundTransferTask {
   errorMessage?: string;
   startedAt: number;
   finishedAt?: number;
+  elapsedMs?: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number | null;
+  cancelled?: boolean;
 }
 
 export interface DeepCleanItem {

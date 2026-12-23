@@ -29,21 +29,26 @@ export const HoldPreviewOverlay: React.FC<HoldPreviewOverlayProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
+  const [mediaError, setMediaError] = useState(false);
+
   useEffect(() => {
+    setMediaError(false);
     const nativeUrl = getNativeMediaUrl(entry);
-    if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'video')) {
+    if (nativeUrl && (bytes.byteLength === 0 || entry.kind === 'video' || entry.kind === 'audio')) {
       setObjectUrl(nativeUrl);
       return;
     }
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
+    if (bytes.byteLength === 0) {
+      setObjectUrl('');
+      return;
+    }
     const fallbackMime =
       entry.kind === 'image'
         ? 'image/png'
         : entry.kind === 'video'
         ? 'video/mp4'
         : 'audio/wav';
-    const blob = new Blob([copy.buffer], { type: entry.mimeType || fallbackMime });
+    const blob = new Blob([bytes as BlobPart], { type: entry.mimeType || fallbackMime });
     const url = URL.createObjectURL(blob);
     setObjectUrl(url);
     return () => {
@@ -148,17 +153,24 @@ export const HoldPreviewOverlay: React.FC<HoldPreviewOverlayProps> = ({
           {entry.kind === 'video' && objectUrl && (
             <div className="w-full space-y-3">
               <div className="relative w-full rounded-2xl overflow-hidden bg-black">
-                <video
-                  ref={(el) => {
-                    mediaRef.current = el;
-                  }}
-                  src={objectUrl}
-                  playsInline
-                  loop
-                  onLoadedMetadata={(e) => handleLoadedMetadata(e.currentTarget)}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  className="w-full max-h-[60vh] object-contain bg-black"
-                />
+                {mediaError ? (
+                  <div className="py-12 px-4 text-center text-xs text-slate-300">
+                    Aperçu rapide impossible pour ce codec vidéo. Touchez le fichier pour ouvrir le lecteur cinéma complet.
+                  </div>
+                ) : (
+                  <video
+                    ref={(el) => {
+                      mediaRef.current = el;
+                    }}
+                    src={objectUrl}
+                    playsInline
+                    loop
+                    onError={() => setMediaError(true)}
+                    onLoadedMetadata={(e) => handleLoadedMetadata(e.currentTarget)}
+                    onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                    className="w-full max-h-[60vh] object-contain bg-black"
+                  />
+                )}
               </div>
               <div className="space-y-1.5 px-1">
                 <div className="h-1.5 w-full rounded-full bg-white/15 overflow-hidden">
@@ -169,7 +181,13 @@ export const HoldPreviewOverlay: React.FC<HoldPreviewOverlayProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-slate-300 tabular-nums">
                   <span>{formatDuration(currentTime)}</span>
-                  <span>{isMuted ? 'Son coupé automatiquement' : 'Lecture en cours'}</span>
+                  <span>
+                    {mediaError
+                      ? 'Codec non pris en charge en aperçu rapide'
+                      : isMuted
+                      ? 'Son coupé automatiquement'
+                      : 'Lecture en cours'}
+                  </span>
                   <span>{formatDuration(duration)}</span>
                 </div>
               </div>

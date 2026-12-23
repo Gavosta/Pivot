@@ -71,6 +71,9 @@ import {
   listCloudFolder,
 } from '../services/cloudStorageService';
 import {
+  cancelTransferTask,
+  formatTransferEta,
+  formatTransferSpeed,
   markTaskDisplayedInline,
   useTransferTask,
 } from '../services/transferManager';
@@ -2238,7 +2241,7 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
         {/* Inline Live Transfer Progress + Background Close */}
         {activeTask ? (
-          <div className="px-4 py-3.5 border-t border-slate-100 bg-sky-50/70 space-y-2.5">
+          <div className="px-4 py-3.5 border-t border-slate-100 bg-sky-50/70 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Loader2
@@ -2258,38 +2261,68 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
                     : activeTask.currentItemName || 'Transfert en cours...'}
                 </p>
               </div>
-              <span className="text-xs font-bold tabular-nums px-2 py-0.5 rounded-md bg-white border border-sky-200 text-sky-700 shrink-0">
+              <span className="text-xs font-bold tabular-nums text-sky-700 shrink-0">
                 {activeTask.percent}%
               </span>
             </div>
-            <div className="w-full h-2 rounded-full bg-white border border-sky-100 overflow-hidden">
+            <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
               <div
-                className={`h-full rounded-full transition-all duration-200 ${
+                className={`h-full w-full rounded-full transition-transform duration-150 ease-out ${
                   activeTask.status === 'done'
                     ? 'bg-emerald-500'
                     : activeTask.status === 'error'
                     ? 'bg-rose-500'
                     : 'bg-sky-600'
                 }`}
-                style={{ width: `${Math.max(4, activeTask.percent)}%` }}
+                style={{
+                  transform: `scaleX(${Math.min(
+                    1,
+                    Math.max(activeTask.status === 'running' ? 0.03 : 0, activeTask.percent / 100)
+                  )})`,
+                  transformOrigin: 'left',
+                }}
               />
             </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-600 tabular-nums">
-                {activeTask.completedItems}/{activeTask.totalItems} élément(s)
-                {activeTask.totalBytes > 0
-                  ? ` · ${formatBytes(activeTask.transferredBytes)}/${formatBytes(activeTask.totalBytes)}`
-                  : ''}
-              </span>
-              <button
-                type="button"
-                onClick={onClose}
-                className="h-8 px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-              >
-                {activeTask.status === 'running'
-                  ? 'Fermer (continuer en arrière-plan)'
-                  : 'Fermer'}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-600 tabular-nums space-x-1.5">
+                <span>
+                  {activeTask.completedItems}/{activeTask.totalItems} élément(s)
+                  {activeTask.totalBytes > 0
+                    ? ` · ${formatBytes(activeTask.transferredBytes)}/${formatBytes(activeTask.totalBytes)}`
+                    : ''}
+                </span>
+                {activeTask.status === 'running' && (
+                  <span className="text-slate-500">
+                    {formatTransferSpeed(activeTask.speedBytesPerSec)
+                      ? `· ${formatTransferSpeed(activeTask.speedBytesPerSec)} `
+                      : ''}
+                    ·{' '}
+                    {formatTransferEta(activeTask.etaSeconds) === 'Calcul…'
+                      ? 'Estimation…'
+                      : `Reste ${formatTransferEta(activeTask.etaSeconds)}`}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {activeTask.status === 'running' && (
+                  <button
+                    type="button"
+                    onClick={() => cancelTransferTask(activeTask.id)}
+                    className="h-8 px-3 rounded-lg bg-white border border-rose-200 text-xs font-semibold text-rose-600 hover:bg-rose-50 whitespace-nowrap"
+                  >
+                    Annuler
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="h-8 px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                >
+                  {activeTask.status === 'running'
+                    ? 'Arrière-plan'
+                    : 'Fermer'}
+                </button>
+              </div>
             </div>
           </div>
         ) : (

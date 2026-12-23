@@ -166,16 +166,18 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
       <header
         className={`relative z-30 text-white select-none ${
           isDesktopApp
-            ? 'bg-gradient-to-r from-[#0F172A] via-[#0C4A6E] to-[#0369A1] border-b border-slate-200/80'
-            : 'bg-gradient-to-br from-[#0369A1] via-[#0EA5E9] to-[#2563EB]'
+            ? 'bg-gradient-to-r from-[#0B1120] via-[#0C4A6E] to-[#0284C7] border-b border-white/10 shadow-xs'
+            : 'bg-gradient-to-br from-[#0284C7] via-[#0EA5E9] to-[#1D4ED8]'
         }`}
       >
-        {!isDesktopApp && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,rgba(255,255,255,0.22),transparent_58%)]"
-          />
-        )}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 overflow-hidden ${
+            isDesktopApp
+              ? 'bg-[radial-gradient(ellipse_at_top_right,rgba(56,189,248,0.18),transparent_55%)]'
+              : 'bg-[radial-gradient(ellipse_at_top_left,rgba(255,255,255,0.24),transparent_58%)]'
+          }`}
+        />
 
         <div className="relative w-full px-3 sm:px-5 lg:px-6 pt-safe">
           {/* Top App Bar */}
@@ -532,7 +534,7 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
                   {/* Right Breakdown Card + Nettoyer CTA */}
                   <div className="md:col-span-7 flex flex-col justify-center max-w-sm w-full mx-auto md:mx-0">
-                    <div className="rounded-2xl bg-white/12 backdrop-blur-md border border-white/18 p-3.5 sm:p-4 space-y-2.5">
+                    <div className="rounded-2xl bg-white/14 backdrop-blur-md border border-white/20 shadow-xs p-3.5 sm:p-4 space-y-2.5">
                       {stats.breakdown.map((row) => (
                         <div key={row.label} className="space-y-1">
                           <div className="flex items-center justify-between text-xs sm:text-sm">
@@ -541,10 +543,13 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                               {formatBytes(row.bytes)}
                             </span>
                           </div>
-                          <div className="h-1 w-full rounded-full bg-white/18 overflow-hidden">
+                          <div className="h-1.5 w-full rounded-full bg-white/20 overflow-hidden">
                             <div
-                              className="h-full rounded-full bg-white/90 transition-all duration-300"
-                              style={{ width: `${row.bytes > 0 ? Math.max(4, row.share) : 0}%` }}
+                              className="h-full w-full rounded-full bg-white/95 transition-transform duration-300 ease-out"
+                              style={{
+                                transform: `scaleX(${row.bytes > 0 ? Math.max(0.04, row.share / 100) : 0})`,
+                                transformOrigin: 'left',
+                              }}
                             />
                           </div>
                         </div>

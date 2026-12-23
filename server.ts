@@ -1561,6 +1561,600 @@ async function startServer() {
     res.json({ deleted: true, id });
   });
 
+  // ============================================================================
+  // Cinema Video Engine (MKV, MP4, AVI · H.264, H.265/HEVC · 8-bit, 10-bit)
+  // ============================================================================
+  const SERVER_VIDEO_DIR = path.resolve(__dirname, '.pivot-server-video');
+  const SERVER_VIDEO_ID_RE = /^[a-f0-9]{16,32}$/;
+  const VIDEO_ALLOWED_EXTS = new Set([
+    '.mp4',
+    '.mkv',
+    '.avi',
+    '.mov',
+    '.webm',
+    '.m4v',
+    '.ts',
+    '.m2ts',
+    '.mts',
+    '.flv',
+    '.f4v',
+    '.wmv',
+    '.mpg',
+    '.mpeg',
+    '.vob',
+    '.ogv',
+    '.3gp',
+    '.hevc',
+    '.h265',
+    '.divx',
+    '.asf',
+  ]);
+  const VIDEO_MAX_SESSION_TTL_MS = 30 * 60 * 1000;
+  const VIDEO_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024 * 2; // 2 GiB streaming cap
+
+  interface VideoTrackAudio {
+    index: number;
+    audioPos: number;
+    codec: string;
+    language: string;
+    title: string;
+    channels: number;
+  }
+
+  interface VideoTrackSubtitle {
+    index: number;
+    subPos: number;
+    codec: string;
+    language: string;
+    title: string;
+    isText: boolean;
+  }
+
+  interface VideoProbeResult {
+    container: string;
+    duration: number | null;
+    size: number;
+    bitrateKbps: number | null;
+    videoCodec: string;
+    profile: string;
+    pixFmt: string;
+    bitDepth: number;
+    isHdr: boolean;
+    width: number | null;
+    height: number | null;
+    fps: number | null;
+    audioTracks: VideoTrackAudio[];
+    subtitleTracks: VideoTrackSubtitle[];
+    canDirectPlay: boolean;
+    canRemux: boolean;
+    needsTranscode: boolean;
+  }
+
+  interface VideoSessionRecord {
+    id: string;
+    fileName: string;
+    filePath: string;
+    size: number;
+    mimeType: string;
+    createdAt: number;
+    lastAccessedAt: number;
+    probe: VideoProbeResult;
+  }
+
+  const videoSessions = new Map<string, VideoSessionRecord>();
+
+  function resolveVideoSessionDir(sessionId: string): string | null {
+    if (!SERVER_VIDEO_ID_RE.test(sessionId)) return null;
+    const resolved = path.resolve(SERVER_VIDEO_DIR, sessionId);
+    if (!resolved.startsWith(SERVER_VIDEO_DIR + path.sep)) return null;
+    return resolved;
+  }
+
+  function cleanupExpiredVideoSessions(): void {
+    const now = Date.now();
+    for (const [id, sess] of videoSessions.entries()) {
+      if (now - sess.lastAccessedAt > VIDEO_MAX_SESSION_TTL_MS) {
+        videoSessions.delete(id);
+        const dir = resolveVideoSessionDir(id);
+        if (dir) {
+          void fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+  }
+  const videoCleanupTimer = setInterval(cleanupExpiredVideoSessions, 5 * 60 * 1000);
+  if (typeof videoCleanupTimer.unref === 'function') videoCleanupTimer.unref();
+
+  function parseFpsFraction(raw?: string): number | null {
+    if (!raw || raw === '0/0') return null;
+    const parts = raw.split('/');
+    if (parts.length === 2) {
+      const n = Number(parts[0]);
+      const d = Number(parts[1]);
+      if (Number.isFinite(n) && Number.isFinite(d) && d > 0) {
+        return Math.round((n / d) * 100) / 100;
+      }
+    }
+    const single = Number(raw);
+    return Number.isFinite(single) && single > 0 ? Math.round(single * 100) / 100 : null;
+  }
+
+  function detectBitDepth(pixFmt: string, bitsRaw?: string, profile?: string): number {
+    const p = (pixFmt || '').toLowerCase();
+    const prof = (profile || '').toLowerCase();
+    const rawNum = Number(bitsRaw || 0);
+    if (rawNum >= 8 && rawNum <= 16) return rawNum;
+    if (p.includes('12le') || p.includes('12be') || prof.includes('12')) return 12;
+    if (p.includes('10le') || p.includes('10be') || p.includes('p010') || prof.includes('main 10')) {
+      return 10;
+    }
+    return 8;
+  }
+
+  async function probeVideoFile(filePath: string, fileSize: number, ext: string): Promise<VideoProbeResult> {
+    const out = await runBinary(
+      'ffprobe',
+      [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        filePath,
+      ],
+      30_000
+    );
+    if (out.code !== 0) {
+      throw new Error('Analyse vidéo impossible avec ffprobe.');
+    }
+    const parsed = JSON.parse(out.stdout) as {
+      format?: { format_name?: string; duration?: string; bit_rate?: string; size?: string };
+      streams?: Array<{
+        index?: number;
+        codec_type?: string;
+        codec_name?: string;
+        profile?: string;
+        pix_fmt?: string;
+        bits_per_raw_sample?: string;
+        color_transfer?: string;
+        color_primaries?: string;
+        width?: number;
+        height?: number;
+        avg_frame_rate?: string;
+        r_frame_rate?: string;
+        channels?: number;
+        tags?: Record<string, string>;
+      }>;
+    };
+
+    const streams = parsed.streams || [];
+    const videoStream =
+      streams.find((s) => s.codec_type === 'video' && (s.width || 0) > 0) ||
+      streams.find((s) => s.codec_type === 'video');
+    if (!videoStream) {
+      throw new Error('Aucune piste vidéo détectée dans ce fichier.');
+    }
+
+    const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+    const subStreams = streams.filter((s) => s.codec_type === 'subtitle');
+    const textSubCodecs = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+
+    const audioTracks: VideoTrackAudio[] = audioStreams.map((s, idx) => ({
+      index: typeof s.index === 'number' ? s.index : idx,
+      audioPos: idx,
+      codec: (s.codec_name || 'unknown').toLowerCase(),
+      language: s.tags?.language || s.tags?.LANGUAGE || '',
+      title: s.tags?.title || s.tags?.TITLE || '',
+      channels: s.channels || 2,
+    }));
+
+    const subtitleTracks: VideoTrackSubtitle[] = subStreams.map((s, idx) => {
+      const codec = (s.codec_name || 'unknown').toLowerCase();
+      return {
+        index: typeof s.index === 'number' ? s.index : idx,
+        subPos: idx,
+        codec,
+        language: s.tags?.language || s.tags?.LANGUAGE || '',
+        title: s.tags?.title || s.tags?.TITLE || '',
+        isText: textSubCodecs.has(codec),
+      };
+    });
+
+    const videoCodec = (videoStream.codec_name || 'unknown').toLowerCase();
+    const profile = videoStream.profile || '';
+    const pixFmt = (videoStream.pix_fmt || 'yuv420p').toLowerCase();
+    const bitDepth = detectBitDepth(pixFmt, videoStream.bits_per_raw_sample, profile);
+    const colorTransfer = (videoStream.color_transfer || '').toLowerCase();
+    const isHdr =
+      colorTransfer === 'smpte2084' ||
+      colorTransfer === 'arib-std-b67' ||
+      colorTransfer === 'bt2020-10';
+
+    const container = (parsed.format?.format_name || ext.replace('.', '')).toLowerCase();
+    const isStandardMp4Ext = ext === '.mp4' || ext === '.m4v' || ext === '.mov';
+    const isWebmExt = ext === '.webm';
+    const isBrowserVideoCodec = videoCodec === 'h264' && bitDepth <= 8 && (pixFmt === 'yuv420p' || pixFmt === 'yuvj420p');
+    const isBrowserAudio =
+      audioTracks.length === 0 ||
+      audioTracks.every((a) => ['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(a.codec));
+
+    const canDirectPlay =
+      (isStandardMp4Ext && isBrowserVideoCodec && isBrowserAudio) ||
+      (isWebmExt && ['vp8', 'vp9', 'av1'].includes(videoCodec) && bitDepth <= 8);
+    const canRemux = isBrowserVideoCodec && !isHdr;
+    const needsTranscode = !canDirectPlay;
+
+    const rawBitrate = Number(parsed.format?.bit_rate || 0);
+    const rawDuration = Number(parsed.format?.duration || 0);
+
+    return {
+      container,
+      duration: Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null,
+      size: fileSize,
+      bitrateKbps: rawBitrate > 0 ? Math.round(rawBitrate / 1000) : null,
+      videoCodec,
+      profile,
+      pixFmt,
+      bitDepth,
+      isHdr,
+      width: videoStream.width || null,
+      height: videoStream.height || null,
+      fps: parseFpsFraction(videoStream.avg_frame_rate || videoStream.r_frame_rate),
+      audioTracks,
+      subtitleTracks,
+      canDirectPlay,
+      canRemux,
+      needsTranscode,
+    };
+  }
+
+  function getDirectVideoMime(ext: string): string {
+    switch (ext) {
+      case '.mp4':
+      case '.m4v':
+        return 'video/mp4';
+      case '.webm':
+        return 'video/webm';
+      case '.mov':
+        return 'video/quicktime';
+      case '.mkv':
+        return 'video/x-matroska';
+      case '.avi':
+        return 'video/x-msvideo';
+      case '.ogv':
+        return 'video/ogg';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+
+  function streamLocalVideoWithRange(
+    req: Request,
+    res: Response,
+    filePath: string,
+    mimeType: string
+  ): void {
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    const rangeHeader = req.headers.range;
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', mimeType);
+
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (m) {
+        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        const end = m[2] ? Math.min(fileSize - 1, Number.parseInt(m[2], 10)) : fileSize - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < fileSize) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          const rs = fs.createReadStream(filePath, { start, end });
+          req.on('close', () => rs.destroy());
+          rs.pipe(res);
+          return;
+        }
+      }
+    }
+    res.status(200);
+    res.setHeader('Content-Length', String(fileSize));
+    const rs = fs.createReadStream(filePath);
+    req.on('close', () => rs.destroy());
+    rs.pipe(res);
+  }
+
+  app.get('/api/video/capabilities', async (_req: Request, res: Response) => {
+    const [ffmpeg, ffprobe] = await Promise.all([
+      detectAudioBinary('ffmpeg'),
+      detectAudioBinary('ffprobe'),
+    ]);
+    res.json({
+      ffmpeg,
+      ffprobe,
+      containers: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'm4v', 'ts', 'm2ts', 'wmv', 'flv', 'mpg'],
+      codecs: ['h264', 'h265/hevc', 'mpeg4', 'vp9', 'av1', '8-bit', '10-bit'],
+    });
+  });
+
+  app.post('/api/video/sessions', async (req: Request, res: Response) => {
+    cleanupExpiredVideoSessions();
+    const rawName = sanitizeAudioDisplayName(String(req.query.name || 'video.mp4'));
+    const rawExt = path.extname(rawName).toLowerCase();
+    const ext = VIDEO_ALLOWED_EXTS.has(rawExt) ? rawExt : '.mp4';
+    const sessionId = createHash('sha256')
+      .update(`vid-${Date.now()}-${Math.random()}-${rawName}`)
+      .digest('hex')
+      .slice(0, 24);
+    const sessionDir = resolveVideoSessionDir(sessionId);
+    if (!sessionDir) {
+      res.status(400).json({ error: 'Session vidéo invalide.' });
+      return;
+    }
+
+    const filePath = path.join(sessionDir, `source${ext}`);
+    try {
+      await fs.promises.mkdir(sessionDir, { recursive: true });
+      const ws = fs.createWriteStream(filePath);
+      let totalBytes = 0;
+      let aborted = false;
+
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > VIDEO_MAX_UPLOAD_BYTES) {
+            aborted = true;
+            ws.destroy();
+            reject(new Error('Fichier vidéo trop volumineux (limite 2 Go en lecture serveur).'));
+          }
+        });
+        req.on('error', (err) => {
+          aborted = true;
+          ws.destroy();
+          reject(err);
+        });
+        ws.on('error', (err) => {
+          aborted = true;
+          reject(err);
+        });
+        ws.on('finish', () => {
+          if (!aborted) resolve();
+        });
+        req.pipe(ws);
+      });
+
+      if (totalBytes === 0) {
+        throw new Error('Fichier vidéo vide.');
+      }
+
+      const probe = await probeVideoFile(filePath, totalBytes, ext);
+      const now = Date.now();
+      const record: VideoSessionRecord = {
+        id: sessionId,
+        fileName: rawName,
+        filePath,
+        size: totalBytes,
+        mimeType: getDirectVideoMime(ext),
+        createdAt: now,
+        lastAccessedAt: now,
+        probe,
+      };
+      videoSessions.set(sessionId, record);
+
+      res.status(201).json({
+        sessionId,
+        fileName: rawName,
+        probe,
+      });
+    } catch (err) {
+      await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      res.status(422).json({
+        error: err instanceof Error ? err.message : 'Impossible d’analyser ce fichier vidéo.',
+      });
+    }
+  });
+
+  app.get('/api/video/sessions/:id/stream', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SERVER_VIDEO_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Identifiant vidéo invalide.' });
+      return;
+    }
+    const sess = videoSessions.get(id);
+    if (!sess || !fs.existsSync(sess.filePath)) {
+      res.status(404).json({ error: 'Session vidéo expirée ou introuvable.' });
+      return;
+    }
+    sess.lastAccessedAt = Date.now();
+
+    const requestedMode = String(req.query.mode || 'auto').toLowerCase();
+    const rawStart = Number(req.query.start || 0);
+    const startSec =
+      Number.isFinite(rawStart) && rawStart > 0
+        ? Math.min(rawStart, sess.probe.duration ? Math.max(0, sess.probe.duration - 0.5) : rawStart)
+        : 0;
+    const rawAudio = req.query.audio !== undefined ? Number(req.query.audio) : 0;
+    const audioPos =
+      Number.isFinite(rawAudio) && rawAudio >= 0 && rawAudio < Math.max(1, sess.probe.audioTracks.length)
+        ? Math.floor(rawAudio)
+        : 0;
+    const quality = String(req.query.quality || 'original').toLowerCase();
+
+    if (
+      (requestedMode === 'direct' || (requestedMode === 'auto' && sess.probe.canDirectPlay)) &&
+      startSec === 0 &&
+      audioPos === 0 &&
+      quality === 'original'
+    ) {
+      streamLocalVideoWithRange(req, res, sess.filePath, sess.mimeType);
+      return;
+    }
+
+    const useRemux =
+      quality === 'original' &&
+      (requestedMode === 'remux' || (requestedMode === 'auto' && sess.probe.canRemux));
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+    if (startSec > 0) {
+      args.push('-ss', startSec.toFixed(3));
+    }
+    args.push('-i', sess.filePath);
+    args.push('-map', '0:v:0');
+    if (sess.probe.audioTracks.length > 0) {
+      args.push('-map', `0:a:${audioPos}?`);
+    }
+
+    if (useRemux) {
+      args.push('-c:v', 'copy');
+    } else {
+      const filters: string[] = ['format=yuv420p'];
+      if (quality === '1080p') {
+        filters.push("scale='min(1920,iw)':-2");
+      } else if (quality === '720p') {
+        filters.push("scale='min(1280,iw)':-2");
+      } else if (quality === '480p') {
+        filters.push("scale='min(854,iw)':-2");
+      }
+      args.push(
+        '-vf',
+        filters.join(','),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-tune',
+        'zerolatency',
+        '-profile:v',
+        'high',
+        '-level:v',
+        '4.1',
+        '-pix_fmt',
+        'yuv420p',
+        '-crf',
+        quality === '480p' ? '25' : quality === '720p' ? '23' : '21'
+      );
+    }
+
+    if (sess.probe.audioTracks.length > 0) {
+      const selTrack = sess.probe.audioTracks[audioPos];
+      if (useRemux && selTrack && ['aac', 'mp3'].includes(selTrack.codec) && selTrack.channels <= 2) {
+        args.push('-c:a', 'copy');
+      } else {
+        args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');
+      }
+    }
+
+    args.push(
+      '-f',
+      'mp4',
+      '-movflags',
+      'frag_keyframe+empty_moov+default_base_moof',
+      'pipe:1'
+    );
+
+    res.status(200);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Pivot-Stream-Mode', useRemux ? 'remux' : 'transcode');
+
+    const child = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderrBuf = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+    });
+    child.stdout.pipe(res);
+
+    const killChild = () => {
+      if (!child.killed) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    req.on('close', killChild);
+    res.on('close', killChild);
+    child.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Impossible de démarrer ffmpeg.' });
+      } else {
+        res.end();
+      }
+    });
+    child.on('close', (code) => {
+      if (code && code !== 0 && !res.headersSent) {
+        res.status(500).json({
+          error: stderrBuf.trim().split('\n').slice(-1)[0] || 'Erreur de streaming vidéo.',
+        });
+      }
+    });
+  });
+
+  app.get('/api/video/sessions/:id/subtitles/:subPos', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const subPos = Number(req.params.subPos || 0);
+    if (!SERVER_VIDEO_ID_RE.test(id) || !Number.isInteger(subPos) || subPos < 0) {
+      res.status(400).json({ error: 'Paramètre sous-titres invalide.' });
+      return;
+    }
+    const sess = videoSessions.get(id);
+    if (!sess || !fs.existsSync(sess.filePath)) {
+      res.status(404).json({ error: 'Session vidéo introuvable.' });
+      return;
+    }
+    const track = sess.probe.subtitleTracks.find((t) => t.subPos === subPos);
+    if (!track || !track.isText) {
+      res.status(404).json({ error: 'Piste de sous-titres texte introuvable.' });
+      return;
+    }
+    sess.lastAccessedAt = Date.now();
+    res.status(200);
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const child = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        sess.filePath,
+        '-map',
+        `0:s:${subPos}`,
+        '-f',
+        'webvtt',
+        'pipe:1',
+      ],
+      { shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    child.stdout.pipe(res);
+    req.on('close', () => {
+      if (!child.killed) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+      }
+    });
+  });
+
+  app.delete('/api/video/sessions/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    if (!SERVER_VIDEO_ID_RE.test(id)) {
+      res.status(400).json({ error: 'Identifiant invalide.' });
+      return;
+    }
+    videoSessions.delete(id);
+    const dir = resolveVideoSessionDir(id);
+    if (dir) {
+      void fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+    res.json({ deleted: true, id });
+  });
+
   const httpServer = http.createServer(app);
 
   // ============================================================================

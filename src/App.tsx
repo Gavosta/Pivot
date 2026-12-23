@@ -203,6 +203,7 @@ import {
 import { MoveFilesModal } from './components/MoveFilesModal';
 import { TransferProgressOverlay } from './components/TransferProgressOverlay';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import {
   type UpdateCheckResult,
@@ -224,7 +225,10 @@ import {
   transferDeviceEntryToServer,
   uploadWifiLanFile,
 } from './services/lanWifiService';
-import { startBackgroundTransfer } from './services/transferManager';
+import {
+  hasActiveTransfers,
+  startBackgroundTransfer,
+} from './services/transferManager';
 import {
   restorePersistentStateIfNeeded,
   schedulePersistentBackup,
@@ -1834,69 +1838,95 @@ export default function App() {
   }, []);
 
   const handleOpenFile = useCallback(async (entry: FileEntry) => {
-    if (entry.kind === 'folder') {
-      setBrowseView({ kind: 'folder', folderId: entry.id, title: entry.name });
-      return;
-    }
-    let bytes = await getFileBlob(entry.id);
-    const isMediaEntry =
-      entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'audio';
-    if (!bytes && entry.source === 'desktop-device' && entry.devicePath && isElectronDesktop()) {
-      try {
-        const existing = await statDesktopPaths([entry.devicePath]);
-        if (existing.length === 0) {
-          markEntriesUnavailable([entry.id]);
-          await removeSyncedEntriesByDevicePaths({
-            paths: [entry.devicePath],
-            source: 'desktop-device',
-          }).catch(() => {});
-          void refreshData();
-          notify('Ce fichier n’est plus disponible sur l’appareil.');
+    try {
+      if (entry.kind === 'folder') {
+        setBrowseView({ kind: 'folder', folderId: entry.id, title: entry.name });
+        return;
+      }
+      const isMediaEntry =
+        entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'audio';
+      const nativeUrl = getNativeMediaUrl(entry);
+      // Fast-path: stream media directly without loading gigabytes into RAM (prevents OOM crashes during transfers)
+      if (nativeUrl && (entry.kind === 'video' || entry.kind === 'audio' || (entry.kind === 'image' && entry.size > 8 * 1024 * 1024))) {
+        recordRecentActivity(entry);
+        setActivePreview({ entry, bytes: new Uint8Array(0), previewUrl: nativeUrl });
+        return;
+      }
+
+      const transferInProgress = hasActiveTransfers();
+      let bytes = await getFileBlob(entry.id).catch(() => null);
+      if (!bytes && entry.source === 'desktop-device' && entry.devicePath && isElectronDesktop() && !transferInProgress) {
+        try {
+          const existing = await statDesktopPaths([entry.devicePath]);
+          if (existing.length === 0) {
+            markEntriesUnavailable([entry.id]);
+            await removeSyncedEntriesByDevicePaths({
+              paths: [entry.devicePath],
+              source: 'desktop-device',
+            }).catch(() => {});
+            void refreshData();
+            notify('Ce fichier n’est plus disponible sur l’appareil.');
+            return;
+          }
+        } catch {
+          // Ignore transient stat errors
+        }
+      } else if (!bytes && entry.source === 'android-device' && isNativeAndroidDevice() && !transferInProgress) {
+        try {
+          const missingIds = await checkAndroidFilesExist([
+            { id: entry.id, path: entry.devicePath, uri: entry.deviceUri },
+          ]);
+          if (missingIds.includes(entry.id)) {
+            markEntriesUnavailable([entry.id]);
+            await removeEntriesByIds([entry.id]).catch(() => {});
+            void refreshData();
+            notify('Ce fichier n’est plus disponible sur l’appareil.');
+            return;
+          }
+        } catch {
+          // Ignore transient check errors
+        }
+      }
+      if (!bytes && nativeUrl && isMediaEntry) {
+        bytes = new Uint8Array(0);
+      }
+      if (!bytes) {
+        if (transferInProgress) {
+          notify('Ce fichier est en cours de transfert ou temporairement occupé. Réessayez dans un instant.');
           return;
         }
-      } catch {
-        // Ignore transient stat errors
-      }
-    } else if (!bytes && entry.source === 'android-device' && isNativeAndroidDevice()) {
-      const missingIds = await checkAndroidFilesExist([
-        { id: entry.id, path: entry.devicePath, uri: entry.deviceUri },
-      ]);
-      if (missingIds.includes(entry.id)) {
         markEntriesUnavailable([entry.id]);
-        await removeEntriesByIds([entry.id]).catch(() => {});
-        void refreshData();
+        if (!entry.isSystem) {
+          await removeEntriesByIds([entry.id]).catch(() => {});
+          void refreshData();
+        }
         notify('Ce fichier n’est plus disponible sur l’appareil.');
         return;
       }
-    }
-    if (!bytes && getNativeMediaUrl(entry) && isMediaEntry) {
-      bytes = new Uint8Array(0);
-    }
-    if (!bytes) {
-      markEntriesUnavailable([entry.id]);
-      if (!entry.isSystem) {
-        await removeEntriesByIds([entry.id]).catch(() => {});
-        void refreshData();
+      recordRecentActivity(entry);
+      if (entry.kind === 'pdf') {
+        setActivePdf({ entry, bytes });
+      } else if (entry.kind === 'word') {
+        const html = await parseWordDocumentToHtml(bytes, entry.name);
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: entry.id,
+            name: entry.name,
+            parentId: entry.parentId || ROOT_IDS.DOCUMENTS,
+          },
+          initialHtml: html,
+        });
+      } else {
+        setActivePreview({ entry, bytes, previewUrl: nativeUrl || undefined });
       }
-      notify('Ce fichier n’est plus disponible sur l’appareil.');
-      return;
-    }
-    recordRecentActivity(entry);
-    if (entry.kind === 'pdf') {
-      setActivePdf({ entry, bytes });
-    } else if (entry.kind === 'word') {
-      const html = await parseWordDocumentToHtml(bytes, entry.name);
-      setActiveDoc({
-        target: {
-          source: 'local',
-          fileId: entry.id,
-          name: entry.name,
-          parentId: entry.parentId || ROOT_IDS.DOCUMENTS,
-        },
-        initialHtml: html,
-      });
-    } else {
-      setActivePreview({ entry, bytes });
+    } catch (err) {
+      console.error('handleOpenFile failed:', err);
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’ouvrir ce fichier pour le moment.'
+      );
     }
   }, [markEntriesUnavailable, notify, recordRecentActivity, refreshData]);
 
@@ -1927,23 +1957,39 @@ export default function App() {
           holdTriggeredRef.current = false;
           holdStartPosRef.current = { x: e.clientX, y: e.clientY };
           preloadedHoldBytesRef.current = null;
+          const nativeMediaUrl = getNativeMediaUrl(entry);
+          const shouldPreloadBlob =
+            !nativeMediaUrl &&
+            entry.size <= 12 * 1024 * 1024 &&
+            !hasActiveTransfers();
 
-          getFileBlob(entry.id).then((b) => {
-            if (b) preloadedHoldBytesRef.current = { id: entry.id, bytes: b };
-          });
+          if (shouldPreloadBlob) {
+            getFileBlob(entry.id)
+              .then((b) => {
+                if (b) preloadedHoldBytesRef.current = { id: entry.id, bytes: b };
+              })
+              .catch(() => {});
+          }
 
           holdTimerRef.current = window.setTimeout(async () => {
             holdTimerRef.current = null;
             holdTriggeredRef.current = true;
-            let cached =
-              preloadedHoldBytesRef.current?.id === entry.id
-                ? preloadedHoldBytesRef.current.bytes
-                : await getFileBlob(entry.id);
-            if (!cached && getNativeMediaUrl(entry)) {
-              cached = new Uint8Array(0);
-            }
-            if (cached) {
-              setHoldPreview({ entry, bytes: cached });
+            try {
+              if (nativeMediaUrl) {
+                setHoldPreview({ entry, bytes: new Uint8Array(0) });
+                return;
+              }
+              const cached =
+                preloadedHoldBytesRef.current?.id === entry.id
+                  ? preloadedHoldBytesRef.current.bytes
+                  : entry.size <= 25 * 1024 * 1024
+                  ? await getFileBlob(entry.id).catch(() => null)
+                  : null;
+              if (cached) {
+                setHoldPreview({ entry, bytes: cached });
+              }
+            } catch {
+              // Ignore hold preview failure
             }
           }, 320);
         },
@@ -3638,12 +3684,7 @@ export default function App() {
           dirPath: desktopDriveState.currentPath,
         });
         recordRecentActivity(syntheticEntry);
-        if (kind === 'audio') {
-          const bytes = await readDesktopFileBytes(item.path);
-          setActivePreview({ entry: syntheticEntry, bytes });
-          return;
-        }
-        if (kind === 'image' || kind === 'video') {
+        if (kind === 'image' || kind === 'video' || kind === 'audio') {
           setActivePreview({
             entry: syntheticEntry,
             bytes: new Uint8Array(0),
@@ -4015,7 +4056,7 @@ export default function App() {
         });
         recordRecentActivity(syntheticEntry);
         const nativeUrl = getNativeMediaUrl(syntheticEntry);
-        if (nativeUrl && (kind === 'image' || kind === 'video')) {
+        if (nativeUrl && (kind === 'image' || kind === 'video' || kind === 'audio')) {
           setActivePreview({
             entry: syntheticEntry,
             bytes: new Uint8Array(0),
@@ -12379,23 +12420,34 @@ export default function App() {
       )}
 
       {holdPreview && (
-        <HoldPreviewOverlay
-          entry={holdPreview.entry}
-          bytes={holdPreview.bytes}
-          onClose={() => {
-            setHoldPreview(null);
-            window.setTimeout(() => {
-              holdTriggeredRef.current = false;
-            }, 60);
-          }}
-        />
+        <ErrorBoundary
+          compact
+          title="Aperçu rapide interrompu"
+          onDismiss={() => setHoldPreview(null)}
+        >
+          <HoldPreviewOverlay
+            entry={holdPreview.entry}
+            bytes={holdPreview.bytes}
+            onClose={() => {
+              setHoldPreview(null);
+              window.setTimeout(() => {
+                holdTriggeredRef.current = false;
+              }, 60);
+            }}
+          />
+        </ErrorBoundary>
       )}
 
       {activePreview && (
-        <FilePreviewModal
-          entry={activePreview.entry}
-          bytes={activePreview.bytes}
-          previewUrl={activePreview.previewUrl}
+        <ErrorBoundary
+          compact
+          title="Impossible de lire ce fichier"
+          onDismiss={() => setActivePreview(null)}
+        >
+          <FilePreviewModal
+            entry={activePreview.entry}
+            bytes={activePreview.bytes}
+            previewUrl={activePreview.previewUrl}
           onClose={() => {
             if (remoteEditSession?.syntheticId === activePreview.entry.id) {
               setRemoteEditSession(null);
@@ -12527,7 +12579,8 @@ export default function App() {
             }
                 }
           }
-        />
+          />
+        </ErrorBoundary>
       )}
 
       {activePdf && (

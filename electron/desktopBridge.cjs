@@ -50,6 +50,21 @@ const MIME_TYPES = {
   '.avi': 'video/x-msvideo',
   '.mov': 'video/quicktime',
   '.webm': 'video/webm',
+  '.ts': 'video/mp2t',
+  '.m2ts': 'video/mp2t',
+  '.mts': 'video/mp2t',
+  '.wmv': 'video/x-ms-wmv',
+  '.flv': 'video/x-flv',
+  '.f4v': 'video/x-flv',
+  '.mpg': 'video/mpeg',
+  '.mpeg': 'video/mpeg',
+  '.vob': 'video/mpeg',
+  '.ogv': 'video/ogg',
+  '.3gp': 'video/3gpp',
+  '.h265': 'application/octet-stream',
+  '.hevc': 'application/octet-stream',
+  '.divx': 'video/x-msvideo',
+  '.asf': 'video/x-ms-asf',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.wave': 'audio/wav',
@@ -6324,6 +6339,254 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     }
     const ext = path.extname(targetPath).toLowerCase();
     streamFileWithRange(req, res, targetPath, MIME_TYPES[ext] || 'application/octet-stream');
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/video/capabilities') {
+    const checkBin = (bin) =>
+      new Promise((resolve) => {
+        try {
+          const child = spawn(bin, ['-version'], { shell: false, stdio: 'ignore' });
+          let done = false;
+          const finish = (ok) => {
+            if (!done) {
+              done = true;
+              resolve(ok);
+            }
+          };
+          child.on('error', () => finish(false));
+          child.on('close', (code) => finish(code === 0));
+          setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch {}
+            finish(false);
+          }, 4000);
+        } catch {
+          resolve(false);
+        }
+      });
+    const [ffmpeg, ffprobe] = await Promise.all([checkBin('ffmpeg'), checkBin('ffprobe')]);
+    sendJson(res, 200, { ffmpeg, ffprobe });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/video/probe') {
+    const rawPath = reqUrl.searchParams.get('path') || '';
+    if (!rawPath) {
+      sendJson(res, 400, { error: 'Chemin vidéo requis.' });
+      return true;
+    }
+    let targetPath = '';
+    try {
+      targetPath = isMtpPath(rawPath)
+        ? await resolveMtpReadLocalPath(rawPath)
+        : normalizeDesktopPath(rawPath);
+    } catch {
+      targetPath = '';
+    }
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      sendJson(res, 404, { error: 'Fichier vidéo introuvable.' });
+      return true;
+    }
+    try {
+      const stat = fs.statSync(targetPath);
+      const out = await new Promise((resolve, reject) => {
+        const child = spawn(
+          'ffprobe',
+          ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', targetPath],
+          { shell: false, stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        let stdout = '';
+        child.stdout.on('data', (chunk) => {
+          if (stdout.length < 2000000) stdout += chunk.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve(stdout) : reject(new Error('ffprobe failed'))));
+      });
+      const parsed = JSON.parse(String(out));
+      const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const videoStream =
+        streams.find((s) => s.codec_type === 'video' && (s.width || 0) > 0) ||
+        streams.find((s) => s.codec_type === 'video');
+      if (!videoStream) {
+        sendJson(res, 422, { error: 'Aucune piste vidéo détectée.' });
+        return true;
+      }
+      const textSubCodecs = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+      const audioTracks = streams
+        .filter((s) => s.codec_type === 'audio')
+        .map((s, idx) => ({
+          index: typeof s.index === 'number' ? s.index : idx,
+          audioPos: idx,
+          codec: String(s.codec_name || 'unknown').toLowerCase(),
+          language: (s.tags && (s.tags.language || s.tags.LANGUAGE)) || '',
+          title: (s.tags && (s.tags.title || s.tags.TITLE)) || '',
+          channels: s.channels || 2,
+        }));
+      const subtitleTracks = streams
+        .filter((s) => s.codec_type === 'subtitle')
+        .map((s, idx) => {
+          const codec = String(s.codec_name || 'unknown').toLowerCase();
+          return {
+            index: typeof s.index === 'number' ? s.index : idx,
+            subPos: idx,
+            codec,
+            language: (s.tags && (s.tags.language || s.tags.LANGUAGE)) || '',
+            title: (s.tags && (s.tags.title || s.tags.TITLE)) || '',
+            isText: textSubCodecs.has(codec),
+          };
+        });
+      const pixFmt = String(videoStream.pix_fmt || 'yuv420p').toLowerCase();
+      const profile = String(videoStream.profile || '');
+      const rawBits = Number(videoStream.bits_per_raw_sample || 0);
+      const bitDepth =
+        rawBits >= 8 && rawBits <= 16
+          ? rawBits
+          : pixFmt.includes('12')
+          ? 12
+          : pixFmt.includes('10') || pixFmt.includes('p010') || profile.toLowerCase().includes('main 10')
+          ? 10
+          : 8;
+      const colorTransfer = String(videoStream.color_transfer || '').toLowerCase();
+      const isHdr = colorTransfer === 'smpte2084' || colorTransfer === 'arib-std-b67' || colorTransfer === 'bt2020-10';
+      const videoCodec = String(videoStream.codec_name || 'unknown').toLowerCase();
+      const ext = path.extname(targetPath).toLowerCase();
+      const isBrowserVideo = videoCodec === 'h264' && bitDepth <= 8 && (pixFmt === 'yuv420p' || pixFmt === 'yuvj420p');
+      const isBrowserAudio =
+        audioTracks.length === 0 ||
+        audioTracks.every((a) => ['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(a.codec));
+      const canDirectPlay =
+        (['.mp4', '.m4v', '.mov'].includes(ext) && isBrowserVideo && isBrowserAudio) ||
+        (ext === '.webm' && ['vp8', 'vp9', 'av1'].includes(videoCodec) && bitDepth <= 8);
+      const canRemux = isBrowserVideo && !isHdr;
+      const rawFps = String(videoStream.avg_frame_rate || videoStream.r_frame_rate || '');
+      let fps = null;
+      if (rawFps.includes('/')) {
+        const [n, d] = rawFps.split('/').map(Number);
+        if (Number.isFinite(n) && Number.isFinite(d) && d > 0) fps = Math.round((n / d) * 100) / 100;
+      }
+      const rawDur = Number((parsed.format && parsed.format.duration) || 0);
+      const rawBr = Number((parsed.format && parsed.format.bit_rate) || 0);
+      sendJson(res, 200, {
+        container: String((parsed.format && parsed.format.format_name) || ext.replace('.', '')).toLowerCase(),
+        duration: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : null,
+        size: stat.size,
+        bitrateKbps: rawBr > 0 ? Math.round(rawBr / 1000) : null,
+        videoCodec,
+        profile,
+        pixFmt,
+        bitDepth,
+        isHdr,
+        width: videoStream.width || null,
+        height: videoStream.height || null,
+        fps,
+        audioTracks,
+        subtitleTracks,
+        canDirectPlay,
+        canRemux,
+        needsTranscode: !canDirectPlay,
+      });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : 'Analyse ffprobe impossible.' });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/video/stream') {
+    const rawPath = reqUrl.searchParams.get('path') || '';
+    if (!rawPath) {
+      res.writeHead(400);
+      res.end('Path required');
+      return true;
+    }
+    let targetPath = '';
+    try {
+      targetPath = isMtpPath(rawPath)
+        ? await resolveMtpReadLocalPath(rawPath)
+        : normalizeDesktopPath(rawPath);
+    } catch {
+      targetPath = '';
+    }
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return true;
+    }
+    const mode = String(reqUrl.searchParams.get('mode') || 'transcode').toLowerCase();
+    const rawStart = Number(reqUrl.searchParams.get('start') || 0);
+    const startSec = Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0;
+    const rawAudio = Number(reqUrl.searchParams.get('audio') || 0);
+    const audioPos = Number.isInteger(rawAudio) && rawAudio >= 0 ? rawAudio : 0;
+    const quality = String(reqUrl.searchParams.get('quality') || 'original').toLowerCase();
+    const useRemux = mode === 'remux' && quality === 'original';
+
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (startSec > 0) args.push('-ss', startSec.toFixed(3));
+    args.push('-i', targetPath, '-map', '0:v:0', '-map', `0:a:${audioPos}?`);
+    if (useRemux) {
+      args.push('-c:v', 'copy');
+    } else {
+      const filters = ['format=yuv420p'];
+      if (quality === '1080p') filters.push("scale='min(1920,iw)':-2");
+      else if (quality === '720p') filters.push("scale='min(1280,iw)':-2");
+      else if (quality === '480p') filters.push("scale='min(854,iw)':-2");
+      args.push(
+        '-vf', filters.join(','),
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-tune', 'zerolatency',
+        '-profile:v', 'high',
+        '-level:v', '4.1',
+        '-pix_fmt', 'yuv420p',
+        '-crf', quality === '480p' ? '25' : quality === '720p' ? '23' : '21'
+      );
+    }
+    args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k', '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-store',
+      'X-Pivot-Stream-Mode': useRemux ? 'remux' : 'transcode',
+    });
+    const child = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+    child.stdout.pipe(res);
+    const kill = () => {
+      if (!child.killed) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    };
+    req.on('close', kill);
+    res.on('close', kill);
+    child.on('error', () => {
+      try { res.end(); } catch {}
+    });
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/video/subtitles') {
+    const rawPath = reqUrl.searchParams.get('path') || '';
+    const subPos = Number(reqUrl.searchParams.get('subPos') || 0);
+    if (!rawPath || !Number.isInteger(subPos) || subPos < 0) {
+      res.writeHead(400);
+      res.end('Invalid params');
+      return true;
+    }
+    const targetPath = isMtpPath(rawPath) ? await resolveMtpReadLocalPath(rawPath) : normalizeDesktopPath(rawPath);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return true;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'no-store' });
+    const child = spawn(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-i', targetPath, '-map', `0:s:${subPos}`, '-f', 'webvtt', 'pipe:1'],
+      { shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    child.stdout.pipe(res);
+    req.on('close', () => {
+      if (!child.killed) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    });
     return true;
   }
 
