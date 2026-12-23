@@ -949,6 +949,48 @@ export interface OpenExternalFileResult {
     | 'unsupported';
 }
 
+export type NativeVideoPlayerResult =
+  | { opened: true; engine: 'libvlc' }
+  | { opened: false; reason: 'not-native' | 'missing-source' | 'unimplemented' | 'error'; message?: string };
+
+export async function openVideoWithNativePlayer(options: {
+  filePath?: string;
+  fileUri?: string;
+  title?: string;
+  mimeType?: string;
+}): Promise<NativeVideoPlayerResult> {
+  if (!Capacitor.isNativePlatform()) {
+    return { opened: false, reason: 'not-native' };
+  }
+  if (!options.filePath && !options.fileUri) {
+    return { opened: false, reason: 'missing-source' };
+  }
+  if (!PivotDeviceSync.openNativeVideoPlayer) {
+    return { opened: false, reason: 'unimplemented' };
+  }
+  try {
+    const res = await PivotDeviceSync.openNativeVideoPlayer({
+      path: options.filePath,
+      uri: options.fileUri,
+      title: options.title,
+      mimeType: options.mimeType,
+    });
+    if (res?.opened) {
+      return { opened: true, engine: 'libvlc' };
+    }
+    return { opened: false, reason: 'error' };
+  } catch (err) {
+    if (isUnimplementedPluginError(err)) {
+      return { opened: false, reason: 'unimplemented' };
+    }
+    return {
+      opened: false,
+      reason: 'error',
+      message: err instanceof Error ? err.message : undefined,
+    };
+  }
+}
+
 export async function openFileWithExternalProgram(
   options: OpenExternalFileOptions
 ): Promise<OpenExternalFileResult> {

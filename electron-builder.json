@@ -13,6 +13,13 @@
     "electron/**/*",
     "package.json"
   ],
+  "extraResources": [
+    {
+      "from": "build/bin",
+      "to": "bin",
+      "filter": ["*.exe"]
+    }
+  ],
   "extraMetadata": {
     "main": "electron/main.cjs"
   },

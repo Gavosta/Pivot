@@ -6342,11 +6342,50 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     return true;
   }
 
+  const resolveDesktopMediaBinary = (binName) => {
+    const exeName = process.platform === 'win32' ? `${binName}.exe` : binName;
+    const candidates = [];
+    if (process.resourcesPath) {
+      candidates.push(path.join(process.resourcesPath, 'bin', exeName));
+      candidates.push(path.join(process.resourcesPath, 'app.asar.unpacked', 'build', 'bin', exeName));
+    }
+    candidates.push(path.join(__dirname, '..', 'build', 'bin', exeName));
+    if (process.platform === 'win32') {
+      const localAppData = process.env.LOCALAPPDATA || '';
+      const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+      const userProfile = process.env.USERPROFILE || '';
+      const choco = process.env.ChocolateyInstall || 'C:\\ProgramData\\chocolatey';
+      if (localAppData) {
+        candidates.push(path.join(localAppData, 'Microsoft', 'WinGet', 'Links', exeName));
+      }
+      if (userProfile) {
+        candidates.push(path.join(userProfile, 'scoop', 'shims', exeName));
+      }
+      candidates.push(path.join(choco, 'bin', exeName));
+      candidates.push(path.join('C:\\ffmpeg\\bin', exeName));
+      candidates.push(path.join(programFiles, 'ffmpeg', 'bin', exeName));
+      candidates.push(path.join(programFiles, 'Pivot', 'resources', 'bin', exeName));
+    } else {
+      candidates.push(path.join('/opt/homebrew/bin', exeName));
+      candidates.push(path.join('/usr/local/bin', exeName));
+      candidates.push(path.join('/usr/bin', exeName));
+    }
+    for (const candidate of candidates) {
+      try {
+        if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+    return binName;
+  };
+
   if (pathname === '/__pivot_desktop/video/capabilities') {
-    const checkBin = (bin) =>
+    const checkBin = (binName) =>
       new Promise((resolve) => {
         try {
-          const child = spawn(bin, ['-version'], { shell: false, stdio: 'ignore' });
+          const bin = resolveDesktopMediaBinary(binName);
+          const child = spawn(bin, ['-version'], { shell: false, windowsHide: true, stdio: 'ignore' });
           let done = false;
           const finish = (ok) => {
             if (!done) {
@@ -6389,18 +6428,26 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     }
     try {
       const stat = fs.statSync(targetPath);
+      const ffprobeBin = resolveDesktopMediaBinary('ffprobe');
       const out = await new Promise((resolve, reject) => {
         const child = spawn(
-          'ffprobe',
+          ffprobeBin,
           ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', targetPath],
-          { shell: false, stdio: ['ignore', 'pipe', 'pipe'] }
+          { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
         );
         let stdout = '';
+        let stderr = '';
         child.stdout.on('data', (chunk) => {
           if (stdout.length < 2000000) stdout += chunk.toString('utf8');
         });
+        child.stderr.on('data', (chunk) => {
+          if (stderr.length < 64000) stderr += chunk.toString('utf8');
+        });
         child.on('error', reject);
-        child.on('close', (code) => (code === 0 ? resolve(stdout) : reject(new Error('ffprobe failed'))));
+        child.on('close', (code) => {
+          if (code === 0) resolve(stdout);
+          else reject(new Error(stderr.trim().split('\n').slice(-1)[0] || 'ffprobe failed'));
+        });
       });
       const parsed = JSON.parse(String(out));
       const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
@@ -6546,7 +6593,8 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       'Cache-Control': 'no-store',
       'X-Pivot-Stream-Mode': useRemux ? 'remux' : 'transcode',
     });
-    const child = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+    const ffmpegBin = resolveDesktopMediaBinary('ffmpeg');
+    const child = spawn(ffmpegBin, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     child.stdout.pipe(res);
     const kill = () => {
       if (!child.killed) {
@@ -6569,23 +6617,34 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
       res.end('Invalid params');
       return true;
     }
-    const targetPath = isMtpPath(rawPath) ? await resolveMtpReadLocalPath(rawPath) : normalizeDesktopPath(rawPath);
+    let targetPath = '';
+    try {
+      targetPath = isMtpPath(rawPath) ? await resolveMtpReadLocalPath(rawPath) : normalizeDesktopPath(rawPath);
+    } catch {
+      targetPath = '';
+    }
     if (!targetPath || !fs.existsSync(targetPath)) {
       res.writeHead(404);
       res.end('Not Found');
       return true;
     }
     res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'no-store' });
+    const ffmpegBin = resolveDesktopMediaBinary('ffmpeg');
     const child = spawn(
-      'ffmpeg',
+      ffmpegBin,
       ['-hide_banner', '-loglevel', 'error', '-i', targetPath, '-map', `0:s:${subPos}`, '-f', 'webvtt', 'pipe:1'],
-      { shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+      { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     child.stdout.pipe(res);
-    req.on('close', () => {
+    const kill = () => {
       if (!child.killed) {
         try { child.kill('SIGKILL'); } catch {}
       }
+    };
+    req.on('close', kill);
+    res.on('close', kill);
+    child.on('error', () => {
+      try { res.end(); } catch {}
     });
     return true;
   }

@@ -139,6 +139,12 @@ export interface PivotDeviceSyncPlugin {
     forceChooser?: boolean;
   }): Promise<{ opened: boolean }>;
   openExternalUri?(options: { url: string }): Promise<{ opened: boolean }>;
+  openNativeVideoPlayer?(options: {
+    path?: string;
+    uri?: string;
+    title?: string;
+    mimeType?: string;
+  }): Promise<{ opened: boolean; engine?: string }>;
   readDeviceFile(options: {
     path?: string;
     uri?: string;

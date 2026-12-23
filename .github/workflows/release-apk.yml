@@ -283,7 +283,22 @@ jobs:
       - name: Install Electron & packaging tools (CI only)
         shell: bash
         run: |
-          npm install --no-save --no-audit --no-fund electron electron-builder png-to-ico
+          npm install --no-save --no-audit --no-fund electron electron-builder png-to-ico ffmpeg-static ffprobe-static
+
+      - name: Bundle FFmpeg & FFprobe binaries for Windows video engine
+        shell: bash
+        run: |
+          mkdir -p build/bin
+          node -e "
+            const fs = require('fs');
+            const ffmpegPath = require('ffmpeg-static');
+            const ffprobePath = require('ffprobe-static').path;
+            if (!ffmpegPath || !fs.existsSync(ffmpegPath)) throw new Error('ffmpeg.exe introuvable via ffmpeg-static');
+            if (!ffprobePath || !fs.existsSync(ffprobePath)) throw new Error('ffprobe.exe introuvable via ffprobe-static');
+            fs.copyFileSync(ffmpegPath, 'build/bin/ffmpeg.exe');
+            fs.copyFileSync(ffprobePath, 'build/bin/ffprobe.exe');
+          "
+          ls -lh build/bin/
 
       - name: Generate Windows .ico icon & build .EXE installers
         shell: bash

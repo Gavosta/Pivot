@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { FileEntry } from '../types/files';
 import { formatBytes, getNativeMediaUrl } from '../services/fileStore';
-import { openFileWithExternalProgram } from '../services/deviceSyncService';
+import { openFileWithExternalProgram, openVideoWithNativePlayer } from '../services/deviceSyncService';
 
 interface VideoAudioTrack {
   index: number;
@@ -167,6 +167,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const pendingAutoPlayRef = useRef(true);
 
   const isNativeAndroid = useMemo(() => Capacitor.isNativePlatform(), []);
+  const isNativeLibVlcPreferred = useMemo(
+    () =>
+      isNativeAndroid &&
+      Boolean(entry.devicePath || entry.deviceUri) &&
+      (FORCE_TRANSCODE_EXT_RE.test(entry.name) ||
+        entry.mimeType === 'video/x-matroska' ||
+        entry.mimeType === 'video/x-msvideo'),
+    [entry.devicePath, entry.deviceUri, entry.mimeType, entry.name, isNativeAndroid]
+  );
   const isDesktopBridgeFile = entry.source === 'desktop-device' && Boolean(entry.devicePath);
   const exceedsServerUploadLimit =
     !isDesktopBridgeFile && Math.max(entry.size || 0, bytes.byteLength || 0) > MAX_SERVER_UPLOAD_BYTES;
@@ -198,6 +207,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [uploadPercent, setUploadPercent] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [ffmpegAvailable, setFfmpegAvailable] = useState<boolean | null>(null);
+  const [nativeLibvlcLaunched, setNativeLibvlcLaunched] = useState(false);
+  const [nativeLibvlcMissing, setNativeLibvlcMissing] = useState(false);
 
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -354,6 +365,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 setLoadingStage('buffering');
                 return;
               }
+            } else {
+              setFfmpegAvailable(false);
+              setLoadingStage('error');
+              setErrorMessage(
+                'Le décodeur vidéo local (FFmpeg) est absent de cette version bureau. Mettez à jour Pivot Windows pour lire les MKV/H.265/10-bit/AC3/DTS directement, ou ouvrez la vidéo avec VLC.'
+              );
+              return;
             }
           }
         } catch {
@@ -373,6 +391,26 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
+      // 0) Embedded native Android LibVLC player (zero-copy 7+ GB MKV/H.265/10-bit/AC3/DTS/TrueHD)
+      if (isNativeAndroid && (entry.devicePath || entry.deviceUri)) {
+        const res = await openVideoWithNativePlayer({
+          filePath: entry.devicePath,
+          fileUri: entry.deviceUri,
+          title: entry.name,
+          mimeType: getSafeVideoMime(entry.name, entry.mimeType),
+        });
+        if (res.opened) {
+          setNativeLibvlcLaunched(true);
+          setNativeLibvlcMissing(false);
+          setLoadingStage('idle');
+          setErrorMessage(null);
+          return;
+        }
+        if (res.reason === 'unimplemented') {
+          setNativeLibvlcMissing(true);
+        }
+      }
+
       // 3) Guard oversized files before probing/uploading to the web server (2 GiB cap)
       const knownFileSize = Math.max(entry.size || 0, bytes.byteLength || 0);
       if (knownFileSize > MAX_SERVER_UPLOAD_BYTES) {
@@ -380,7 +418,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         setLoadingStage('error');
         setErrorMessage(
           isNativeAndroid
-            ? `Ce fichier (${formatBytes(knownFileSize)}) ne peut pas être lu directement par le lecteur intégré Android (codec non supporté, ex. AC3/DTS/10-bit). Ouvrez-le avec VLC.`
+            ? `Ce fichier (${formatBytes(knownFileSize)}) utilise un codec non pris en charge par le lecteur web Android (ex. AC3/DTS/10-bit). Mettez à jour l’APK Pivot pour activer le lecteur intégré LibVLC, ou ouvrez-le avec VLC.`
             : `Fichier trop volumineux (${formatBytes(knownFileSize)}) pour le transcodage serveur (limite 2 Go). Ouvrez-le avec VLC ou l’application bureau Pivot.`
         );
         return;
@@ -388,7 +426,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
       // 4) Server FFmpeg session (supports MKV, AVI, H.265, 10-bit -> H.264 8-bit yuv420p + AAC)
       const unavailableMsg = isNativeAndroid
-        ? 'Ce format vidéo (MKV/H.265/audio AC3 ou DTS) n’est pas supporté directement par le lecteur intégré Android. Ouvrez la vidéo avec VLC.'
+        ? 'Ce format vidéo (MKV/H.265/audio AC3 ou DTS) nécessite le lecteur intégré LibVLC. Mettez à jour l’APK Pivot ou ouvrez la vidéo avec VLC.'
         : 'Le décodeur universel (MKV/H.265/10-bit) n’est pas disponible sur cet appareil. Utilisez le bouton « Ouvrir en externe (VLC) ».';
 
       setLoadingStage('probing');
@@ -542,7 +580,36 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setErrorMessage(null);
     setAudioTrackPos(0);
     setSelectedSubPos(null);
+    setNativeLibvlcLaunched(false);
+    setNativeLibvlcMissing(false);
     pendingAutoPlayRef.current = true;
+
+    if (isNativeLibVlcPreferred) {
+      void (async () => {
+        const res = await openVideoWithNativePlayer({
+          filePath: entry.devicePath,
+          fileUri: entry.deviceUri,
+          title: entry.name,
+          mimeType: getSafeVideoMime(entry.name, entry.mimeType),
+        });
+        if (res.opened) {
+          setNativeLibvlcLaunched(true);
+          setLoadingStage('idle');
+          return;
+        }
+        if (res.reason === 'unimplemented') {
+          setNativeLibvlcMissing(true);
+        }
+        if (nativeDirectUrl) {
+          setEngine('native');
+          setStreamSrc(nativeDirectUrl);
+          setLoadingStage('buffering');
+        } else {
+          void startTranscodeEngine('auto');
+        }
+      })();
+      return;
+    }
 
     if (shouldPreferTranscode) {
       void startTranscodeEngine('auto');
@@ -929,6 +996,39 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
         )}
 
+        {/* Embedded Native LibVLC Launched State */}
+        {nativeLibvlcLaunched && loadingStage !== 'error' && (
+          <div className="relative z-20 w-full flex flex-col items-center justify-center bg-slate-950/95 px-5 py-8 text-center gap-3">
+            <div className="w-12 h-12 rounded-full bg-sky-600/20 ring-1 ring-sky-500/40 flex items-center justify-center text-sky-400">
+              <Play className="w-6 h-6 fill-sky-400 translate-x-0.5" />
+            </div>
+            <p className="text-sm font-semibold text-white">
+              Lecteur vidéo Pivot ouvert
+            </p>
+            <p className="text-xs text-slate-400 max-w-sm">
+              Lecture matérielle/logicielle directe (MKV, H.265, 10-bit, audio AC3/DTS &amp; sous-titres).
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void startTranscodeEngine('auto')}
+                className="h-9 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                Lire à nouveau
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenExternal()}
+                className="h-9 px-3.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Ouvrir en externe (VLC)
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Error Overlay */}
         {loadingStage === 'error' && (
           <div className="relative z-20 w-full flex flex-col items-center justify-center bg-slate-950/95 px-5 py-6 text-center gap-3">
@@ -937,10 +1037,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               {errorMessage || 'Lecture impossible dans le navigateur.'}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {isNativeAndroid && (entry.devicePath || entry.deviceUri) && !nativeLibvlcMissing && (
+                <button
+                  type="button"
+                  onClick={() => void startTranscodeEngine('auto')}
+                  className="h-9 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  Lire dans Pivot
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleOpenExternal()}
-                className="h-9 px-3.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                className={`h-9 px-3.5 rounded-lg text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                  isNativeAndroid && !nativeLibvlcMissing
+                    ? 'bg-white/15 hover:bg-white/25'
+                    : 'bg-sky-600 hover:bg-sky-500'
+                }`}
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Ouvrir en externe (VLC)
@@ -982,7 +1096,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         )}
 
         {/* Center Play Indicator when paused */}
-        {!playing && loadingStage === 'idle' && streamSrc && (
+        {!playing && !nativeLibvlcLaunched && loadingStage === 'idle' && streamSrc && (
           <button
             type="button"
             onClick={handleTogglePlay}
@@ -994,7 +1108,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         )}
 
         {/* Controls HUD */}
-        {loadingStage !== 'error' && (
+        {loadingStage !== 'error' && !nativeLibvlcLaunched && (
         <div
           className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 sm:px-4 pt-10 pb-3 transition-opacity duration-200 ${
             showControls || !playing || settingsOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -1284,13 +1398,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             {specItems.join(' · ')}
           </p>
           <p className="text-[11px] text-slate-400">
-            {engineModeLabel}
-            {ffmpegAvailable === false ? ' · Décodeur serveur absent' : ''}
+            {nativeLibvlcLaunched
+              ? 'Lecteur intégré LibVLC'
+              : engineModeLabel}
+            {!isNativeAndroid && ffmpegAvailable === false ? ' · Décodeur serveur absent' : ''}
+            {isNativeAndroid && nativeLibvlcMissing ? ' · Mise à jour APK requise pour LibVLC' : ''}
             {externalLaunchMsg ? ` · ${externalLaunchMsg}` : ''}
           </p>
         </div>
 
-        {loadingStage !== 'error' && (
+        {loadingStage !== 'error' && !nativeLibvlcLaunched && (
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
             {engine === 'native' ? (
               !exceedsServerUploadLimit && (
