@@ -943,6 +943,21 @@ export function AuditionTab({
     };
   }, [hasSelection, selStartSec, selEndSec]);
 
+  const normalizedSelRef = useRef<{ start: number; end: number } | null>(null);
+  normalizedSelRef.current = normalizedSel;
+  const liveGainDbRef = useRef(0);
+  liveGainDbRef.current = liveGainDb;
+
+  const getScopedGainLinear = useCallback((timeSec: number) => {
+    const gainDb = liveGainDbRef.current;
+    if (Math.abs(gainDb) < 0.01) return 1;
+    const sel = normalizedSelRef.current;
+    if (!sel || (timeSec >= sel.start && timeSec <= sel.end)) {
+      return Math.pow(10, gainDb / 20);
+    }
+    return 1;
+  }, []);
+
   // Stop Web Audio playback cleanly
   const stopPlaybackNode = useCallback((resetText = true) => {
     if (rafRef.current !== null) {
@@ -978,13 +993,33 @@ export function AuditionTab({
     };
   }, [stopPlaybackNode]);
 
-  // Live gain & monitor volume updates
+  // Live gain & monitor volume updates (scoped to selection when active)
   useEffect(() => {
-    const linear = Math.pow(10, liveGainDb / 20);
     if (gainNodeRef.current && audioCtxRef.current) {
-      gainNodeRef.current.gain.setTargetAtTime(linear, audioCtxRef.current.currentTime, 0.015);
+      const ctx = audioCtxRef.current;
+      const src = sourceNodeRef.current;
+      let activeTime = playheadSec;
+      if (src) {
+        const elapsed = Math.max(0, ctx.currentTime - playStartCtxTimeRef.current);
+        activeTime = playStartOffsetSecRef.current + elapsed;
+        if (src.loop) {
+          const lStart = src.loopStart;
+          const lEnd = src.loopEnd || session?.buffer.duration || activeTime + 1;
+          const span = Math.max(0.01, lEnd - lStart);
+          if (activeTime >= lEnd) {
+            activeTime = lStart + ((activeTime - lStart) % span);
+          }
+        }
+      }
+      const sel = normalizedSel;
+      const linear =
+        !sel || (activeTime >= sel.start && activeTime <= sel.end)
+          ? Math.pow(10, liveGainDb / 20)
+          : 1;
+      gainNodeRef.current.gain.setTargetAtTime(linear, ctx.currentTime, 0.01);
     }
-  }, [liveGainDb]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveGainDb, normalizedSel]);
 
   useEffect(() => {
     const vol = muted ? 0 : monitorVolume;
@@ -1012,7 +1047,7 @@ export function AuditionTab({
       src.buffer = buf;
 
       const gainNode = ctx.createGain();
-      gainNode.gain.value = Math.pow(10, liveGainDb / 20);
+      gainNode.gain.value = getScopedGainLinear(safeOffset);
 
       const masterGain = ctx.createGain();
       masterGain.gain.value = muted ? 0 : monitorVolume;
@@ -1071,12 +1106,16 @@ export function AuditionTab({
           stopPlaybackNode(true);
           return;
         }
+        if (gainNodeRef.current) {
+          const targetGain = getScopedGainLinear(current);
+          gainNodeRef.current.gain.setTargetAtTime(targetGain, audioCtxRef.current.currentTime, 0.008);
+        }
         setPlayheadSec(current);
         rafRef.current = requestAnimationFrame(tick);
       };
       rafRef.current = requestAnimationFrame(tick);
     },
-    [session, stopPlaybackNode, liveGainDb, muted, monitorVolume, loopEnabled, normalizedSel]
+    [session, stopPlaybackNode, getScopedGainLinear, muted, monitorVolume, loopEnabled, normalizedSel]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -2166,7 +2205,7 @@ export function AuditionTab({
     // If buffer was edited or live gain differs, bake it to a lossless float32 WAV before sending to ffmpeg
     const hasLiveGain = Math.abs(liveGainDb) >= 0.05;
     const preparedBuffer = hasLiveGain
-      ? applyGainToBuffer(session.buffer, liveGainDb)
+      ? applyGainToBuffer(session.buffer, liveGainDb, normalizedSel?.start, normalizedSel?.end)
       : session.buffer;
     const needsBakedWav = session.dirty || hasLiveGain;
 
@@ -2267,6 +2306,7 @@ export function AuditionTab({
   }, [
     session,
     liveGainDb,
+    normalizedSel,
     capabilities,
     exportFormat,
     exportBitrate,
@@ -2576,7 +2616,7 @@ export function AuditionTab({
       // Re-decode & probe in a guarded block so a probe hiccup never falsely reports a failed save
       let nextBuffer =
         Math.abs(liveGainDb) >= 0.05
-          ? applyGainToBuffer(session.buffer, liveGainDb)
+          ? applyGainToBuffer(session.buffer, liveGainDb, normalizedSel?.start, normalizedSel?.end)
           : session.buffer;
       let nextProbe = session.probe;
       try {
@@ -2632,6 +2672,7 @@ export function AuditionTab({
   }, [
     session,
     liveGainDb,
+    normalizedSel,
     stopPlaybackNode,
     buildOutputAudio,
     loadServerList,
@@ -2955,6 +2996,8 @@ export function AuditionTab({
   const handleClearSelection = useCallback(() => {
     setSelStartSec(null);
     setSelEndSec(null);
+    setLiveGainDb(0);
+    setEffectGainDb(0);
   }, []);
 
   const handleSetSelBoundAtPlayhead = useCallback(
@@ -3216,12 +3259,17 @@ export function AuditionTab({
       ctx.lineTo(plotW, laneMid);
       ctx.stroke();
 
-      // Waveform peaks
+      // Waveform peaks (preview gain strictly inside active selection when set)
       const peaks = computeChannelPeaks(buf, lane, viewStartSec, viewEndSec, plotW);
       const maxH = laneH * 0.46;
       for (let x = 0; x < peaks.max.length; x += 1) {
-        const rawHi = peaks.max[x] * gainLinear;
-        const rawLo = peaks.min[x] * gainLinear;
+        const colTime = viewStartSec + ((x + 0.5) / peaks.max.length) * span;
+        const colGain =
+          !normalizedSel || (colTime >= normalizedSel.start && colTime <= normalizedSel.end)
+            ? gainLinear
+            : 1;
+        const rawHi = peaks.max[x] * colGain;
+        const rawLo = peaks.min[x] * colGain;
         const clipped = rawHi > 1 || rawLo < -1;
         const yTop = laneMid - Math.min(1, Math.max(0, rawHi)) * maxH;
         const yBot = laneMid + Math.min(1, Math.max(0, -rawLo)) * maxH;
@@ -3313,8 +3361,13 @@ export function AuditionTab({
 
       ctx.fillStyle = '#3EE8A0';
       for (let x = 0; x < w; x += 1) {
-        const mn = Math.max(-1, Math.min(1, peaks.min[x] * gainScale));
-        const mx = Math.max(-1, Math.min(1, peaks.max[x] * gainScale));
+        const colTime = ((x + 0.5) / w) * dur;
+        const colGain =
+          !normalizedSel || (colTime >= normalizedSel.start && colTime <= normalizedSel.end)
+            ? gainScale
+            : 1;
+        const mn = Math.max(-1, Math.min(1, peaks.min[x] * colGain));
+        const mx = Math.max(-1, Math.min(1, peaks.max[x] * colGain));
         const y0 = laneMid - mx * maxAmpPx;
         const y1 = laneMid - mn * maxAmpPx;
         const barH = Math.max(1, y1 - y0);
@@ -4451,7 +4504,7 @@ export function AuditionTab({
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                         <Sliders className="w-3.5 h-3.5 text-[#0DF29E]" />
-                        Gain (dB)
+                        {normalizedSel ? 'Gain (sélection)' : 'Gain (piste)'}
                       </span>
                       <span className="font-mono text-xs text-[#0DF29E] tabular-nums">
                         {effectGainDb > 0 ? '+' : ''}
