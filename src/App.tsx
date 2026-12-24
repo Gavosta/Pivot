@@ -82,6 +82,7 @@ import {
   listExistingBlobIds,
   listNetworkConnections,
   listSavedSignatures,
+  mapDeviceDirPathToPivotRoot,
   moveEntriesToDestination,
   permanentlyDeleteMultipleFiles,
   purgeInternalBlobCopies,
@@ -589,11 +590,13 @@ export default function App() {
   const [clipboardState, setClipboardState] = useState<
     | { mode: 'copy' | 'cut'; sourceKind: 'desktop'; paths: string[]; items: DesktopFsItem[] }
     | { mode: 'copy' | 'cut'; sourceKind: 'pivot'; entries: FileEntry[] }
+    | { mode: 'copy' | 'cut'; sourceKind: 'mobile'; entries: FileEntry[]; safTreeUri?: string }
     | null
   >(null);
   const [dragPayload, setDragPayload] = useState<
     | { sourceKind: 'desktop'; paths: string[] }
     | { sourceKind: 'pivot'; ids: string[] }
+    | { sourceKind: 'mobile'; entries: FileEntry[]; safTreeUri?: string }
     | null
   >(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
@@ -867,11 +870,13 @@ export default function App() {
       e: React.DragEvent,
       payload:
         | { sourceKind: 'desktop'; paths: string[] }
-        | { sourceKind: 'pivot'; ids: string[] },
-      nativeDiskPaths?: string[]
+        | { sourceKind: 'pivot'; ids: string[] }
+        | { sourceKind: 'mobile'; entries: FileEntry[]; safTreeUri?: string },
+      _nativeDiskPaths?: string[]
     ) => {
       internalDropHandledRef.current = false;
       dragPayloadRef.current = payload;
+      setNativeOutboundDragActive(false);
       try {
         e.dataTransfer.effectAllowed = 'copyMove';
         e.dataTransfer.setData(PIVOT_INTERNAL_DRAG_MIME, '1');
@@ -879,48 +884,24 @@ export default function App() {
           'text/plain',
           payload.sourceKind === 'desktop'
             ? payload.paths.join('\n')
-            : payload.ids.join('\n')
+            : payload.sourceKind === 'pivot'
+            ? payload.ids.join('\n')
+            : payload.entries.map((entry) => entry.devicePath || entry.name).join('\n')
         );
       } catch {
         // Ignore dataTransfer write restriction
       }
 
-      const resolvedNativePaths =
-        nativeDiskPaths && nativeDiskPaths.length > 0
-          ? nativeDiskPaths
-          : payload.sourceKind === 'desktop'
-          ? payload.paths
-          : resolveImmediateDiskPathsForPivot(payload.ids);
-
-      const hasVirtualMtpPath = Boolean(
-        resolvedNativePaths?.some((p) => /^mtp:\/\//i.test(p))
-      );
-
-      if (
-        resolvedNativePaths &&
-        resolvedNativePaths.length > 0 &&
-        !hasVirtualMtpPath &&
-        isElectronDesktop() &&
-        window.pivotDesktop?.startNativeDrag
-      ) {
-        setNativeOutboundDragActive(true);
-        try {
-          e.preventDefault();
-        } catch {
-          // Ignore
-        }
-        window.pivotDesktop.startNativeDrag(resolvedNativePaths);
-      } else {
-        setNativeOutboundDragActive(false);
-      }
-
+      // Keep HTML5 drag-and-drop active inside Pivot so dropping onto sibling folders
+      // (both Windows Electron and Android) works reliably instead of being hijacked by
+      // Electron's blocking OLE startDrag session.
       requestAnimationFrame(() => {
         if (dragPayloadRef.current === payload) {
           setDragPayload(payload);
         }
       });
     },
-    [resolveImmediateDiskPathsForPivot]
+    []
   );
 
   const endInternalDrag = useCallback(() => {
@@ -3227,6 +3208,9 @@ export default function App() {
                     : await moveDesktopPaths(fromPaths, destination.dirPath);
                 movedCount += res.processedCount;
                 failedCount += res.skippedCount;
+                if (res.errors.length > 0 && !lastErrorMessage) {
+                  lastErrorMessage = res.errors[0];
+                }
                 let batchItems = 0;
                 let batchBytes = 0;
                 for (const dItem of desktopFsItems) {
@@ -4843,6 +4827,35 @@ export default function App() {
     [notify]
   );
 
+  const handleCopyOrCutMobileItems = useCallback(
+    (entries: FileEntry[], mode: 'copy' | 'cut', safTreeUri?: string) => {
+      if (entries.length === 0) return;
+      setClipboardState({
+        mode,
+        sourceKind: 'mobile',
+        entries,
+        safTreeUri,
+      });
+      notify(
+        `${entries.length} élément${entries.length > 1 ? 's' : ''} ${
+          mode === 'cut' ? 'coupé(s) — touchez « Coller » dans le dossier cible.' : 'copié(s) — touchez « Coller » dans le dossier cible.'
+        }`
+      );
+    },
+    [notify]
+  );
+
+  const isMobilePathSelfOrDescendant = useCallback(
+    (srcPath: string | undefined, targetDirPath: string | undefined): boolean => {
+      if (!srcPath || !targetDirPath) return false;
+      const s = srcPath.replace(/\/+$/, '');
+      const t = targetDirPath.replace(/\/+$/, '');
+      if (!s || !t) return false;
+      return t === s || t.startsWith(`${s}/`);
+    },
+    []
+  );
+
   const desktopBreadcrumbs = useMemo(() => {
     if (!desktopDriveState) return [] as Array<{ label: string; path: string }>;
     const rootRaw = desktopDriveState.drive.rootPath || '';
@@ -4978,10 +4991,147 @@ export default function App() {
       overrideTarget?:
         | { kind: 'desktop'; dirPath: string; driveLabel?: string }
         | { kind: 'pivot'; folderId: string }
+        | { kind: 'mobile'; dirPath: string; folderName?: string }
     ) => {
       if (!clipboardState) return;
       const clipSnapshot = clipboardState;
       const isCut = clipSnapshot.mode === 'cut';
+
+      const mobileTargetDir =
+        overrideTarget?.kind === 'mobile'
+          ? overrideTarget.dirPath
+          : isMobileFolderView && mobileFolderState && !mobileFolderState.safTreeUri
+          ? mobileFolderState.listing.currentPath
+          : null;
+
+      if (
+        mobileTargetDir &&
+        (overrideTarget?.kind === 'mobile' || clipSnapshot.sourceKind === 'mobile')
+      ) {
+        const targetFolderName =
+          overrideTarget?.kind === 'mobile' && overrideTarget.folderName
+            ? overrideTarget.folderName
+            : mobileTargetDir.split('/').filter(Boolean).pop() || 'dossier mobile';
+        if (isCut) setClipboardState(null);
+
+        const mobileEntries =
+          clipSnapshot.sourceKind === 'mobile'
+            ? clipSnapshot.entries
+            : clipSnapshot.sourceKind === 'pivot'
+            ? clipSnapshot.entries
+            : [];
+        if (mobileEntries.length === 0) {
+          notify('Sélectionnez un fichier mobile ou Pivot pour coller ici.');
+          return;
+        }
+        const activeMobileSnap = mobileFolderState;
+        startBackgroundTransfer({
+          title:
+            mobileEntries.length === 1
+              ? `${isCut ? 'Déplacement' : 'Copie'} de « ${mobileEntries[0].name} »`
+              : `${isCut ? 'Déplacement' : 'Copie'} de ${mobileEntries.length} éléments`,
+          destinationLabel: targetFolderName,
+          totalItems: Math.max(1, mobileEntries.length),
+          run: async (reporter) => {
+            let processed = 0;
+            let needsAllFiles = false;
+            let lastErr: string | null = null;
+            for (const entry of mobileEntries) {
+              if (
+                entry.kind === 'folder' &&
+                isMobilePathSelfOrDescendant(entry.devicePath, mobileTargetDir)
+              ) {
+                lastErr = `Impossible de transférer « ${entry.name} » dans lui-même.`;
+                reporter.advance({ items: 1, bytes: 0, currentItemName: entry.name });
+                continue;
+              }
+              reporter.setCurrentItem(entry.name);
+              if (
+                entry.id.startsWith('mobile-fs::') ||
+                entry.id.startsWith('mobile-dir::')
+              ) {
+                const res = await transferMobilePath({
+                  sourcePath: entry.devicePath,
+                  sourceUri: entry.deviceUri,
+                  safTreeUri:
+                    entry.safTreeUri ||
+                    (clipSnapshot.sourceKind === 'mobile'
+                      ? clipSnapshot.safTreeUri
+                      : undefined) ||
+                    activeMobileSnap?.safTreeUri,
+                  documentId:
+                    entry.documentId ||
+                    (entry.id.startsWith('mobile-dir::')
+                      ? entry.id.slice('mobile-dir::'.length)
+                      : undefined),
+                  targetDirPath: mobileTargetDir,
+                  name: entry.name,
+                  mode: isCut ? 'move' : 'copy',
+                  isDirectory: entry.kind === 'folder',
+                });
+                if (res.ok) {
+                  processed += 1;
+                } else {
+                  if (res.needsAllFilesAccess) needsAllFiles = true;
+                  if (res.error && !lastErr) lastErr = res.error;
+                }
+              } else {
+                const dest: MoveDestination = {
+                  kind: 'android-path',
+                  dirPath: mobileTargetDir,
+                  folderName: targetFolderName,
+                  pivotParentId: mapDeviceDirPathToPivotRoot(mobileTargetDir, entry.kind),
+                  mode: isCut ? 'move' : 'copy',
+                };
+                const res = isCut
+                  ? await moveEntriesToDestination([entry.id], dest)
+                  : await copyEntriesToDestination([entry.id], dest);
+                processed += isCut
+                  ? (res as { movedCount: number }).movedCount
+                  : (res as { copiedCount: number }).copiedCount;
+                if (res.needsAllFilesAccess) needsAllFiles = true;
+              }
+              reporter.advance({
+                items: 1,
+                bytes: entry.size || 0,
+                currentItemName: entry.name,
+              });
+            }
+            if (activeMobileSnap) {
+              await openMobileFolderPath({
+                dirPath: activeMobileSnap.listing.currentPath,
+                safTreeUri: activeMobileSnap.safTreeUri,
+                documentId: activeMobileSnap.documentId,
+                rootLabel: activeMobileSnap.rootLabel,
+                pushHistory: false,
+              });
+            }
+            await refreshData();
+            if (needsAllFiles && isNativeAndroidDevice()) {
+              const msg =
+                'Autorisez « Accès tous les fichiers » pour transférer sur le mobile.';
+              notify(msg);
+              void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+              throw new Error(msg);
+            }
+            if (processed === 0 && lastErr) {
+              notify(lastErr);
+              throw new Error(lastErr);
+            }
+            if (processed === 0) {
+              const msg = 'Impossible de transférer vers ce dossier.';
+              notify(msg);
+              throw new Error(msg);
+            }
+            const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+              isCut ? 'déplacé(s)' : 'copié(s)'
+            } vers « ${targetFolderName} ».`;
+            notify(summary);
+            return summary;
+          },
+        });
+        return;
+      }
 
       const desktopTargetDir =
         overrideTarget?.kind === 'desktop'
@@ -5004,6 +5154,10 @@ export default function App() {
           clipSnapshot.sourceKind === 'desktop'
             ? clipSnapshot.paths.length
             : clipSnapshot.entries.length;
+        if (clipSnapshot.sourceKind === 'mobile') {
+          notify('Impossible de coller des éléments mobile directement sur un disque PC.');
+          return;
+        }
         const title =
           countSnapshot === 1
             ? `${isCut ? 'Déplacement' : 'Copie'} de « ${
@@ -5128,6 +5282,10 @@ export default function App() {
           : null;
 
       if (pivotTargetFolderId) {
+        if (clipSnapshot.sourceKind === 'mobile') {
+          notify('Utilisez « Déplacer vers... » pour transférer depuis le mobile vers Pivot.');
+          return;
+        }
         if (isCut) setClipboardState(null);
         const targetFolderName =
           files.find((f) => f.id === pivotTargetFolderId)?.name || 'dossier Pivot';
@@ -5241,10 +5399,15 @@ export default function App() {
       files,
       isDesktopDriveView,
       isDesktopPathSelfOrDescendant,
+      isMobileFolderView,
+      isMobilePathSelfOrDescendant,
       isPivotFolderSelfOrDescendant,
+      mobileFolderState,
       notify,
       openDesktopDrivePath,
+      openMobileFolderPath,
       refreshData,
+      runDeviceSync,
     ]
   );
 
@@ -5423,6 +5586,107 @@ export default function App() {
       notify,
       openDesktopDrivePath,
       refreshData,
+    ]
+  );
+
+  const handleMobileDropToTarget = useCallback(
+    async (
+      targetDirPath: string,
+      targetFolderName: string,
+      copyInsteadOfMove: boolean
+    ) => {
+      internalDropHandledRef.current = true;
+      setNativeOutboundDragActive(false);
+      const activeDrag = dragPayloadRef.current ?? dragPayload;
+      dragPayloadRef.current = null;
+      setDragPayload(null);
+      setDropTargetKey(null);
+      if (!activeDrag || activeDrag.sourceKind !== 'mobile' || !mobileFolderState) {
+        return;
+      }
+      const validEntries = activeDrag.entries.filter(
+        (entry) =>
+          entry.kind !== 'folder' ||
+          !isMobilePathSelfOrDescendant(entry.devicePath, targetDirPath)
+      );
+      if (validEntries.length === 0) return;
+
+      const activeMobileSnap = mobileFolderState;
+      clearSelection();
+      startBackgroundTransfer({
+        title:
+          validEntries.length === 1
+            ? `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de « ${validEntries[0].name} »`
+            : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${validEntries.length} éléments`,
+        destinationLabel: targetFolderName,
+        totalItems: Math.max(1, validEntries.length),
+        run: async (reporter) => {
+          let processed = 0;
+          let needsAllFiles = false;
+          let lastErr: string | null = null;
+          for (const entry of validEntries) {
+            reporter.setCurrentItem(entry.name);
+            const res = await transferMobilePath({
+              sourcePath: entry.devicePath,
+              sourceUri: entry.deviceUri,
+              safTreeUri: entry.safTreeUri || activeDrag.safTreeUri || activeMobileSnap.safTreeUri,
+              documentId:
+                entry.documentId ||
+                (entry.id.startsWith('mobile-dir::')
+                  ? entry.id.slice('mobile-dir::'.length)
+                  : undefined),
+              targetDirPath,
+              name: entry.name,
+              mode: copyInsteadOfMove ? 'copy' : 'move',
+              isDirectory: entry.kind === 'folder',
+            });
+            if (res.ok) {
+              processed += 1;
+            } else {
+              if (res.needsAllFilesAccess) needsAllFiles = true;
+              if (res.error && !lastErr) lastErr = res.error;
+            }
+            reporter.advance({
+              items: 1,
+              bytes: entry.size || 0,
+              currentItemName: entry.name,
+            });
+          }
+          await openMobileFolderPath({
+            dirPath: activeMobileSnap.listing.currentPath,
+            safTreeUri: activeMobileSnap.safTreeUri,
+            documentId: activeMobileSnap.documentId,
+            rootLabel: activeMobileSnap.rootLabel,
+            pushHistory: false,
+          });
+          await refreshData();
+          if (needsAllFiles && isNativeAndroidDevice()) {
+            const msg = 'Autorisez « Accès tous les fichiers » pour transférer ici.';
+            notify(msg);
+            void runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+            throw new Error(msg);
+          }
+          if (processed === 0 && lastErr) {
+            notify(lastErr);
+            throw new Error(lastErr);
+          }
+          const summary = `${processed} élément${processed > 1 ? 's' : ''} ${
+            copyInsteadOfMove ? 'copié(s)' : 'déplacé(s)'
+          } vers « ${targetFolderName} ».`;
+          notify(summary);
+          return summary;
+        },
+      });
+    },
+    [
+      clearSelection,
+      dragPayload,
+      isMobilePathSelfOrDescendant,
+      mobileFolderState,
+      notify,
+      openMobileFolderPath,
+      refreshData,
+      runDeviceSync,
     ]
   );
 
@@ -8025,6 +8289,40 @@ export default function App() {
                   Actualiser
                 </button>
               </div>
+              {clipboardState &&
+                (clipboardState.sourceKind === 'mobile' ||
+                  clipboardState.sourceKind === 'pivot') &&
+                !mobileFolderState.safTreeUri && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+                    <span className="truncate font-medium">
+                      Presse-papiers ({clipboardState.mode === 'cut' ? 'Couper' : 'Copier'}) :{' '}
+                      {clipboardState.entries.length} élément(s) prêt(s)
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handlePasteClipboard({
+                            kind: 'mobile',
+                            dirPath: mobileFolderState.listing.currentPath,
+                            folderName: mobileFolderState.rootLabel,
+                          })
+                        }
+                        className="h-7 px-2.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 flex items-center gap-1"
+                      >
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        Coller ici
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClipboardState(null)}
+                        className="h-7 px-2 rounded-lg bg-white border border-sky-200 text-slate-600 hover:bg-slate-50"
+                      >
+                        Vider
+                      </button>
+                    </div>
+                  </div>
+                )}
             </div>
 
             {mobileFolderState.loading ? (
@@ -8062,9 +8360,62 @@ export default function App() {
                     safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
                     documentId: dir.documentId,
                   };
+                  const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
+                  const isMobileDropTarget = Boolean(
+                    dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
+                  );
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
+                      draggable={Boolean(dir.path && !dir.safTreeUri)}
+                      onDragStart={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        beginInternalDrag(e, {
+                          sourceKind: 'mobile',
+                          entries: [dirEntry],
+                          safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                        });
+                      }}
+                      onDragEnd={endInternalDrag}
+                      onDragOver={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        const activeDrag = dragPayloadRef.current ?? dragPayload;
+                        if (
+                          activeDrag?.sourceKind === 'mobile' &&
+                          !activeDrag.entries.some(
+                            (ent) =>
+                              ent.kind === 'folder' &&
+                              isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
+                          )
+                        ) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(mobileDropKey);
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (
+                          dropTargetKey === mobileDropKey &&
+                          !e.currentTarget.contains(e.relatedTarget as Node | null)
+                        ) {
+                          setDropTargetKey(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        const activeDrag = dragPayloadRef.current ?? dragPayload;
+                        if (activeDrag?.sourceKind === 'mobile') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleMobileDropToTarget(
+                            dir.path,
+                            dir.name,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
                       onContextMenu={(e) => {
                         if (!selectedMobileKeys.has(dirKey)) {
                           setSelectedMobileKeys(new Set([dirKey]));
@@ -8084,7 +8435,11 @@ export default function App() {
                         });
                       }}
                       className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
-                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                        isMobileDropTarget
+                          ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                          : isSelected
+                          ? 'bg-sky-50/70'
+                          : 'hover:bg-slate-50/80'
                       }`}
                     >
                       <button
@@ -8213,6 +8568,34 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
+                      draggable={Boolean(file.path || file.uri)}
+                      onDragStart={(e) => {
+                        const dragEntries: FileEntry[] =
+                          selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
+                            ? mobileFolderState.listing.files
+                                .filter((f) => selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`))
+                                .map((f) => ({
+                                  id: `mobile-fs::${f.path || f.uri}`,
+                                  name: f.name,
+                                  parentId: ROOT_IDS.DOCUMENTS,
+                                  kind: detectKindFromFilename(f.name, f.mimeType),
+                                  size: f.size,
+                                  mimeType: f.mimeType,
+                                  createdAt: f.modifiedAt,
+                                  modifiedAt: f.modifiedAt,
+                                  trashed: false,
+                                  devicePath: f.path,
+                                  deviceUri: f.uri,
+                                  parentFolderName: f.parentFolder,
+                                }))
+                            : [fileEntry];
+                        beginInternalDrag(e, {
+                          sourceKind: 'mobile',
+                          entries: dragEntries,
+                          safTreeUri: mobileFolderState.safTreeUri,
+                        });
+                      }}
+                      onDragEnd={endInternalDrag}
                       onContextMenu={(e) => {
                         if (!selectedMobileKeys.has(fileKey)) {
                           setSelectedMobileKeys(new Set([fileKey]));
@@ -8346,9 +8729,62 @@ export default function App() {
                     safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
                     documentId: dir.documentId,
                   };
+                  const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
+                  const isMobileDropTarget = Boolean(
+                    dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
+                  );
                   return (
                     <div
                       key={dir.path || dir.documentId || dir.name}
+                      draggable={Boolean(dir.path && !dir.safTreeUri)}
+                      onDragStart={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        beginInternalDrag(e, {
+                          sourceKind: 'mobile',
+                          entries: [dirEntry],
+                          safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                        });
+                      }}
+                      onDragEnd={endInternalDrag}
+                      onDragOver={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        const activeDrag = dragPayloadRef.current ?? dragPayload;
+                        if (
+                          activeDrag?.sourceKind === 'mobile' &&
+                          !activeDrag.entries.some(
+                            (ent) =>
+                              ent.kind === 'folder' &&
+                              isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
+                          )
+                        ) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect =
+                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                          setDropTargetKey(mobileDropKey);
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (
+                          dropTargetKey === mobileDropKey &&
+                          !e.currentTarget.contains(e.relatedTarget as Node | null)
+                        ) {
+                          setDropTargetKey(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!dir.path || dir.safTreeUri) return;
+                        const activeDrag = dragPayloadRef.current ?? dragPayload;
+                        if (activeDrag?.sourceKind === 'mobile') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleMobileDropToTarget(
+                            dir.path,
+                            dir.name,
+                            e.ctrlKey || e.metaKey || e.altKey
+                          );
+                        }
+                      }}
                       onContextMenu={(e) => {
                         if (!selectedMobileKeys.has(dirKey)) {
                           setSelectedMobileKeys(new Set([dirKey]));
@@ -8368,7 +8804,9 @@ export default function App() {
                         });
                       }}
                       className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
-                        isSelected
+                        isMobileDropTarget
+                          ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
+                          : isSelected
                           ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
                           : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
                       }`}
@@ -8499,6 +8937,34 @@ export default function App() {
                   return (
                     <div
                       key={file.id}
+                      draggable={Boolean(file.path || file.uri)}
+                      onDragStart={(e) => {
+                        const dragEntries: FileEntry[] =
+                          selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
+                            ? mobileFolderState.listing.files
+                                .filter((f) => selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`))
+                                .map((f) => ({
+                                  id: `mobile-fs::${f.path || f.uri}`,
+                                  name: f.name,
+                                  parentId: ROOT_IDS.DOCUMENTS,
+                                  kind: detectKindFromFilename(f.name, f.mimeType),
+                                  size: f.size,
+                                  mimeType: f.mimeType,
+                                  createdAt: f.modifiedAt,
+                                  modifiedAt: f.modifiedAt,
+                                  trashed: false,
+                                  devicePath: f.path,
+                                  deviceUri: f.uri,
+                                  parentFolderName: f.parentFolder,
+                                }))
+                            : [fileEntry];
+                        beginInternalDrag(e, {
+                          sourceKind: 'mobile',
+                          entries: dragEntries,
+                          safTreeUri: mobileFolderState.safTreeUri,
+                        });
+                      }}
+                      onDragEnd={endInternalDrag}
                       onContextMenu={(e) => {
                         if (!selectedMobileKeys.has(fileKey)) {
                           setSelectedMobileKeys(new Set([fileKey]));
@@ -13041,6 +13507,12 @@ export default function App() {
           defaultTab={moveModalDefaultTab}
           defaultMode={moveModalDefaultMode}
           defaultDeleteSource={moveModalDefaultMode === 'move'}
+          initialDesktopPath={desktopDriveState?.currentPath}
+          initialMobilePath={
+            !mobileFolderState?.safTreeUri
+              ? mobileFolderState?.listing.currentPath
+              : undefined
+          }
           confirmVerb={moveModalDefaultMode === 'move' ? 'Déplacer' : 'Copier'}
           allowDeleteSourceToggle={true}
           onCloudAccountUpdated={handleCloudAccountRefresh}
@@ -13443,6 +13915,21 @@ export default function App() {
                 </>
               );
             })()}
+            <button
+              type="button"
+              onClick={() => {
+                handleCopyOrCutMobileItems(
+                  buildChosenMobileEntries(),
+                  'cut',
+                  mobileFolderState.safTreeUri
+                );
+                clearSelection();
+              }}
+              className="h-10 sm:h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-[0.98] text-white text-xs font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-all"
+            >
+              <Scissors className="w-3.5 h-3.5 shrink-0" />
+              <span>Couper</span>
+            </button>
             <button
               type="button"
               onClick={() =>
@@ -13975,6 +14462,50 @@ export default function App() {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleCopyOrCutMobileItems([entry], 'copy', safTreeUri);
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Copy className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Copier</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenuState(null);
+                    handleCopyOrCutMobileItems([entry], 'cut', safTreeUri);
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Couper / Déplacer</span>
+                </button>
+                {isDirectory &&
+                  !safTreeUri &&
+                  entry.devicePath &&
+                  clipboardState &&
+                  (clipboardState.sourceKind === 'mobile' ||
+                    clipboardState.sourceKind === 'pivot') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenuState(null);
+                        void handlePasteClipboard({
+                          kind: 'mobile',
+                          dirPath: entry.devicePath!,
+                          folderName: entry.name,
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-sky-50 hover:text-sky-700 flex items-center gap-2.5 font-medium"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5 text-sky-600" />
+                      <span className="truncate">Coller dans « {entry.name} »</span>
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => {

@@ -1520,7 +1520,7 @@ export async function transferMobilePath(params: {
     if (res?.needsAllFilesAccess) {
       nativeNeedsAllFiles = true;
     }
-    if (res && typeof res.ok === 'boolean' && !params.isDirectory) {
+    if (res?.error && /lui-même/i.test(res.error)) {
       return res;
     }
   } catch {

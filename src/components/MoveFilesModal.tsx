@@ -99,6 +99,8 @@ interface MoveFilesModalProps {
   defaultDeleteSource?: boolean;
   defaultMode?: 'copy' | 'move';
   defaultTab?: 'mobile' | 'pivot' | 'servers' | 'desktop';
+  initialDesktopPath?: string;
+  initialMobilePath?: string;
 }
 
 type ServerBrowseTarget =
@@ -251,6 +253,8 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
   defaultDeleteSource = false,
   defaultMode,
   defaultTab,
+  initialDesktopPath,
+  initialMobilePath,
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const isDesktop = !isNative && isElectronDesktop();
@@ -514,9 +518,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   useEffect(() => {
     if (browseTab === 'mobile' && isNative) {
-      void loadAndroidDirectories('');
+      void loadAndroidDirectories(initialMobilePath || '');
     }
-  }, [browseTab, isNative, loadAndroidDirectories]);
+  }, [browseTab, initialMobilePath, isNative, loadAndroidDirectories]);
 
   const loadDesktopDrivesAndDir = useCallback(
     async (targetDirPath?: string, forceDriveRefresh = false) => {
@@ -567,9 +571,9 @@ export const MoveFilesModal: React.FC<MoveFilesModalProps> = ({
 
   useEffect(() => {
     if (browseTab === 'desktop' && isDesktop) {
-      void loadDesktopDrivesAndDir(undefined, true);
+      void loadDesktopDrivesAndDir(initialDesktopPath || undefined, true);
     }
-  }, [browseTab, isDesktop, loadDesktopDrivesAndDir]);
+  }, [browseTab, initialDesktopPath, isDesktop, loadDesktopDrivesAndDir]);
 
   const loadServerDirectory = useCallback(
     async (

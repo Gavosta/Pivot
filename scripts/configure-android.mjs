@@ -3021,16 +3021,24 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 if (sourceFile != null && sourceFile.exists()) {
                     File currentParent = sourceFile.getParentFile();
-                    if (currentParent != null
-                        && currentParent.getAbsolutePath().equals(targetDir.getAbsolutePath())) {
-                        JSObject same = new JSObject();
-                        same.put("moved", true);
-                        same.put("newPath", sourceFile.getAbsolutePath());
-                        same.put("newUri", Uri.fromFile(sourceFile).toString());
-                        same.put("parentFolderName", targetDir.getName());
-                        same.put("modifiedAt", sourceFile.lastModified());
-                        call.resolve(same);
-                        return;
+                    if (currentParent != null) {
+                        String curParentPath = currentParent.getAbsolutePath();
+                        String tgtDirPath = targetDir.getAbsolutePath();
+                        try {
+                            curParentPath = currentParent.getCanonicalPath();
+                            tgtDirPath = targetDir.getCanonicalPath();
+                        } catch (Exception ignored) {
+                        }
+                        if (curParentPath.equals(tgtDirPath)) {
+                            JSObject same = new JSObject();
+                            same.put("moved", true);
+                            same.put("newPath", sourceFile.getAbsolutePath());
+                            same.put("newUri", Uri.fromFile(sourceFile).toString());
+                            same.put("parentFolderName", targetDir.getName());
+                            same.put("modifiedAt", sourceFile.lastModified());
+                            call.resolve(same);
+                            return;
+                        }
                     }
                 }
 
@@ -3249,18 +3257,26 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 if (isMove && sourceFile != null && sourceFile.exists()) {
                     File currentParent = sourceFile.getParentFile();
-                    if (currentParent != null
-                        && currentParent.getAbsolutePath().equals(targetDir.getAbsolutePath())) {
-                        JSObject same = new JSObject();
-                        same.put("ok", true);
-                        same.put("moved", true);
-                        same.put("copied", false);
-                        same.put("newPath", sourceFile.getAbsolutePath());
-                        same.put("newUri", Uri.fromFile(sourceFile).toString());
-                        same.put("parentFolderName", targetDir.getName());
-                        same.put("modifiedAt", sourceFile.lastModified());
-                        call.resolve(same);
-                        return;
+                    if (currentParent != null) {
+                        String curParentPath = currentParent.getAbsolutePath();
+                        String tgtDirPath = targetDir.getAbsolutePath();
+                        try {
+                            curParentPath = currentParent.getCanonicalPath();
+                            tgtDirPath = targetDir.getCanonicalPath();
+                        } catch (Exception ignored) {
+                        }
+                        if (curParentPath.equals(tgtDirPath)) {
+                            JSObject same = new JSObject();
+                            same.put("ok", true);
+                            same.put("moved", true);
+                            same.put("copied", false);
+                            same.put("newPath", sourceFile.getAbsolutePath());
+                            same.put("newUri", Uri.fromFile(sourceFile).toString());
+                            same.put("parentFolderName", targetDir.getName());
+                            same.put("modifiedAt", sourceFile.lastModified());
+                            call.resolve(same);
+                            return;
+                        }
                     }
                 }
 
@@ -3337,6 +3353,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                     fail.put("copied", false);
                     fail.put("moved", false);
                     fail.put("needsAllFilesAccess", needsAllFilesAccess);
+                    fail.put(
+                        "error",
+                        needsAllFilesAccess
+                            ? "Autorisez « Accès tous les fichiers » pour transférer ici."
+                            : "Impossible de copier « " + desiredName + " » vers ce dossier."
+                    );
                     call.resolve(fail);
                     return;
                 }
@@ -3379,6 +3401,12 @@ public class PivotDeviceSyncPlugin extends Plugin {
                         fail.put("copied", false);
                         fail.put("moved", false);
                         fail.put("needsAllFilesAccess", needsAllFilesAccess);
+                        fail.put(
+                            "error",
+                            needsAllFilesAccess
+                                ? "Autorisez « Accès tous les fichiers » pour supprimer l’original après déplacement."
+                                : "Impossible de supprimer le fichier source après la copie."
+                        );
                         call.resolve(fail);
                         return;
                     }

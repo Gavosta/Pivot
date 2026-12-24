@@ -4780,15 +4780,42 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
       );
 
       if (isMove) {
-        try {
-          await fs.promises.rename(srcPath, targetPath);
-        } catch (renameErr) {
-          // Cross-volume move (e.g. C:\ -> D:\) or Windows busy directory
+        let renamed = false;
+        let lastRenameErr = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await fs.promises.rename(srcPath, targetPath);
+            renamed = true;
+            break;
+          } catch (renameErr) {
+            lastRenameErr = renameErr;
+            const code = renameErr && renameErr.code;
+            if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+              await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+              continue;
+            }
+            break;
+          }
+        }
+        if (!renamed) {
+          // Cross-volume move (EXDEV) or persistent Windows/OneDrive lock
           await copyDesktopRecursive(srcPath, targetPath);
-          if (isDir) {
-            await fs.promises.rm(srcPath, { recursive: true, force: true });
-          } else {
-            await fs.promises.unlink(srcPath);
+          try {
+            if (isDir) {
+              await fs.promises.rm(srcPath, { recursive: true, force: true });
+            } else {
+              await fs.promises.unlink(srcPath);
+            }
+          } catch (unlinkErr) {
+            // Remove the newly copied target so we never leave a duplicate on a failed move
+            await fs.promises.rm(targetPath, { recursive: true, force: true }).catch(() => {});
+            const errCode = (unlinkErr && unlinkErr.code) || (lastRenameErr && lastRenameErr.code);
+            if (errCode === 'EBUSY' || errCode === 'EPERM' || errCode === 'EACCES') {
+              throw new Error(
+                `« ${path.basename(srcPath)} » est utilisé par un autre programme ou OneDrive. Fermez la lecture puis réessayez.`
+              );
+            }
+            throw unlinkErr;
           }
         }
       } else {
@@ -4798,9 +4825,16 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
       processedCount += 1;
     } catch (itemErr) {
       skippedCount += 1;
-      errors.push(
-        itemErr instanceof Error ? itemErr.message : 'Erreur opération fichier'
-      );
+      const code = itemErr && itemErr.code;
+      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+        errors.push(
+          `Accès refusé ou fichier verrouillé : « ${path.basename(String(rawFrom))} ».`
+        );
+      } else {
+        errors.push(
+          itemErr instanceof Error ? itemErr.message : 'Erreur opération fichier'
+        );
+      }
     } finally {
       if (tempStageDir) {
         fs.promises.rm(tempStageDir, { recursive: true, force: true }).catch(() => {});
@@ -6994,7 +7028,9 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         toDirPath: payload.toDirPath,
         mode: 'move',
       });
-      removePathsFromWinSharedIndex(payload.fromPaths, true);
+      if (result && result.processedCount > 0 && result.skippedCount === 0) {
+        removePathsFromWinSharedIndex(payload.fromPaths, true);
+      }
       invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
     } catch (err) {

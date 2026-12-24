@@ -1630,7 +1630,12 @@ export async function moveEntriesToDestination(
               toDirPath: destination.dirPath,
             }),
           });
-          if (!mvRes.ok) {
+          const mvJson = (await mvRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            processedCount?: number;
+            errors?: string[];
+          };
+          if (!mvRes.ok || Number(mvJson.processedCount || 0) === 0) {
             failedCount += 1;
             continue;
           }
