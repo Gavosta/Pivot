@@ -392,6 +392,10 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   const debounceTimerRef = useRef<number | null>(null);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const titleEditedRef = useRef(false);
+  const composingFieldRef = useRef<string | null>(null);
+  const focusedFieldRef = useRef<string | null>(null);
+  const isSavingRef = useRef(false);
+  const lastPasteGuardRef = useRef<{ field: string; value: string; ts: number } | null>(null);
   const importAudioInputRef = useRef<HTMLInputElement | null>(null);
   const coverPickerInputRef = useRef<HTMLInputElement | null>(null);
   const lyricsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -812,10 +816,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   }, [combinedTrackList, selectedEntry]);
 
   useEffect(() => {
+    if (!selectedEntry) return;
+    // Never yank the active track away while the user is editing, composing, saving, or when bytes are loaded
     if (
-      selectedEntry &&
-      !allSelectableEntries.some((entry) => entry.id === selectedEntry.id)
+      isSavingRef.current ||
+      debounceTimerRef.current !== null ||
+      composingFieldRef.current !== null ||
+      focusedFieldRef.current !== null ||
+      (activeTrackIdRef.current === selectedEntry.id && rawBytesRef.current !== null)
     ) {
+      return;
+    }
+    if (!allSelectableEntries.some((entry) => entry.id === selectedEntry.id)) {
       setSelectedEntry(allSelectableEntries[0] || null);
     }
   }, [allSelectableEntries, selectedEntry]);
@@ -878,6 +890,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     activeTrackIdRef.current = entry.id;
     rawBytesRef.current = null;
     titleEditedRef.current = false;
+    composingFieldRef.current = null;
+    focusedFieldRef.current = null;
+    lastPasteGuardRef.current = null;
     setSaveError(null);
     setLastSavedAt(null);
     setWasElevatedSave(false);
@@ -956,6 +971,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           return;
         }
 
+        isSavingRef.current = true;
         setSaveStatus('saving');
         setSaveError(null);
         try {
@@ -1081,8 +1097,11 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           }
 
           let finalEntry = result.entry;
+          // Defer automatic filename rename while Title input is focused so mobile IME/clipboard never gets disrupted
+          const isEditingTitleNow = focusedFieldRef.current === 'title' && !forceRenameFromTitle && !notifyOnSuccess;
           const shouldRename =
-            (syncFilenameWithTitle && titleEditedRef.current) || forceRenameFromTitle;
+            !isEditingTitleNow &&
+            ((syncFilenameWithTitle && titleEditedRef.current) || forceRenameFromTitle);
           if (shouldRename && targetMeta.title.trim()) {
             const desiredName = buildTargetAudioFileName(
               finalEntry.name,
@@ -1092,10 +1111,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
               try {
                 const renameRes = await renameAudioEntry(finalEntry, desiredName);
                 if (renameRes.needsAllFilesAccess) {
-                  setSaveStatus('permission_required');
-                  setSaveError(
-                    'Autorisation d’accès complet requise sur mobile pour renommer le fichier audio.'
-                  );
+                  if (activeTrackIdRef.current === trackId) {
+                    rawBytesRef.current = updatedBytes;
+                    selectedEntryRef.current = finalEntry;
+                    setSelectedEntry(finalEntry);
+                    setSaveStatus('permission_required');
+                    setSaveError(
+                      'Tags enregistrés, mais l’autorisation d’accès complet est requise sur mobile pour renommer le fichier audio.'
+                    );
+                  }
+                  onEntryUpdated(finalEntry, trackId);
                   return;
                 }
                 finalEntry = renameRes.entry;
@@ -1123,6 +1148,25 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
             setWasElevatedSave(Boolean(result.elevated));
           }
 
+          if (finalEntry.id !== trackId) {
+            setSessionExtraEntries((prev) =>
+              prev.map((item) => (item.id === trackId ? finalEntry : item))
+            );
+            setSelectedTrackIds((prev) => {
+              if (!prev.has(trackId)) return prev;
+              const next = new Set(prev);
+              next.delete(trackId);
+              next.add(finalEntry.id);
+              return next;
+            });
+          } else {
+            setSessionExtraEntries((prev) =>
+              prev.some((item) => item.id === trackId)
+                ? prev.map((item) => (item.id === trackId ? finalEntry : item))
+                : prev
+            );
+          }
+
           invalidateThumbnailCache(trackId);
           if (finalEntry.id !== trackId) {
             invalidateThumbnailCache(finalEntry.id);
@@ -1143,6 +1187,8 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                 : 'Impossible d’enregistrer les métadonnées sur le fichier.'
             );
           }
+        } finally {
+          isSavingRef.current = false;
         }
       };
 
@@ -1154,6 +1200,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
         activeTrackIdRef.current === savedTrackId &&
         latestMetaRef.current !== targetMeta &&
         debounceTimerRef.current === null &&
+        composingFieldRef.current === null &&
         selectedEntryRef.current &&
         rawBytesRef.current
       ) {
@@ -1203,8 +1250,9 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
   const scheduleMetaAutoSave = useCallback(
     (nextMeta: AudioMetadata, immediate = false) => {
-      setMeta(nextMeta);
+      // Always update ref synchronously before React renders so rapid paste/composition events never see stale data
       latestMetaRef.current = nextMeta;
+      setMeta(nextMeta);
 
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
@@ -1226,12 +1274,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       }
 
       setSaveStatus('dirty');
+      // Wait for active IME composition (e.g. Samsung One UI Keyboard Clipboard) before triggering disk I/O
+      if (composingFieldRef.current !== null) {
+        return;
+      }
+
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
+        if (composingFieldRef.current !== null) return;
         const active = selectedEntryRef.current;
         if (!active || saveModeRef.current === 'copy') return;
         void performBinarySave(active, latestMetaRef.current, undefined, false, false, 'overwrite');
-      }, 450);
+      }, 750);
     },
     [performBinarySave]
   );
@@ -1253,20 +1307,51 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     );
   }, [forceAdminMode, performBinarySave]);
 
+  type EditableMetadataField =
+    | 'title'
+    | 'composer'
+    | 'artist'
+    | 'albumArtist'
+    | 'album'
+    | 'genre'
+    | 'year'
+    | 'track'
+    | 'lyrics';
+
   const handleFieldChange = (
-    field:
-      | 'title'
-      | 'composer'
-      | 'artist'
-      | 'albumArtist'
-      | 'album'
-      | 'genre'
-      | 'year'
-      | 'track'
-      | 'lyrics',
-    value: string
+    field: EditableMetadataField,
+    value: string,
+    nativeEvent?: Event
   ) => {
-    if (field === 'title') {
+    // Guard against Android WebView / Samsung Keyboard IME firing a spurious empty change immediately after paste
+    const guard = lastPasteGuardRef.current;
+    if (
+      nativeEvent &&
+      value === '' &&
+      guard &&
+      guard.field === field &&
+      Date.now() - guard.ts < 800
+    ) {
+      const inputType =
+        nativeEvent && 'inputType' in nativeEvent
+          ? String((nativeEvent as InputEvent).inputType || '')
+          : '';
+      const isDeliberateDelete =
+        inputType === 'deleteContentBackward' ||
+        inputType === 'deleteContentForward' ||
+        inputType === 'deleteByCut' ||
+        inputType === 'deleteByDrag' ||
+        inputType === 'deleteWordBackward' ||
+        inputType === 'deleteWordForward' ||
+        inputType === 'deleteSoftLineBackward' ||
+        inputType === 'deleteHardLineBackward';
+      if (!isDeliberateDelete) {
+        return;
+      }
+      lastPasteGuardRef.current = null;
+    }
+
+    if (field === 'title' && value !== latestMetaRef.current.title) {
       titleEditedRef.current = true;
     }
     const nextMeta: AudioMetadata = {
@@ -1274,6 +1359,125 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       [field]: value,
     };
     scheduleMetaAutoSave(nextMeta, false);
+  };
+
+  const handleFieldPaste = (
+    field: EditableMetadataField,
+    e: React.ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>
+  ) => {
+    e.stopPropagation();
+    const rawText = e.clipboardData?.getData('text/plain');
+    if (!rawText) {
+      // Allow native fallback (e.g. if Samsung Keyboard commits text via InputConnection.commitText)
+      return;
+    }
+    // Bypass Android WebView / Samsung One UI Clipboard native paste cycle that can wipe controlled React inputs
+    e.preventDefault();
+    const sanitized =
+      field === 'lyrics'
+        ? rawText
+        : rawText.replace(/\r\n|\r|\n/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    const el = e.currentTarget;
+    const currentVal = latestMetaRef.current[field] || '';
+    const start =
+      typeof el.selectionStart === 'number' ? el.selectionStart : currentVal.length;
+    const end =
+      typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+    const safeStart = Math.max(0, Math.min(start, currentVal.length));
+    const safeEnd = Math.max(safeStart, Math.min(end, currentVal.length));
+    const nextVal =
+      currentVal.slice(0, safeStart) + sanitized + currentVal.slice(safeEnd);
+    const nextCursor = safeStart + sanitized.length;
+
+    composingFieldRef.current = null;
+    lastPasteGuardRef.current = { field, value: nextVal, ts: Date.now() };
+    if (field === 'title') {
+      titleEditedRef.current = true;
+    }
+    const nextMeta: AudioMetadata = {
+      ...latestMetaRef.current,
+      [field]: nextVal,
+    };
+    scheduleMetaAutoSave(nextMeta, false);
+
+    window.requestAnimationFrame(() => {
+      if (el.isConnected && document.activeElement === el) {
+        try {
+          el.setSelectionRange(nextCursor, nextCursor);
+        } catch {
+          // Ignore selection errors on unsupported input types
+        }
+      }
+    });
+  };
+
+  const handleFieldFocus = (field: EditableMetadataField) => {
+    focusedFieldRef.current = field;
+  };
+
+  const handleFieldBlur = (field: EditableMetadataField) => {
+    if (focusedFieldRef.current === field) {
+      focusedFieldRef.current = null;
+    }
+    if (composingFieldRef.current === field) {
+      composingFieldRef.current = null;
+    }
+    const entry = selectedEntryRef.current;
+    if (
+      !entry ||
+      !rawBytesRef.current ||
+      !latestMetaRef.current.writable ||
+      saveModeRef.current === 'copy'
+    ) {
+      return;
+    }
+    const needsPendingSave = debounceTimerRef.current !== null;
+    const needsTitleRename =
+      field === 'title' &&
+      syncFilenameWithTitle &&
+      titleEditedRef.current &&
+      Boolean(latestMetaRef.current.title.trim()) &&
+      buildTargetAudioFileName(entry.name, latestMetaRef.current.title) !== entry.name;
+
+    if (needsPendingSave || needsTitleRename) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      void performBinarySave(
+        entry,
+        latestMetaRef.current,
+        undefined,
+        false,
+        false,
+        'overwrite'
+      );
+    }
+  };
+
+  const handleFieldCompositionStart = (field: EditableMetadataField) => {
+    composingFieldRef.current = field;
+  };
+
+  const handleFieldCompositionEnd = (
+    field: EditableMetadataField,
+    e: React.CompositionEvent<HTMLInputElement | HTMLTextAreaElement>
+  ) => {
+    if (composingFieldRef.current === field) {
+      composingFieldRef.current = null;
+    }
+    const committed = e.currentTarget.value;
+    if (committed !== latestMetaRef.current[field]) {
+      handleFieldChange(field, committed, e.nativeEvent);
+    } else if (
+      saveModeRef.current === 'overwrite' &&
+      selectedEntryRef.current &&
+      rawBytesRef.current &&
+      latestMetaRef.current.writable &&
+      saveStatus === 'dirty'
+    ) {
+      scheduleMetaAutoSave(latestMetaRef.current, false);
+    }
   };
 
   const handlePasteLyricsFromClipboard = useCallback(async () => {
@@ -2932,7 +3136,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                   </label>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs min-h-[24px]">
                   <div className="flex items-center gap-2 min-w-0">
                     {saveStatus === 'loading' && (
                       <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
@@ -3152,15 +3356,49 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
 
               {/* Clean Divider Metadata Form (inspired by Smart MP3 Tagger) */}
               <div className="divide-y divide-slate-200/80 px-4 sm:px-5 pb-4">
+                {(saveStatus === 'error' || saveStatus === 'permission_required') && (
+                  <div className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 font-semibold">
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{saveError || 'Erreur d’écriture dans le fichier audio.'}</span>
+                    </span>
+                    {saveStatus === 'error' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void performBinarySave(
+                            selectedEntry,
+                            latestMetaRef.current,
+                            forceAdminMode,
+                            false,
+                            true,
+                            saveMode
+                          )
+                        }
+                        className="h-7 px-2.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Réessayer
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="py-3.5 space-y-2">
                   <label className="flex items-center justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <span className="block text-[11px] font-medium text-slate-400">Title</span>
                       <input
                         type="text"
+                        autoComplete="off"
                         disabled={!meta.writable || saveStatus === 'loading'}
                         value={meta.title}
-                        onChange={(e) => handleFieldChange('title', e.target.value)}
+                        onFocus={() => handleFieldFocus('title')}
+                        onBlur={() => handleFieldBlur('title')}
+                        onCompositionStart={() => handleFieldCompositionStart('title')}
+                        onCompositionEnd={(e) => handleFieldCompositionEnd('title', e)}
+                        onPaste={(e) => handleFieldPaste('title', e)}
+                        onChange={(e) => handleFieldChange('title', e.target.value, e.nativeEvent)}
                         placeholder="Titre de la piste"
                         className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                       />
@@ -3203,9 +3441,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     <span className="block text-[11px] font-medium text-slate-400">Composer</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.composer}
-                      onChange={(e) => handleFieldChange('composer', e.target.value)}
+                      onFocus={() => handleFieldFocus('composer')}
+                      onBlur={() => handleFieldBlur('composer')}
+                      onCompositionStart={() => handleFieldCompositionStart('composer')}
+                      onCompositionEnd={(e) => handleFieldCompositionEnd('composer', e)}
+                      onPaste={(e) => handleFieldPaste('composer', e)}
+                      onChange={(e) => handleFieldChange('composer', e.target.value, e.nativeEvent)}
                       placeholder="Compositeur"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
@@ -3218,9 +3462,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     <span className="block text-[11px] font-medium text-slate-400">Artist</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.artist}
-                      onChange={(e) => handleFieldChange('artist', e.target.value)}
+                      onFocus={() => handleFieldFocus('artist')}
+                      onBlur={() => handleFieldBlur('artist')}
+                      onCompositionStart={() => handleFieldCompositionStart('artist')}
+                      onCompositionEnd={(e) => handleFieldCompositionEnd('artist', e)}
+                      onPaste={(e) => handleFieldPaste('artist', e)}
+                      onChange={(e) => handleFieldChange('artist', e.target.value, e.nativeEvent)}
                       placeholder="Artiste"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
@@ -3233,9 +3483,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     <span className="block text-[11px] font-medium text-slate-400">Album artist</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.albumArtist}
-                      onChange={(e) => handleFieldChange('albumArtist', e.target.value)}
+                      onFocus={() => handleFieldFocus('albumArtist')}
+                      onBlur={() => handleFieldBlur('albumArtist')}
+                      onCompositionStart={() => handleFieldCompositionStart('albumArtist')}
+                      onCompositionEnd={(e) => handleFieldCompositionEnd('albumArtist', e)}
+                      onPaste={(e) => handleFieldPaste('albumArtist', e)}
+                      onChange={(e) => handleFieldChange('albumArtist', e.target.value, e.nativeEvent)}
                       placeholder="Artiste de l'album"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
@@ -3248,9 +3504,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     <span className="block text-[11px] font-medium text-slate-400">Album</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.album}
-                      onChange={(e) => handleFieldChange('album', e.target.value)}
+                      onFocus={() => handleFieldFocus('album')}
+                      onBlur={() => handleFieldBlur('album')}
+                      onCompositionStart={() => handleFieldCompositionStart('album')}
+                      onCompositionEnd={(e) => handleFieldCompositionEnd('album', e)}
+                      onPaste={(e) => handleFieldPaste('album', e)}
+                      onChange={(e) => handleFieldChange('album', e.target.value, e.nativeEvent)}
                       placeholder="Nom de l'album"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
@@ -3263,9 +3525,15 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     <span className="block text-[11px] font-medium text-slate-400">Genre</span>
                     <input
                       type="text"
+                      autoComplete="off"
                       disabled={!meta.writable || saveStatus === 'loading'}
                       value={meta.genre}
-                      onChange={(e) => handleFieldChange('genre', e.target.value)}
+                      onFocus={() => handleFieldFocus('genre')}
+                      onBlur={() => handleFieldBlur('genre')}
+                      onCompositionStart={() => handleFieldCompositionStart('genre')}
+                      onCompositionEnd={(e) => handleFieldCompositionEnd('genre', e)}
+                      onPaste={(e) => handleFieldPaste('genre', e)}
+                      onChange={(e) => handleFieldChange('genre', e.target.value, e.nativeEvent)}
                       placeholder="Genre musical"
                       className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none mt-0.5 disabled:opacity-60"
                     />
@@ -3280,9 +3548,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       <input
                         type="text"
                         inputMode="numeric"
+                        autoComplete="off"
+                        spellCheck={false}
                         disabled={!meta.writable || saveStatus === 'loading'}
                         value={meta.year}
-                        onChange={(e) => handleFieldChange('year', e.target.value)}
+                        onFocus={() => handleFieldFocus('year')}
+                        onBlur={() => handleFieldBlur('year')}
+                        onCompositionStart={() => handleFieldCompositionStart('year')}
+                        onCompositionEnd={(e) => handleFieldCompositionEnd('year', e)}
+                        onPaste={(e) => handleFieldPaste('year', e)}
+                        onChange={(e) => handleFieldChange('year', e.target.value, e.nativeEvent)}
                         placeholder="Année"
                         className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none mt-0.5 disabled:opacity-60"
                       />
@@ -3295,9 +3570,16 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                       <span className="block text-[11px] font-medium text-slate-400">Track</span>
                       <input
                         type="text"
+                        autoComplete="off"
+                        spellCheck={false}
                         disabled={!meta.writable || saveStatus === 'loading'}
                         value={meta.track}
-                        onChange={(e) => handleFieldChange('track', e.target.value)}
+                        onFocus={() => handleFieldFocus('track')}
+                        onBlur={() => handleFieldBlur('track')}
+                        onCompositionStart={() => handleFieldCompositionStart('track')}
+                        onCompositionEnd={(e) => handleFieldCompositionEnd('track', e)}
+                        onPaste={(e) => handleFieldPaste('track', e)}
+                        onChange={(e) => handleFieldChange('track', e.target.value, e.nativeEvent)}
                         placeholder="ex. 1/12"
                         className="w-full bg-transparent text-sm sm:text-base font-medium text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none mt-0.5 disabled:opacity-60"
                       />
@@ -3364,8 +3646,12 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
                     rows={6}
                     disabled={!meta.writable || saveStatus === 'loading'}
                     value={meta.lyrics}
-                    onChange={(e) => handleFieldChange('lyrics', e.target.value)}
-                    onPaste={(e) => e.stopPropagation()}
+                    onFocus={() => handleFieldFocus('lyrics')}
+                    onBlur={() => handleFieldBlur('lyrics')}
+                    onCompositionStart={() => handleFieldCompositionStart('lyrics')}
+                    onCompositionEnd={(e) => handleFieldCompositionEnd('lyrics', e)}
+                    onPaste={(e) => handleFieldPaste('lyrics', e)}
+                    onChange={(e) => handleFieldChange('lyrics', e.target.value, e.nativeEvent)}
                     placeholder="Coller ou saisir les paroles / lyrics de la chanson..."
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-400 focus:bg-white disabled:opacity-60 resize-y select-text"
                   />
