@@ -1566,10 +1566,60 @@ export type EntryTransferProgress = (info: {
   currentName?: string;
 }) => void;
 
+export type TransferConflictAction = 'overwrite' | 'keep-both' | 'skip';
+
+function buildUniqueConflictName(
+  desiredName: string,
+  existingLowerNames: Set<string>,
+  isDirectory: boolean
+): string {
+  if (!existingLowerNames.has(desiredName.toLowerCase())) return desiredName;
+  const dot = isDirectory ? -1 : desiredName.lastIndexOf('.');
+  const stem = dot > 0 ? desiredName.slice(0, dot) : desiredName;
+  const ext = dot > 0 ? desiredName.slice(dot) : '';
+  for (let i = 1; i < 500; i += 1) {
+    const candidate = `${stem} (${i})${ext}`;
+    if (!existingLowerNames.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${stem}_${Date.now()}${ext}`;
+}
+
+async function listDesktopDirNamesLower(dirPath: string): Promise<Set<string>> {
+  try {
+    const qs = new URLSearchParams({ path: dirPath });
+    const res = await fetch(`/__pivot_desktop/fs/list?${qs.toString()}`);
+    if (!res.ok) return new Set();
+    const json = (await res.json()) as { items?: Array<{ name?: string }> };
+    return new Set(
+      (json.items || [])
+        .map((item) => item.name?.toLowerCase())
+        .filter((name): name is string => Boolean(name))
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+async function deletePivotEntryRecursive(
+  rootEntry: FileEntry,
+  allFiles: FileEntry[]
+): Promise<void> {
+  if (rootEntry.kind === 'folder') {
+    const children = allFiles.filter((f) => f.parentId === rootEntry.id);
+    for (const child of children) {
+      await deletePivotEntryRecursive(child, allFiles);
+    }
+  } else {
+    await idbDelete('blobs', rootEntry.id).catch(() => {});
+  }
+  await idbDelete('files', rootEntry.id).catch(() => {});
+}
+
 export async function moveEntriesToDestination(
   ids: string[],
   destination: MoveDestination,
-  onProgress?: EntryTransferProgress
+  onProgress?: EntryTransferProgress,
+  conflictAction?: TransferConflictAction
 ): Promise<{
   movedCount: number;
   failedCount: number;
@@ -1588,12 +1638,13 @@ export async function moveEntriesToDestination(
   for (const id of ids) {
     const entry = byId.get(id);
     if (!entry || entry.isSystem) continue;
+    let targetName = entry.name;
     onProgress?.({ items: 0, currentName: entry.name });
 
     if (destination.kind === 'desktop-path') {
       try {
         if (entry.kind === 'folder') {
-          const nextDir = joinDesktopFsPath(destination.dirPath, entry.name);
+          const nextDir = joinDesktopFsPath(destination.dirPath, targetName);
           await createDesktopFsDir(nextDir);
           const children = allFiles.filter((f) => !f.trashed && f.parentId === entry.id);
           let childFailures = 0;
@@ -1603,10 +1654,11 @@ export async function moveEntriesToDestination(
               {
                 kind: 'desktop-path',
                 dirPath: nextDir,
-                driveLabel: entry.name,
+                driveLabel: targetName,
                 mode: 'move',
               },
-              onProgress
+              onProgress,
+              conflictAction
             );
             childFailures = subRes.failedCount;
             failedCount += subRes.failedCount;
@@ -1628,6 +1680,7 @@ export async function moveEntriesToDestination(
             body: JSON.stringify({
               fromPaths: [entry.devicePath],
               toDirPath: destination.dirPath,
+              conflictAction,
             }),
           });
           const mvJson = (await mvRes.json().catch(() => ({}))) as {
@@ -1636,6 +1689,7 @@ export async function moveEntriesToDestination(
             errors?: string[];
           };
           if (!mvRes.ok || Number(mvJson.processedCount || 0) === 0) {
+            if (conflictAction === 'skip') continue;
             failedCount += 1;
             continue;
           }
@@ -1647,19 +1701,26 @@ export async function moveEntriesToDestination(
           continue;
         }
 
+        if (conflictAction === 'skip' || conflictAction === 'keep-both') {
+          const existingDesktopNames = await listDesktopDirNamesLower(destination.dirPath);
+          if (existingDesktopNames.has(targetName.toLowerCase())) {
+            if (conflictAction === 'skip') continue;
+            targetName = buildUniqueConflictName(targetName, existingDesktopNames, false);
+          }
+        }
         const bytes = await readEntryBytesAnySource(entry);
         if (!bytes) {
           failedCount += 1;
           continue;
         }
-        await writeBytesToDesktopFs(destination.dirPath, entry.name, bytes);
+        await writeBytesToDesktopFs(destination.dirPath, targetName, bytes);
         const delRes = await deleteEntryFromPhysicalDevice(entry);
         if (delRes.needsAllFilesAccess) needsAllFilesAccess = true;
         await idbDelete('blobs', entry.id).catch(() => {});
         await idbDelete('files', entry.id);
         schedulePersistentBackup(100);
         movedCount += 1;
-        onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
+        onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: targetName });
       } catch {
         failedCount += 1;
       }
@@ -1845,6 +1906,28 @@ export async function moveEntriesToDestination(
     const targetFolder = byId.get(targetFolderId);
     const targetFolderName = targetFolder?.name || entry.parentFolderName;
 
+    if (conflictAction) {
+      const siblings = allFiles.filter(
+        (f) => !f.trashed && f.parentId === targetFolderId && f.id !== entry.id
+      );
+      const lower = targetName.toLowerCase();
+      const matching = siblings.filter((f) => f.name.toLowerCase() === lower);
+      if (matching.length > 0) {
+        if (conflictAction === 'skip') {
+          continue;
+        }
+        if (conflictAction === 'overwrite') {
+          for (const existing of matching) {
+            await deletePivotEntryRecursive(existing, allFiles);
+            existing.trashed = true;
+          }
+        } else if (conflictAction === 'keep-both') {
+          const existingLower = new Set(siblings.map((f) => f.name.toLowerCase()));
+          targetName = buildUniqueConflictName(targetName, existingLower, entry.kind === 'folder');
+        }
+      }
+    }
+
     if (
       !Capacitor.isNativePlatform() &&
       entry.kind !== 'folder' &&
@@ -1854,7 +1937,7 @@ export async function moveEntriesToDestination(
       const bytes = await getFileBlob(entry.id);
       if (syncRoot?.handle && bytes) {
         const relPrefix = targetFolder.relativePath ? `${targetFolder.relativePath}/` : '';
-        const nextRelPath = `${relPrefix}${entry.name}`;
+        const nextRelPath = `${relPrefix}${targetName}`;
         const ok = await writeToFolderSyncHandle(syncRoot.handle, nextRelPath, bytes);
         if (ok) {
           if (entry.source === 'folder-sync' && entry.syncRootId && entry.relativePath) {
@@ -1868,6 +1951,7 @@ export async function moveEntriesToDestination(
           }
           await idbPut('files', {
             ...entry,
+            name: targetName,
             parentId: targetFolderId,
             source: 'folder-sync',
             syncRootId: syncRoot.id,
@@ -1876,7 +1960,7 @@ export async function moveEntriesToDestination(
             modifiedAt: Date.now(),
           });
           movedCount += 1;
-          onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
+          onProgress?.({ items: 1, bytes: entry.size || 0, currentName: targetName });
           continue;
         }
       }
@@ -1884,12 +1968,13 @@ export async function moveEntriesToDestination(
 
     await idbPut('files', {
       ...entry,
+      name: targetName,
       parentId: targetFolderId,
       parentFolderName: targetFolderName || entry.parentFolderName,
       modifiedAt: Date.now(),
     });
     movedCount += 1;
-    onProgress?.({ items: 1, bytes: entry.size || 0, currentName: entry.name });
+    onProgress?.({ items: 1, bytes: entry.size || 0, currentName: targetName });
   }
 
   return { movedCount, failedCount, needsAllFilesAccess };
@@ -1898,7 +1983,8 @@ export async function moveEntriesToDestination(
 export async function copyEntriesToDestination(
   ids: string[],
   destination: MoveDestination,
-  onProgress?: EntryTransferProgress
+  onProgress?: EntryTransferProgress,
+  conflictAction?: TransferConflictAction
 ): Promise<{
   copiedCount: number;
   failedCount: number;
@@ -1977,14 +2063,32 @@ export async function copyEntriesToDestination(
         return;
       }
 
-      const clonedFolder = await createFolder(entry.name, targetPivotId);
+      let folderName = entry.name;
+      if (conflictAction && dest.kind === 'pivot-folder') {
+        const siblings = allFiles.filter((f) => !f.trashed && f.parentId === targetPivotId);
+        const matching = siblings.filter((f) => f.name.toLowerCase() === folderName.toLowerCase());
+        if (matching.length > 0) {
+          if (conflictAction === 'skip') return;
+          if (conflictAction === 'overwrite') {
+            for (const existing of matching) {
+              await deletePivotEntryRecursive(existing, allFiles);
+              existing.trashed = true;
+            }
+          } else if (conflictAction === 'keep-both') {
+            const existingLower = new Set(siblings.map((f) => f.name.toLowerCase()));
+            folderName = buildUniqueConflictName(folderName, existingLower, true);
+          }
+        }
+      }
+
+      const clonedFolder = await createFolder(folderName, targetPivotId);
       let nextDest: MoveDestination = { kind: 'pivot-folder', folderId: clonedFolder.id };
 
       if (dest.kind === 'android-path' && Capacitor.isNativePlatform()) {
         const cleanDir = dest.dirPath.replace(/\/+$/, '');
         const created = await PivotDeviceSync.createDeviceDirectory({
           parentPath: cleanDir,
-          name: entry.name,
+          name: folderName,
         }).catch(() => ({ created: false, path: '', needsAllFilesAccess: false }));
         if (created.needsAllFilesAccess) {
           needsAllFilesAccess = true;
@@ -2066,6 +2170,7 @@ export async function copyEntriesToDestination(
         body: JSON.stringify({
           fromPaths: [entry.devicePath],
           toDirPath: dest.dirPath,
+          conflictAction,
         }),
       });
       if (!cpRes.ok) {
@@ -2077,19 +2182,46 @@ export async function copyEntriesToDestination(
       return;
     }
 
+    let copyName = entry.name;
+    if (conflictAction && dest.kind === 'pivot-folder') {
+      const siblings = allFiles.filter((f) => !f.trashed && f.parentId === dest.folderId);
+      const matching = siblings.filter((f) => f.name.toLowerCase() === copyName.toLowerCase());
+      if (matching.length > 0) {
+        if (conflictAction === 'skip') return;
+        if (conflictAction === 'overwrite') {
+          for (const existing of matching) {
+            await deletePivotEntryRecursive(existing, allFiles);
+            existing.trashed = true;
+          }
+        } else if (conflictAction === 'keep-both') {
+          const existingLower = new Set(siblings.map((f) => f.name.toLowerCase()));
+          copyName = buildUniqueConflictName(copyName, existingLower, false);
+        }
+      }
+    } else if (
+      (conflictAction === 'skip' || conflictAction === 'keep-both') &&
+      dest.kind === 'desktop-path'
+    ) {
+      const existingDesktopNames = await listDesktopDirNamesLower(dest.dirPath);
+      if (existingDesktopNames.has(copyName.toLowerCase())) {
+        if (conflictAction === 'skip') return;
+        copyName = buildUniqueConflictName(copyName, existingDesktopNames, false);
+      }
+    }
+
     const bytes = await readEntryBytesSafe(entry);
     if (!bytes) {
       failedCount += 1;
       return;
     }
     await saveBytesToDestination({
-      name: entry.name,
+      name: copyName,
       bytes,
       mimeType: entry.mimeType,
       destination: dest,
     });
     copiedCount += 1;
-    onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: entry.name });
+    onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: copyName });
   };
 
   for (const id of ids) {

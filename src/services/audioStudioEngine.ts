@@ -379,6 +379,118 @@ export function insertBufferAt(
   return out;
 }
 
+interface ChannelPeakPyramid {
+  l1Block: number;
+  l1Min: Float32Array;
+  l1Max: Float32Array;
+  l2Block: number;
+  l2Min: Float32Array;
+  l2Max: Float32Array;
+}
+
+const PEAK_L1_BLOCK = 256;
+const PEAK_L2_FACTOR = 16; // 4096 samples per L2 bucket
+const peakPyramidCache = new WeakMap<AudioBuffer, Array<ChannelPeakPyramid | undefined>>();
+
+function getOrBuildChannelPyramid(
+  buffer: AudioBuffer,
+  channelIndex: number
+): ChannelPeakPyramid {
+  const chIdx = Math.min(Math.max(0, channelIndex), buffer.numberOfChannels - 1);
+  let channels = peakPyramidCache.get(buffer);
+  if (!channels) {
+    channels = new Array(buffer.numberOfChannels);
+    peakPyramidCache.set(buffer, channels);
+  }
+  const cached = channels[chIdx];
+  if (cached) return cached;
+
+  const data = buffer.getChannelData(chIdx);
+  const len = data.length;
+  const l1Count = Math.max(1, Math.ceil(len / PEAK_L1_BLOCK));
+  const l1Min = new Float32Array(l1Count);
+  const l1Max = new Float32Array(l1Count);
+
+  for (let b = 0; b < l1Count; b += 1) {
+    const s0 = b * PEAK_L1_BLOCK;
+    const s1 = Math.min(len, s0 + PEAK_L1_BLOCK);
+    let mn = 0;
+    let mx = 0;
+    for (let j = s0; j < s1; j += 1) {
+      const v = data[j];
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+    l1Min[b] = mn;
+    l1Max[b] = mx;
+  }
+
+  const l2Block = PEAK_L1_BLOCK * PEAK_L2_FACTOR;
+  const l2Count = Math.max(1, Math.ceil(l1Count / PEAK_L2_FACTOR));
+  const l2Min = new Float32Array(l2Count);
+  const l2Max = new Float32Array(l2Count);
+
+  for (let b = 0; b < l2Count; b += 1) {
+    const i0 = b * PEAK_L2_FACTOR;
+    const i1 = Math.min(l1Count, i0 + PEAK_L2_FACTOR);
+    let mn = 0;
+    let mx = 0;
+    for (let i = i0; i < i1; i += 1) {
+      if (l1Min[i] < mn) mn = l1Min[i];
+      if (l1Max[i] > mx) mx = l1Max[i];
+    }
+    l2Min[b] = mn;
+    l2Max[b] = mx;
+  }
+
+  const pyramid: ChannelPeakPyramid = {
+    l1Block: PEAK_L1_BLOCK,
+    l1Min,
+    l1Max,
+    l2Block,
+    l2Min,
+    l2Max,
+  };
+  channels[chIdx] = pyramid;
+  return pyramid;
+}
+
+export function measurePeakAmplitudeFast(
+  source: AudioBuffer,
+  startSec?: number,
+  endSec?: number
+): number {
+  const { start, end } = getSampleRange(source, startSec, endSec);
+  const span = end - start;
+  if (span <= 0) return 0;
+
+  let peak = 0;
+  for (let ch = 0; ch < source.numberOfChannels; ch += 1) {
+    if (span < PEAK_L1_BLOCK * 4) {
+      const data = source.getChannelData(ch);
+      for (let i = start; i < end; i += 1) {
+        const abs = Math.abs(data[i]);
+        if (abs > peak) peak = abs;
+      }
+      continue;
+    }
+    const pyr = getOrBuildChannelPyramid(source, ch);
+    const useL2 = span >= pyr.l2Block * 8;
+    const block = useL2 ? pyr.l2Block : pyr.l1Block;
+    const mnArr = useL2 ? pyr.l2Min : pyr.l1Min;
+    const mxArr = useL2 ? pyr.l2Max : pyr.l1Max;
+    const b0 = Math.max(0, Math.floor(start / block));
+    const b1 = Math.min(mnArr.length, Math.ceil(end / block));
+    for (let b = b0; b < b1; b += 1) {
+      const a0 = -mnArr[b];
+      const a1 = mxArr[b];
+      if (a0 > peak) peak = a0;
+      if (a1 > peak) peak = a1;
+    }
+  }
+  return peak;
+}
+
 export function computeChannelPeaks(
   buffer: AudioBuffer,
   channelIndex: number,
@@ -387,7 +499,6 @@ export function computeChannelPeaks(
   columns: number
 ): ChannelWaveformPeaks {
   const chIdx = Math.min(Math.max(0, channelIndex), buffer.numberOfChannels - 1);
-  const data = buffer.getChannelData(chIdx);
   const safeCols = Math.max(16, Math.floor(columns));
   const minArr = new Float32Array(safeCols);
   const maxArr = new Float32Array(safeCols);
@@ -397,13 +508,42 @@ export function computeChannelPeaks(
   const total = Math.max(1, endSample - startSample);
   const samplesPerCol = total / safeCols;
 
+  // Use cached multi-resolution pyramid when zoomed out so panning/zooming is O(width) and shimmer-free.
+  if (samplesPerCol >= PEAK_L1_BLOCK * 1.5) {
+    const pyr = getOrBuildChannelPyramid(buffer, chIdx);
+    const useL2 = samplesPerCol >= pyr.l2Block * 1.5;
+    const block = useL2 ? pyr.l2Block : pyr.l1Block;
+    const srcMin = useL2 ? pyr.l2Min : pyr.l1Min;
+    const srcMax = useL2 ? pyr.l2Max : pyr.l1Max;
+    const maxBucket = srcMin.length - 1;
+
+    for (let i = 0; i < safeCols; i += 1) {
+      const s0 = startSample + i * samplesPerCol;
+      const s1 = startSample + (i + 1) * samplesPerCol;
+      const b0 = Math.max(0, Math.min(maxBucket, Math.floor(s0 / block)));
+      const b1 = Math.max(b0, Math.min(maxBucket, Math.floor((s1 - 1) / block)));
+      let mn = 0;
+      let mx = 0;
+      for (let b = b0; b <= b1; b += 1) {
+        if (srcMin[b] < mn) mn = srcMin[b];
+        if (srcMax[b] > mx) mx = srcMax[b];
+      }
+      minArr[i] = mn;
+      maxArr[i] = mx;
+    }
+    return { min: minArr, max: maxArr };
+  }
+
+  const data = buffer.getChannelData(chIdx);
   for (let i = 0; i < safeCols; i += 1) {
     const s0 = startSample + Math.floor(i * samplesPerCol);
-    const s1 = Math.min(endSample, Math.max(s0 + 1, startSample + Math.floor((i + 1) * samplesPerCol)));
-    const stride = Math.max(1, Math.floor((s1 - s0) / 160));
+    const s1 = Math.min(
+      endSample,
+      Math.max(s0 + 1, startSample + Math.floor((i + 1) * samplesPerCol))
+    );
     let mn = 0;
     let mx = 0;
-    for (let j = s0; j < s1; j += stride) {
+    for (let j = s0; j < s1; j += 1) {
       const v = data[j];
       if (v < mn) mn = v;
       if (v > mx) mx = v;

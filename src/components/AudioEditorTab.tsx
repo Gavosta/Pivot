@@ -1632,8 +1632,18 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     [selectedAudioTracks]
   );
 
+  const selectedAudioTracksRef = useRef<FileEntry[]>(selectedAudioTracks);
+  selectedAudioTracksRef.current = selectedAudioTracks;
+  const readTrackBytesRef = useRef(readTrackBytes);
+  readTrackBytesRef.current = readTrackBytes;
+
   useEffect(() => {
-    if (!batchModeActive || selectedAudioTracks.length < 2) return;
+    if (!batchModeActive || selectedAudioTracksRef.current.length < 2) {
+      batchLoadSeqRef.current += 1;
+      batchSelectionKeyRef.current = '';
+      setBatchLoadingProgress(null);
+      return;
+    }
     if (batchSelectionKeyRef.current === selectedAudioSelectionKey) return;
     batchSelectionKeyRef.current = selectedAudioSelectionKey;
 
@@ -1641,7 +1651,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     batchLoadSeqRef.current = seq;
     let cancelled = false;
 
-    const tracksSnapshot = [...selectedAudioTracks];
+    const tracksSnapshot = [...selectedAudioTracksRef.current];
     setBatchFields(createInitialBatchFields());
     setBatchSummaryMessage(null);
     setBatchSummaryKind(null);
@@ -1655,69 +1665,83 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
       const parsedList: AudioMetadata[] = [];
       const nextStatuses: Record<string, { status: BatchTrackStatus; message?: string }> = {};
 
-      for (let i = 0; i < tracksSnapshot.length; i += 1) {
-        if (cancelled || batchLoadSeqRef.current !== seq) return;
-        const track = tracksSnapshot[i];
-        try {
-          if (track.size > MAX_EDITABLE_AUDIO_BYTES) {
-            nextStatuses[track.id] = { status: 'readonly', message: '> 140 Mo' };
-          } else {
-            const bytes =
-              selectedEntryRef.current?.id === track.id && rawBytesRef.current
-                ? rawBytesRef.current
-                : await readTrackBytes(track);
-            if (cancelled || batchLoadSeqRef.current !== seq) return;
-            if (!bytes || bytes.byteLength === 0) {
-              nextStatuses[track.id] = { status: 'error', message: 'Lecture impossible' };
+      try {
+        for (let i = 0; i < tracksSnapshot.length; i += 1) {
+          if (cancelled || batchLoadSeqRef.current !== seq) return;
+          const track = tracksSnapshot[i];
+          try {
+            if (track.size > MAX_EDITABLE_AUDIO_BYTES) {
+              nextStatuses[track.id] = { status: 'readonly', message: '> 140 Mo' };
             } else {
-              const parsed = parseAudioMetadata(bytes, track.name);
-              if (!parsed.writable) {
-                nextStatuses[track.id] = { status: 'readonly', message: 'Format lecture seule' };
+              const bytes =
+                selectedEntryRef.current?.id === track.id && rawBytesRef.current
+                  ? rawBytesRef.current
+                  : await readTrackBytesRef.current(track);
+              if (cancelled || batchLoadSeqRef.current !== seq) return;
+              if (!bytes || bytes.byteLength === 0) {
+                nextStatuses[track.id] = { status: 'error', message: 'Lecture impossible' };
               } else {
-                parsedList.push(parsed);
-                nextStatuses[track.id] = { status: 'pending' };
+                const parsed = parseAudioMetadata(bytes, track.name);
+                if (!parsed.writable) {
+                  nextStatuses[track.id] = { status: 'readonly', message: 'Format lecture seule' };
+                } else {
+                  parsedList.push(parsed);
+                  nextStatuses[track.id] = { status: 'pending' };
+                }
               }
             }
+          } catch {
+            nextStatuses[track.id] = { status: 'error', message: 'Erreur de lecture' };
           }
-        } catch {
-          nextStatuses[track.id] = { status: 'error', message: 'Erreur de lecture' };
+          if (cancelled || batchLoadSeqRef.current !== seq) return;
+          setBatchLoadingProgress({ done: i + 1, total: tracksSnapshot.length });
         }
-        if (cancelled || batchLoadSeqRef.current !== seq) return;
-        setBatchLoadingProgress({ done: i + 1, total: tracksSnapshot.length });
-      }
 
-      if (cancelled || batchLoadSeqRef.current !== seq) return;
-      const computed = createInitialBatchFields();
-      for (const field of BATCH_EDITABLE_FIELDS) {
-        if (parsedList.length === 0) {
-          computed[field] = {
-            commonValue: '',
-            mixed: false,
-            value: '',
-            touched: false,
-            cleared: false,
-          };
-          continue;
+        if (cancelled || batchLoadSeqRef.current !== seq) return;
+        setBatchFields((prev) => {
+          const computed = createInitialBatchFields();
+          for (const field of BATCH_EDITABLE_FIELDS) {
+            const firstVal = parsedList.length > 0 ? (parsedList[0][field] || '').trim() : '';
+            const allMatch =
+              parsedList.length > 0 &&
+              parsedList.every((m) => (m[field] || '').trim() === firstVal);
+            const commonValue = allMatch ? firstVal : '';
+            const mixed = parsedList.length > 0 && !allMatch;
+            const existing = prev[field];
+
+            if (existing.touched || existing.cleared) {
+              computed[field] = {
+                ...existing,
+                commonValue,
+                mixed,
+              };
+            } else {
+              computed[field] = {
+                commonValue,
+                mixed,
+                value: commonValue,
+                touched: false,
+                cleared: false,
+              };
+            }
+          }
+          return computed;
+        });
+        setBatchTrackStatuses(nextStatuses);
+      } finally {
+        if (batchLoadSeqRef.current === seq) {
+          setBatchLoadingProgress(null);
         }
-        const firstVal = (parsedList[0][field] || '').trim();
-        const allMatch = parsedList.every((m) => (m[field] || '').trim() === firstVal);
-        computed[field] = {
-          commonValue: allMatch ? firstVal : '',
-          mixed: !allMatch,
-          value: allMatch ? firstVal : '',
-          touched: false,
-          cleared: false,
-        };
       }
-      setBatchFields(computed);
-      setBatchTrackStatuses(nextStatuses);
-      setBatchLoadingProgress(null);
     })();
 
     return () => {
       cancelled = true;
+      if (batchLoadSeqRef.current === seq) {
+        batchSelectionKeyRef.current = '';
+      }
     };
-  }, [batchModeActive, readTrackBytes, selectedAudioSelectionKey, selectedAudioTracks]);
+  }, [batchModeActive, selectedAudioSelectionKey]);
 
   const handleBatchFieldChange = (field: BatchEditableField, value: string) => {
     setBatchSummaryMessage(null);
@@ -1777,13 +1801,19 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
   };
 
   const handleApplyBatchMetadata = async () => {
-    if (batchSavingProgress || batchLoadingProgress || selectedAudioTracks.length === 0) return;
+    if (batchSavingProgress || selectedAudioTracks.length === 0) return;
     const fieldsToWrite = BATCH_EDITABLE_FIELDS.filter(
       (f) => batchFields[f].touched || batchFields[f].cleared
     );
     if (fieldsToWrite.length === 0) return;
 
+    if (batchLoadingProgress) {
+      batchLoadSeqRef.current += 1;
+      setBatchLoadingProgress(null);
+    }
+
     const targets = [...selectedAudioTracks];
+    const finalTrackIds = targets.map((t) => t.id);
     setBatchSavingProgress({ done: 0, total: targets.length });
     setBatchSummaryMessage(null);
     setBatchSummaryKind(null);
@@ -1883,6 +1913,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
           prev.map((item) => (item.id === track.id ? saveRes.entry : item))
         );
         if (saveRes.entry.id !== track.id) {
+          finalTrackIds[i] = saveRes.entry.id;
           setSelectedTrackIds((prev) => {
             if (!prev.has(track.id)) return prev;
             const next = new Set(prev);
@@ -1932,6 +1963,7 @@ export const AudioEditorTab: React.FC<AudioEditorTabProps> = ({
     }
 
     if (savedCount > 0) {
+      batchSelectionKeyRef.current = [...finalTrackIds].sort().join('|');
       setBatchFields((prev) => {
         const next = { ...prev };
         for (const field of fieldsToWrite) {

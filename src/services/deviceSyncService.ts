@@ -1230,12 +1230,13 @@ export async function deleteDesktopPath(
 
 export async function copyDesktopPaths(
   fromPaths: string[],
-  toDirPath: string
+  toDirPath: string,
+  conflictAction?: 'overwrite' | 'keep-both' | 'skip'
 ): Promise<{ processedCount: number; skippedCount: number; errors: string[] }> {
   const res = await fetch('/__pivot_desktop/fs/copy', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fromPaths, toDirPath }),
+    body: JSON.stringify({ fromPaths, toDirPath, conflictAction }),
   });
   const json = (await res.json()) as {
     ok?: boolean;
@@ -1256,12 +1257,13 @@ export async function copyDesktopPaths(
 
 export async function moveDesktopPaths(
   fromPaths: string[],
-  toDirPath: string
+  toDirPath: string,
+  conflictAction?: 'overwrite' | 'keep-both' | 'skip'
 ): Promise<{ processedCount: number; skippedCount: number; errors: string[] }> {
   const res = await fetch('/__pivot_desktop/fs/move', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fromPaths, toDirPath }),
+    body: JSON.stringify({ fromPaths, toDirPath, conflictAction }),
   });
   const json = (await res.json()) as {
     ok?: boolean;
@@ -1475,6 +1477,7 @@ export async function transferMobilePath(params: {
   name: string;
   mode: 'copy' | 'move';
   isDirectory?: boolean;
+  conflictAction?: 'overwrite' | 'keep-both' | 'skip';
   onProgress?: (info: { items?: number; bytes?: number; currentName?: string }) => void;
 }): Promise<{
   ok: boolean;
@@ -1501,6 +1504,53 @@ export async function transferMobilePath(params: {
     }
   }
 
+  let targetName = params.name;
+  if (params.conflictAction && cleanTargetDir) {
+    const destListing = await listMobileDirectoryContents({ dirPath: cleanTargetDir }).catch(
+      () => null
+    );
+    if (destListing) {
+      const existingNames = new Set(
+        [
+          ...(destListing.directories || []).map((d) => d.name.toLowerCase()),
+          ...(destListing.files || []).map((f) => f.name.toLowerCase()),
+        ]
+      );
+      const lower = targetName.toLowerCase();
+      if (existingNames.has(lower)) {
+        if (params.conflictAction === 'skip') {
+          return { ok: true };
+        }
+        if (params.conflictAction === 'overwrite') {
+          const matchDir = (destListing.directories || []).find(
+            (d) => d.name.toLowerCase() === lower
+          );
+          const matchFile = (destListing.files || []).find(
+            (f) => f.name.toLowerCase() === lower
+          );
+          const existingTargetPath =
+            matchDir?.path || matchFile?.path || `${cleanTargetDir}/${params.name}`;
+          const srcClean = (params.sourcePath || '').replace(/\/+$/, '').toLowerCase();
+          if (existingTargetPath.replace(/\/+$/, '').toLowerCase() !== srcClean) {
+            await PivotDeviceSync.deleteDeviceFile({
+              path: matchDir?.path || matchFile?.path || `${cleanTargetDir}/${params.name}`,
+              uri: matchDir?.uri || matchFile?.uri,
+            }).catch(() => {});
+          }
+        } else if (params.conflictAction === 'keep-both') {
+          const dot = params.isDirectory ? -1 : params.name.lastIndexOf('.');
+          const stem = dot > 0 ? params.name.slice(0, dot) : params.name;
+          const ext = dot > 0 ? params.name.slice(dot) : '';
+          let idx = 1;
+          while (existingNames.has(`${stem} (${idx})${ext}`.toLowerCase()) && idx < 500) {
+            idx += 1;
+          }
+          targetName = `${stem} (${idx})${ext}`;
+        }
+      }
+    }
+  }
+
   let nativeNeedsAllFiles = false;
   try {
     const res = await PivotDeviceSync.transferDevicePath({
@@ -1509,7 +1559,7 @@ export async function transferMobilePath(params: {
       safTreeUri: params.safTreeUri,
       documentId: params.documentId,
       targetDirPath: cleanTargetDir,
-      name: params.name,
+      name: targetName,
       mode: params.mode,
       isDirectory: params.isDirectory,
     });
@@ -1535,10 +1585,10 @@ export async function transferMobilePath(params: {
         sourcePath: params.sourcePath,
         sourceUri: params.sourceUri,
         targetDirPath: cleanTargetDir,
-        fileName: params.name,
+        fileName: targetName,
       });
       if (moved.moved) {
-        params.onProgress?.({ items: 1, currentName: params.name });
+        params.onProgress?.({ items: 1, currentName: targetName });
       }
       return {
         ok: Boolean(moved.moved),
@@ -1555,11 +1605,11 @@ export async function transferMobilePath(params: {
     });
     const written = await writeMobileFileBytes({
       dirPath: cleanTargetDir,
-      name: params.name,
+      name: targetName,
       bytes,
     });
     if (written.path) {
-      params.onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: params.name });
+      params.onProgress?.({ items: 1, bytes: bytes.byteLength, currentName: targetName });
     }
     return {
       ok: Boolean(written.path),
@@ -1574,10 +1624,10 @@ export async function transferMobilePath(params: {
   const isSaf = Boolean(
     params.safTreeUri || (params.sourceUri && params.sourceUri.startsWith('content://'))
   );
-  const destSubDir = `${cleanTargetDir}/${params.name}`;
+  const destSubDir = `${cleanTargetDir}/${targetName}`;
   const created = await PivotDeviceSync.createDeviceDirectory({
     parentPath: cleanTargetDir,
-    name: params.name,
+    name: targetName,
   });
   if (!created.created && created.needsAllFilesAccess) {
     return { ok: false, needsAllFilesAccess: true };

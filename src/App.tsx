@@ -176,6 +176,7 @@ import {
   createCloudFolder,
   deleteCloudAccount,
   getCloudProviderMeta,
+  deleteCloudRemoteItem,
   listCloudAccounts,
   listCloudFolder,
   saveCloudAccount,
@@ -203,6 +204,12 @@ import {
 } from './components/CloudBrowserModal';
 import { MoveFilesModal } from './components/MoveFilesModal';
 import { TransferProgressOverlay } from './components/TransferProgressOverlay';
+import {
+  TransferConflictModal,
+  type TransferConflictItem,
+  type TransferConflictRequest,
+  type TransferConflictResolution,
+} from './components/TransferConflictModal';
 import { HoldPreviewOverlay } from './components/HoldPreviewOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppUpdateModal } from './components/AppUpdateModal';
@@ -214,6 +221,7 @@ import {
   type DiscoveredLanHost,
   type LanRemoteItem,
   type LanScanProgress,
+  browseWifiLanShare,
   createRemoteFolder,
   deleteRemoteItem,
   ensureLanFolderPath,
@@ -498,12 +506,12 @@ export default function App() {
   });
   const [viewMode, setViewMode] = useState<'list' | 'grid'>(() => {
     try {
-      const saved = localStorage.getItem('pivot_ui_view_mode_v1');
+      const saved = localStorage.getItem('pivot_ui_view_mode_v2');
       if (saved === 'list' || saved === 'grid') return saved;
     } catch {
       // Ignore
     }
-    return 'grid';
+    return 'list';
   });
   const [photoFolderFilter, setPhotoFolderFilter] = useState<string>('ALL');
   const [clearImagesConfirmOpen, setClearImagesConfirmOpen] = useState(false);
@@ -558,6 +566,143 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [promptDialog]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [transferConflictRequest, setTransferConflictRequest] =
+    useState<TransferConflictRequest | null>(null);
+  const transferConflictResolverRef = useRef<
+    ((resolution: TransferConflictResolution) => void) | null
+  >(null);
+  const handleCloudAccountRefreshRef = useRef<((updated: CloudAccount) => void) | undefined>(
+    undefined
+  );
+
+  const resolveTransferConflict = useCallback((resolution: TransferConflictResolution) => {
+    const resolver = transferConflictResolverRef.current;
+    transferConflictResolverRef.current = null;
+    setTransferConflictRequest(null);
+    resolver?.(resolution);
+  }, []);
+
+  const promptTransferConflict = useCallback(
+    (request: TransferConflictRequest): Promise<TransferConflictResolution> =>
+      new Promise((resolve) => {
+        if (transferConflictResolverRef.current) {
+          transferConflictResolverRef.current('cancel');
+        }
+        transferConflictResolverRef.current = resolve;
+        setTransferConflictRequest(request);
+      }),
+    []
+  );
+
+  const askConflictActionIfNeeded = useCallback(
+    async (params: {
+      items: Array<{ name: string; isDirectory?: boolean; id?: string; sourcePath?: string }>;
+      destination:
+        | { kind: 'pivot-folder'; folderId: string; label: string }
+        | { kind: 'desktop-path'; dirPath: string; label: string }
+        | { kind: 'android-path'; dirPath: string; label: string }
+        | { kind: 'lan-server'; connection: NetworkConnection; subPath: string; label: string }
+        | { kind: 'cloud-account'; account: CloudAccount; folderPathOrId: string; label: string };
+      mode: 'copy' | 'move';
+    }): Promise<{
+      resolution: 'overwrite' | 'keep-both' | 'skip' | 'proceed' | 'cancel';
+      conflictNames: Set<string>;
+    }> => {
+      const { items, destination, mode } = params;
+      if (items.length === 0) return { resolution: 'proceed', conflictNames: new Set() };
+
+      const existingLower = new Map<string, boolean>();
+      try {
+        if (destination.kind === 'pivot-folder') {
+          const sourceIds = new Set(items.map((it) => it.id).filter(Boolean));
+          for (const f of files) {
+            if (!f.trashed && f.parentId === destination.folderId && !sourceIds.has(f.id)) {
+              existingLower.set(f.name.toLowerCase(), f.kind === 'folder');
+            }
+          }
+        } else if (destination.kind === 'desktop-path') {
+          const listing = await listDesktopDirectory(destination.dirPath).catch(() => null);
+          for (const ent of listing?.items || []) {
+            existingLower.set(ent.name.toLowerCase(), Boolean(ent.isDirectory));
+          }
+        } else if (destination.kind === 'android-path' && isNativeAndroidDevice()) {
+          const listing = await listMobileDirectoryContents({
+            dirPath: destination.dirPath,
+          }).catch(() => null);
+          for (const d of listing?.directories || []) {
+            existingLower.set(d.name.toLowerCase(), true);
+          }
+          for (const f of listing?.files || []) {
+            existingLower.set(f.name.toLowerCase(), false);
+          }
+        } else if (destination.kind === 'lan-server') {
+          const listing = await browseWifiLanShare(
+            destination.connection.host,
+            destination.connection.port || 8765,
+            destination.subPath,
+            destination.connection.username,
+            destination.connection.password,
+            destination.connection.anonymous
+          ).catch(() => null);
+          for (const ent of listing || []) {
+            existingLower.set(ent.name.toLowerCase(), Boolean(ent.isDirectory));
+          }
+        } else if (destination.kind === 'cloud-account') {
+          const listing = await listCloudFolder(
+            destination.account,
+            destination.folderPathOrId,
+            handleCloudAccountRefreshRef.current
+          ).catch(() => null);
+          for (const ent of listing || []) {
+            existingLower.set(ent.name.toLowerCase(), Boolean(ent.isDirectory));
+          }
+        }
+      } catch {
+        return { resolution: 'proceed', conflictNames: new Set() };
+      }
+
+      if (existingLower.size === 0) return { resolution: 'proceed', conflictNames: new Set() };
+
+      const conflicts: TransferConflictItem[] = [];
+      const seen = new Set<string>();
+      for (const item of items) {
+        const lower = item.name.toLowerCase();
+        if (!existingLower.has(lower) || seen.has(lower)) continue;
+
+        // Ignore moving an item into its exact same directory on disk
+        if (
+          mode === 'move' &&
+          item.sourcePath &&
+          (destination.kind === 'desktop-path' || destination.kind === 'android-path')
+        ) {
+          const normSrcParent = item.sourcePath
+            .replace(/\\/g, '/')
+            .replace(/\/+$/, '')
+            .replace(/\/[^/]+$/, '')
+            .toLowerCase();
+          const normDest = destination.dirPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+          if (normSrcParent === normDest) continue;
+        }
+
+        seen.add(lower);
+        conflicts.push({
+          name: item.name,
+          isDirectory: item.isDirectory ?? existingLower.get(lower),
+        });
+      }
+
+      if (conflicts.length === 0) return { resolution: 'proceed', conflictNames: new Set() };
+
+      const resolution = await promptTransferConflict({
+        conflicts,
+        destinationLabel: destination.label,
+        mode,
+        totalCount: items.length,
+      });
+      return { resolution, conflictNames: seen };
+    },
+    [files, promptTransferConflict]
+  );
 
   // Mobile device sync, multi-selection & installed apps state
   const [storageStats, setStorageStats] = useState<DeviceStorageStats | null>(null);
@@ -1363,7 +1508,7 @@ export default function App() {
             }
             const rd = localStorage.getItem('pivot_ui_sort_dir_v1');
             if (rd === 'asc' || rd === 'desc') setSortDir(rd);
-            const rv = localStorage.getItem('pivot_ui_view_mode_v1');
+            const rv = localStorage.getItem('pivot_ui_view_mode_v2');
             if (rv === 'list' || rv === 'grid') setViewMode(rv);
           } catch {
             // Ignore
@@ -1457,7 +1602,7 @@ export default function App() {
     try {
       localStorage.setItem('pivot_ui_sort_field_v1', sortField);
       localStorage.setItem('pivot_ui_sort_dir_v1', sortDir);
-      localStorage.setItem('pivot_ui_view_mode_v1', viewMode);
+      localStorage.setItem('pivot_ui_view_mode_v2', viewMode);
       schedulePersistentBackup(1400);
     } catch {
       // Ignore storage error
@@ -2405,6 +2550,7 @@ export default function App() {
       prev && prev.id === updated.id ? updated : prev
     );
   }, []);
+  handleCloudAccountRefreshRef.current = handleCloudAccountRefresh;
 
   const handleOpenMoveModal = useCallback(
     (
@@ -2513,19 +2659,62 @@ export default function App() {
           ? destination.folderName
           : destination.kind === 'desktop-path'
           ? destination.driveLabel
-          : 'dossier Pivot';
+          : files.find((f) => f.id === destination.folderId)?.name || 'dossier Pivot';
+
+      const conflictCheck = await askConflictActionIfNeeded({
+        items: itemsSnapshot.map((it) => ({
+          name: it.name,
+          isDirectory: it.kind === 'folder',
+          id: it.id,
+          sourcePath:
+            it.devicePath ||
+            (it.id.startsWith('desktop-fs::') ? it.id.slice('desktop-fs::'.length) : undefined),
+        })),
+        destination:
+          destination.kind === 'lan-server'
+            ? {
+                kind: 'lan-server',
+                connection: destination.connection,
+                subPath: destination.subPath,
+                label: destLabel,
+              }
+            : destination.kind === 'cloud-account'
+            ? {
+                kind: 'cloud-account',
+                account: destination.account,
+                folderPathOrId: destination.folderPathOrId,
+                label: destLabel,
+              }
+            : destination.kind === 'android-path'
+            ? { kind: 'android-path', dirPath: destination.dirPath, label: destLabel }
+            : destination.kind === 'desktop-path'
+            ? { kind: 'desktop-path', dirPath: destination.dirPath, label: destLabel }
+            : { kind: 'pivot-folder', folderId: destination.folderId, label: destLabel },
+        mode: effectiveMode,
+      });
+      if (conflictCheck.resolution === 'cancel') return;
+      const resolvedConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+        conflictCheck.resolution === 'proceed' ? undefined : conflictCheck.resolution;
+      const filteredItemsSnapshot =
+        resolvedConflictAction === 'skip'
+          ? itemsSnapshot.filter((it) => !conflictCheck.conflictNames.has(it.name.toLowerCase()))
+          : itemsSnapshot;
+      if (filteredItemsSnapshot.length === 0) {
+        notify('Transfert annulé : tous les éléments existaient déjà.');
+        return;
+      }
 
       const transferTitle =
-        itemsSnapshot.length === 1
-          ? `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de « ${itemsSnapshot[0].name} »`
-          : `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de ${itemsSnapshot.length} éléments`;
+        filteredItemsSnapshot.length === 1
+          ? `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de « ${filteredItemsSnapshot[0].name} »`
+          : `${shouldDeleteSource ? 'Déplacement' : 'Copie'} de ${filteredItemsSnapshot.length} éléments`;
 
       clearSelection();
 
       const { taskId } = startBackgroundTransfer({
         title: transferTitle,
         destinationLabel: destLabel,
-        totalItems: Math.max(1, itemsSnapshot.length),
+        totalItems: Math.max(1, filteredItemsSnapshot.length),
         run: async (reporter) => {
           let movedCount = 0;
           let failedCount = 0;
@@ -2832,18 +3021,77 @@ export default function App() {
             destination.kind === 'lan-server' ||
             destination.kind === 'cloud-account'
           ) {
+            const resolveRemoteUploadName = async (
+              targetSubPathOrFolderId: string,
+              desiredName: string
+            ): Promise<string> => {
+              if (!resolvedConflictAction || resolvedConflictAction === 'skip') {
+                return desiredName;
+              }
+              const pickUniqueRemoteName = (existing: Set<string>, name: string): string => {
+                if (!existing.has(name.toLowerCase())) return name;
+                const dot = name.lastIndexOf('.');
+                const stem = dot > 0 ? name.slice(0, dot) : name;
+                const ext = dot > 0 ? name.slice(dot) : '';
+                for (let i = 1; i < 500; i += 1) {
+                  const candidate = `${stem} (${i})${ext}`;
+                  if (!existing.has(candidate.toLowerCase())) return candidate;
+                }
+                return `${stem}_${Date.now()}${ext}`;
+              };
+              if (destination.kind === 'lan-server') {
+                if (resolvedConflictAction !== 'keep-both') return desiredName;
+                const listing = await browseWifiLanShare(
+                  destination.connection.host,
+                  destination.connection.port || 8765,
+                  targetSubPathOrFolderId,
+                  destination.connection.username,
+                  destination.connection.password,
+                  destination.connection.anonymous
+                ).catch(() => []);
+                const existing = new Set(listing.map((ent) => ent.name.toLowerCase()));
+                return pickUniqueRemoteName(existing, desiredName);
+              }
+              const listing = await listCloudFolder(
+                destination.account,
+                targetSubPathOrFolderId,
+                handleCloudAccountRefresh
+              ).catch(() => []);
+              if (resolvedConflictAction === 'overwrite') {
+                const matching = listing.filter(
+                  (ent) => !ent.isDirectory && ent.name.toLowerCase() === desiredName.toLowerCase()
+                );
+                for (const existingItem of matching) {
+                  await deleteCloudRemoteItem(
+                    destination.account,
+                    existingItem,
+                    handleCloudAccountRefresh
+                  ).catch(() => {});
+                }
+                return desiredName;
+              }
+              const existing = new Set(listing.map((ent) => ent.name.toLowerCase()));
+              return pickUniqueRemoteName(existing, desiredName);
+            };
+
             const uploadSingleFileToServerOrCloud = async (
               item: FileEntry,
               targetSubPathOrFolderId: string
             ): Promise<number> => {
-              reporter.setCurrentItem(item.name);
+              const targetFileName = await resolveRemoteUploadName(
+                targetSubPathOrFolderId,
+                item.name
+              );
+              const uploadItem =
+                targetFileName === item.name ? item : { ...item, name: targetFileName };
+              reporter.setCurrentItem(targetFileName);
               if (item.id.startsWith('desktop-fs::')) {
                 const desktopPath =
                   item.devicePath || item.id.slice('desktop-fs::'.length);
                 let byteLen = item.size || 0;
                 if (destination.kind === 'lan-server') {
                   await transferDeviceEntryToServer({
-                    entry: { ...item, devicePath: desktopPath },
+                    entry: { ...uploadItem, devicePath: desktopPath },
                     connection: destination.connection,
                     subPath: targetSubPathOrFolderId,
                   });
@@ -2853,7 +3101,7 @@ export default function App() {
                   await uploadCloudFile(
                     destination.account,
                     targetSubPathOrFolderId,
-                    item.name,
+                    targetFileName,
                     bytes,
                     item.mimeType || 'application/octet-stream',
                     handleCloudAccountRefresh
@@ -2869,7 +3117,7 @@ export default function App() {
                 let byteLen = item.size || 0;
                 if (destination.kind === 'lan-server') {
                   await transferDeviceEntryToServer({
-                    entry: item,
+                    entry: uploadItem,
                     connection: destination.connection,
                     subPath: targetSubPathOrFolderId,
                   });
@@ -2882,7 +3130,7 @@ export default function App() {
                   await uploadCloudFile(
                     destination.account,
                     targetSubPathOrFolderId,
-                    item.name,
+                    targetFileName,
                     bytes,
                     item.mimeType || 'application/octet-stream',
                     handleCloudAccountRefresh
@@ -2904,7 +3152,7 @@ export default function App() {
               let byteLen = item.size || 0;
               if (destination.kind === 'lan-server') {
                 await transferDeviceEntryToServer({
-                  entry: item,
+                  entry: uploadItem,
                   connection: destination.connection,
                   subPath: targetSubPathOrFolderId,
                 });
@@ -2928,7 +3176,7 @@ export default function App() {
                 await uploadCloudFile(
                   destination.account,
                   targetSubPathOrFolderId,
-                  item.name,
+                  targetFileName,
                   bytes,
                   item.mimeType || 'application/octet-stream',
                   handleCloudAccountRefresh
@@ -3124,7 +3372,7 @@ export default function App() {
               reporter.advance({ items: 1, bytes: 0, currentItemName: item.name });
             };
 
-            for (const item of itemsSnapshot) {
+            for (const item of filteredItemsSnapshot) {
               try {
                 const initialTarget =
                   destination.kind === 'lan-server'
@@ -3172,7 +3420,8 @@ export default function App() {
                 const res = await copyEntriesToDestination(
                   standardIds,
                   destination,
-                  handleEntryProgress
+                  handleEntryProgress,
+                  resolvedConflictAction
                 );
                 movedCount += res.copiedCount;
                 failedCount += res.failedCount;
@@ -3183,7 +3432,8 @@ export default function App() {
                 const res = await moveEntriesToDestination(
                   standardIds,
                   destination,
-                  handleEntryProgress
+                  handleEntryProgress,
+                  resolvedConflictAction
                 );
                 movedCount += res.movedCount;
                 failedCount += res.failedCount;
@@ -3193,7 +3443,7 @@ export default function App() {
               }
             }
 
-            const desktopFsItems = itemsSnapshot.filter((i) =>
+            const desktopFsItems = filteredItemsSnapshot.filter((i) =>
               i.id.startsWith('desktop-fs::')
             );
             if (desktopFsItems.length > 0 && destination.kind === 'desktop-path') {
@@ -3204,8 +3454,8 @@ export default function App() {
                 );
                 const res =
                   effectiveMode === 'copy'
-                    ? await copyDesktopPaths(fromPaths, destination.dirPath)
-                    : await moveDesktopPaths(fromPaths, destination.dirPath);
+                    ? await copyDesktopPaths(fromPaths, destination.dirPath, resolvedConflictAction)
+                    : await moveDesktopPaths(fromPaths, destination.dirPath, resolvedConflictAction);
                 movedCount += res.processedCount;
                 failedCount += res.skippedCount;
                 if (res.errors.length > 0 && !lastErrorMessage) {
@@ -3250,7 +3500,7 @@ export default function App() {
               }
             }
 
-            const mobileFsItems = itemsSnapshot.filter(
+            const mobileFsItems = filteredItemsSnapshot.filter(
               (i) => i.id.startsWith('mobile-fs::') || i.id.startsWith('mobile-dir::')
             );
             for (const item of mobileFsItems) {
@@ -3273,6 +3523,7 @@ export default function App() {
                     name: item.name,
                     mode: effectiveMode,
                     isDirectory: item.kind === 'folder',
+                    conflictAction: resolvedConflictAction,
                     onProgress: ({ items, bytes, currentName }) => {
                       const incItems = items ?? 1;
                       const incBytes = bytes ?? 0;
@@ -3421,6 +3672,7 @@ export default function App() {
       return taskId;
     },
     [
+      askConflictActionIfNeeded,
       clearSelection,
       desktopDriveState,
       files,
@@ -5024,6 +5276,27 @@ export default function App() {
           notify('Sélectionnez un fichier mobile ou Pivot pour coller ici.');
           return;
         }
+        const mobileConflictCheck = await askConflictActionIfNeeded({
+          items: mobileEntries.map((entry) => ({
+            name: entry.name,
+            isDirectory: entry.kind === 'folder',
+            id: entry.id,
+            sourcePath: entry.devicePath,
+          })),
+          destination: {
+            kind: 'android-path',
+            dirPath: mobileTargetDir,
+            label: targetFolderName,
+          },
+          mode: isCut ? 'move' : 'copy',
+        });
+        if (mobileConflictCheck.resolution === 'cancel') return;
+        const mobileConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+          mobileConflictCheck.resolution === 'proceed'
+            ? undefined
+            : mobileConflictCheck.resolution;
+        if (isCut) setClipboardState(null);
+
         const activeMobileSnap = mobileFolderState;
         startBackgroundTransfer({
           title:
@@ -5037,6 +5310,13 @@ export default function App() {
             let needsAllFiles = false;
             let lastErr: string | null = null;
             for (const entry of mobileEntries) {
+              if (
+                mobileConflictAction === 'skip' &&
+                mobileConflictCheck.conflictNames.has(entry.name.toLowerCase())
+              ) {
+                reporter.advance({ items: 1, bytes: 0, currentItemName: entry.name });
+                continue;
+              }
               if (
                 entry.kind === 'folder' &&
                 isMobilePathSelfOrDescendant(entry.devicePath, mobileTargetDir)
@@ -5068,6 +5348,7 @@ export default function App() {
                   name: entry.name,
                   mode: isCut ? 'move' : 'copy',
                   isDirectory: entry.kind === 'folder',
+                  conflictAction: mobileConflictAction,
                 });
                 if (res.ok) {
                   processed += 1;
@@ -5084,8 +5365,8 @@ export default function App() {
                   mode: isCut ? 'move' : 'copy',
                 };
                 const res = isCut
-                  ? await moveEntriesToDestination([entry.id], dest)
-                  : await copyEntriesToDestination([entry.id], dest);
+                  ? await moveEntriesToDestination([entry.id], dest, undefined, mobileConflictAction)
+                  : await copyEntriesToDestination([entry.id], dest, undefined, mobileConflictAction);
                 processed += isCut
                   ? (res as { movedCount: number }).movedCount
                   : (res as { copiedCount: number }).copiedCount;
@@ -5211,14 +5492,38 @@ export default function App() {
               }
               reporter.setTotals(Math.max(1, totalItems), totalBytes);
 
+              const desktopConflictCheck = await askConflictActionIfNeeded({
+                items: validPaths.map((p) => {
+                  const meta = clipSnapshot.items.find((it) => it.path === p);
+                  return {
+                    name: p.split(/[\\/]+/).filter(Boolean).pop() || p,
+                    isDirectory: meta?.isDirectory,
+                    sourcePath: p,
+                  };
+                }),
+                destination: {
+                  kind: 'desktop-path',
+                  dirPath: desktopTargetDir,
+                  label: destLabel,
+                },
+                mode: isCut ? 'move' : 'copy',
+              });
+              if (desktopConflictCheck.resolution === 'cancel') {
+                return 'Transfert annulé.';
+              }
+              const desktopConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+                desktopConflictCheck.resolution === 'proceed'
+                  ? undefined
+                  : desktopConflictCheck.resolution;
+
               let processed = 0;
               const errors: string[] = [];
               for (const p of validPaths) {
                 const name = p.split(/[\\/]+/).filter(Boolean).pop() || p;
                 reporter.setCurrentItem(name);
                 const res = isCut
-                  ? await moveDesktopPaths([p], desktopTargetDir)
-                  : await copyDesktopPaths([p], desktopTargetDir);
+                  ? await moveDesktopPaths([p], desktopTargetDir, desktopConflictAction)
+                  : await copyDesktopPaths([p], desktopTargetDir, desktopConflictAction);
                 processed += res.processedCount;
                 if (res.errors.length > 0) errors.push(...res.errors);
                 const c = counts.get(p) ?? { items: 1, bytes: 0 };
@@ -5238,6 +5543,28 @@ export default function App() {
               return summary;
             } else {
               const ids = clipSnapshot.entries.map((e) => e.id);
+              const desktopConflictCheck = await askConflictActionIfNeeded({
+                items: clipSnapshot.entries.map((e) => ({
+                  name: e.name,
+                  isDirectory: e.kind === 'folder',
+                  id: e.id,
+                  sourcePath: e.devicePath,
+                })),
+                destination: {
+                  kind: 'desktop-path',
+                  dirPath: desktopTargetDir,
+                  label: destLabel,
+                },
+                mode: isCut ? 'move' : 'copy',
+              });
+              if (desktopConflictCheck.resolution === 'cancel') {
+                return 'Transfert annulé.';
+              }
+              const desktopConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+                desktopConflictCheck.resolution === 'proceed'
+                  ? undefined
+                  : desktopConflictCheck.resolution;
+
               const dest: MoveDestination = {
                 kind: 'desktop-path',
                 dirPath: desktopTargetDir,
@@ -5248,8 +5575,8 @@ export default function App() {
               for (const entry of clipSnapshot.entries) {
                 reporter.setCurrentItem(entry.name);
                 const res = isCut
-                  ? await moveEntriesToDestination([entry.id], dest)
-                  : await copyEntriesToDestination([entry.id], dest);
+                  ? await moveEntriesToDestination([entry.id], dest, undefined, desktopConflictAction)
+                  : await copyEntriesToDestination([entry.id], dest, undefined, desktopConflictAction);
                 processed += isCut
                   ? (res as { movedCount: number }).movedCount
                   : (res as { copiedCount: number }).copiedCount;
@@ -5316,6 +5643,27 @@ export default function App() {
               if (validEntries.length === 0) {
                 throw new Error('Impossible de coller un dossier dans lui-même.');
               }
+              const pivotConflictCheck = await askConflictActionIfNeeded({
+                items: validEntries.map((entry) => ({
+                  name: entry.name,
+                  isDirectory: entry.kind === 'folder',
+                  id: entry.id,
+                })),
+                destination: {
+                  kind: 'pivot-folder',
+                  folderId: pivotTargetFolderId,
+                  label: targetFolderName,
+                },
+                mode: isCut ? 'move' : 'copy',
+              });
+              if (pivotConflictCheck.resolution === 'cancel') {
+                return 'Transfert annulé.';
+              }
+              const pivotConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+                pivotConflictCheck.resolution === 'proceed'
+                  ? undefined
+                  : pivotConflictCheck.resolution;
+
               const dest: MoveDestination = {
                 kind: 'pivot-folder',
                 folderId: pivotTargetFolderId,
@@ -5325,8 +5673,8 @@ export default function App() {
               for (const entry of validEntries) {
                 reporter.setCurrentItem(entry.name);
                 const res = isCut
-                  ? await moveEntriesToDestination([entry.id], dest)
-                  : await copyEntriesToDestination([entry.id], dest);
+                  ? await moveEntriesToDestination([entry.id], dest, undefined, pivotConflictAction)
+                  : await copyEntriesToDestination([entry.id], dest, undefined, pivotConflictAction);
                 processed += isCut
                   ? (res as { movedCount: number }).movedCount
                   : (res as { copiedCount: number }).copiedCount;
@@ -5392,6 +5740,7 @@ export default function App() {
       }
     },
     [
+      askConflictActionIfNeeded,
       browseView,
       clipboardState,
       desktopDriveState,
@@ -5514,6 +5863,26 @@ export default function App() {
             } »`
           : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${validPaths.length} éléments`;
 
+      const dropConflictCheck = await askConflictActionIfNeeded({
+        items: validPaths.map((p) => {
+          const meta = itemsSnapshot.find((i) => i.path === p);
+          return {
+            name: p.split(/[\\/]+/).filter(Boolean).pop() || p,
+            isDirectory: meta?.isDirectory,
+            sourcePath: p,
+          };
+        }),
+        destination: {
+          kind: 'desktop-path',
+          dirPath: targetDirPath,
+          label: destLabel,
+        },
+        mode: copyInsteadOfMove ? 'copy' : 'move',
+      });
+      if (dropConflictCheck.resolution === 'cancel') return;
+      const dropConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+        dropConflictCheck.resolution === 'proceed' ? undefined : dropConflictCheck.resolution;
+
       startBackgroundTransfer({
         title,
         destinationLabel: destLabel,
@@ -5556,8 +5925,8 @@ export default function App() {
             const name = p.split(/[\\/]+/).filter(Boolean).pop() || p;
             reporter.setCurrentItem(name);
             const res = copyInsteadOfMove
-              ? await copyDesktopPaths([p], targetDirPath)
-              : await moveDesktopPaths([p], targetDirPath);
+              ? await copyDesktopPaths([p], targetDirPath, dropConflictAction)
+              : await moveDesktopPaths([p], targetDirPath, dropConflictAction);
             processed += res.processedCount;
             if (res.errors.length > 0) errors.push(...res.errors);
             const c = counts.get(p) ?? { items: 1, bytes: 0 };
@@ -5579,6 +5948,7 @@ export default function App() {
       });
     },
     [
+      askConflictActionIfNeeded,
       clearSelection,
       desktopDriveState,
       dragPayload,
@@ -5611,6 +5981,24 @@ export default function App() {
       );
       if (validEntries.length === 0) return;
 
+      const mobileDropConflict = await askConflictActionIfNeeded({
+        items: validEntries.map((entry) => ({
+          name: entry.name,
+          isDirectory: entry.kind === 'folder',
+          id: entry.id,
+          sourcePath: entry.devicePath,
+        })),
+        destination: {
+          kind: 'android-path',
+          dirPath: targetDirPath,
+          label: targetFolderName,
+        },
+        mode: copyInsteadOfMove ? 'copy' : 'move',
+      });
+      if (mobileDropConflict.resolution === 'cancel') return;
+      const mobileDropConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+        mobileDropConflict.resolution === 'proceed' ? undefined : mobileDropConflict.resolution;
+
       const activeMobileSnap = mobileFolderState;
       clearSelection();
       startBackgroundTransfer({
@@ -5625,6 +6013,13 @@ export default function App() {
           let needsAllFiles = false;
           let lastErr: string | null = null;
           for (const entry of validEntries) {
+            if (
+              mobileDropConflictAction === 'skip' &&
+              mobileDropConflict.conflictNames.has(entry.name.toLowerCase())
+            ) {
+              reporter.advance({ items: 1, bytes: 0, currentItemName: entry.name });
+              continue;
+            }
             reporter.setCurrentItem(entry.name);
             const res = await transferMobilePath({
               sourcePath: entry.devicePath,
@@ -5639,6 +6034,7 @@ export default function App() {
               name: entry.name,
               mode: copyInsteadOfMove ? 'copy' : 'move',
               isDirectory: entry.kind === 'folder',
+              conflictAction: mobileDropConflictAction,
             });
             if (res.ok) {
               processed += 1;
@@ -5679,6 +6075,7 @@ export default function App() {
       });
     },
     [
+      askConflictActionIfNeeded,
       clearSelection,
       dragPayload,
       isMobilePathSelfOrDescendant,
@@ -5802,6 +6199,22 @@ export default function App() {
             } »`
           : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${ids.length} éléments`;
 
+      const pivotDropConflict = await askConflictActionIfNeeded({
+        items: ids
+          .map((id) => filesSnapshot.find((f) => f.id === id))
+          .filter((f): f is FileEntry => Boolean(f))
+          .map((f) => ({ name: f.name, isDirectory: f.kind === 'folder', id: f.id })),
+        destination: {
+          kind: 'pivot-folder',
+          folderId: targetFolderId,
+          label: targetName,
+        },
+        mode: copyInsteadOfMove ? 'copy' : 'move',
+      });
+      if (pivotDropConflict.resolution === 'cancel') return;
+      const pivotDropConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+        pivotDropConflict.resolution === 'proceed' ? undefined : pivotDropConflict.resolution;
+
       startBackgroundTransfer({
         title,
         destinationLabel: targetName,
@@ -5845,8 +6258,8 @@ export default function App() {
             const name = entry?.name || 'élément';
             reporter.setCurrentItem(name);
             const res = copyInsteadOfMove
-              ? await copyEntriesToDestination([id], dest)
-              : await moveEntriesToDestination([id], dest);
+              ? await copyEntriesToDestination([id], dest, undefined, pivotDropConflictAction)
+              : await moveEntriesToDestination([id], dest, undefined, pivotDropConflictAction);
             count += copyInsteadOfMove
               ? (res as { copiedCount: number }).copiedCount
               : (res as { movedCount: number }).movedCount;
@@ -5864,6 +6277,7 @@ export default function App() {
       });
     },
     [
+      askConflictActionIfNeeded,
       clearSelection,
       dragPayload,
       files,
@@ -5899,6 +6313,29 @@ export default function App() {
             } »`
           : `${copyInsteadOfMove ? 'Copie' : 'Déplacement'} de ${ids.length} éléments`;
 
+      const pivotToDesktopConflict = await askConflictActionIfNeeded({
+        items: ids
+          .map((id) => byId.get(id))
+          .filter((f): f is FileEntry => Boolean(f))
+          .map((f) => ({
+            name: f.name,
+            isDirectory: f.kind === 'folder',
+            id: f.id,
+            sourcePath: f.devicePath,
+          })),
+        destination: {
+          kind: 'desktop-path',
+          dirPath: targetDirPath,
+          label: destLabel,
+        },
+        mode: copyInsteadOfMove ? 'copy' : 'move',
+      });
+      if (pivotToDesktopConflict.resolution === 'cancel') return;
+      const pivotToDesktopConflictAction: 'overwrite' | 'keep-both' | 'skip' | undefined =
+        pivotToDesktopConflict.resolution === 'proceed'
+          ? undefined
+          : pivotToDesktopConflict.resolution;
+
       startBackgroundTransfer({
         title,
         destinationLabel: destLabel,
@@ -5916,8 +6353,8 @@ export default function App() {
             const name = entry?.name || 'élément';
             reporter.setCurrentItem(name);
             const res = copyInsteadOfMove
-              ? await copyEntriesToDestination([id], dest)
-              : await moveEntriesToDestination([id], dest);
+              ? await copyEntriesToDestination([id], dest, undefined, pivotToDesktopConflictAction)
+              : await moveEntriesToDestination([id], dest, undefined, pivotToDesktopConflictAction);
             processed += copyInsteadOfMove
               ? (res as { copiedCount: number }).copiedCount
               : (res as { movedCount: number }).movedCount;
@@ -5936,7 +6373,7 @@ export default function App() {
         },
       });
     },
-    [clearSelection, dragPayload, files, notify, refreshData]
+    [askConflictActionIfNeeded, clearSelection, dragPayload, files, notify, refreshData]
   );
 
   // Global external OS file/folder drag tracking + native outbound drag cleanup + prevent unintended drop navigation
@@ -14575,6 +15012,11 @@ export default function App() {
           })()}
         </div>
       )}
+
+      <TransferConflictModal
+        request={transferConflictRequest}
+        onResolve={resolveTransferConflict}
+      />
 
       <TransferProgressOverlay />
 

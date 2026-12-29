@@ -154,7 +154,7 @@ export const BatchAudioMetadataEditor: React.FC<BatchAudioMetadataEditorProps> =
   const touchedCount = BATCH_EDITABLE_FIELDS.filter(
     (key) => fields[key].touched || fields[key].cleared
   ).length;
-  const canApply = tracks.length > 0 && touchedCount > 0 && !isLoading && !isSaving;
+  const canApply = tracks.length > 0 && touchedCount > 0 && !isSaving;
 
   const progressPct = savingProgress
     ? Math.round((savingProgress.done / Math.max(1, savingProgress.total)) * 100)
@@ -333,7 +333,7 @@ export const BatchAudioMetadataEditor: React.FC<BatchAudioMetadataEditorProps> =
                   {!state.cleared && (state.value || state.mixed) && (
                     <button
                       type="button"
-                      disabled={isSaving || isLoading}
+                      disabled={isSaving}
                       onClick={() => onFieldClear(key)}
                       className="text-[11px] font-medium text-rose-600 hover:text-rose-800 inline-flex items-center gap-1 disabled:opacity-50"
                       title={`Effacer « ${label} » sur toutes les pistes sélectionnées`}
@@ -349,7 +349,7 @@ export const BatchAudioMetadataEditor: React.FC<BatchAudioMetadataEditorProps> =
                 <input
                   type="text"
                   inputMode={inputMode}
-                  disabled={isLoading || isSaving}
+                  disabled={isSaving}
                   value={displayValue}
                   onChange={(e) => onFieldChange(key, e.target.value)}
                   placeholder={effectivePlaceholder}

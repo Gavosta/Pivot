@@ -13,7 +13,7 @@ const DB_NAME = 'pivot_explorateur_db';
 const DB_VERSION = 2;
 const CLOUD_ACCOUNTS_KEY = 'pivot_cloud_accounts_v1';
 const PREF_KEYS = [
-  'pivot_ui_view_mode_v1',
+  'pivot_ui_view_mode_v2',
   'pivot_ui_sort_field_v1',
   'pivot_ui_sort_dir_v1',
   'pivot_desktop_last_path_v1',

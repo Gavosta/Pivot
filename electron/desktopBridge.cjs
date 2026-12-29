@@ -4585,7 +4585,7 @@ async function copyDesktopRecursive(srcPath, destPath) {
   await fs.promises.copyFile(srcPath, destPath);
 }
 
-async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
+async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode, conflictAction = 'keep-both' }) {
   const list = Array.isArray(fromPaths) ? fromPaths.filter(Boolean) : [];
   if (list.length === 0 || !toDirPath) {
     throw new Error('Chemins source et dossier de destination requis.');
@@ -4652,7 +4652,16 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
         if (!expRes?.exported || !expRes?.localPath) {
           throw new Error(`Impossible de lire « ${meta.name} » depuis le mobile USB.`);
         }
-        const uniqueName = await resolveUniqueMtpTargetName(destDir, meta.name, meta.isDirectory);
+        let uniqueName = meta.name;
+        if (conflictAction === 'skip') {
+          const candidate = await resolveUniqueMtpTargetName(destDir, meta.name, meta.isDirectory);
+          if (candidate !== meta.name) {
+            skippedCount += 1;
+            continue;
+          }
+        } else if (conflictAction !== 'overwrite') {
+          uniqueName = await resolveUniqueMtpTargetName(destDir, meta.name, meta.isDirectory);
+        }
         let uploadSrc = expRes.localPath;
         if (uniqueName !== meta.name) {
           const renamedLocal = path.join(tempStageDir, uniqueName);
@@ -4664,7 +4673,7 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
             action: 'import',
             segments: parseMtpPath(destDir).decoded,
             localSrcPath: uploadSrc,
-            overwrite: false,
+            overwrite: conflictAction === 'overwrite',
           },
           180000
         );
@@ -4697,7 +4706,20 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
         if (!expRes?.exported || !expRes?.localPath) {
           throw new Error(`Impossible de copier « ${meta.name} » depuis le mobile USB.`);
         }
-        const targetLocal = await resolveUniqueDesktopTarget(destDir, meta.name, meta.isDirectory);
+        const directLocal = path.join(destDir, meta.name);
+        let targetLocal = directLocal;
+        if (fs.existsSync(directLocal)) {
+          if (conflictAction === 'skip') {
+            skippedCount += 1;
+            continue;
+          }
+          if (conflictAction === 'overwrite') {
+            await fs.promises.rm(directLocal, { recursive: true, force: true });
+            targetLocal = directLocal;
+          } else {
+            targetLocal = await resolveUniqueDesktopTarget(destDir, meta.name, meta.isDirectory);
+          }
+        }
         try {
           await fs.promises.rename(expRes.localPath, targetLocal);
         } catch {
@@ -4718,7 +4740,16 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
         const st = await fs.promises.stat(srcPath);
         const isDir = st.isDirectory();
         const baseName = path.basename(srcPath);
-        const uniqueName = await resolveUniqueMtpTargetName(destDir, baseName, isDir);
+        let uniqueName = baseName;
+        if (conflictAction === 'skip') {
+          const candidate = await resolveUniqueMtpTargetName(destDir, baseName, isDir);
+          if (candidate !== baseName) {
+            skippedCount += 1;
+            continue;
+          }
+        } else if (conflictAction !== 'overwrite') {
+          uniqueName = await resolveUniqueMtpTargetName(destDir, baseName, isDir);
+        }
         let importLocal = srcPath;
         if (uniqueName !== baseName) {
           tempStageDir = path.join(
@@ -4735,7 +4766,7 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
             action: 'import',
             segments: parseMtpPath(destDir).decoded,
             localSrcPath: importLocal,
-            overwrite: false,
+            overwrite: conflictAction === 'overwrite',
           },
           180000
         );
@@ -4773,11 +4804,30 @@ async function copyOrMoveDesktopPaths({ fromPaths, toDirPath, mode }) {
         continue;
       }
 
-      const targetPath = await resolveUniqueDesktopTarget(
-        destDir,
-        path.basename(srcPath),
-        isDir
-      );
+      const directTarget = path.join(destDir, path.basename(srcPath));
+      const sameExactPath =
+        normalizeDesktopComparePath(srcPath) === normalizeDesktopComparePath(directTarget);
+      if (sameExactPath && isMove) {
+        processedCount += 1;
+        continue;
+      }
+      let targetPath = directTarget;
+      if (fs.existsSync(directTarget)) {
+        if (conflictAction === 'skip' && !sameExactPath) {
+          skippedCount += 1;
+          continue;
+        }
+        if (conflictAction === 'overwrite' && !sameExactPath) {
+          await fs.promises.rm(directTarget, { recursive: true, force: true });
+          targetPath = directTarget;
+        } else {
+          targetPath = await resolveUniqueDesktopTarget(
+            destDir,
+            path.basename(srcPath),
+            isDir
+          );
+        }
+      }
 
       if (isMove) {
         let renamed = false;
@@ -7009,6 +7059,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         fromPaths: payload.fromPaths,
         toDirPath: payload.toDirPath,
         mode: 'copy',
+        conflictAction: payload.conflictAction,
       });
       invalidateDesktopLibraryCache();
       sendJson(res, 200, result);
@@ -7027,6 +7078,7 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
         fromPaths: payload.fromPaths,
         toDirPath: payload.toDirPath,
         mode: 'move',
+        conflictAction: payload.conflictAction,
       });
       if (result && result.processedCount > 0 && result.skippedCount === 0) {
         removePathsFromWinSharedIndex(payload.fromPaths, true);

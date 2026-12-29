@@ -666,7 +666,7 @@ export const WifiLanBrowserModal: React.FC<WifiLanBrowserModalProps> = ({
   const [warningNote, setWarningNote] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [downloadingName, setDownloadingName] = useState<string | null>(null);
-  const [browserViewMode, setBrowserViewMode] = useState<'grid' | 'list'>('grid');
+  const [browserViewMode, setBrowserViewMode] = useState<'grid' | 'list'>('list');
   const [searchQuery, setSearchQuery] = useState('');
   const [remoteFolderSizes, setRemoteFolderSizes] = useState<
     Record<string, { bytes: number; unknownFiles: number; error?: string }>

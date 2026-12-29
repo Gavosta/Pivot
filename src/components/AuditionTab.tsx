@@ -97,7 +97,7 @@ import {
   formatTimecode,
   insertBufferAt,
   listServerAudioFiles,
-  measurePeakAmplitude,
+  measurePeakAmplitudeFast,
   normalizeBuffer,
   probeAudioBytesOnServer,
   replaceFileExtension,
@@ -679,13 +679,42 @@ export function AuditionTab({
   const playStartOffsetSecRef = useRef(0);
   const playLoopEndSecRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
+  const playheadRef = useRef(0);
+  const mainPlayheadRef = useRef<HTMLDivElement | null>(null);
+  const overviewPlayheadRef = useRef<HTMLDivElement | null>(null);
+  const timecodeElRef = useRef<HTMLDivElement | null>(null);
+  const sessionRef = useRef<ActiveSession | null>(null);
+  const mainCanvasRectRef = useRef<DOMRect | null>(null);
+  const overviewCanvasRectRef = useRef<DOMRect | null>(null);
+  const mainCanvasSizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 0, h: 0, dpr: 1 });
+  const overviewCanvasSizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 0, h: 0, dpr: 1 });
+  const mainPeaksCacheRef = useRef<{
+    buffer: AudioBuffer | null;
+    start: number;
+    end: number;
+    plotW: number;
+    lanes: Array<{ min: Float32Array; max: Float32Array }>;
+  }>({ buffer: null, start: -1, end: -1, plotW: -1, lanes: [] });
+  const overviewPeaksCacheRef = useRef<{
+    buffer: AudioBuffer | null;
+    width: number;
+    lanes: Array<{ min: Float32Array; max: Float32Array }>;
+  }>({ buffer: null, width: -1, lanes: [] });
+  const gestureRafRef = useRef<number | null>(null);
+  const viewCommitTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     active: boolean;
     anchorSec: number;
     moved: boolean;
-  }>({ active: false, anchorSec: 0, moved: false });
+    panStartX: number;
+    panInitStart: number;
+    panInitEnd: number;
+  }>({ active: false, anchorSec: 0, moved: false, panStartX: 0, panInitStart: 0, panInitEnd: 0 });
   const viewRangeRef = useRef({ start: 0, end: 1, duration: 0 });
   const pinchStateRef = useRef<{ dist: number; midX: number } | null>(null);
+
+  sessionRef.current = session;
+  playheadRef.current = playheadRef.current || 0;
 
   useEffect(() => {
     viewRangeRef.current = {
@@ -958,6 +987,63 @@ export function AuditionTab({
     return 1;
   }, []);
 
+  const updatePlayheadVisuals = useCallback((nextSec?: number) => {
+    const activeSession = sessionRef.current;
+    const dur = activeSession ? Math.max(0.01, activeSession.buffer.duration) : 0;
+    const sec =
+      nextSec !== undefined
+        ? Math.max(0, dur > 0 ? Math.min(dur, nextSec) : nextSec)
+        : playheadRef.current;
+    playheadRef.current = sec;
+
+    if (timecodeElRef.current) {
+      timecodeElRef.current.textContent = formatTimecode(sec);
+    }
+
+    const mainEl = mainPlayheadRef.current;
+    const mainCanvas = mainCanvasRef.current;
+    if (mainEl && mainCanvas && activeSession) {
+      const { start, end } = viewRangeRef.current;
+      const span = Math.max(0.01, end - start);
+      const w = mainCanvasSizeRef.current.w || mainCanvas.clientWidth;
+      if (w > 0 && sec >= start - 0.0001 && sec <= end + 0.0001) {
+        const plotW = Math.max(40, w - 40);
+        const px = Math.max(0, Math.min(plotW, ((sec - start) / span) * plotW));
+        mainEl.style.transform = `translate3d(${px}px, 0, 0)`;
+        mainEl.style.opacity = '1';
+      } else {
+        mainEl.style.opacity = '0';
+      }
+    } else if (mainEl) {
+      mainEl.style.opacity = '0';
+    }
+
+    const ovEl = overviewPlayheadRef.current;
+    const ovCanvas = overviewCanvasRef.current;
+    if (ovEl && ovCanvas && activeSession && dur > 0) {
+      const w = overviewCanvasSizeRef.current.w || ovCanvas.clientWidth;
+      if (w > 0) {
+        const ovX = Math.max(1, Math.min(w - 1, (sec / dur) * w));
+        ovEl.style.transform = `translate3d(${ovX}px, 0, 0)`;
+        ovEl.style.opacity = '1';
+      } else {
+        ovEl.style.opacity = '0';
+      }
+    } else if (ovEl) {
+      ovEl.style.opacity = '0';
+    }
+  }, []);
+
+  const setPlayhead = useCallback(
+    (sec: number, syncReact = true) => {
+      updatePlayheadVisuals(sec);
+      if (syncReact) {
+        setPlayheadSec(playheadRef.current);
+      }
+    },
+    [updatePlayheadVisuals]
+  );
+
   // Stop Web Audio playback cleanly
   const stopPlaybackNode = useCallback((resetText = true) => {
     if (rafRef.current !== null) {
@@ -979,12 +1065,21 @@ export function AuditionTab({
       }
       sourceNodeRef.current = null;
     }
+    setPlayheadSec(playheadRef.current);
     setIsPlaying(false);
     if (resetText) setStatusText('Arrêté');
   }, []);
 
   useEffect(() => {
     return () => {
+      if (gestureRafRef.current !== null) {
+        cancelAnimationFrame(gestureRafRef.current);
+        gestureRafRef.current = null;
+      }
+      if (viewCommitTimerRef.current !== null) {
+        window.clearTimeout(viewCommitTimerRef.current);
+        viewCommitTimerRef.current = null;
+      }
       stopPlaybackNode(false);
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
@@ -998,7 +1093,7 @@ export function AuditionTab({
     if (gainNodeRef.current && audioCtxRef.current) {
       const ctx = audioCtxRef.current;
       const src = sourceNodeRef.current;
-      let activeTime = playheadSec;
+      let activeTime = playheadRef.current;
       if (src) {
         const elapsed = Math.max(0, ctx.currentTime - playStartCtxTimeRef.current);
         activeTime = playStartOffsetSecRef.current + elapsed;
@@ -1080,11 +1175,12 @@ export function AuditionTab({
       src.onended = () => {
         if (sourceNodeRef.current === src) {
           stopPlaybackNode(true);
-          setPlayheadSec(buf.duration);
+          setPlayhead(buf.duration);
         }
       };
 
       src.start(0, safeOffset);
+      updatePlayheadVisuals(safeOffset);
       setIsPlaying(true);
       setStatusText('Lecture');
 
@@ -1102,20 +1198,35 @@ export function AuditionTab({
             current = lStart + ((current - lStart) % span);
           }
         } else if (current >= buf.duration) {
-          setPlayheadSec(buf.duration);
+          updatePlayheadVisuals(buf.duration);
           stopPlaybackNode(true);
           return;
         }
         if (gainNodeRef.current) {
           const targetGain = getScopedGainLinear(current);
-          gainNodeRef.current.gain.setTargetAtTime(targetGain, audioCtxRef.current.currentTime, 0.008);
+          gainNodeRef.current.gain.setTargetAtTime(
+            targetGain,
+            audioCtxRef.current.currentTime,
+            0.008
+          );
         }
-        setPlayheadSec(current);
+        // Direct GPU-composited playhead + DOM timecode update: ZERO React re-renders during playback!
+        updatePlayheadVisuals(current);
         rafRef.current = requestAnimationFrame(tick);
       };
       rafRef.current = requestAnimationFrame(tick);
     },
-    [session, stopPlaybackNode, getScopedGainLinear, muted, monitorVolume, loopEnabled, normalizedSel]
+    [
+      session,
+      stopPlaybackNode,
+      getScopedGainLinear,
+      muted,
+      monitorVolume,
+      loopEnabled,
+      normalizedSel,
+      setPlayhead,
+      updatePlayheadVisuals,
+    ]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -1125,20 +1236,21 @@ export function AuditionTab({
       setStatusText('En pause');
       return;
     }
+    const cur = playheadRef.current;
     const startAt =
-      normalizedSel && (playheadSec < normalizedSel.start || playheadSec >= normalizedSel.end)
+      normalizedSel && (cur < normalizedSel.start || cur >= normalizedSel.end)
         ? normalizedSel.start
-        : playheadSec >= session.buffer.duration - 0.05
+        : cur >= session.buffer.duration - 0.05
         ? 0
-        : playheadSec;
+        : cur;
     void startPlaybackFrom(startAt);
-  }, [session, isPlaying, stopPlaybackNode, startPlaybackFrom, normalizedSel, playheadSec]);
+  }, [session, isPlaying, stopPlaybackNode, startPlaybackFrom, normalizedSel]);
 
   const handleStop = useCallback(() => {
     stopPlaybackNode(true);
     const target = normalizedSel ? normalizedSel.start : 0;
-    setPlayheadSec(target);
-  }, [stopPlaybackNode, normalizedSel]);
+    setPlayhead(target);
+  }, [stopPlaybackNode, normalizedSel, setPlayhead]);
 
   // Open a track from library, server, or local upload
   const openTrackItem = useCallback(
@@ -2165,7 +2277,7 @@ export function AuditionTab({
     }
     try {
       let base = session.buffer;
-      let insertAt = playheadSec;
+      let insertAt = playheadRef.current;
       if (normalizedSel) {
         insertAt = normalizedSel.start;
         if (normalizedSel.end - normalizedSel.start < session.buffer.duration - 0.001) {
@@ -2177,7 +2289,7 @@ export function AuditionTab({
           setSelEndSec(nextWhole.duration);
           setViewStartSec(0);
           setViewEndSec(nextWhole.duration);
-          setPlayheadSec(0);
+          setPlayhead(0);
           commitBufferEdit(nextWhole, `Extrait collé (${formatTimecode(audioClipboard.duration)}).`);
           return;
         }
@@ -2186,12 +2298,12 @@ export function AuditionTab({
       const pasteEnd = insertAt + audioClipboard.duration;
       setSelStartSec(insertAt);
       setSelEndSec(pasteEnd);
-      setPlayheadSec(pasteEnd);
+      setPlayhead(pasteEnd);
       commitBufferEdit(next, `Extrait collé (${formatTimecode(audioClipboard.duration)}).`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Impossible de coller l’extrait.');
     }
-  }, [session, audioClipboard, playheadSec, normalizedSel, commitBufferEdit, onNotify]);
+  }, [session, audioClipboard, normalizedSel, commitBufferEdit, onNotify, setPlayhead]);
 
   // Build final encoded bytes (uses ffmpeg on server for MP3/MP4/FLAC/surround/resampling, client WAV fallback)
   const buildOutputAudio = useCallback(async (): Promise<{
@@ -2919,17 +3031,20 @@ export function AuditionTab({
   // Zoom controls (with optional cursor anchor)
   const handleZoomAt = useCallback(
     (factor: number, anchorOverrideSec?: number) => {
-      if (!session) return;
-      const dur = session.buffer.duration;
-      const curSpan = Math.max(0.05, viewEndSec - viewStartSec);
+      const activeSession = sessionRef.current;
+      if (!activeSession) return;
+      const dur = activeSession.buffer.duration;
+      const { start: curStart, end: curEnd } = viewRangeRef.current;
+      const curSpan = Math.max(0.05, curEnd - curStart);
       const nextSpan = Math.max(Math.min(0.15, dur), Math.min(dur, curSpan * factor));
+      const ph = playheadRef.current;
       const anchor =
         anchorOverrideSec !== undefined
           ? anchorOverrideSec
-          : playheadSec >= viewStartSec && playheadSec <= viewEndSec
-          ? playheadSec
-          : viewStartSec + curSpan / 2;
-      const ratio = Math.max(0, Math.min(1, (anchor - viewStartSec) / curSpan));
+          : ph >= curStart && ph <= curEnd
+          ? ph
+          : curStart + curSpan / 2;
+      const ratio = Math.max(0, Math.min(1, (anchor - curStart) / curSpan));
       let start = anchor - ratio * nextSpan;
       let end = start + nextSpan;
       if (start < 0) {
@@ -2940,10 +3055,11 @@ export function AuditionTab({
         end = dur;
         start = Math.max(0, dur - nextSpan);
       }
+      viewRangeRef.current = { start, end, duration: dur };
       setViewStartSec(start);
       setViewEndSec(end);
     },
-    [session, viewStartSec, viewEndSec, playheadSec]
+    []
   );
 
   const handleZoom = useCallback(
@@ -3003,17 +3119,18 @@ export function AuditionTab({
   const handleSetSelBoundAtPlayhead = useCallback(
     (which: 'start' | 'end') => {
       if (!session) return;
+      const ph = playheadRef.current;
       if (which === 'start') {
-        const end = selEndSec !== null && selEndSec > playheadSec ? selEndSec : session.buffer.duration;
-        setSelStartSec(playheadSec);
+        const end = selEndSec !== null && selEndSec > ph ? selEndSec : session.buffer.duration;
+        setSelStartSec(ph);
         setSelEndSec(end);
       } else {
-        const start = selStartSec !== null && selStartSec < playheadSec ? selStartSec : 0;
+        const start = selStartSec !== null && selStartSec < ph ? selStartSec : 0;
         setSelStartSec(start);
-        setSelEndSec(playheadSec);
+        setSelEndSec(ph);
       }
     },
-    [session, playheadSec, selStartSec, selEndSec]
+    [session, selStartSec, selEndSec]
   );
 
   // Keyboard shortcuts for editing/zooming inside Audition
@@ -3124,36 +3241,46 @@ export function AuditionTab({
     const el = waveformContainerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
+      mainCanvasRectRef.current = null;
+      overviewCanvasRectRef.current = null;
       setCanvasSizeTick((t) => t + 1);
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  // Draw Main Dual-Channel (L/R) Adobe Audition Waveform Canvas
-  useEffect(() => {
+  // Imperative cached Main Dual-Channel Waveform Renderer (no backing-store churn, batched fillStyle passes)
+  const renderMainCanvas = useCallback(() => {
     const canvas = mainCanvasRef.current;
-    if (!canvas || !session) return;
-    const dpr = window.devicePixelRatio || 1;
+    const activeSession = sessionRef.current;
+    if (!canvas || !activeSession) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
     if (w <= 0 || h <= 0) return;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+    const prevSize = mainCanvasSizeRef.current;
+    if (prevSize.w !== w || prevSize.h !== h || prevSize.dpr !== dpr) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      mainCanvasSizeRef.current = { w, h, dpr };
+      mainCanvasRectRef.current = null;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const rulerTop = 24;
     const rulerRight = 40;
     const plotW = Math.max(40, w - rulerRight);
     const plotH = Math.max(80, h - rulerTop);
-    const buf = session.buffer;
+    const buf = activeSession.buffer;
     const isStereo = buf.numberOfChannels >= 2;
     const laneCount = isStereo ? 2 : 1;
     const laneH = plotH / laneCount;
-    const span = Math.max(0.01, viewEndSec - viewStartSec);
-    const gainLinear = Math.pow(10, liveGainDb / 20);
+    const { start: vStart, end: vEnd } = viewRangeRef.current;
+    const span = Math.max(0.01, vEnd - vStart);
+    const sel = normalizedSelRef.current;
+    const gainLinear = Math.pow(10, liveGainDbRef.current / 20);
 
     // Background fill
     ctx.fillStyle = BG_WAVE;
@@ -3181,30 +3308,34 @@ export function AuditionTab({
     // Time ticks
     const targetTicks = Math.max(4, Math.floor(plotW / 95));
     const rawStep = span / targetTicks;
-    const niceSteps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+    const niceSteps = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
     const step = niceSteps.find((s) => s >= rawStep) || 600;
-    const firstTick = Math.ceil(viewStartSec / step) * step;
+    const firstTick = Math.ceil(vStart / step) * step;
     ctx.fillStyle = '#9CA3AF';
     ctx.font = '11px "JetBrains Mono", monospace';
-    for (let t = firstTick; t <= viewEndSec; t += step) {
-      const tx = ((t - viewStartSec) / span) * plotW;
-      ctx.strokeStyle = '#3F4650';
-      ctx.beginPath();
+    ctx.beginPath();
+    for (let t = firstTick; t <= vEnd; t += step) {
+      const tx = ((t - vStart) / span) * plotW;
       ctx.moveTo(tx, rulerTop - 6);
       ctx.lineTo(tx, rulerTop);
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
-      ctx.beginPath();
-      ctx.moveTo(tx, rulerTop);
-      ctx.lineTo(tx, h);
-      ctx.stroke();
       ctx.fillText(formatRulerTime(t), tx + 4, 15);
     }
+    ctx.strokeStyle = '#3F4650';
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let t = firstTick; t <= vEnd; t += step) {
+      const tx = ((t - vStart) / span) * plotW;
+      ctx.moveTo(tx, rulerTop);
+      ctx.lineTo(tx, h);
+    }
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+    ctx.stroke();
 
     // Selection highlight overlay + draggable edge handles
-    if (normalizedSel) {
-      const sx0 = Math.max(0, ((normalizedSel.start - viewStartSec) / span) * plotW);
-      const sx1 = Math.min(plotW, ((normalizedSel.end - viewStartSec) / span) * plotW);
+    if (sel) {
+      const sx0 = Math.max(0, ((sel.start - vStart) / span) * plotW);
+      const sx1 = Math.min(plotW, ((sel.end - vStart) / span) * plotW);
       if (sx1 > sx0) {
         ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
         ctx.fillRect(sx0, rulerTop, sx1 - sx0, plotH);
@@ -3216,12 +3347,37 @@ export function AuditionTab({
         ctx.moveTo(sx1, rulerTop);
         ctx.lineTo(sx1, h);
         ctx.stroke();
+        ctx.lineWidth = 1;
 
         // Top grip tabs for left/right selection boundaries
         ctx.fillStyle = '#38BDF8';
         ctx.fillRect(sx0, rulerTop, 6, 18);
         ctx.fillRect(Math.max(0, sx1 - 6), rulerTop, 6, 18);
       }
+    }
+
+    // Reuse cached un-gained peaks when only selection or liveGainDb changed
+    const roundedPlotW = Math.floor(plotW);
+    let mainCache = mainPeaksCacheRef.current;
+    if (
+      mainCache.buffer !== buf ||
+      mainCache.plotW !== roundedPlotW ||
+      Math.abs(mainCache.start - vStart) > 1e-6 ||
+      Math.abs(mainCache.end - vEnd) > 1e-6 ||
+      mainCache.lanes.length !== laneCount
+    ) {
+      const lanes: Array<{ min: Float32Array; max: Float32Array }> = [];
+      for (let lane = 0; lane < laneCount; lane += 1) {
+        lanes.push(computeChannelPeaks(buf, lane, vStart, vEnd, roundedPlotW));
+      }
+      mainCache = {
+        buffer: buf,
+        start: vStart,
+        end: vEnd,
+        plotW: roundedPlotW,
+        lanes,
+      };
+      mainPeaksCacheRef.current = mainCache;
     }
 
     // Render each channel lane (L / R or M)
@@ -3259,22 +3415,41 @@ export function AuditionTab({
       ctx.lineTo(plotW, laneMid);
       ctx.stroke();
 
-      // Waveform peaks (preview gain strictly inside active selection when set)
-      const peaks = computeChannelPeaks(buf, lane, viewStartSec, viewEndSec, plotW);
+      // Waveform peaks — batched green pass + clipped red pass
+      const peaks = mainCache.lanes[lane];
       const maxH = laneH * 0.46;
-      for (let x = 0; x < peaks.max.length; x += 1) {
-        const colTime = viewStartSec + ((x + 0.5) / peaks.max.length) * span;
+      const pLen = peaks.max.length;
+      const clippedCols: number[] = [];
+
+      ctx.fillStyle = WAVEFORM_GREEN;
+      for (let x = 0; x < pLen; x += 1) {
+        const colTime = vStart + ((x + 0.5) / pLen) * span;
         const colGain =
-          !normalizedSel || (colTime >= normalizedSel.start && colTime <= normalizedSel.end)
-            ? gainLinear
-            : 1;
+          !sel || (colTime >= sel.start && colTime <= sel.end) ? gainLinear : 1;
         const rawHi = peaks.max[x] * colGain;
         const rawLo = peaks.min[x] * colGain;
-        const clipped = rawHi > 1 || rawLo < -1;
-        const yTop = laneMid - Math.min(1, Math.max(0, rawHi)) * maxH;
-        const yBot = laneMid + Math.min(1, Math.max(0, -rawLo)) * maxH;
-        ctx.fillStyle = clipped ? '#F43F5E' : WAVEFORM_GREEN;
+        if (rawHi > 1 || rawLo < -1) {
+          clippedCols.push(x);
+          continue;
+        }
+        const yTop = laneMid - Math.max(0, rawHi) * maxH;
+        const yBot = laneMid + Math.max(0, -rawLo) * maxH;
         ctx.fillRect(x, yTop, 1, Math.max(1, yBot - yTop));
+      }
+
+      if (clippedCols.length > 0) {
+        ctx.fillStyle = '#F43F5E';
+        for (let i = 0; i < clippedCols.length; i += 1) {
+          const x = clippedCols[i];
+          const colTime = vStart + ((x + 0.5) / pLen) * span;
+          const colGain =
+            !sel || (colTime >= sel.start && colTime <= sel.end) ? gainLinear : 1;
+          const rawHi = peaks.max[x] * colGain;
+          const rawLo = peaks.min[x] * colGain;
+          const yTop = laneMid - Math.min(1, Math.max(0, rawHi)) * maxH;
+          const yBot = laneMid + Math.min(1, Math.max(0, -rawLo)) * maxH;
+          ctx.fillRect(x, yTop, 1, Math.max(1, yBot - yTop));
+        }
       }
 
       // Lane channel tag (Audition-style L / R)
@@ -3297,48 +3472,54 @@ export function AuditionTab({
         ctx.stroke();
       }
     }
+  }, []);
 
-    // Playhead cursor
-    if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
-      const px = ((playheadSec - viewStartSec) / span) * plotW;
-      ctx.strokeStyle = '#38BDF8';
-      ctx.lineWidth = 1.75;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, h);
-      ctx.stroke();
-      ctx.fillStyle = '#38BDF8';
-      ctx.beginPath();
-      ctx.moveTo(px - 6, 0);
-      ctx.lineTo(px + 6, 0);
-      ctx.lineTo(px, 9);
-      ctx.closePath();
-      ctx.fill();
-    }
-  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb, canvasSizeTick]);
-
-  // Draw Full-Track Overview Navigation Minimap (Adobe Audition style)
-  useEffect(() => {
+  // Imperative cached Full-Track Overview Minimap Renderer (peaks cached across pan/zoom/selection!)
+  const renderOverviewCanvas = useCallback(() => {
     const canvas = overviewCanvasRef.current;
-    if (!canvas || !session) return;
-    const dpr = window.devicePixelRatio || 1;
+    const activeSession = sessionRef.current;
+    if (!canvas || !activeSession) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
     if (w <= 0 || h <= 0) return;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+    const prevSize = overviewCanvasSizeRef.current;
+    if (prevSize.w !== w || prevSize.h !== h || prevSize.dpr !== dpr) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      overviewCanvasSizeRef.current = { w, h, dpr };
+      overviewCanvasRectRef.current = null;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const buf = session.buffer;
+    const buf = activeSession.buffer;
     const dur = Math.max(0.01, buf.duration);
     const isStereo = buf.numberOfChannels >= 2;
     const laneCount = isStereo ? 2 : 1;
     const railH = 6;
     const plotH = Math.max(24, h - railH);
     const laneH = plotH / laneCount;
-    const gainScale = Math.pow(10, liveGainDb / 20);
+    const gainScale = Math.pow(10, liveGainDbRef.current / 20);
+    const sel = normalizedSelRef.current;
+    const { start: vStart, end: vEnd } = viewRangeRef.current;
+
+    // Cache full-track overview peaks strictly by (buffer, width)
+    const roundedW = Math.floor(w);
+    let ovCache = overviewPeaksCacheRef.current;
+    if (
+      ovCache.buffer !== buf ||
+      ovCache.width !== roundedW ||
+      ovCache.lanes.length !== laneCount
+    ) {
+      const lanes: Array<{ min: Float32Array; max: Float32Array }> = [];
+      for (let lane = 0; lane < laneCount; lane += 1) {
+        lanes.push(computeChannelPeaks(buf, lane, 0, dur, roundedW));
+      }
+      ovCache = { buffer: buf, width: roundedW, lanes };
+      overviewPeaksCacheRef.current = ovCache;
+    }
 
     // Background
     ctx.fillStyle = '#050807';
@@ -3349,7 +3530,7 @@ export function AuditionTab({
       const laneTop = lane * laneH;
       const laneMid = laneTop + laneH / 2;
       const maxAmpPx = laneH * 0.44;
-      const peaks = computeChannelPeaks(buf, lane, 0, dur, w);
+      const peaks = ovCache.lanes[lane];
 
       // Subtle center line
       ctx.strokeStyle = 'rgba(62, 232, 160, 0.2)';
@@ -3360,34 +3541,32 @@ export function AuditionTab({
       ctx.stroke();
 
       ctx.fillStyle = '#3EE8A0';
-      for (let x = 0; x < w; x += 1) {
-        const colTime = ((x + 0.5) / w) * dur;
+      const pLen = peaks.max.length;
+      for (let x = 0; x < pLen; x += 1) {
+        const colTime = ((x + 0.5) / pLen) * dur;
         const colGain =
-          !normalizedSel || (colTime >= normalizedSel.start && colTime <= normalizedSel.end)
-            ? gainScale
-            : 1;
+          !sel || (colTime >= sel.start && colTime <= sel.end) ? gainScale : 1;
         const mn = Math.max(-1, Math.min(1, peaks.min[x] * colGain));
         const mx = Math.max(-1, Math.min(1, peaks.max[x] * colGain));
         const y0 = laneMid - mx * maxAmpPx;
         const y1 = laneMid - mn * maxAmpPx;
-        const barH = Math.max(1, y1 - y0);
-        ctx.fillRect(x, y0, 1, barH);
+        ctx.fillRect(x, y0, 1, Math.max(1, y1 - y0));
       }
     }
 
     // Active selection overlay in overview
-    if (normalizedSel) {
-      const sx0 = Math.max(0, (normalizedSel.start / dur) * w);
-      const sx1 = Math.min(w, (normalizedSel.end / dur) * w);
+    if (sel) {
+      const sx0 = Math.max(0, (sel.start / dur) * w);
+      const sx1 = Math.min(w, (sel.end / dur) * w);
       if (sx1 > sx0) {
         ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
         ctx.fillRect(sx0, 0, Math.max(2, sx1 - sx0), plotH);
       }
     }
 
-    // Viewport bracket window [viewStartSec, viewEndSec]
-    const rawX0 = (viewStartSec / dur) * w;
-    const rawX1 = (viewEndSec / dur) * w;
+    // Viewport bracket window [vStart, vEnd]
+    const rawX0 = (vStart / dur) * w;
+    const rawX1 = (vEnd / dur) * w;
     const minBoxW = 18;
     let bx0 = Math.max(0, Math.min(w - minBoxW, rawX0));
     let bx1 = Math.max(bx0 + minBoxW, Math.min(w, rawX1));
@@ -3428,51 +3607,92 @@ export function AuditionTab({
     };
     drawHandle(bx0);
     drawHandle(bx1);
+  }, []);
 
-    // Red vertical playhead line across the whole track
-    const phX = Math.max(1, Math.min(w - 1, (playheadSec / dur) * w));
-    ctx.strokeStyle = '#EF4444';
-    ctx.lineWidth = 1.75;
-    ctx.beginPath();
-    ctx.moveTo(phX, 0);
-    ctx.lineTo(phX, plotH);
-    ctx.stroke();
-  }, [session, viewStartSec, viewEndSec, playheadSec, normalizedSel, liveGainDb, canvasSizeTick]);
-
-  // Waveform mouse/touch selection handlers
-  const clientXToTime = useCallback(
-    (clientX: number): number => {
-      const canvas = mainCanvasRef.current;
-      if (!canvas || !session) return 0;
-      const rect = canvas.getBoundingClientRect();
-      const plotW = Math.max(40, rect.width - 40);
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / plotW));
-      return viewStartSec + ratio * (viewEndSec - viewStartSec);
+  // rAF-coalesced direct canvas redraw (bypasses React reconciliation during pan/zoom/pinch/drag!)
+  const scheduleGestureRender = useCallback(
+    (commitReactViewAfterIdle = false) => {
+      if (gestureRafRef.current === null) {
+        gestureRafRef.current = requestAnimationFrame(() => {
+          gestureRafRef.current = null;
+          renderMainCanvas();
+          renderOverviewCanvas();
+          updatePlayheadVisuals();
+        });
+      }
+      if (commitReactViewAfterIdle) {
+        if (viewCommitTimerRef.current !== null) {
+          window.clearTimeout(viewCommitTimerRef.current);
+        }
+        viewCommitTimerRef.current = window.setTimeout(() => {
+          viewCommitTimerRef.current = null;
+          const { start, end } = viewRangeRef.current;
+          setViewStartSec(start);
+          setViewEndSec(end);
+        }, 90);
+      }
     },
-    [session, viewStartSec, viewEndSec]
+    [renderMainCanvas, renderOverviewCanvas, updatePlayheadVisuals]
   );
 
-  const dragModeRef = useRef<'new' | 'resize-start' | 'resize-end'>('new');
+  // Redraw base canvases when session/view/selection/gain/size changes (NOT on playhead updates!)
+  useEffect(() => {
+    renderMainCanvas();
+    renderOverviewCanvas();
+    updatePlayheadVisuals();
+  }, [
+    session,
+    viewStartSec,
+    viewEndSec,
+    normalizedSel,
+    liveGainDb,
+    canvasSizeTick,
+    renderMainCanvas,
+    renderOverviewCanvas,
+    updatePlayheadVisuals,
+  ]);
+
+  // Sync playhead visuals whenever discrete playheadSec state changes (stop/seek/edit/track load)
+  useEffect(() => {
+    updatePlayheadVisuals(playheadSec);
+  }, [playheadSec, session, updatePlayheadVisuals]);
+
+  // Waveform mouse/touch selection handlers (uses cached rect when dragging for zero layout reflow)
+  const clientXToTime = useCallback((clientX: number, useCachedRect = false): number => {
+    const canvas = mainCanvasRef.current;
+    if (!canvas || !sessionRef.current) return 0;
+    const rect =
+      (useCachedRect && mainCanvasRectRef.current) || canvas.getBoundingClientRect();
+    if (useCachedRect && !mainCanvasRectRef.current) {
+      mainCanvasRectRef.current = rect;
+    }
+    const plotW = Math.max(40, rect.width - 40);
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / plotW));
+    const { start, end } = viewRangeRef.current;
+    return start + ratio * Math.max(0.01, end - start);
+  }, []);
+
+  const dragModeRef = useRef<'new' | 'resize-start' | 'resize-end' | 'pan'>('new');
   const hasActiveSession = Boolean(session);
 
-  // Native { passive: false } listeners for smooth wheel zoom/pan on Windows
+  // Native { passive: false } listeners for butter-smooth wheel zoom/pan on Windows
   // and 2-finger pinch-to-zoom + 2-finger pan on mobile without scrolling the page.
   useEffect(() => {
     const canvas = mainCanvasRef.current;
     if (!canvas || !hasActiveSession) return;
 
-    const applyViewRange = (nextStart: number, nextEnd: number) => {
-      viewRangeRef.current = {
-        ...viewRangeRef.current,
-        start: nextStart,
-        end: nextEnd,
-      };
-      setViewStartSec(nextStart);
-      setViewEndSec(nextEnd);
+    const normalizeWheelPx = (e: WheelEvent, fallbackSize: number) => {
+      const mul =
+        e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? Math.max(200, fallbackSize) : 1;
+      return { dx: e.deltaX * mul, dy: e.deltaY * mul };
     };
 
-    const getCanvasTime = (clientX: number) => {
-      const rect = canvas.getBoundingClientRect();
+    const getCanvasTime = (clientX: number, useCachedRect = false) => {
+      const rect =
+        (useCachedRect && mainCanvasRectRef.current) || canvas.getBoundingClientRect();
+      if (useCachedRect && !mainCanvasRectRef.current) {
+        mainCanvasRectRef.current = rect;
+      }
       const plotW = Math.max(40, rect.width - 40);
       const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / plotW));
       const { start, end } = viewRangeRef.current;
@@ -3483,17 +3703,29 @@ export function AuditionTab({
       };
     };
 
+    const applyFastViewRange = (nextStart: number, nextEnd: number) => {
+      viewRangeRef.current = {
+        ...viewRangeRef.current,
+        start: nextStart,
+        end: nextEnd,
+      };
+      scheduleGestureRender(true);
+    };
+
     const onWheel = (e: WheelEvent) => {
       const { start, end, duration } = viewRangeRef.current;
       if (duration <= 0) return;
       e.preventDefault();
       setContextMenu(null);
 
+      const { dx, dy } = normalizeWheelPx(e, canvas.clientWidth);
       const span = Math.max(0.05, end - start);
-      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+
+      if (e.shiftKey || Math.abs(dx) > Math.abs(dy)) {
         if (span >= duration - 0.005) return;
-        const deltaRaw = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        const shiftSec = (deltaRaw / 400) * span;
+        const deltaRaw = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        const plotW = Math.max(40, canvas.clientWidth - 40);
+        const shiftSec = (deltaRaw / plotW) * span;
         let nextStart = start + shiftSec;
         let nextEnd = nextStart + span;
         if (nextStart < 0) {
@@ -3504,10 +3736,12 @@ export function AuditionTab({
           nextEnd = duration;
           nextStart = Math.max(0, duration - span);
         }
-        applyViewRange(nextStart, nextEnd);
+        applyFastViewRange(nextStart, nextEnd);
       } else {
-        const { ratio, time: anchor } = getCanvasTime(e.clientX);
-        const factor = e.deltaY < 0 ? 0.78 : 1.28;
+        const { ratio, time: anchor } = getCanvasTime(e.clientX, false);
+        // Continuous exponential zoom curve feels smooth on trackpads, high-res wheels, and mice
+        const clampedDy = Math.max(-240, Math.min(240, dy));
+        const factor = Math.exp(clampedDy * 0.0022);
         const minSpan = Math.min(0.15, duration);
         const nextSpan = Math.max(minSpan, Math.min(duration, span * factor));
         let nextStart = anchor - ratio * nextSpan;
@@ -3520,17 +3754,17 @@ export function AuditionTab({
           nextEnd = duration;
           nextStart = Math.max(0, duration - nextSpan);
         }
-        applyViewRange(nextStart, nextEnd);
+        applyFastViewRange(nextStart, nextEnd);
       }
     };
 
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length >= 2) {
         e.preventDefault();
-        // Cancel any 1-finger selection drag initiated before the 2nd finger touched down
         dragStateRef.current.active = false;
         dragStateRef.current.moved = false;
         dragModeRef.current = 'new';
+        mainCanvasRectRef.current = canvas.getBoundingClientRect();
         setContextMenu(null);
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -3557,7 +3791,7 @@ export function AuditionTab({
         const minSpan = Math.min(0.15, duration);
         const nextSpan = Math.max(minSpan, Math.min(duration, curSpan * factor));
 
-        const { ratio: prevRatio, plotW } = getCanvasTime(prev.midX);
+        const { ratio: prevRatio, plotW } = getCanvasTime(prev.midX, true);
         const panPx = curMidX - prev.midX;
         const anchorTime = start + prevRatio * curSpan;
         const panSec = (panPx / plotW) * nextSpan;
@@ -3574,13 +3808,14 @@ export function AuditionTab({
         }
 
         pinchStateRef.current = { dist: curDist, midX: curMidX };
-        applyViewRange(nextStart, nextEnd);
+        applyFastViewRange(nextStart, nextEnd);
       }
     };
 
     const onTouchEnd = (e: TouchEvent) => {
       if (e.touches.length < 2) {
         pinchStateRef.current = null;
+        mainCanvasRectRef.current = null;
       }
     };
 
@@ -3597,41 +3832,106 @@ export function AuditionTab({
       canvas.removeEventListener('touchend', onTouchEnd);
       canvas.removeEventListener('touchcancel', onTouchEnd);
     };
-  }, [hasActiveSession]);
+  }, [hasActiveSession, scheduleGestureRender]);
+
+  // Native { passive: false } wheel listener on overview minimap so zooming never scrolls the page
+  useEffect(() => {
+    const canvas = overviewCanvasRef.current;
+    if (!canvas || !hasActiveSession) return;
+    const onOverviewWheel = (e: WheelEvent) => {
+      const { duration, start, end } = viewRangeRef.current;
+      if (duration <= 0) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const mul = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? Math.max(200, rect.width) : 1;
+      const clampedDy = Math.max(-240, Math.min(240, e.deltaY * mul));
+      const factor = Math.exp(clampedDy * 0.0022);
+      const curSpan = Math.max(0.05, end - start);
+      const minSpan = Math.min(0.15, duration);
+      const nextSpan = Math.max(minSpan, Math.min(duration, curSpan * factor));
+      const anchor = ratio * duration;
+      let nextStart = anchor - ratio * nextSpan;
+      let nextEnd = nextStart + nextSpan;
+      if (nextStart < 0) {
+        nextStart = 0;
+        nextEnd = Math.min(duration, nextSpan);
+      }
+      if (nextEnd > duration) {
+        nextEnd = duration;
+        nextStart = Math.max(0, duration - nextSpan);
+      }
+      viewRangeRef.current = { start: nextStart, end: nextEnd, duration };
+      scheduleGestureRender(true);
+    };
+    canvas.addEventListener('wheel', onOverviewWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onOverviewWheel);
+  }, [hasActiveSession, scheduleGestureRender]);
 
   const handleMainPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!session) return;
-    // Ignore right/middle click so the context menu preserves the active selection
-    if (e.button !== 0 || pinchStateRef.current) return;
+    if (pinchStateRef.current) return;
+    const isPanGesture = e.button === 1 || (e.button === 0 && e.altKey);
+    if (e.button !== 0 && !isPanGesture) return;
     if (contextMenu) setContextMenu(null);
 
     const canvas = mainCanvasRef.current;
-    const t = clientXToTime(e.clientX);
+    if (canvas) {
+      mainCanvasRectRef.current = canvas.getBoundingClientRect();
+    }
+
+    if (isPanGesture) {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const { start, end } = viewRangeRef.current;
+      dragModeRef.current = 'pan';
+      dragStateRef.current = {
+        active: true,
+        anchorSec: 0,
+        moved: true,
+        panStartX: e.clientX,
+        panInitStart: start,
+        panInitEnd: end,
+      };
+      e.currentTarget.style.cursor = 'grabbing';
+      return;
+    }
+
+    const t = clientXToTime(e.clientX, true);
     let mode: 'new' | 'resize-start' | 'resize-end' = 'new';
     let anchor = t;
+    const sel = normalizedSelRef.current;
+    const { start: vStart, end: vEnd } = viewRangeRef.current;
 
-    if (canvas && normalizedSel) {
-      const rect = canvas.getBoundingClientRect();
+    if (canvas && sel && mainCanvasRectRef.current) {
+      const rect = mainCanvasRectRef.current;
       const plotW = Math.max(40, rect.width - 40);
-      const span = Math.max(0.01, viewEndSec - viewStartSec);
-      const startX = rect.left + ((normalizedSel.start - viewStartSec) / span) * plotW;
-      const endX = rect.left + ((normalizedSel.end - viewStartSec) / span) * plotW;
+      const span = Math.max(0.01, vEnd - vStart);
+      const startX = rect.left + ((sel.start - vStart) / span) * plotW;
+      const endX = rect.left + ((sel.end - vStart) / span) * plotW;
       const distStart = Math.abs(e.clientX - startX);
       const distEnd = Math.abs(e.clientX - endX);
       if (distStart <= 14 && distStart <= distEnd) {
         mode = 'resize-start';
-        anchor = normalizedSel.end;
+        anchor = sel.end;
       } else if (distEnd <= 14) {
         mode = 'resize-end';
-        anchor = normalizedSel.start;
+        anchor = sel.start;
       }
     }
 
     e.currentTarget.setPointerCapture(e.pointerId);
     dragModeRef.current = mode;
-    dragStateRef.current = { active: true, anchorSec: anchor, moved: mode !== 'new' };
+    dragStateRef.current = {
+      active: true,
+      anchorSec: anchor,
+      moved: mode !== 'new',
+      panStartX: e.clientX,
+      panInitStart: vStart,
+      panInitEnd: vEnd,
+    };
     if (mode === 'new') {
-      setPlayheadSec(t);
+      updatePlayheadVisuals(t);
     }
   };
 
@@ -3640,38 +3940,103 @@ export function AuditionTab({
       dragStateRef.current.active = false;
       return;
     }
-    if (!dragStateRef.current.active || !session) return;
-    const t = clientXToTime(e.clientX);
+    const canvas = mainCanvasRef.current;
+    if (!dragStateRef.current.active || !sessionRef.current) {
+      // Hover cursor hint without triggering React re-renders
+      if (canvas) {
+        const sel = normalizedSelRef.current;
+        if (sel) {
+          const rect = mainCanvasRectRef.current || canvas.getBoundingClientRect();
+          const plotW = Math.max(40, rect.width - 40);
+          const { start: vStart, end: vEnd } = viewRangeRef.current;
+          const span = Math.max(0.01, vEnd - vStart);
+          const startX = rect.left + ((sel.start - vStart) / span) * plotW;
+          const endX = rect.left + ((sel.end - vStart) / span) * plotW;
+          canvas.style.cursor =
+            Math.abs(e.clientX - startX) <= 14 || Math.abs(e.clientX - endX) <= 14
+              ? 'ew-resize'
+              : 'crosshair';
+        } else {
+          canvas.style.cursor = 'crosshair';
+        }
+      }
+      return;
+    }
+
+    if (dragModeRef.current === 'pan') {
+      const rect = mainCanvasRectRef.current || canvas?.getBoundingClientRect();
+      if (!rect) return;
+      const plotW = Math.max(40, rect.width - 40);
+      const { duration } = viewRangeRef.current;
+      const span = Math.max(0.05, dragStateRef.current.panInitEnd - dragStateRef.current.panInitStart);
+      if (span >= duration - 0.005) return;
+      const deltaSec = ((dragStateRef.current.panStartX - e.clientX) / plotW) * span;
+      let nextStart = dragStateRef.current.panInitStart + deltaSec;
+      let nextEnd = nextStart + span;
+      if (nextStart < 0) {
+        nextStart = 0;
+        nextEnd = Math.min(duration, span);
+      }
+      if (nextEnd > duration) {
+        nextEnd = duration;
+        nextStart = Math.max(0, duration - span);
+      }
+      viewRangeRef.current = { start: nextStart, end: nextEnd, duration };
+      scheduleGestureRender(false);
+      return;
+    }
+
+    const t = clientXToTime(e.clientX, true);
     if (dragModeRef.current === 'resize-start' || dragModeRef.current === 'resize-end') {
-      setSelStartSec(Math.min(dragStateRef.current.anchorSec, t));
-      setSelEndSec(Math.max(dragStateRef.current.anchorSec, t));
+      normalizedSelRef.current = {
+        start: Math.min(dragStateRef.current.anchorSec, t),
+        end: Math.max(dragStateRef.current.anchorSec, t),
+      };
+      scheduleGestureRender(false);
       return;
     }
     if (Math.abs(t - dragStateRef.current.anchorSec) > 0.01) {
       dragStateRef.current.moved = true;
-      setSelStartSec(dragStateRef.current.anchorSec);
-      setSelEndSec(t);
+      normalizedSelRef.current = {
+        start: Math.min(dragStateRef.current.anchorSec, t),
+        end: Math.max(dragStateRef.current.anchorSec, t),
+      };
+      scheduleGestureRender(false);
     }
   };
 
   const handleMainPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!dragStateRef.current.active) return;
     const { moved, anchorSec } = dragStateRef.current;
+    const mode = dragModeRef.current;
     dragStateRef.current.active = false;
     dragModeRef.current = 'new';
+    mainCanvasRectRef.current = null;
+    e.currentTarget.style.cursor = 'crosshair';
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
     }
     if (pinchStateRef.current) return;
+    if (mode === 'pan') {
+      const { start, end } = viewRangeRef.current;
+      setViewStartSec(start);
+      setViewEndSec(end);
+      return;
+    }
     if (!moved) {
+      normalizedSelRef.current = null;
       setSelStartSec(null);
       setSelEndSec(null);
-      setPlayheadSec(anchorSec);
+      setPlayhead(anchorSec);
       if (isPlaying) {
         void startPlaybackFrom(anchorSec);
       }
+    } else if (normalizedSelRef.current) {
+      setSelStartSec(normalizedSelRef.current.start);
+      setSelEndSec(normalizedSelRef.current.end);
+      setPlayheadSec(playheadRef.current);
     }
   };
 
@@ -3685,22 +4050,24 @@ export function AuditionTab({
     onNotify(`Piste complète sélectionnée (0:00.000 → ${formatTimecode(dur)}).`);
   };
 
-  // Overview Navigation Bar pointer handlers (pan & resize window to reach both song extremities)
+  // Overview Navigation Bar pointer handlers (direct rAF rendering, zero React jank!)
   const handleOverviewPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!session || e.button !== 0) return;
     const canvas = overviewCanvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
+    overviewCanvasRectRef.current = rect;
     const w = Math.max(1, rect.width);
     const dur = Math.max(0.01, session.buffer.duration);
+    const { start: curStart, end: curEnd } = viewRangeRef.current;
     const localX = Math.max(0, Math.min(w, e.clientX - rect.left));
-    const bx0 = (viewStartSec / dur) * w;
-    const bx1 = (viewEndSec / dur) * w;
+    const bx0 = (curStart / dur) * w;
+    const bx1 = (curEnd / dur) * w;
     const handleHit = 16;
 
     let mode: 'pan' | 'resize-start' | 'resize-end' = 'pan';
-    let initStart = viewStartSec;
-    let initEnd = viewEndSec;
+    let initStart = curStart;
+    let initEnd = curEnd;
 
     if (Math.abs(localX - bx0) <= handleHit && localX <= (bx0 + bx1) / 2) {
       mode = 'resize-start';
@@ -3708,7 +4075,7 @@ export function AuditionTab({
       mode = 'resize-end';
     } else if (localX < bx0 || localX > bx1) {
       // Jump window centered on click position
-      const span = Math.max(Math.min(0.15, dur), viewEndSec - viewStartSec);
+      const span = Math.max(Math.min(0.15, dur), curEnd - curStart);
       const clickSec = (localX / w) * dur;
       let nextStart = clickSec - span / 2;
       let nextEnd = nextStart + span;
@@ -3720,8 +4087,8 @@ export function AuditionTab({
         nextEnd = dur;
         nextStart = Math.max(0, dur - span);
       }
-      setViewStartSec(nextStart);
-      setViewEndSec(nextEnd);
+      viewRangeRef.current = { start: nextStart, end: nextEnd, duration: dur };
+      scheduleGestureRender(false);
       initStart = nextStart;
       initEnd = nextEnd;
       mode = 'pan';
@@ -3734,10 +4101,10 @@ export function AuditionTab({
   const handleOverviewPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = overviewDragRef.current;
     const canvas = overviewCanvasRef.current;
-    if (!drag || !canvas || !session) return;
-    const rect = canvas.getBoundingClientRect();
+    if (!drag || !canvas || !sessionRef.current) return;
+    const rect = overviewCanvasRectRef.current || canvas.getBoundingClientRect();
     const w = Math.max(1, rect.width);
-    const dur = Math.max(0.01, session.buffer.duration);
+    const dur = Math.max(0.01, sessionRef.current.buffer.duration);
     const minSpan = Math.min(0.15, dur);
     const deltaSec = ((e.clientX - drag.startX) / w) * dur;
 
@@ -3753,51 +4120,57 @@ export function AuditionTab({
         nextEnd = dur;
         nextStart = Math.max(0, dur - span);
       }
-      setViewStartSec(nextStart);
-      setViewEndSec(nextEnd);
+      viewRangeRef.current = { start: nextStart, end: nextEnd, duration: dur };
     } else if (drag.mode === 'resize-start') {
       const nextStart = Math.max(0, Math.min(drag.initEnd - minSpan, drag.initStart + deltaSec));
-      setViewStartSec(nextStart);
+      viewRangeRef.current = { ...viewRangeRef.current, start: nextStart };
     } else {
       const nextEnd = Math.min(dur, Math.max(drag.initStart + minSpan, drag.initEnd + deltaSec));
-      setViewEndSec(nextEnd);
+      viewRangeRef.current = { ...viewRangeRef.current, end: nextEnd };
     }
+    scheduleGestureRender(false);
   };
 
   const handleOverviewPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!overviewDragRef.current) return;
     overviewDragRef.current = null;
+    overviewCanvasRectRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
     }
-  };
-
-  const handleOverviewWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!session) return;
-    const canvas = overviewCanvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const anchorSec = ratio * session.buffer.duration;
-    handleZoomAt(e.deltaY < 0 ? 0.78 : 1.28, anchorSec);
+    const { start, end } = viewRangeRef.current;
+    setViewStartSec(start);
+    setViewEndSec(end);
   };
 
   const handleJumpToStart = useCallback(() => {
-    if (!session) return;
-    const span = Math.max(0.15, viewEndSec - viewStartSec);
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    const { start, end } = viewRangeRef.current;
+    const span = Math.max(0.15, end - start);
+    const nextEnd = Math.min(activeSession.buffer.duration, span);
+    viewRangeRef.current = {
+      start: 0,
+      end: nextEnd,
+      duration: activeSession.buffer.duration,
+    };
     setViewStartSec(0);
-    setViewEndSec(Math.min(session.buffer.duration, span));
-  }, [session, viewStartSec, viewEndSec]);
+    setViewEndSec(nextEnd);
+  }, []);
 
   const handleJumpToEnd = useCallback(() => {
-    if (!session) return;
-    const dur = session.buffer.duration;
-    const span = Math.max(0.15, viewEndSec - viewStartSec);
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    const dur = activeSession.buffer.duration;
+    const { start, end } = viewRangeRef.current;
+    const span = Math.max(0.15, end - start);
+    const nextStart = Math.max(0, dur - span);
+    viewRangeRef.current = { start: nextStart, end: dur, duration: dur };
     setViewEndSec(dur);
-    setViewStartSec(Math.max(0, dur - span));
-  }, [session, viewStartSec, viewEndSec]);
+    setViewStartSec(nextStart);
+  }, []);
 
   const handleMainContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session) return;
@@ -3810,13 +4183,17 @@ export function AuditionTab({
     setContextMenu({ x, y, clickSec });
   };
 
-  // Real current peak dB readout
-  const peakReadoutDb = useMemo(() => {
+  // Real current peak dB readout (O(width) from cached pyramid, decoupled from liveGainDb!)
+  const basePeakAmplitude = useMemo(() => {
     if (!session) return null;
-    const peak = measurePeakAmplitude(session.buffer, normalizedSel?.start, normalizedSel?.end);
-    if (peak < 1e-6) return '-∞ dB';
-    return `${(20 * Math.log10(peak) + liveGainDb).toFixed(1)} dB`;
-  }, [session, normalizedSel, liveGainDb]);
+    return measurePeakAmplitudeFast(session.buffer, normalizedSel?.start, normalizedSel?.end);
+  }, [session, normalizedSel]);
+
+  const peakReadoutDb = useMemo(() => {
+    if (basePeakAmplitude === null) return null;
+    if (basePeakAmplitude < 1e-6) return '-∞ dB';
+    return `${(20 * Math.log10(basePeakAmplitude) + liveGainDb).toFixed(1)} dB`;
+  }, [basePeakAmplitude, liveGainDb]);
 
   const mp3SurroundBlocked = exportFormat === 'mp3' && exportChannels > 2;
 
@@ -4893,18 +5270,25 @@ export function AuditionTab({
               >
                 <SkipBack className="w-3 h-3" />
               </button>
-              <canvas
-                ref={overviewCanvasRef}
-                onPointerDown={handleOverviewPointerDown}
-                onPointerMove={handleOverviewPointerMove}
-                onPointerUp={handleOverviewPointerUp}
-                onPointerCancel={handleOverviewPointerUp}
-                onWheel={handleOverviewWheel}
-                onDoubleClick={handleZoomFit}
-                title="Glissez la fenêtre pour naviguer · Poignées pour zoomer · Double-clic pour tout afficher"
-                aria-label="Barre de navigation globale de la piste audio"
-                className="flex-1 min-w-0 h-11 rounded border border-[#232830] block cursor-grab active:cursor-grabbing touch-none select-none"
-              />
+              <div className="relative flex-1 min-w-0 h-11 rounded border border-[#232830] overflow-hidden">
+                <canvas
+                  ref={overviewCanvasRef}
+                  onPointerDown={handleOverviewPointerDown}
+                  onPointerMove={handleOverviewPointerMove}
+                  onPointerUp={handleOverviewPointerUp}
+                  onPointerCancel={handleOverviewPointerUp}
+                  onDoubleClick={handleZoomFit}
+                  title="Glissez la fenêtre pour naviguer · Poignées pour zoomer · Double-clic pour tout afficher"
+                  aria-label="Barre de navigation globale de la piste audio"
+                  className="w-full h-full block cursor-grab active:cursor-grabbing touch-none select-none"
+                />
+                <div
+                  ref={overviewPlayheadRef}
+                  aria-hidden="true"
+                  style={{ opacity: 0, willChange: 'transform' }}
+                  className="pointer-events-none absolute top-0 left-0 bottom-[6px] w-[2px] -ml-[1px] bg-[#EF4444]"
+                />
+              </div>
               <button
                 type="button"
                 onClick={handleJumpToEnd}
@@ -4920,7 +5304,8 @@ export function AuditionTab({
           {/* Main Dual-Channel Waveform Viewport */}
           <div
             ref={waveformContainerRef}
-            className="relative flex-1 min-h-[300px] sm:min-h-[380px] lg:min-h-0 bg-[#050807]"
+            style={{ contain: 'layout paint' }}
+            className="relative flex-1 min-h-[300px] sm:min-h-[380px] lg:min-h-0 bg-[#050807] overflow-hidden overscroll-none"
           >
             {session ? (
               <>
@@ -4929,11 +5314,20 @@ export function AuditionTab({
                   onPointerDown={handleMainPointerDown}
                   onPointerMove={handleMainPointerMove}
                   onPointerUp={handleMainPointerUp}
+                  onPointerCancel={handleMainPointerUp}
                   onDoubleClick={handleMainDoubleClick}
                   onContextMenu={handleMainContextMenu}
                   aria-label="Éditeur de forme d’onde stéréo interactif"
                   className="w-full h-full block cursor-crosshair touch-none select-none"
                 />
+                <div
+                  ref={mainPlayheadRef}
+                  aria-hidden="true"
+                  style={{ opacity: 0, willChange: 'transform' }}
+                  className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] -ml-[1px] bg-[#38BDF8] z-10"
+                >
+                  <div className="absolute top-0 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[6px] border-r-[6px] border-t-[9px] border-l-transparent border-r-transparent border-t-[#38BDF8]" />
+                </div>
                 {busyAction && (
                   <div className="absolute inset-0 z-30 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
                     <div className="w-full max-w-xs rounded-xl border border-[#2E343C] bg-[#181B1F] px-5 py-4 shadow-2xl space-y-3 text-center">
@@ -4989,8 +5383,11 @@ export function AuditionTab({
 
           {/* Bottom Transport & Zoom Bar */}
           <div className="shrink-0 px-3 py-2 bg-[#1B1F24] border-t border-[#2B313A] flex flex-wrap items-center justify-between gap-3">
-            {/* Big Cyan Timecode */}
-            <div className="font-mono text-lg font-semibold text-[#38BDF8] tabular-nums min-w-[104px]">
+            {/* Big Cyan Timecode (updated directly via ref during playback for 0 re-renders) */}
+            <div
+              ref={timecodeElRef}
+              className="font-mono text-lg font-semibold text-[#38BDF8] tabular-nums min-w-[104px]"
+            >
               {formatTimecode(playheadSec)}
             </div>
 
@@ -5026,7 +5423,7 @@ export function AuditionTab({
                 type="button"
                 disabled={!session}
                 onClick={() => {
-                  setPlayheadSec(0);
+                  setPlayhead(0);
                   if (isPlaying) void startPlaybackFrom(0);
                 }}
                 aria-label="Retour au début"
@@ -5038,8 +5435,8 @@ export function AuditionTab({
                 type="button"
                 disabled={!session}
                 onClick={() => {
-                  const next = Math.max(0, playheadSec - 5);
-                  setPlayheadSec(next);
+                  const next = Math.max(0, playheadRef.current - 5);
+                  setPlayhead(next);
                   if (isPlaying) void startPlaybackFrom(next);
                 }}
                 aria-label="Reculer de 5 secondes"
@@ -5052,8 +5449,8 @@ export function AuditionTab({
                 disabled={!session}
                 onClick={() => {
                   if (!session) return;
-                  const next = Math.min(session.buffer.duration, playheadSec + 5);
-                  setPlayheadSec(next);
+                  const next = Math.min(session.buffer.duration, playheadRef.current + 5);
+                  setPlayhead(next);
                   if (isPlaying) void startPlaybackFrom(next);
                 }}
                 aria-label="Avancer de 5 secondes"
@@ -5066,7 +5463,7 @@ export function AuditionTab({
                 disabled={!session}
                 onClick={() => {
                   if (!session) return;
-                  setPlayheadSec(session.buffer.duration);
+                  setPlayhead(session.buffer.duration);
                 }}
                 aria-label="Aller à la fin"
                 className="h-8 w-8 rounded hover:bg-[#2B313A] flex items-center justify-center text-slate-300 disabled:opacity-35"
