@@ -128,11 +128,12 @@ if (fs.existsSync(manifestPath)) {
             android:name="com.pivot.explorateur.PivotWifiShareService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="dataSync" />
         <receiver
             android:name="com.pivot.explorateur.PivotBootReceiver"
-            android:enabled="true"
-            android:exported="true">
+            android:enabled="false"
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -143,7 +144,7 @@ if (fs.existsSync(manifestPath)) {
     </application>`
     );
   }
-  // Register background transfer foreground service so active file transfers stay alive and visible in notifications
+  // Register background transfer foreground service so active file transfers are visible in notifications and close cleanly on finish or app exit
   if (!manifest.includes('com.pivot.explorateur.PivotTransferService') && manifest.includes('</application>')) {
     manifest = manifest.replace(
       '</application>',
@@ -151,7 +152,7 @@ if (fs.existsSync(manifestPath)) {
             android:name="com.pivot.explorateur.PivotTransferService"
             android:enabled="true"
             android:exported="false"
-            android:stopWithTask="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="dataSync" />
     </application>`
     );
@@ -648,6 +649,13 @@ public class PivotDeviceSyncPlugin extends Plugin {
             mediaObserver = null;
         }
         observedSafTrees.clear();
+        try {
+            if (getActivity() != null && getActivity().isFinishing()) {
+                PivotWifiShareService.stopAll(getContext(), false);
+                PivotTransferService.stopAllAndClearNotifications(getContext());
+            }
+        } catch (Throwable ignored) {
+        }
         super.handleOnDestroy();
     }
 
@@ -8220,7 +8228,8 @@ public class PivotTransferService extends Service {
             .setContentText(safeText)
             .setStyle(new Notification.BigTextStyle().bigText(safeText))
             .setSmallIcon(resolveSmallIcon(ctx))
-            .setOngoing(true)
+            .setOngoing(false)
+            .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, pct, ind);
         if (Build.VERSION.SDK_INT >= 24 && sub.length() > 0) {
@@ -8231,9 +8240,7 @@ public class PivotTransferService extends Service {
         }
         PendingIntent pi = buildLaunchIntent(ctx, 204);
         if (pi != null) builder.setContentIntent(pi);
-        Notification built = builder.build();
-        built.flags |= Notification.FLAG_NO_CLEAR | Notification.FLAG_ONGOING_EVENT;
-        return built;
+        return builder.build();
     }
 
     private static void postDoneNotification(Context ctx, String title, String text, boolean isError) {
@@ -8293,6 +8300,37 @@ public class PivotTransferService extends Service {
         }
     }
 
+    public static void stopAllAndClearNotifications(Context ctx) {
+        activeTransfers.clear();
+        activeStreams.clear();
+        taskWasRemoved = false;
+        releaseWakeLockIfIdle();
+        PivotTransferService inst = activeInstance;
+        if (inst != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    inst.stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                } else {
+                    inst.stopForeground(true);
+                }
+                inst.stopSelf();
+            } catch (Throwable ignored) {}
+        } else if (ctx != null) {
+            try {
+                ctx.getApplicationContext().stopService(new Intent(ctx.getApplicationContext(), PivotTransferService.class));
+            } catch (Throwable ignored) {}
+        }
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(ONGOING_NOTIF_ID);
+                    nm.cancel(DONE_NOTIF_ID);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static void stopServiceIfIdle(Context ctx, String doneTitle, String doneText, boolean isError, boolean postDone) {
         if (!activeTransfers.isEmpty() || !activeStreams.isEmpty()) {
             ensureServiceRunningOrNotify(ctx);
@@ -8319,11 +8357,9 @@ public class PivotTransferService extends Service {
                 NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null) {
                     nm.cancel(ONGOING_NOTIF_ID);
+                    nm.cancel(DONE_NOTIF_ID);
                 }
             } catch (Throwable ignored) {}
-            if (postDone) {
-                postDoneNotification(ctx.getApplicationContext(), doneTitle, doneText, isError);
-            }
         }
     }
 
@@ -8425,7 +8461,7 @@ public class PivotTransferService extends Service {
         if (state == null) {
             stopServiceIfIdle(appCtx, null, null, false, false);
         }
-        return START_REDELIVER_INTENT;
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -8435,20 +8471,7 @@ public class PivotTransferService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (!activeTransfers.isEmpty() || !activeStreams.isEmpty()) {
-            taskWasRemoved = true;
-            try {
-                Context appCtx = getApplicationContext();
-                TransferInfo state = pickPrimaryState();
-                if (state != null) {
-                    Notification notif = buildOngoingNotification(appCtx, state);
-                    NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
-                    if (nm != null) {
-                        nm.notify(ONGOING_NOTIF_ID, notif);
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
+        stopAllAndClearNotifications(getApplicationContext());
         super.onTaskRemoved(rootIntent);
     }
 
@@ -8457,6 +8480,20 @@ public class PivotTransferService extends Service {
         if (activeInstance == this) {
             activeInstance = null;
         }
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            NotificationManager nm = (NotificationManager) getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(ONGOING_NOTIF_ID);
+                nm.cancel(DONE_NOTIF_ID);
+            }
+        } catch (Throwable ignored) {}
         releaseWakeLockIfIdle();
         super.onDestroy();
     }
@@ -8675,6 +8712,15 @@ public class PivotWifiShareService extends Service {
             } catch (Exception ignored) {
             }
         }
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(NOTIF_ID);
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
@@ -8701,9 +8747,11 @@ public class PivotWifiShareService extends Service {
         final int finalPort = port;
         new Thread(() -> {
             startDaemonInternal(appCtx, finalPort);
-            startForegroundSafe(appCtx, wifiSharePort);
+            if (activeInstance == this && isRunning()) {
+                startForegroundSafe(appCtx, wifiSharePort);
+            }
         }).start();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -8713,7 +8761,7 @@ public class PivotWifiShareService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Keep foreground service running when app is swiped out of Recents
+        stopAll(getApplicationContext(), false);
         super.onTaskRemoved(rootIntent);
     }
 
@@ -8721,6 +8769,21 @@ public class PivotWifiShareService extends Service {
     public void onDestroy() {
         if (activeInstance == this) {
             activeInstance = null;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            NotificationManager nm = (NotificationManager) getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIF_ID);
+            }
+        } catch (Throwable ignored) {
         }
         stopDaemonInternal();
         super.onDestroy();
@@ -8736,7 +8799,7 @@ public class PivotWifiShareService extends Service {
                         "Partage Wi-Fi Pivot",
                         NotificationManager.IMPORTANCE_LOW
                     );
-                    ch.setDescription("Maintient votre mobile détectable pour le partage de fichiers sur le réseau local");
+                    ch.setDescription("Affiche la disponibilité du partage de fichiers local pendant que Pivot est ouvert");
                     ch.setShowBadge(false);
                     nm.createNotificationChannel(ch);
                 }
@@ -8765,7 +8828,8 @@ public class PivotWifiShareService extends Service {
             builder.setContentTitle("Pivot · Partage réseau actif")
                 .setContentText(subtitle)
                 .setSmallIcon(iconRes)
-                .setOngoing(true);
+                .setOngoing(false)
+                .setAutoCancel(true);
             if (pi != null) {
                 builder.setContentIntent(pi);
             }
@@ -10237,13 +10301,7 @@ import android.content.Intent;
 public class PivotBootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (context == null) return;
-        try {
-            if (!PivotWifiShareService.isManualStopped(context)) {
-                PivotWifiShareService.ensureStartedIfEnabled(context);
-            }
-        } catch (Throwable ignored) {
-        }
+        // Ne pas relancer le service de partage Wi-Fi automatiquement lorsque l'application est fermée.
     }
 }
 `;
