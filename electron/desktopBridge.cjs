@@ -3579,32 +3579,56 @@ async function measureDesktopFolderSize(rawPath) {
     throw new Error('Le calcul des tailles MTP n’est pas disponible.');
   }
   const rootPath = normalizeDesktopPath(rawPath);
-  const directories = [rootPath];
-  let totalBytes = 0;
+  const visited = new Set();
+  const subfolders = [];
 
-  while (directories.length > 0) {
-    const currentPath = directories.pop();
-    const entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
+  async function walk(dirPath) {
+    const normKey = dirPath.replace(/[\\/]+$/, '').toLowerCase();
+    if (visited.has(normKey)) return 0;
+    visited.add(normKey);
+
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    } catch (err) {
+      if (dirPath === rootPath) throw err;
+      return 0;
+    }
+
+    let totalBytes = 0;
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
-      const entryPath = path.join(currentPath, entry.name);
+      const entryPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        directories.push(entryPath);
+        const subTotal = await walk(entryPath);
+        totalBytes += subTotal;
+        subfolders.push({ path: entryPath, size: subTotal });
       } else if (entry.isFile()) {
-        const stats = await fs.promises.stat(entryPath);
-        totalBytes += stats.size;
+        try {
+          const stats = await fs.promises.stat(entryPath);
+          totalBytes += stats.size;
+        } catch {
+          // Ignore unreadable individual file
+        }
       }
     }
+    return totalBytes;
   }
 
-  return totalBytes;
+  const size = await walk(rootPath);
+  return { size, subfolders };
 }
 
 async function calculateDesktopFolderSizes(rawPaths) {
   const paths = Array.isArray(rawPaths) ? Array.from(new Set(rawPaths.filter(Boolean))) : [];
   return mapWithConcurrency(paths, 3, async (folderPath) => {
     try {
-      return { path: folderPath, size: await measureDesktopFolderSize(folderPath) };
+      const result = await measureDesktopFolderSize(folderPath);
+      return {
+        path: folderPath,
+        size: result.size,
+        subfolders: result.subfolders,
+      };
     } catch (err) {
       return {
         path: folderPath,

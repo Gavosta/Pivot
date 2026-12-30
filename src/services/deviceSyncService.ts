@@ -696,7 +696,14 @@ export async function listDesktopDirectory(dirPath: string): Promise<{
 
 export async function calculateDesktopFolderSizes(
   paths: string[]
-): Promise<Array<{ path: string; size?: number; error?: string }>> {
+): Promise<
+  Array<{
+    path: string;
+    size?: number;
+    error?: string;
+    subfolders?: Array<{ path: string; size: number }>;
+  }>
+> {
   if (paths.length === 0) return [];
   const res = await fetch('/__pivot_desktop/fs/folder-sizes', {
     method: 'POST',
@@ -704,7 +711,12 @@ export async function calculateDesktopFolderSizes(
     body: JSON.stringify({ paths }),
   });
   const json = (await res.json().catch(() => ({}))) as {
-    items?: Array<{ path: string; size?: number; error?: string }>;
+    items?: Array<{
+      path: string;
+      size?: number;
+      error?: string;
+      subfolders?: Array<{ path: string; size: number }>;
+    }>;
     error?: string;
   };
   if (!res.ok || json.error) {

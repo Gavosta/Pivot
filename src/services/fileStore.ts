@@ -291,6 +291,42 @@ export function formatBytesPrecise(bytes: number): string {
   return `${value.toFixed(i === 0 ? 0 : 2).replace('.', ',')} ${units[i]}`;
 }
 
+export function formatSizeCompactMbGb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    const formattedGb =
+      gb >= 100
+        ? gb.toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+        : gb.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return `${formattedGb} GB`;
+  }
+  if (mb < 0.01) return '< 0,01 MB';
+  const formattedMb =
+    mb >= 100
+      ? mb.toLocaleString('fr-FR', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
+      : mb >= 10
+      ? mb.toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+      : mb.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${formattedMb} MB`;
+}
+
+export function formatSizeMbAndGb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    const formattedGb =
+      gb >= 100
+        ? gb.toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+        : gb.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const formattedMb = Math.round(mb).toLocaleString('fr-FR');
+    return `${formattedGb} GB (${formattedMb} MB)`;
+  }
+  return formatSizeCompactMbGb(bytes);
+}
+
 export function formatDateRelative(ts: number): string {
   const d = new Date(ts);
   const now = new Date();

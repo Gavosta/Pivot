@@ -71,6 +71,8 @@ import {
   downloadOrShareFile,
   formatBytes,
   formatBytesPrecise,
+  formatSizeCompactMbGb,
+  formatSizeMbAndGb,
   formatDateRelative,
   getFileBlob,
   getNativeMediaUrl,
@@ -1136,6 +1138,10 @@ export default function App() {
   } | null>(null);
   const [calculatedDesktopFolderSizes, setCalculatedDesktopFolderSizes] =
     useState<Set<string>>(() => new Set());
+  const [desktopFolderSizeCache, setDesktopFolderSizeCache] =
+    useState<Record<string, number>>({});
+  const desktopFolderSizeCacheRef = useRef<Record<string, number>>({});
+  const desktopSizeCalcGenRef = useRef(0);
   const [calculatingDesktopFolderSizes, setCalculatingDesktopFolderSizes] =
     useState(false);
   const [desktopSearchQuery, setDesktopSearchQuery] = useState('');
@@ -3777,10 +3783,153 @@ export default function App() {
     };
   }, []);
 
+  const normalizeDesktopSizeKey = useCallback((rawPath: string) => {
+    return rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }, []);
+
+  useEffect(() => {
+    desktopFolderSizeCacheRef.current = desktopFolderSizeCache;
+  }, [desktopFolderSizeCache]);
+
+  const runDesktopFolderSizeCalculation = useCallback(
+    async (
+      targetDrive: DesktopDriveInfo,
+      targetPath: string,
+      targetItems: DesktopFsItem[],
+      options?: { force?: boolean; silent?: boolean }
+    ) => {
+      if (targetDrive.isMtp || targetDrive.driveType === 'mobile-usb') return;
+      const force = Boolean(options?.force);
+      const silent = Boolean(options?.silent);
+      const allFolders = targetItems.filter((item) => item.isDirectory);
+      if (allFolders.length === 0) {
+        if (!silent) notify('Aucun dossier à mesurer dans cet emplacement.');
+        return;
+      }
+
+      const foldersToMeasure = force
+        ? allFolders
+        : allFolders.filter(
+            (item) =>
+              desktopFolderSizeCacheRef.current[normalizeDesktopSizeKey(item.path)] ===
+              undefined
+          );
+      if (foldersToMeasure.length === 0) return;
+
+      const myGen = desktopSizeCalcGenRef.current + 1;
+      desktopSizeCalcGenRef.current = myGen;
+      setCalculatingDesktopFolderSizes(true);
+
+      try {
+        const results = await calculateDesktopFolderSizes(
+          foldersToMeasure.map((item) => item.path)
+        );
+        if (desktopSizeCalcGenRef.current !== myGen) return;
+
+        const cachePatch: Record<string, number> = {};
+        const directMeasuredKeys = new Set<string>();
+        const sizesByNormPath = new Map<string, number>();
+
+        for (const result of results) {
+          if (typeof result.size === 'number') {
+            const norm = normalizeDesktopSizeKey(result.path);
+            cachePatch[norm] = result.size;
+            sizesByNormPath.set(norm, result.size);
+            directMeasuredKeys.add(norm);
+          }
+          if (Array.isArray(result.subfolders)) {
+            for (const sub of result.subfolders) {
+              if (typeof sub.size === 'number' && sub.path) {
+                cachePatch[normalizeDesktopSizeKey(sub.path)] = sub.size;
+              }
+            }
+          }
+        }
+
+        const nextCache = { ...desktopFolderSizeCacheRef.current, ...cachePatch };
+        desktopFolderSizeCacheRef.current = nextCache;
+        setDesktopFolderSizeCache(nextCache);
+
+        setDesktopDriveState((current) => {
+          if (
+            !current ||
+            current.currentPath !== targetPath ||
+            current.drive.rootPath !== targetDrive.rootPath
+          ) {
+            return current;
+          }
+          return {
+            ...current,
+            items: current.items.map((item) => {
+              const norm = normalizeDesktopSizeKey(item.path);
+              const size = sizesByNormPath.get(norm) ?? nextCache[norm];
+              return item.isDirectory && size !== undefined ? { ...item, size } : item;
+            }),
+          };
+        });
+        setCalculatedDesktopFolderSizes((previous) => {
+          const next = new Set(previous);
+          for (const key of directMeasuredKeys) next.add(key);
+          for (const item of targetItems) {
+            if (item.isDirectory && nextCache[normalizeDesktopSizeKey(item.path)] !== undefined) {
+              next.add(normalizeDesktopSizeKey(item.path));
+            }
+          }
+          return next;
+        });
+
+        if (!silent) {
+          const failedCount = results.length - sizesByNormPath.size;
+          if (failedCount > 0) {
+            const firstError = results.find((result) => result.error)?.error;
+            notify(
+              `${sizesByNormPath.size} dossier(s) mesuré(s), ${failedCount} inaccessible(s).${
+                firstError ? ` ${firstError}` : ''
+              }`
+            );
+          } else {
+            notify(`Taille totale calculée pour ${sizesByNormPath.size} dossier(s) et leurs sous-dossiers.`);
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          notify(
+            err instanceof Error
+              ? err.message
+              : 'Impossible de calculer les tailles des dossiers.'
+          );
+        }
+      } finally {
+        if (desktopSizeCalcGenRef.current === myGen) {
+          setCalculatingDesktopFolderSizes(false);
+        }
+      }
+    },
+    [normalizeDesktopSizeKey, notify]
+  );
+
   const openDesktopDrivePath = useCallback(
-    async (drive: DesktopDriveInfo, targetPath: string) => {
+    async (
+      drive: DesktopDriveInfo,
+      targetPath: string,
+      options?: { forceRefreshSizes?: boolean }
+    ) => {
       const isMtpDrive = Boolean(drive.isMtp || drive.driveType === 'mobile-usb');
-      setCalculatedDesktopFolderSizes(new Set());
+      desktopSizeCalcGenRef.current += 1;
+      setCalculatingDesktopFolderSizes(false);
+      if (options?.forceRefreshSizes) {
+        const normTarget = normalizeDesktopSizeKey(targetPath);
+        setDesktopFolderSizeCache((prev) => {
+          const next: Record<string, number> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            const isSameOrDesc = k === normTarget || k.startsWith(`${normTarget}/`);
+            const isAnc = normTarget.startsWith(`${k}/`);
+            if (!isSameOrDesc && !isAnc) next[k] = v;
+          }
+          desktopFolderSizeCacheRef.current = next;
+          return next;
+        });
+      }
       setBrowseView({
         kind: 'desktop_drive',
         rootPath: drive.rootPath,
@@ -3796,14 +3945,37 @@ export default function App() {
       }));
       try {
         const listing = await listDesktopDirectory(targetPath);
+        const cache = desktopFolderSizeCacheRef.current;
+        const hydratedItems = listing.items.map((item) => {
+          if (!item.isDirectory) return item;
+          const cachedSize = cache[normalizeDesktopSizeKey(item.path)];
+          return cachedSize !== undefined ? { ...item, size: cachedSize } : item;
+        });
+        setCalculatedDesktopFolderSizes(
+          new Set(
+            hydratedItems
+              .filter(
+                (item) =>
+                  item.isDirectory &&
+                  cache[normalizeDesktopSizeKey(item.path)] !== undefined
+              )
+              .map((item) => normalizeDesktopSizeKey(item.path))
+          )
+        );
         setDesktopDriveState({
           drive,
           currentPath: listing.path,
           parentPath: listing.parentPath,
-          items: listing.items,
+          items: hydratedItems,
           loading: false,
           error: null,
         });
+        if (!isMtpDrive) {
+          void runDesktopFolderSizeCalculation(drive, listing.path, hydratedItems, {
+            force: Boolean(options?.forceRefreshSizes),
+            silent: true,
+          });
+        }
       } catch (err) {
         setDesktopDriveState({
           drive,
@@ -3815,78 +3987,18 @@ export default function App() {
         });
       }
     },
-    []
+    [normalizeDesktopSizeKey, runDesktopFolderSizeCalculation]
   );
 
   const handleCalculateDesktopFolderSizes = useCallback(async () => {
     if (!desktopDriveState || calculatingDesktopFolderSizes) return;
-    const folders = desktopDriveState.items.filter((item) => item.isDirectory);
-    if (folders.length === 0) {
-      notify('Aucun dossier à mesurer dans cet emplacement.');
-      return;
-    }
-
-    const targetPath = desktopDriveState.currentPath;
-    const targetDriveRoot = desktopDriveState.drive.rootPath;
-    const folderPaths = new Set(folders.map((item) => item.path));
-    setCalculatedDesktopFolderSizes((previous) => {
-      const next = new Set(previous);
-      for (const path of folderPaths) next.delete(path);
-      return next;
-    });
-    setCalculatingDesktopFolderSizes(true);
-    try {
-      const results = await calculateDesktopFolderSizes(folders.map((item) => item.path));
-      const sizesByPath = new Map(
-        results
-          .filter((result): result is { path: string; size: number } =>
-            typeof result.size === 'number'
-          )
-          .map((result) => [result.path, result.size])
-      );
-      setDesktopDriveState((current) => {
-        if (
-          !current ||
-          current.currentPath !== targetPath ||
-          current.drive.rootPath !== targetDriveRoot
-        ) {
-          return current;
-        }
-        return {
-          ...current,
-          items: current.items.map((item) => {
-            const size = sizesByPath.get(item.path);
-            return size === undefined ? item : { ...item, size };
-          }),
-        };
-      });
-      setCalculatedDesktopFolderSizes((previous) => {
-        const next = new Set(previous);
-        for (const path of sizesByPath.keys()) next.add(path);
-        return next;
-      });
-
-      const failedCount = results.length - sizesByPath.size;
-      if (failedCount > 0) {
-        const firstError = results.find((result) => result.error)?.error;
-        notify(
-          `${sizesByPath.size} dossier(s) mesuré(s), ${failedCount} inaccessible(s).${
-            firstError ? ` ${firstError}` : ''
-          }`
-        );
-      } else {
-        notify(`Taille calculée pour ${sizesByPath.size} dossier(s).`);
-      }
-    } catch (err) {
-      notify(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de calculer les tailles des dossiers.'
-      );
-    } finally {
-      setCalculatingDesktopFolderSizes(false);
-    }
-  }, [calculatingDesktopFolderSizes, desktopDriveState, notify]);
+    await runDesktopFolderSizeCalculation(
+      desktopDriveState.drive,
+      desktopDriveState.currentPath,
+      desktopDriveState.items,
+      { force: true, silent: false }
+    );
+  }, [calculatingDesktopFolderSizes, desktopDriveState, runDesktopFolderSizeCalculation]);
 
   const handleOpenDesktopFsItem = useCallback(
     async (item: DesktopFsItem) => {
@@ -4634,8 +4746,9 @@ export default function App() {
     [RECENT_MAX_AGE_MS, getRecentTimestamp, localBlobIds, unavailableRecentIds, validSyncRootIds]
   );
 
-  const { folderChildCountMap, categoryStats, recentPreviewItems } = useMemo(() => {
+  const { folderChildCountMap, folderTotalSizeMap, categoryStats, recentPreviewItems } = useMemo(() => {
     const childCounts = new Map<string, number>();
+    const childrenByParent = new Map<string, FileEntry[]>();
     const stats = {
       primaryCount: 0,
       downloadsCount: 0,
@@ -4664,6 +4777,9 @@ export default function App() {
 
       if (f.parentId) {
         childCounts.set(f.parentId, (childCounts.get(f.parentId) || 0) + 1);
+        const list = childrenByParent.get(f.parentId);
+        if (list) list.push(f);
+        else childrenByParent.set(f.parentId, [f]);
       }
       if (f.parentId === ROOT_IDS.PRIMARY) stats.primaryCount += 1;
       if (f.parentId === ROOT_IDS.DOWNLOADS) stats.downloadsCount += 1;
@@ -4693,10 +4809,39 @@ export default function App() {
       }
     }
 
+    const totalSizes = new Map<string, number>();
+    const activeVis = new Set<string>();
+    const computeFolderBytes = (folderId: string): number => {
+      const memo = totalSizes.get(folderId);
+      if (memo !== undefined) return memo;
+      if (activeVis.has(folderId)) return 0;
+      activeVis.add(folderId);
+      let sum = 0;
+      const children = childrenByParent.get(folderId);
+      if (children) {
+        for (const child of children) {
+          if (child.kind === 'folder') {
+            sum += computeFolderBytes(child.id);
+          } else if (Number.isFinite(child.size) && child.size > 0) {
+            sum += child.size;
+          }
+        }
+      }
+      activeVis.delete(folderId);
+      totalSizes.set(folderId, sum);
+      return sum;
+    };
+    for (const f of files) {
+      if (!f.trashed && f.kind === 'folder') {
+        computeFolderBytes(f.id);
+      }
+    }
+
     previewCandidates.sort((a, b) => getRecentTimestamp(b) - getRecentTimestamp(a));
 
     return {
       folderChildCountMap: childCounts,
+      folderTotalSizeMap: totalSizes,
       categoryStats: stats,
       recentPreviewItems: previewCandidates.slice(0, 80),
     };
@@ -7517,6 +7662,35 @@ export default function App() {
                           </React.Fragment>
                         );
                       })}
+                      {visibleDesktopItems.length > 0 && (() => {
+                        let dirTotal = 0;
+                        let measuredDirs = 0;
+                        let totalDirs = 0;
+                        for (const entry of visibleDesktopItems) {
+                          if (entry.isDirectory) {
+                            totalDirs += 1;
+                            const norm = normalizeDesktopSizeKey(entry.path);
+                            const cached = desktopFolderSizeCache[norm];
+                            if (cached !== undefined) {
+                              dirTotal += cached;
+                              measuredDirs += 1;
+                            }
+                          } else if (Number.isFinite(entry.size) && entry.size > 0) {
+                            dirTotal += entry.size;
+                          }
+                        }
+                        return (
+                          <span
+                            title={`${formatSizeMbAndGb(dirTotal)} · ${dirTotal.toLocaleString('fr-FR')} octets`}
+                            className="text-sky-700 font-semibold shrink-0 pl-1.5 font-sans tabular-nums"
+                          >
+                            · Total : {formatSizeMbAndGb(dirTotal)}
+                            {totalDirs > 0 && measuredDirs < totalDirs
+                              ? ` (${measuredDirs}/${totalDirs})`
+                              : ''}
+                          </span>
+                        );
+                      })()}
                       {desktopDriveState.drive.totalBytes > 0 && (
                         <span className="text-slate-400 shrink-0 pl-1.5 font-sans">
                           · Restant : {formatBytes(desktopDriveState.drive.freeBytes)}
@@ -7656,7 +7830,8 @@ export default function App() {
                   onClick={() =>
                     void openDesktopDrivePath(
                       desktopDriveState.drive,
-                      desktopDriveState.currentPath
+                      desktopDriveState.currentPath,
+                      { forceRefreshSizes: true }
                     )
                   }
                   className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
@@ -8162,18 +8337,26 @@ export default function App() {
                           </p>
                           <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.isDirectory ? (
-                              calculatedDesktopFolderSizes.has(item.path) ? (
-                                <span
-                                  title={`${item.size.toLocaleString('fr-FR')} octets`}
-                                  className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
-                                >
-                                  {formatBytesPrecise(item.size)}
-                                </span>
-                              ) : (
-                                'Dossier · taille à calculer'
-                              )
+                              (() => {
+                                const norm = normalizeDesktopSizeKey(item.path);
+                                const cached = desktopFolderSizeCache[norm];
+                                const known = cached !== undefined || calculatedDesktopFolderSizes.has(norm);
+                                const displaySize = cached !== undefined ? cached : item.size;
+                                return known ? (
+                                  <span
+                                    title={`${formatSizeMbAndGb(displaySize)} · ${displaySize.toLocaleString('fr-FR')} octets`}
+                                    className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
+                                  >
+                                    {formatSizeCompactMbGb(displaySize)}
+                                  </span>
+                                ) : calculatingDesktopFolderSizes ? (
+                                  'Calcul…'
+                                ) : (
+                                  'Dossier'
+                                );
+                              })()
                             ) : (
-                              formatBytesPrecise(item.size)
+                              formatSizeCompactMbGb(item.size)
                             )}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
@@ -8184,20 +8367,28 @@ export default function App() {
                       <span className="hidden sm:block w-36 shrink-0 text-xs text-slate-500 tabular-nums truncate">
                         {formatDateRelative(item.modifiedAt)}
                       </span>
-                      <span className="hidden sm:block w-24 shrink-0 text-right text-xs text-slate-500 tabular-nums">
+                      <span className="hidden sm:block w-44 shrink-0 text-right text-xs text-slate-500 tabular-nums">
                         {item.isDirectory ? (
-                          calculatedDesktopFolderSizes.has(item.path) ? (
-                            <span
-                              title={`${item.size.toLocaleString('fr-FR')} octets`}
-                              className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
-                            >
-                              {formatBytesPrecise(item.size)}
-                            </span>
-                          ) : (
-                            <span className="text-amber-700">À calculer</span>
-                          )
+                          (() => {
+                            const norm = normalizeDesktopSizeKey(item.path);
+                            const cached = desktopFolderSizeCache[norm];
+                            const known = cached !== undefined || calculatedDesktopFolderSizes.has(norm);
+                            const displaySize = cached !== undefined ? cached : item.size;
+                            return known ? (
+                              <span
+                                title={`${formatSizeMbAndGb(displaySize)} · ${displaySize.toLocaleString('fr-FR')} octets`}
+                                className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold whitespace-nowrap"
+                              >
+                                {formatSizeMbAndGb(displaySize)}
+                              </span>
+                            ) : calculatingDesktopFolderSizes ? (
+                              <span className="text-sky-600">Calcul…</span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            );
+                          })()
                         ) : (
-                          formatBytesPrecise(item.size)
+                          formatSizeCompactMbGb(item.size)
                         )}
                       </span>
                       {!desktopSelectionMode && (
@@ -8442,18 +8633,26 @@ export default function App() {
                           </p>
                           <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.isDirectory ? (
-                              calculatedDesktopFolderSizes.has(item.path) ? (
-                                <span
-                                  title={`${item.size.toLocaleString('fr-FR')} octets`}
-                                  className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
-                                >
-                                  {formatBytesPrecise(item.size)}
-                                </span>
-                              ) : (
-                                'Dossier · taille à calculer'
-                              )
+                              (() => {
+                                const norm = normalizeDesktopSizeKey(item.path);
+                                const cached = desktopFolderSizeCache[norm];
+                                const known = cached !== undefined || calculatedDesktopFolderSizes.has(norm);
+                                const displaySize = cached !== undefined ? cached : item.size;
+                                return known ? (
+                                  <span
+                                    title={`${formatSizeMbAndGb(displaySize)} · ${displaySize.toLocaleString('fr-FR')} octets`}
+                                    className="inline-flex px-1.5 py-0.5 rounded-md bg-sky-50 text-sky-800 font-semibold"
+                                  >
+                                    {formatSizeCompactMbGb(displaySize)}
+                                  </span>
+                                ) : calculatingDesktopFolderSizes ? (
+                                  'Calcul…'
+                                ) : (
+                                  'Dossier'
+                                );
+                              })()
                             ) : (
-                              formatBytesPrecise(item.size)
+                              formatSizeCompactMbGb(item.size)
                             )}
                           </p>
                         </div>
@@ -10521,6 +10720,8 @@ export default function App() {
                 {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
+                  const folderTotalSize =
+                    item.kind === 'folder' ? folderTotalSizeMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
                   const orderedIds = visibleItems.map((v) => v.id);
                   const dropKey = `pivot::${item.id}`;
@@ -10665,8 +10866,8 @@ export default function App() {
                           </p>
                           <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.kind === 'folder'
-                              ? `${childCount} élément${childCount > 1 ? 's' : ''}`
-                              : formatBytes(item.size)}
+                              ? `${childCount} élément${childCount > 1 ? 's' : ''} · ${formatSizeMbAndGb(folderTotalSize)}`
+                              : formatSizeCompactMbGb(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
                             {(item.source === 'android-device' ||
@@ -10808,6 +11009,8 @@ export default function App() {
                 {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
+                  const folderTotalSize =
+                    item.kind === 'folder' ? folderTotalSizeMap.get(item.id) ?? 0 : 0;
                   const isSelected = selectedIds.has(item.id);
                   const orderedIds = visibleItems.map((v) => v.id);
                   const dropKey = `pivot::${item.id}`;
@@ -10953,8 +11156,8 @@ export default function App() {
                           </p>
                           <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.kind === 'folder'
-                              ? `${childCount} élément${childCount > 1 ? 's' : ''}`
-                              : formatBytes(item.size)}
+                              ? `${childCount} élément${childCount > 1 ? 's' : ''} · ${formatSizeCompactMbGb(folderTotalSize)}`
+                              : formatSizeCompactMbGb(item.size)}
                             <span className="mx-1">·</span>
                             {formatDateRelative(item.modifiedAt)}
                           </p>
