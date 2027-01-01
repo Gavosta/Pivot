@@ -8664,6 +8664,20 @@ public class PivotWifiShareService extends Service {
         startDaemonAndService(ctx, getSavedPort(ctx), false);
     }
 
+    private static void clearWifiNotification(Context ctx) {
+        if (ctx == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIF_ID);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    nm.deleteNotificationChannel(CHANNEL_ID);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static boolean startDaemonAndService(Context ctx, int requestedPort, boolean clearManualStop) {
         if (ctx == null) return false;
         Context appCtx = ctx.getApplicationContext();
@@ -8675,18 +8689,9 @@ public class PivotWifiShareService extends Service {
         int portToUse = (requestedPort > 0 && requestedPort <= 65535) ? requestedPort : 8765;
         savePort(appCtx, portToUse);
         boolean daemonOk = startDaemonInternal(appCtx, portToUse);
-        try {
-            Intent svcIntent = new Intent(appCtx, PivotWifiShareService.class);
-            svcIntent.putExtra(EXTRA_PORT, portToUse);
-            ContextCompat.startForegroundService(appCtx, svcIntent);
-        } catch (Throwable ignored) {
-            try {
-                Intent svcIntent = new Intent(appCtx, PivotWifiShareService.class);
-                svcIntent.putExtra(EXTRA_PORT, portToUse);
-                appCtx.startService(svcIntent);
-            } catch (Throwable ignored2) {
-            }
-        }
+        // Masquer la notification persistante « Partage réseau actif » :
+        // le serveur LAN tourne directement tant que Pivot est ouvert, sans service de premier plan visible.
+        clearWifiNotification(appCtx);
         return daemonOk;
     }
 
@@ -8712,27 +8717,21 @@ public class PivotWifiShareService extends Service {
             } catch (Exception ignored) {
             }
         }
-        if (ctx != null) {
-            try {
-                NotificationManager nm = (NotificationManager) ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    nm.cancel(NOTIF_ID);
-                }
-            } catch (Exception ignored) {
-            }
-        }
+        clearWifiNotification(ctx);
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        clearWifiNotification(getApplicationContext());
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         activeInstance = this;
         Context appCtx = getApplicationContext();
+        clearWifiNotification(appCtx);
         if (isManualStopped(appCtx)) {
             stopDaemonInternal();
             stopSelf();
@@ -8743,14 +8742,9 @@ public class PivotWifiShareService extends Service {
             int p = intent.getIntExtra(EXTRA_PORT, port);
             if (p > 0 && p <= 65535) port = p;
         }
-        startForegroundSafe(appCtx, port);
         final int finalPort = port;
-        new Thread(() -> {
-            startDaemonInternal(appCtx, finalPort);
-            if (activeInstance == this && isRunning()) {
-                startForegroundSafe(appCtx, wifiSharePort);
-            }
-        }).start();
+        new Thread(() -> startDaemonInternal(appCtx, finalPort)).start();
+        stopSelf();
         return START_NOT_STICKY;
     }
 
@@ -8778,69 +8772,11 @@ public class PivotWifiShareService extends Service {
             }
         } catch (Throwable ignored) {
         }
-        try {
-            NotificationManager nm = (NotificationManager) getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                nm.cancel(NOTIF_ID);
-            }
-        } catch (Throwable ignored) {
+        clearWifiNotification(getApplicationContext());
+        if (isManualStopped(getApplicationContext())) {
+            stopDaemonInternal();
         }
-        stopDaemonInternal();
         super.onDestroy();
-    }
-
-    private void startForegroundSafe(Context appCtx, int port) {
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID,
-                        "Partage Wi-Fi Pivot",
-                        NotificationManager.IMPORTANCE_LOW
-                    );
-                    ch.setDescription("Affiche la disponibilité du partage de fichiers local pendant que Pivot est ouvert");
-                    ch.setShowBadge(false);
-                    nm.createNotificationChannel(ch);
-                }
-            }
-
-            Intent launchIntent = appCtx.getPackageManager().getLaunchIntentForPackage(appCtx.getPackageName());
-            PendingIntent pi = null;
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
-                pi = PendingIntent.getActivity(appCtx, 101, launchIntent, piFlags);
-            }
-
-            String ip = getDeviceLocalIpv4(appCtx);
-            String subtitle = ip != null
-                ? ("Détectable sur Wi-Fi (" + ip + ":" + port + ")")
-                : "Détectable sur le réseau local";
-
-            int iconRes = getApplicationInfo().icon != 0
-                ? getApplicationInfo().icon
-                : android.R.drawable.stat_sys_upload_done;
-
-            Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
-            builder.setContentTitle("Pivot · Partage réseau actif")
-                .setContentText(subtitle)
-                .setSmallIcon(iconRes)
-                .setOngoing(false)
-                .setAutoCancel(true);
-            if (pi != null) {
-                builder.setContentIntent(pi);
-            }
-            Notification notif = builder.build();
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(NOTIF_ID, notif);
-            }
-        } catch (Throwable ignored) {
-        }
     }
 
     private static boolean startDaemonInternal(Context appCtx, int requestedPort) {

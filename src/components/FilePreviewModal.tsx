@@ -4,6 +4,7 @@ import {
   Check,
   Code2,
   Copy,
+  Crop,
   Download,
   ExternalLink,
   Eye,
@@ -36,6 +37,15 @@ import {
   type TorrentMetadata,
 } from '../services/torrentUtils';
 import { extractZipArchive, type ZipFileEntry } from '../services/zipExtractor';
+import {
+  CROP_ASPECT_PRESETS,
+  CropOverlay,
+  type CropRect,
+  FULL_CROP,
+  computePresetCrop,
+  isFullCrop,
+} from './CropOverlay';
+import { VideoCropEditor } from './VideoCropEditor';
 import { VideoPlayerModal } from './VideoPlayerModal';
 
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
@@ -120,6 +130,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [savedNotice, setSavedNotice] = useState(false);
   const [textEditMode, setTextEditMode] = useState(false);
   const [imageEditMode, setImageEditMode] = useState(false);
+  const [imageTool, setImageTool] = useState<'draw' | 'crop'>('draw');
+  const [imageCrop, setImageCrop] = useState<CropRect>({ ...FULL_CROP });
+  const [imageCropRatio, setImageCropRatio] = useState<number | null>(null);
+  const [imageDims, setImageDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [imageHasAppliedCrop, setImageHasAppliedCrop] = useState(false);
+  const [videoEditMode, setVideoEditMode] = useState(false);
   const [imageEditError, setImageEditError] = useState<string | null>(null);
   const [savingImage, setSavingImage] = useState(false);
   const [imageCanvasReady, setImageCanvasReady] = useState(false);
@@ -134,6 +150,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [audioPreviewError, setAudioPreviewError] = useState(false);
   const imageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sourceImageRef = useRef<HTMLImageElement | null>(null);
+  const originalSourceImageRef = useRef<HTMLImageElement | null>(null);
   const activeImageStrokeRef = useRef<ImageStroke | null>(null);
   const imageStrokesRef = useRef<ImageStroke[]>([]);
 
@@ -177,6 +194,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     setZipError(null);
     setTextEditMode(false);
     setImageEditMode(false);
+    setImageTool('draw');
+    setImageCrop({ ...FULL_CROP });
+    setImageCropRatio(null);
+    setImageDims({ w: 0, h: 0 });
+    setImageHasAppliedCrop(false);
+    setVideoEditMode(false);
     setImageEditError(null);
     setImageCanvasReady(false);
     setImagePreviewError(false);
@@ -303,8 +326,13 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       const canvas = imageCanvasRef.current;
       if (!canvas) return;
       sourceImageRef.current = image;
+      originalSourceImageRef.current = image;
       canvas.width = image.naturalWidth;
       canvas.height = image.naturalHeight;
+      setImageDims({ w: image.naturalWidth, h: image.naturalHeight });
+      setImageCrop({ ...FULL_CROP });
+      setImageCropRatio(null);
+      setImageHasAppliedCrop(false);
       setImageCanvasReady(true);
       setImageEditError(null);
       redrawImageCanvas();
@@ -341,6 +369,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     return () => {
       active = false;
       sourceImageRef.current = null;
+      originalSourceImageRef.current = null;
       if (temporaryUrl) URL.revokeObjectURL(temporaryUrl);
     };
   }, [imageEditMode, objectUrl, bytes, entry.mimeType, redrawImageCanvas]);
@@ -486,25 +515,90 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     redrawImageCanvas();
   };
 
+  const applyCropToCanvas = useCallback(async (): Promise<HTMLCanvasElement | null> => {
+    const canvas = imageCanvasRef.current;
+    if (!canvas || isFullCrop(imageCrop)) return canvas;
+    const sx = Math.max(0, Math.round(imageCrop.x * canvas.width));
+    const sy = Math.max(0, Math.round(imageCrop.y * canvas.height));
+    const sw = Math.max(1, Math.min(canvas.width - sx, Math.round(imageCrop.w * canvas.width)));
+    const sh = Math.max(1, Math.min(canvas.height - sy, Math.round(imageCrop.h * canvas.height)));
+
+    const croppedCanvas = document.createElement('canvas');
+    croppedCanvas.width = sw;
+    croppedCanvas.height = sh;
+    const ctx = croppedCanvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    const dataUrl = croppedCanvas.toDataURL('image/png');
+    const croppedImg = new Image();
+    await new Promise<void>((resolve, reject) => {
+      croppedImg.onload = () => resolve();
+      croppedImg.onerror = () => reject(new Error('Impossible d’appliquer le recadrage.'));
+      croppedImg.src = dataUrl;
+    });
+
+    sourceImageRef.current = croppedImg;
+    imageStrokesRef.current = [];
+    setImageStrokes([]);
+    canvas.width = sw;
+    canvas.height = sh;
+    setImageDims({ w: sw, h: sh });
+    setImageCrop({ ...FULL_CROP });
+    setImageCropRatio(null);
+    setImageHasAppliedCrop(true);
+    const mainCtx = canvas.getContext('2d');
+    if (mainCtx) {
+      mainCtx.clearRect(0, 0, sw, sh);
+      mainCtx.drawImage(croppedImg, 0, 0, sw, sh);
+    }
+    return canvas;
+  }, [imageCrop]);
+
+  const handleResetImageCrop = () => {
+    setImageCrop({ ...FULL_CROP });
+    setImageCropRatio(null);
+    const orig = originalSourceImageRef.current;
+    const canvas = imageCanvasRef.current;
+    if (orig && canvas && imageHasAppliedCrop) {
+      sourceImageRef.current = orig;
+      imageStrokesRef.current = [];
+      setImageStrokes([]);
+      canvas.width = orig.naturalWidth;
+      canvas.height = orig.naturalHeight;
+      setImageDims({ w: orig.naturalWidth, h: orig.naturalHeight });
+      setImageHasAppliedCrop(false);
+      redrawImageCanvas();
+    }
+  };
+
   const handleSaveImage = async () => {
     const canvas = imageCanvasRef.current;
     if (!canvas || !editableImageMime || !onSaveBytes || savingImage) return;
     setSavingImage(true);
     setImageEditError(null);
     try {
+      const targetCanvas =
+        imageTool === 'crop' && !isFullCrop(imageCrop)
+          ? await applyCropToCanvas()
+          : canvas;
+      if (!targetCanvas) {
+        throw new Error('Impossible d’appliquer le recadrage.');
+      }
       const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, editableImageMime, 0.94)
+        targetCanvas.toBlob(resolve, editableImageMime, 0.94)
       );
       if (!blob || blob.type !== editableImageMime) {
         throw new Error('Impossible d’encoder cette image dans son format d’origine.');
       }
       await onSaveBytes(entry.id, new Uint8Array(await blob.arrayBuffer()));
       setImageEditMode(false);
+      setImageTool('draw');
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
     } catch (err) {
       setImageEditError(
-        err instanceof Error ? err.message : 'Impossible d’enregistrer les annotations.'
+        err instanceof Error ? err.message : 'Impossible d’enregistrer les modifications.'
       );
     } finally {
       setSavingImage(false);
@@ -642,23 +736,47 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           </div>
           <div className="flex items-center gap-1 shrink-0">
             {onSaveBytes &&
-              (imageIsEditable || (entry.kind === 'document' && !isTorrentFile && !isBinaryDocument)) && (
+              !videoEditMode &&
+              (imageIsEditable ||
+                entry.kind === 'video' ||
+                (entry.kind === 'document' && !isTorrentFile && !isBinaryDocument)) && (
               <button
                 type="button"
                 onClick={() => {
                   if (imageIsEditable) {
                     imageStrokesRef.current = [];
                     setImageStrokes([]);
+                    setImageTool('draw');
+                    setImageCrop({ ...FULL_CROP });
+                    setImageCropRatio(null);
                     setImageEditError(null);
                     setImageEditMode(true);
+                  } else if (entry.kind === 'video') {
+                    setVideoEditMode(true);
                   } else {
                     setTextEditMode(true);
                     if (isHtmlOrSvg) setRichPreviewMode('source');
                   }
                 }}
-                aria-label={imageIsEditable ? 'Annoter la photo' : 'Modifier le document'}
-                title={imageIsEditable ? 'Annoter la photo' : 'Modifier le document'}
-                className="h-10 w-10 rounded-xl text-slate-600 hover:bg-slate-100 flex items-center justify-center"
+                aria-label={
+                  imageIsEditable
+                    ? 'Modifier ou recadrer la photo'
+                    : entry.kind === 'video'
+                    ? 'Modifier ou recadrer la vidéo'
+                    : 'Modifier le document'
+                }
+                title={
+                  imageIsEditable
+                    ? 'Modifier / Recadrer la photo'
+                    : entry.kind === 'video'
+                    ? 'Modifier / Recadrer la vidéo'
+                    : 'Modifier le document'
+                }
+                className={`h-10 w-10 rounded-xl flex items-center justify-center transition-colors ${
+                  isVideoModal
+                    ? 'text-slate-300 hover:bg-white/10'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
               >
                 <Pencil className="h-4 w-4" />
               </button>
@@ -741,90 +859,225 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           {entry.kind === 'image' && objectUrl && (
             imageEditMode ? (
               <div className="space-y-3">
+                {/* Mode switcher: Annoter / Recadrer */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+                  <div className="flex items-center rounded-lg bg-slate-100 p-0.5 text-xs font-medium">
+                    <button
+                      type="button"
+                      disabled={savingImage}
+                      onClick={() => setImageTool('draw')}
+                      className={`h-8 rounded-md px-3 flex items-center gap-1.5 transition-colors ${
+                        imageTool === 'draw'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      Annoter
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingImage}
+                      onClick={() => setImageTool('crop')}
+                      className={`h-8 rounded-md px-3 flex items-center gap-1.5 transition-colors ${
+                        imageTool === 'crop'
+                          ? 'bg-white text-sky-700 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Crop className="h-3.5 w-3.5" />
+                      Recadrer
+                    </button>
+                  </div>
+                  {imageDims.w > 0 && imageDims.h > 0 && (
+                    <span className="rounded-md bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-600 tabular-nums">
+                      {imageTool === 'crop'
+                        ? `${Math.max(1, Math.round(imageCrop.w * imageDims.w))} × ${Math.max(
+                            1,
+                            Math.round(imageCrop.h * imageDims.h)
+                          )} px`
+                        : `${imageDims.w} × ${imageDims.h} px`}
+                    </span>
+                  )}
+                </div>
+
                 <div className="flex min-h-[30vh] items-center justify-center overflow-auto rounded-xl bg-slate-200 p-2">
                   {!imageCanvasReady && (
-                    <p className="text-sm text-slate-600">Préparation de l’outil de dessin…</p>
+                    <p className="text-sm text-slate-600">Préparation de l’outil de retouche…</p>
                   )}
-                  <canvas
-                    ref={imageCanvasRef}
-                    aria-label={`Zone d’annotation de ${entry.name}`}
-                    onPointerDown={handleImagePointerDown}
-                    onPointerMove={handleImagePointerMove}
-                    onPointerUp={handleImagePointerUp}
-                    onPointerCancel={handleImagePointerUp}
-                    className={`max-h-[68vh] max-w-full rounded-lg bg-white shadow-sm ${
-                      imageCanvasReady ? 'touch-none cursor-crosshair' : 'hidden'
-                    }`}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3">
-                  <div className="flex items-center gap-1.5">
-                    {['#ef4444', '#facc15', '#22c55e', '#2563eb', '#111827', '#ffffff'].map(
-                      (color) => (
-                        <button
-                          key={color}
-                          type="button"
-                          onClick={() => setPenColor(color)}
-                          aria-label={`Choisir la couleur ${color}`}
-                          className={`h-7 w-7 rounded-full border ${
-                            penColor === color ? 'ring-2 ring-sky-500 ring-offset-1' : ''
-                          } ${color === '#ffffff' ? 'border-slate-300' : 'border-transparent'}`}
-                          style={{ backgroundColor: color }}
-                        />
-                      )
+                  <div className={`relative inline-block leading-none ${imageCanvasReady ? '' : 'hidden'}`}>
+                    <canvas
+                      ref={imageCanvasRef}
+                      aria-label={`Zone de retouche de ${entry.name}`}
+                      onPointerDown={imageTool === 'draw' ? handleImagePointerDown : undefined}
+                      onPointerMove={imageTool === 'draw' ? handleImagePointerMove : undefined}
+                      onPointerUp={imageTool === 'draw' ? handleImagePointerUp : undefined}
+                      onPointerCancel={imageTool === 'draw' ? handleImagePointerUp : undefined}
+                      className={`block h-auto w-auto max-h-[62vh] max-w-full rounded-lg bg-white shadow-sm ${
+                        imageTool === 'draw' ? 'touch-none cursor-crosshair' : 'pointer-events-none'
+                      }`}
+                    />
+                    {imageCanvasReady && imageTool === 'crop' && (
+                      <CropOverlay
+                        crop={imageCrop}
+                        onChange={setImageCrop}
+                        aspectRatio={imageCropRatio}
+                        mediaWidth={imageDims.w}
+                        mediaHeight={imageDims.h}
+                        disabled={savingImage}
+                      />
                     )}
                   </div>
-                  <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
-                    Épaisseur
-                    <input
-                      type="range"
-                      min="1"
-                      max="24"
-                      value={penWidth}
-                      onChange={(event) => setPenWidth(Number(event.target.value))}
-                      className="min-w-0 flex-1"
-                    />
-                  </label>
-                  <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
-                    Opacité
-                    <input
-                      type="range"
-                      min="10"
-                      max="100"
-                      value={penOpacity}
-                      onChange={(event) => setPenOpacity(Number(event.target.value))}
-                      className="min-w-0 flex-1"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    disabled={imageStrokes.length === 0 || savingImage}
-                    onClick={handleUndoImageStroke}
-                    className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <RotateCcw className="mr-1 inline h-3.5 w-3.5" />
-                    Annuler trait
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingImage}
-                    onClick={() => {
-                      setImageEditMode(false);
-                      setImageEditError(null);
-                    }}
-                    className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    Annuler
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!imageCanvasReady || savingImage}
-                    onClick={() => void handleSaveImage()}
-                    className="h-9 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                  >
-                    {savingImage ? 'Enregistrement…' : 'Enregistrer'}
-                  </button>
                 </div>
+
+                {imageTool === 'crop' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {CROP_ASPECT_PRESETS.map((preset) => {
+                        const active =
+                          (preset.ratio === null && imageCropRatio === null) ||
+                          (preset.ratio !== null &&
+                            imageCropRatio !== null &&
+                            Math.abs(preset.ratio - imageCropRatio) < 0.01);
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            disabled={savingImage || !imageCanvasReady}
+                            onClick={() => {
+                              setImageCropRatio(preset.ratio);
+                              if (preset.ratio !== null && imageDims.w > 0 && imageDims.h > 0) {
+                                setImageCrop(computePresetCrop(imageDims.w, imageDims.h, preset.ratio));
+                              }
+                            }}
+                            className={`h-8 rounded-lg px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                              active
+                                ? 'bg-sky-600 text-white'
+                                : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={savingImage || (!imageHasAppliedCrop && isFullCrop(imageCrop))}
+                        onClick={handleResetImageCrop}
+                        className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <RotateCcw className="mr-1 inline h-3.5 w-3.5" />
+                        Réinitialiser
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingImage || !imageCanvasReady || isFullCrop(imageCrop)}
+                        onClick={() => {
+                          void applyCropToCanvas().catch((err) =>
+                            setImageEditError(
+                              err instanceof Error ? err.message : 'Impossible d’appliquer le recadrage.'
+                            )
+                          );
+                        }}
+                        className="h-9 rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+                      >
+                        Appliquer
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingImage}
+                        onClick={() => {
+                          setImageEditMode(false);
+                          setImageTool('draw');
+                          setImageEditError(null);
+                        }}
+                        className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        Annuler
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!imageCanvasReady || savingImage}
+                        onClick={() => void handleSaveImage()}
+                        className="h-9 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                      >
+                        {savingImage ? 'Enregistrement…' : 'Enregistrer'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-3">
+                    <div className="flex items-center gap-1.5">
+                      {['#ef4444', '#facc15', '#22c55e', '#2563eb', '#111827', '#ffffff'].map(
+                        (color) => (
+                          <button
+                            key={color}
+                            type="button"
+                            onClick={() => setPenColor(color)}
+                            aria-label={`Choisir la couleur ${color}`}
+                            className={`h-7 w-7 rounded-full border ${
+                              penColor === color ? 'ring-2 ring-sky-500 ring-offset-1' : ''
+                            } ${color === '#ffffff' ? 'border-slate-300' : 'border-transparent'}`}
+                            style={{ backgroundColor: color }}
+                          />
+                        )
+                      )}
+                    </div>
+                    <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
+                      Épaisseur
+                      <input
+                        type="range"
+                        min="1"
+                        max="24"
+                        value={penWidth}
+                        onChange={(event) => setPenWidth(Number(event.target.value))}
+                        className="min-w-0 flex-1"
+                      />
+                    </label>
+                    <label className="flex min-w-[110px] flex-1 items-center gap-2 text-xs text-slate-600">
+                      Opacité
+                      <input
+                        type="range"
+                        min="10"
+                        max="100"
+                        value={penOpacity}
+                        onChange={(event) => setPenOpacity(Number(event.target.value))}
+                        className="min-w-0 flex-1"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={imageStrokes.length === 0 || savingImage}
+                      onClick={handleUndoImageStroke}
+                      className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <RotateCcw className="mr-1 inline h-3.5 w-3.5" />
+                      Annuler trait
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingImage}
+                      onClick={() => {
+                        setImageEditMode(false);
+                        setImageTool('draw');
+                        setImageEditError(null);
+                      }}
+                      className="h-9 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Annuler
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!imageCanvasReady || savingImage}
+                      onClick={() => void handleSaveImage()}
+                      className="h-9 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                    >
+                      {savingImage ? 'Enregistrement…' : 'Enregistrer'}
+                    </button>
+                  </div>
+                )}
                 {imageEditError && (
                   <p role="alert" className="rounded-lg bg-rose-50 p-2.5 text-xs text-rose-700">
                     {imageEditError}
@@ -879,13 +1132,28 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           )}
 
           {entry.kind === 'video' && (
-            <VideoPlayerModal
-              entry={entry}
-              bytes={bytes}
-              previewUrl={previewUrl}
-              onDownload={onDownload}
-              onClose={onClose}
-            />
+            videoEditMode && onSaveBytes ? (
+              <VideoCropEditor
+                entry={entry}
+                bytes={bytes}
+                previewUrl={previewUrl}
+                onCancel={() => setVideoEditMode(false)}
+                onSaveBytes={onSaveBytes}
+                onSaved={() => {
+                  setVideoEditMode(false);
+                  setSavedNotice(true);
+                  setTimeout(() => setSavedNotice(false), 2000);
+                }}
+              />
+            ) : (
+              <VideoPlayerModal
+                entry={entry}
+                bytes={bytes}
+                previewUrl={previewUrl}
+                onDownload={onDownload}
+                onClose={onClose}
+              />
+            )
           )}
 
           {entry.kind === 'document' && !isTorrentFile && !isBinaryDocument && (

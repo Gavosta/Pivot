@@ -2155,6 +2155,148 @@ async function startServer() {
     res.json({ deleted: true, id });
   });
 
+  app.post('/api/video/crop', async (req: Request, res: Response) => {
+    const rawName = sanitizeAudioDisplayName(String(req.query.name || 'video.mp4'));
+    const rawExt = path.extname(rawName).toLowerCase();
+    const ext = VIDEO_ALLOWED_EXTS.has(rawExt) ? rawExt : '.mp4';
+    const reqX = Number(req.query.x ?? 0);
+    const reqY = Number(req.query.y ?? 0);
+    const reqW = Number(req.query.w ?? 0);
+    const reqH = Number(req.query.h ?? 0);
+    const reqStart = req.query.start !== undefined ? Number(req.query.start) : null;
+    const reqEnd = req.query.end !== undefined ? Number(req.query.end) : null;
+
+    if (
+      !Number.isFinite(reqX) ||
+      !Number.isFinite(reqY) ||
+      !Number.isFinite(reqW) ||
+      !Number.isFinite(reqH) ||
+      reqX < 0 ||
+      reqY < 0 ||
+      reqW < 2 ||
+      reqH < 2
+    ) {
+      res.status(400).json({ error: 'Paramètres de recadrage invalides.' });
+      return;
+    }
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pivot-crop-'));
+    const inputPath = path.join(tmpDir, `input${ext}`);
+    const outputPath = path.join(tmpDir, 'output.mp4');
+
+    try {
+      const ws = fs.createWriteStream(inputPath);
+      let totalBytes = 0;
+      let aborted = false;
+
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > VIDEO_MAX_UPLOAD_BYTES) {
+            aborted = true;
+            ws.destroy();
+            reject(new Error('Fichier vidéo trop volumineux (limite 2 Go).'));
+          }
+        });
+        req.on('error', (err) => {
+          aborted = true;
+          ws.destroy();
+          reject(err);
+        });
+        ws.on('error', (err) => {
+          aborted = true;
+          reject(err);
+        });
+        ws.on('finish', () => {
+          if (!aborted) resolve();
+        });
+        req.pipe(ws);
+      });
+
+      if (totalBytes === 0) {
+        res.status(400).json({ error: 'Aucune donnée vidéo reçue.' });
+        return;
+      }
+
+      const probe = await probeVideoFile(inputPath, totalBytes, ext);
+      const vidW = probe.width || 0;
+      const vidH = probe.height || 0;
+      if (vidW < 2 || vidH < 2) {
+        res.status(422).json({ error: 'Dimensions vidéo introuvables.' });
+        return;
+      }
+
+      const toEven = (n: number) => {
+        const r = Math.max(2, Math.round(n));
+        return r % 2 === 0 ? r : Math.max(2, r - 1);
+      };
+      const cropX = Math.min(Math.max(0, Math.floor(reqX) - (Math.floor(reqX) % 2)), Math.max(0, vidW - 2));
+      const cropY = Math.min(Math.max(0, Math.floor(reqY) - (Math.floor(reqY) % 2)), Math.max(0, vidH - 2));
+      const cropW = toEven(Math.min(reqW, vidW - cropX));
+      const cropH = toEven(Math.min(reqH, vidH - cropY));
+
+      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+      if (reqStart !== null && Number.isFinite(reqStart) && reqStart > 0) {
+        args.push('-ss', reqStart.toFixed(3));
+      }
+      if (reqEnd !== null && Number.isFinite(reqEnd) && reqEnd > (reqStart ?? 0)) {
+        args.push('-to', reqEnd.toFixed(3));
+      }
+      args.push(
+        '-i',
+        inputPath,
+        '-vf',
+        `crop=${cropW}:${cropH}:${cropX}:${cropY},format=yuv420p`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p'
+      );
+      if (probe.audioTracks.length > 0) {
+        args.push('-c:a', 'aac', '-b:a', '192k');
+      } else {
+        args.push('-an');
+      }
+      args.push('-movflags', '+faststart', outputPath);
+
+      const result = await runBinary('ffmpeg', args, 5 * 60_000);
+      if (result.code !== 0 || !fs.existsSync(outputPath)) {
+        res.status(500).json({
+          error:
+            result.stderr.trim().split('\n').slice(-1)[0] ||
+            'Échec du recadrage vidéo avec ffmpeg.',
+        });
+        return;
+      }
+
+      const outStat = await fs.promises.stat(outputPath);
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(outStat.size));
+      res.setHeader('Cache-Control', 'no-store');
+      const rs = fs.createReadStream(outputPath);
+      req.on('close', () => rs.destroy());
+      await new Promise<void>((resolve, reject) => {
+        rs.on('end', resolve);
+        rs.on('error', reject);
+        res.on('close', resolve);
+        rs.pipe(res);
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erreur lors du recadrage vidéo.',
+        });
+      }
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
   const httpServer = http.createServer(app);
 
   // ============================================================================
