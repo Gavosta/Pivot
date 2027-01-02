@@ -219,6 +219,7 @@ import {
   type UpdateCheckResult,
   checkForAppUpdate,
 } from './services/appUpdateService';
+import { invalidateThumbnailCache } from './services/thumbnailService';
 import {
   type DiscoveredLanHost,
   type LanRemoteItem,
@@ -4036,7 +4037,7 @@ export default function App() {
           setActivePreview({
             entry: syntheticEntry,
             bytes: new Uint8Array(0),
-            previewUrl: getDesktopFileStreamUrl(item.path),
+            previewUrl: getDesktopFileStreamUrl(item.path, item.modifiedAt || nowTs),
           });
           return;
         }
@@ -13612,10 +13613,19 @@ export default function App() {
               : async (id, newBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, newBytes);
-              recordRecentActivity(activePreview.entry);
-              setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
-              );
+              const nowTs = Date.now();
+              const updatedEntry: FileEntry = {
+                ...activePreview.entry,
+                size: newBytes.byteLength,
+                modifiedAt: nowTs,
+              };
+              invalidateThumbnailCache(id);
+              recordRecentActivity(updatedEntry);
+              setActivePreview({
+                entry: updatedEntry,
+                bytes: newBytes,
+                previewUrl: undefined,
+              });
               if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
@@ -13623,15 +13633,35 @@ export default function App() {
               return;
             }
             if (mobileFolderEditSession && id === mobileFolderEditSession.syntheticId) {
-              await writeMobileFileBytes({
+              const written = await writeMobileFileBytes({
+                path: mobileFolderEditSession.path,
+                uri: mobileFolderEditSession.uri,
                 dirPath: mobileFolderEditSession.dirPath,
                 name: mobileFolderEditSession.name,
                 bytes: newBytes,
+                overwriteOnly: true,
               });
-              recordRecentActivity(activePreview.entry);
-              setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
-              );
+              if (written && (written.saved === false || written.needsAllFilesAccess)) {
+                throw new Error(
+                  written.needsAllFilesAccess
+                    ? 'Autorisation « Tous les fichiers » requise pour modifier le fichier source.'
+                    : written.error || 'Impossible de modifier le fichier source sur cet appareil.'
+                );
+              }
+              const updatedEntry: FileEntry = {
+                ...activePreview.entry,
+                devicePath: written?.path || mobileFolderEditSession.path,
+                deviceUri: written?.uri || mobileFolderEditSession.uri,
+                size: newBytes.byteLength,
+                modifiedAt: written?.modifiedAt || Date.now(),
+              };
+              invalidateThumbnailCache(id);
+              recordRecentActivity(updatedEntry);
+              setActivePreview({
+                entry: updatedEntry,
+                bytes: newBytes,
+                previewUrl: undefined,
+              });
               if (mobileFolderState) {
                 void openMobileFolderPath({
                   dirPath: mobileFolderState.listing.currentPath,
@@ -13643,26 +13673,6 @@ export default function App() {
               notify(`Modifications enregistrées sur ${mobileFolderEditSession.name}.`);
               return;
             }
-            if (
-              isNativeAndroidDevice() &&
-              id === activePreview.entry.id &&
-              activePreview.entry.source === 'android-device'
-            ) {
-              const saved = await saveFileBytesToEntry(activePreview.entry, newBytes);
-              if (saved.needsAllFilesAccess) {
-                throw new Error(
-                  'Autorisation d’accès complet aux fichiers requise pour modifier cette photo.'
-                );
-              }
-              if (saved.saved === false) {
-                throw new Error('Impossible de modifier le fichier source sur cet appareil.');
-              }
-              setActivePreview({ entry: saved.entry, bytes: newBytes });
-              recordRecentActivity(saved.entry);
-              await refreshData();
-              notify(`Modifications enregistrées sur ${saved.entry.name}.`);
-              return;
-            }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,
@@ -13671,17 +13681,54 @@ export default function App() {
                 newBytes,
                 remoteEditSession.mimeType
               );
-              setActivePreview((prev) =>
-                prev ? { ...prev, bytes: newBytes, previewUrl: undefined } : null
-              );
+              const updatedEntry: FileEntry = {
+                ...activePreview.entry,
+                size: newBytes.byteLength,
+                modifiedAt: Date.now(),
+              };
+              invalidateThumbnailCache(id);
+              setActivePreview({
+                entry: updatedEntry,
+                bytes: newBytes,
+                previewUrl: undefined,
+              });
               notify(`Modifications enregistrées sur ${remoteEditSession.connection.name}.`);
               return;
             }
+            if (
+              id === activePreview.entry.id &&
+              (activePreview.entry.source === 'android-device' ||
+                activePreview.entry.source === 'desktop-device' ||
+                activePreview.entry.source === 'folder-sync')
+            ) {
+              const saved = await saveFileBytesToEntry(activePreview.entry, newBytes);
+              if (saved.needsAllFilesAccess) {
+                throw new Error(
+                  'Autorisation d’accès complet aux fichiers requise pour modifier le fichier source.'
+                );
+              }
+              if (saved.saved === false) {
+                throw new Error(
+                  saved.error || 'Impossible de modifier le fichier source sur cet appareil.'
+                );
+              }
+              invalidateThumbnailCache(id);
+              setActivePreview({
+                entry: saved.entry,
+                bytes: newBytes,
+                previewUrl: undefined,
+              });
+              recordRecentActivity(saved.entry);
+              await refreshData();
+              notify(`Modifications enregistrées sur ${saved.entry.name}.`);
+              return;
+            }
             const updated = await updateFileBlob(id, newBytes);
+            invalidateThumbnailCache(id);
             recordRecentActivity(updated || activePreview.entry);
             await refreshData();
             if (updated) {
-              setActivePreview({ entry: updated, bytes: newBytes });
+              setActivePreview({ entry: updated, bytes: newBytes, previewUrl: undefined });
             }
                 }
           }
@@ -13748,36 +13795,46 @@ export default function App() {
           onOverwritePdf={async (id, updatedBytes) => {
             if (desktopEditSession && id === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, updatedBytes);
-              recordRecentActivity(activePdf.entry);
-              setActivePdf((prev) =>
-                prev
-                  ? {
-                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
-                      bytes: updatedBytes,
-                    }
-                  : null
-              );
+              const updatedEntry: FileEntry = {
+                ...activePdf.entry,
+                size: updatedBytes.byteLength,
+                modifiedAt: Date.now(),
+              };
+              invalidateThumbnailCache(id);
+              recordRecentActivity(updatedEntry);
+              setActivePdf({ entry: updatedEntry, bytes: updatedBytes });
               if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
               }
-              notify(`PDF enregistré sur le disque.`);
+              notify(`PDF enregistré directement sur le disque.`);
               return;
             }
             if (mobileFolderEditSession && id === mobileFolderEditSession.syntheticId) {
-              await writeMobileFileBytes({
+              const written = await writeMobileFileBytes({
+                path: mobileFolderEditSession.path,
+                uri: mobileFolderEditSession.uri,
                 dirPath: mobileFolderEditSession.dirPath,
                 name: mobileFolderEditSession.name,
                 bytes: updatedBytes,
+                overwriteOnly: true,
               });
-              recordRecentActivity(activePdf.entry);
-              setActivePdf((prev) =>
-                prev
-                  ? {
-                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
-                      bytes: updatedBytes,
-                    }
-                  : null
-              );
+              if (written && (written.saved === false || written.needsAllFilesAccess)) {
+                throw new Error(
+                  written.needsAllFilesAccess
+                    ? 'Autorisation « Tous les fichiers » requise pour modifier le PDF source.'
+                    : written.error || 'Impossible de modifier le PDF source sur cet appareil.'
+                );
+              }
+              const updatedEntry: FileEntry = {
+                ...activePdf.entry,
+                devicePath: written?.path || mobileFolderEditSession.path,
+                deviceUri: written?.uri || mobileFolderEditSession.uri,
+                size: updatedBytes.byteLength,
+                modifiedAt: written?.modifiedAt || Date.now(),
+              };
+              invalidateThumbnailCache(id);
+              recordRecentActivity(updatedEntry);
+              setActivePdf({ entry: updatedEntry, bytes: updatedBytes });
               if (mobileFolderState) {
                 void openMobileFolderPath({
                   dirPath: mobileFolderState.listing.currentPath,
@@ -13786,7 +13843,7 @@ export default function App() {
                   rootLabel: mobileFolderState.rootLabel,
                 });
               }
-              notify(`PDF enregistré sur le mobile.`);
+              notify(`PDF enregistré directement sur le mobile.`);
               return;
             }
             if (remoteEditSession && id === remoteEditSession.syntheticId) {
@@ -13797,18 +13854,42 @@ export default function App() {
                 updatedBytes,
                 'application/pdf'
               );
-              setActivePdf((prev) =>
-                prev
-                  ? {
-                      entry: { ...prev.entry, size: updatedBytes.byteLength, modifiedAt: Date.now() },
-                      bytes: updatedBytes,
-                    }
-                  : null
-              );
+              const updatedEntry: FileEntry = {
+                ...activePdf.entry,
+                size: updatedBytes.byteLength,
+                modifiedAt: Date.now(),
+              };
+              invalidateThumbnailCache(id);
+              setActivePdf({ entry: updatedEntry, bytes: updatedBytes });
               notify(`PDF enregistré sur ${remoteEditSession.connection.name}.`);
               return;
             }
+            if (
+              id === activePdf.entry.id &&
+              (activePdf.entry.source === 'android-device' ||
+                activePdf.entry.source === 'desktop-device' ||
+                activePdf.entry.source === 'folder-sync')
+            ) {
+              const saved = await saveFileBytesToEntry(activePdf.entry, updatedBytes);
+              if (saved.needsAllFilesAccess) {
+                throw new Error(
+                  'Autorisation d’accès complet aux fichiers requise pour modifier le PDF source.'
+                );
+              }
+              if (saved.saved === false) {
+                throw new Error(
+                  saved.error || 'Impossible de modifier le PDF source sur cet appareil.'
+                );
+              }
+              invalidateThumbnailCache(id);
+              recordRecentActivity(saved.entry);
+              await refreshData();
+              setActivePdf({ entry: saved.entry, bytes: updatedBytes });
+              notify(`PDF enregistré directement sur ${saved.entry.name}.`);
+              return;
+            }
             const updated = await updateFileBlob(id, updatedBytes);
+            invalidateThumbnailCache(id);
             recordRecentActivity(updated || activePdf.entry);
             await refreshData();
             if (updated) {
@@ -13922,6 +14003,7 @@ export default function App() {
           onSaveLocalDocx={async (fileId, name, parentId, bytes) => {
             if (fileId && desktopEditSession && fileId === desktopEditSession.syntheticId) {
               await writeDesktopFileBytes(desktopEditSession.filePath, bytes);
+              invalidateThumbnailCache(fileId);
               recordRecentActivity({ id: fileId, devicePath: desktopEditSession.filePath });
               if (desktopDriveState && desktopDriveState.currentPath === desktopEditSession.dirPath) {
                 void openDesktopDrivePath(desktopDriveState.drive, desktopDriveState.currentPath);
@@ -13930,15 +14012,26 @@ export default function App() {
               return;
             }
             if (fileId && mobileFolderEditSession && fileId === mobileFolderEditSession.syntheticId) {
-              await writeMobileFileBytes({
+              const written = await writeMobileFileBytes({
+                path: mobileFolderEditSession.path,
+                uri: mobileFolderEditSession.uri,
                 dirPath: mobileFolderEditSession.dirPath,
-                name: name || mobileFolderEditSession.name,
+                name: mobileFolderEditSession.name,
                 bytes,
+                overwriteOnly: true,
               });
+              if (written && (written.saved === false || written.needsAllFilesAccess)) {
+                throw new Error(
+                  written.needsAllFilesAccess
+                    ? 'Autorisation « Tous les fichiers » requise pour modifier le document source.'
+                    : written.error || 'Impossible de modifier le document source sur cet appareil.'
+                );
+              }
+              invalidateThumbnailCache(fileId);
               recordRecentActivity({
                 id: fileId,
-                devicePath: mobileFolderEditSession.path,
-                deviceUri: mobileFolderEditSession.uri,
+                devicePath: written?.path || mobileFolderEditSession.path,
+                deviceUri: written?.uri || mobileFolderEditSession.uri,
               });
               if (mobileFolderState) {
                 void openMobileFolderPath({
@@ -13948,22 +14041,24 @@ export default function App() {
                   rootLabel: mobileFolderState.rootLabel,
                 });
               }
-              notify(`Document enregistré sur le mobile.`);
+              notify(`Document enregistré directement sur le mobile.`);
               return;
             }
             if (fileId && remoteEditSession && fileId === remoteEditSession.syntheticId) {
               await uploadWifiLanFile(
                 remoteEditSession.connection,
                 remoteEditSession.subPath,
-                name || remoteEditSession.itemName,
+                remoteEditSession.itemName,
                 bytes,
                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
               );
+              invalidateThumbnailCache(fileId);
               notify(`Document enregistré sur ${remoteEditSession.connection.name}.`);
               return;
             }
             if (fileId) {
               const updated = await updateFileBlob(fileId, bytes, name);
+              invalidateThumbnailCache(fileId);
               recordRecentActivity(updated || { id: fileId });
               await refreshData();
               if (updated) {

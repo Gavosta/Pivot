@@ -649,6 +649,9 @@ export function getNativeMediaUrl(entry: FileEntry): string | null {
     !Capacitor.isNativePlatform()
   ) {
     const qs = new URLSearchParams({ path: entry.devicePath });
+    if (entry.modifiedAt) {
+      qs.set('v', String(entry.modifiedAt));
+    }
     return `/__pivot_desktop/fs/read?${qs.toString()}`;
   }
   if (!Capacitor.isNativePlatform()) return null;
@@ -1029,54 +1032,84 @@ export async function updateFileBlob(
   };
 
   if (!options?.skipDeviceWrite && Capacitor.isNativePlatform()) {
-    try {
-      const written = await PivotDeviceSync.writeDeviceFile({
-        path: target.devicePath,
-        folder: resolveAndroidSubfolder(target.parentId || ROOT_IDS.DOCUMENTS, target.kind),
-        name: updatedName,
-        dataBase64: uint8ToBase64(data),
-      });
-      if (written?.path) {
-        updated = {
-          ...updated,
-          source: 'android-device',
-          devicePath: written.path,
-          deviceUri: written.uri,
-          modifiedAt: written.modifiedAt || updated.modifiedAt,
-        };
-      }
-    } catch {
-      // Ignore if native permission declined
+    const written = await PivotDeviceSync.writeDeviceFile({
+      path: target.devicePath,
+      uri: target.deviceUri,
+      folder: resolveAndroidSubfolder(target.parentId || ROOT_IDS.DOCUMENTS, target.kind),
+      name: updatedName,
+      dataBase64: uint8ToBase64(data),
+      overwriteOnly: Boolean(target.devicePath || target.deviceUri),
+    });
+    if (written && (written.saved === false || written.needsAllFilesAccess)) {
+      throw new Error(
+        written.needsAllFilesAccess
+          ? 'Autorisation « Tous les fichiers » requise pour modifier le fichier source.'
+          : written.error || 'Impossible de modifier le fichier source sur cet appareil.'
+      );
     }
+    if (!written || (written.saved !== true && !written.path && !written.uri)) {
+      throw new Error('Android n’a pas confirmé la sauvegarde sur le fichier source.');
+    }
+    updated = {
+      ...updated,
+      source: 'android-device',
+      devicePath: written.path || target.devicePath,
+      deviceUri: written.uri || target.deviceUri,
+      modifiedAt: written.modifiedAt || updated.modifiedAt,
+    };
   } else if (!options?.skipDeviceWrite && target.source === 'desktop-device' && target.devicePath) {
-    try {
-      let targetDiskPath = target.devicePath;
-      if (newName && newName !== target.name) {
-        const parentDir = target.devicePath.replace(/[\\/][^\\/]+$/, '');
-        const nextDiskPath = joinDesktopFsPath(parentDir, newName);
-        const renRes = await fetch('/__pivot_desktop/fs/rename', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fromPath: target.devicePath, toPath: nextDiskPath }),
-        });
-        if (renRes.ok) {
-          targetDiskPath = nextDiskPath;
-          updated = { ...updated, devicePath: nextDiskPath };
-        }
-      }
-      const qs = new URLSearchParams({ path: targetDiskPath });
-      await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
+    let targetDiskPath = target.devicePath;
+    if (newName && newName !== target.name) {
+      const parentDir = target.devicePath.replace(/[\\/][^\\/]+$/, '');
+      const nextDiskPath = joinDesktopFsPath(parentDir, newName);
+      const renRes = await fetch('/__pivot_desktop/fs/rename', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: new Blob([new Uint8Array(data)]),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromPath: target.devicePath, toPath: nextDiskPath }),
       });
-    } catch {
-      // Ignore if desktop write fails
+      const renJson = (await renRes.json().catch(() => ({}))) as { error?: string };
+      if (!renRes.ok || renJson.error) {
+        throw new Error(renJson.error || 'Impossible de renommer le fichier source sur le PC.');
+      }
+      targetDiskPath = nextDiskPath;
+      updated = { ...updated, devicePath: nextDiskPath };
     }
+    const qs = new URLSearchParams({ path: targetDiskPath });
+    const res = await fetch(`/__pivot_desktop/fs/write-raw?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Blob([new Uint8Array(data)]),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      saved?: boolean;
+      size?: number;
+      modifiedAt?: number;
+      error?: string;
+    };
+    if (!res.ok || json.error || json.saved === false) {
+      throw new Error(json.error || 'Impossible d’enregistrer le fichier source sur le PC.');
+    }
+    if (typeof json.size === 'number' && json.size !== data.byteLength) {
+      throw new Error(
+        `Taille écrite incohérente sur le disque (${json.size} au lieu de ${data.byteLength} octets).`
+      );
+    }
+    updated = {
+      ...updated,
+      modifiedAt: json.modifiedAt || updated.modifiedAt,
+    };
   } else if (target.source === 'folder-sync' && target.syncRootId && target.relativePath) {
     const syncRoot = await idbGetOne<SyncRootRecord>('syncRoots', target.syncRootId);
-    if (syncRoot?.handle) {
-      await writeToFolderSyncHandle(syncRoot.handle, target.relativePath, data);
+    if (!syncRoot?.handle) {
+      throw new Error('Dossier synchronisé introuvable.');
+    }
+    const writeRes = await writeToFolderSyncHandleDetailed(
+      syncRoot.handle,
+      target.relativePath,
+      data
+    );
+    if (!writeRes.ok) {
+      throw new Error(writeRes.error || 'Permission d’écriture refusée sur le dossier lié.');
     }
   }
 

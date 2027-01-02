@@ -757,8 +757,11 @@ export async function checkAndroidFilesExist(
   }
 }
 
-export function getDesktopFileStreamUrl(filePath: string): string {
+export function getDesktopFileStreamUrl(filePath: string, version?: number): string {
   const qs = new URLSearchParams({ path: filePath });
+  if (version) {
+    qs.set('v', String(version));
+  }
   return `/__pivot_desktop/fs/read?${qs.toString()}`;
 }
 
@@ -1454,6 +1457,7 @@ export async function createMobileFolder(parentPath: string, name: string) {
 }
 
 export async function writeMobileFileBytes(params: {
+  path?: string;
   dirPath: string;
   name: string;
   bytes: Uint8Array;
@@ -1469,7 +1473,12 @@ export async function writeMobileFileBytes(params: {
   error?: string;
 }> {
   const cleanDir = params.dirPath.replace(/\/+$/, '');
-  const fullPath = cleanDir ? `${cleanDir}/${params.name}` : undefined;
+  const fullPath =
+    params.path && params.path.trim()
+      ? params.path.trim()
+      : cleanDir
+      ? `${cleanDir}/${params.name}`
+      : undefined;
   return PivotDeviceSync.writeDeviceFile({
     path: fullPath,
     uri: params.uri,

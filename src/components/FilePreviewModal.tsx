@@ -530,13 +530,23 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (!ctx) return null;
     ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
 
-    const dataUrl = croppedCanvas.toDataURL('image/png');
+    const croppedBlob = await new Promise<Blob | null>((resolve) =>
+      croppedCanvas.toBlob(resolve, 'image/png')
+    );
+    if (!croppedBlob) {
+      throw new Error('Impossible d’appliquer le recadrage.');
+    }
+    const croppedUrl = URL.createObjectURL(croppedBlob);
     const croppedImg = new Image();
-    await new Promise<void>((resolve, reject) => {
-      croppedImg.onload = () => resolve();
-      croppedImg.onerror = () => reject(new Error('Impossible d’appliquer le recadrage.'));
-      croppedImg.src = dataUrl;
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        croppedImg.onload = () => resolve();
+        croppedImg.onerror = () => reject(new Error('Impossible d’appliquer le recadrage.'));
+        croppedImg.src = croppedUrl;
+      });
+    } finally {
+      URL.revokeObjectURL(croppedUrl);
+    }
 
     sourceImageRef.current = croppedImg;
     imageStrokesRef.current = [];
@@ -578,10 +588,9 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     setSavingImage(true);
     setImageEditError(null);
     try {
-      const targetCanvas =
-        imageTool === 'crop' && !isFullCrop(imageCrop)
-          ? await applyCropToCanvas()
-          : canvas;
+      const targetCanvas = !isFullCrop(imageCrop)
+        ? await applyCropToCanvas()
+        : canvas;
       if (!targetCanvas) {
         throw new Error('Impossible d’appliquer le recadrage.');
       }
@@ -594,8 +603,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       await onSaveBytes(entry.id, new Uint8Array(await blob.arrayBuffer()));
       setImageEditMode(false);
       setImageTool('draw');
+      setImageCrop({ ...FULL_CROP });
+      setImageCropRatio(null);
+      setImageHasAppliedCrop(false);
       setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2000);
+      setTimeout(() => setSavedNotice(false), 2400);
     } catch (err) {
       setImageEditError(
         err instanceof Error ? err.message : 'Impossible d’enregistrer les modifications.'
@@ -1088,7 +1100,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 </p>
               </div>
             ) : (
-              <div className="flex items-center justify-center">
+              <div className="flex flex-col items-center justify-center gap-2.5">
+                {savedNotice && (
+                  <p className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-xs font-medium text-emerald-700">
+                    Modifications enregistrées directement sur le fichier source.
+                  </p>
+                )}
                 {imagePreviewError ? (
                   <div className="rounded-xl bg-white border border-slate-200 px-6 py-10 text-center space-y-2">
                     <p className="text-sm font-semibold text-slate-800">

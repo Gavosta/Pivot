@@ -471,7 +471,21 @@ export const PdfEditorModal: React.FC<PdfEditorModalProps> = ({
     try {
       const outBytes = await exportAnnotatedPdf(initialBytes, edits, false);
       await onOverwritePdf(entry.id, outBytes);
-      showToast('Document PDF enregistré dans le gestionnaire.');
+      setEdits((prev) => ({
+        ...prev,
+        texts: [],
+        stamps: [],
+        signatures: [],
+        strokes: [],
+      }));
+      setSelectedItemId(null);
+      showToast('Modifications enregistrées sur le fichier source.');
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’enregistrer les modifications sur ce PDF.'
+      );
     } finally {
       setSaving(false);
     }
@@ -481,12 +495,22 @@ export const PdfEditorModal: React.FC<PdfEditorModalProps> = ({
     setSaving(true);
     try {
       const outBytes = await exportAnnotatedPdf(initialBytes, edits, true);
-      const baseName = entry.name.replace(/\.pdf$/i, '');
-      const signedName = baseName.endsWith('_signé')
-        ? `${baseName}.pdf`
-        : `${baseName}_signé.pdf`;
-      await onSaveAsNewPdf(signedName, entry.parentId || 'root-documents', outBytes);
-      showToast(`Copie finalisée créée : ${signedName}`);
+      await onOverwritePdf(entry.id, outBytes);
+      setEdits({
+        acroValues: {},
+        texts: [],
+        stamps: [],
+        signatures: [],
+        strokes: [],
+      });
+      setSelectedItemId(null);
+      showToast('PDF finalisé et enregistré directement sur le fichier source.');
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de finaliser ce PDF.'
+      );
     } finally {
       setSaving(false);
     }
