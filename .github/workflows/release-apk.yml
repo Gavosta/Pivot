@@ -249,7 +249,7 @@ jobs:
             release-apks/pivot-web-bundle.zip
 
   build-windows-exe:
-    name: Build Windows .EXE (Installer & Portable)
+    name: Build Windows .EXE (Installer)
     needs: build-android-apk
     runs-on: windows-latest
 
@@ -300,17 +300,16 @@ jobs:
           "
           ls -lh build/bin/
 
-      - name: Generate Windows .ico icon & build .EXE installers
+      - name: Generate Windows .ico icon & build .EXE installer
         shell: bash
         run: |
           mkdir -p build release-windows
           node -e "const fs = require('fs'); const pngToIco = require('png-to-ico'); const fn = typeof pngToIco === 'function' ? pngToIco : pngToIco.default; fn('public/pivot-icon.png').then(buf => fs.writeFileSync('build/icon.ico', buf));"
           RELEASE_TAG="${{ needs.build-android-apk.outputs.release_tag }}"
           APP_VER="${{ needs.build-android-apk.outputs.release_version }}"
-          npx electron-builder --win nsis portable --x64 --publish never --config electron-builder.json \
+          npx electron-builder --win nsis --x64 --publish never --config electron-builder.json \
             -c.extraMetadata.version="${APP_VER}" \
-            -c.nsis.artifactName="Pivot-Setup-${RELEASE_TAG}.exe" \
-            -c.portable.artifactName="Pivot-${RELEASE_TAG}-Portable.exe"
+            -c.nsis.artifactName="Pivot-Setup-${RELEASE_TAG}.exe"
           ls -lh release-windows/
 
       - name: Upload Windows .EXE artifacts
@@ -351,8 +350,7 @@ jobs:
             - **Dernier commit** : `${{ needs.build-android-apk.outputs.commit_msg }}` (`${{ github.sha }}`)
             - **Android (APK signé)** : `Pivot-${{ needs.build-android-apk.outputs.release_tag }}.apk`
             - **Mise à jour OTA Android** : `pivot-web-bundle.zip` (mise à jour en 1 clic directement dans l'app)
-            - **Windows (.EXE Installateur)** : `Pivot-Setup-${{ needs.build-android-apk.outputs.release_tag }}.exe`
-            - **Windows (.EXE Portable)** : `Pivot-${{ needs.build-android-apk.outputs.release_tag }}-Portable.exe`
+            - **Windows (.EXE)** : `Pivot-Setup-${{ needs.build-android-apk.outputs.release_tag }}.exe`
 
             ### Fonctionnalités incluses
             - Explorateur de fichiers local & réseau (SMB, FTP, WebDAV, Wi-Fi LAN avec partage actif par défaut)
@@ -367,6 +365,5 @@ jobs:
             release-assets/Pivot-${{ needs.build-android-apk.outputs.release_tag }}.apk
             release-assets/pivot-web-bundle.zip
             release-assets/Pivot-Setup-${{ needs.build-android-apk.outputs.release_tag }}.exe
-            release-assets/Pivot-${{ needs.build-android-apk.outputs.release_tag }}-Portable.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
