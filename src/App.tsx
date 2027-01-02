@@ -14226,6 +14226,17 @@ export default function App() {
       {cleanerOpen && (
         <CleanerModal
           files={files}
+          installedApps={installedApps}
+          onRefreshInstalledApps={async () => {
+            if (isElectronDesktop()) {
+              const refreshed = await listInstalledDesktopApps(true).catch(
+                () => [] as InstalledAppEntry[]
+              );
+              setInstalledApps(refreshed);
+              return refreshed;
+            }
+            return installedApps;
+          }}
           onClose={() => setCleanerOpen(false)}
           onCleaned={async () => {
             await refreshData();

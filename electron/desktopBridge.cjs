@@ -7868,7 +7868,7 @@ async function launchWindowsApp({ launchPath }) {
   );
 }
 
-async function uninstallWindowsApp({ uninstallString }) {
+async function uninstallWindowsApp({ uninstallString, asAdmin = false }) {
   if (process.platform !== 'win32') {
     throw new Error('Désinstallation Windows uniquement disponible sous Windows.');
   }
@@ -7876,6 +7876,17 @@ async function uninstallWindowsApp({ uninstallString }) {
   if (!raw) {
     await execPowerShellEncoded(`Start-Process 'ms-settings:appsfeatures'`, 6000);
     return;
+  }
+  if (asAdmin) {
+    const status = await getWindowsAdminStatus();
+    if (!status.isElevated) {
+      await execPowerShellEncoded(
+        `Start-Process -FilePath 'cmd.exe' -Verb RunAs -ArgumentList @('/c','${escapePsSingleQuoted(raw)}')`,
+        15000
+      );
+      cachedWinAdminAt = 0;
+      return;
+    }
   }
   await execPowerShellEncoded(
     `Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c','${escapePsSingleQuoted(raw)}')`,
@@ -8545,13 +8556,76 @@ async function findWindowsAppLeftovers(payload) {
   };
 }
 
+async function deleteLeftoversBatchWithElevation(targets) {
+  if (process.platform !== 'win32' || !Array.isArray(targets) || targets.length === 0) {
+    return { deleted: [], failed: [] };
+  }
+  const resultFile = path.join(os.tmpdir(), `pivot-elev-clean-${process.pid}-${Date.now()}.json`);
+  const escapedResultFile = escapePsSingleQuoted(resultFile);
+  const pathLiterals = targets
+    .map((t) => `'${escapePsSingleQuoted(t.resolved)}'`)
+    .join(',');
+
+  const innerCmd = [
+    `$ErrorActionPreference = 'Stop'`,
+    `$targets = @(${pathLiterals})`,
+    `$deleted = New-Object System.Collections.Generic.List[string]`,
+    `$failed = New-Object System.Collections.Generic.List[object]`,
+    `foreach ($p in $targets) {`,
+    `  try {`,
+    `    if (Test-Path -LiteralPath $p) {`,
+    `      Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop`,
+    `    }`,
+    `    $deleted.Add($p)`,
+    `  } catch {`,
+    `    $failed.Add([PSCustomObject]@{ path = $p; error = $_.Exception.Message })`,
+    `  }`,
+    `}`,
+    `@{ deleted = $deleted; failed = $failed } | ConvertTo-Json -Compress -Depth 4 | Set-Content -LiteralPath '${escapedResultFile}' -Encoding UTF8`,
+  ].join('\n');
+
+  const innerEncoded = Buffer.from(innerCmd, 'utf16le').toString('base64');
+  try {
+    await execPowerShellEncoded(
+      `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','${innerEncoded}'); if (-not $p) { throw 'Autorisation administrateur refusée.' }`,
+      60000
+    );
+    cachedWinAdminAt = 0;
+    const rawJson = await fs.promises.readFile(resultFile, 'utf8').catch(() => '');
+    if (!rawJson) {
+      return {
+        deleted: [],
+        failed: targets.map((t) => ({
+          path: t.resolved,
+          error: 'Autorisation administrateur refusée ou suppression impossible.',
+        })),
+      };
+    }
+    const parsed = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
+    const deleted = Array.isArray(parsed.deleted)
+      ? parsed.deleted.map(String)
+      : parsed.deleted
+      ? [String(parsed.deleted)]
+      : [];
+    const failed = Array.isArray(parsed.failed)
+      ? parsed.failed
+      : parsed.failed
+      ? [parsed.failed]
+      : [];
+    return { deleted, failed };
+  } finally {
+    await fs.promises.unlink(resultFile).catch(() => {});
+  }
+}
+
 async function deleteWindowsAppLeftovers(payload) {
   if (process.platform !== 'win32') {
     throw new Error('Nettoyage approfondi Windows uniquement disponible sous Windows.');
   }
   const rawPaths = Array.isArray(payload?.paths) ? payload.paths : [];
+  const useAdmin = payload?.useAdmin !== false;
   if (rawPaths.length === 0) {
-    return { deletedCount: 0, failedCount: 0, freedBytes: 0, errors: [] };
+    return { deletedCount: 0, failedCount: 0, freedBytes: 0, errors: [], elevated: false };
   }
 
   const roots = getWindowsProtectedRoots();
@@ -8560,7 +8634,9 @@ async function deleteWindowsAppLeftovers(payload) {
   let deletedCount = 0;
   let failedCount = 0;
   let freedBytes = 0;
+  let elevated = false;
   const errors = [];
+  const adminRetryTargets = [];
 
   for (const raw of rawPaths.slice(0, 150)) {
     if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) {
@@ -8602,16 +8678,52 @@ async function deleteWindowsAppLeftovers(payload) {
       deletedCount += 1;
       freedBytes += sizeBefore;
     } catch (err) {
-      failedCount += 1;
-      const msg =
-        err && typeof err === 'object' && 'code' in err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')
-          ? `Fichier verrouillé ou accès refusé : ${resolved}`
-          : `Échec de suppression : ${resolved}`;
-      errors.push(msg);
+      const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
+      if (useAdmin && (code === 'EPERM' || code === 'EACCES')) {
+        adminRetryTargets.push({ resolved, key, sizeBefore });
+      } else {
+        failedCount += 1;
+        const msg =
+          code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'
+            ? `Fichier verrouillé ou accès refusé : ${resolved}`
+            : `Échec de suppression : ${resolved}`;
+        errors.push(msg);
+      }
     }
   }
 
-  return { deletedCount, failedCount, freedBytes, errors };
+  // Retry permission-denied paths in a single elevated PowerShell UAC call
+  if (adminRetryTargets.length > 0) {
+    try {
+      const adminStatus = await getWindowsAdminStatus();
+      const elevRes = await deleteLeftoversBatchWithElevation(adminRetryTargets);
+      elevated = elevRes.deleted.length > 0 || adminStatus.isElevated;
+      const deletedSet = new Set(elevRes.deleted.map((p) => path.resolve(p).toLowerCase()));
+      for (const item of adminRetryTargets) {
+        if (deletedSet.has(item.key)) {
+          scannedLeftoverPaths.delete(item.key);
+          deletedCount += 1;
+          freedBytes += item.sizeBefore;
+        } else {
+          failedCount += 1;
+          const failObj = elevRes.failed.find(
+            (f) => f && f.path && path.resolve(String(f.path)).toLowerCase() === item.key
+          );
+          const detail = failObj && failObj.error ? ` (${String(failObj.error)})` : '';
+          errors.push(`Accès refusé / verrouillé même en administrateur : ${item.resolved}${detail}`);
+        }
+      }
+    } catch (elevErr) {
+      const reason =
+        elevErr instanceof Error ? elevErr.message : 'Autorisation administrateur refusée.';
+      for (const item of adminRetryTargets) {
+        failedCount += 1;
+        errors.push(`${reason} : ${item.resolved}`);
+      }
+    }
+  }
+
+  return { deletedCount, failedCount, freedBytes, errors, elevated };
 }
 
 async function openExternalTargetWithOs(target, isUri) {

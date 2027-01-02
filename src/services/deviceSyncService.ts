@@ -866,7 +866,10 @@ export async function launchDesktopApp(app: InstalledAppEntry): Promise<void> {
   }
 }
 
-export async function uninstallDesktopApp(app: InstalledAppEntry): Promise<void> {
+export async function uninstallDesktopApp(
+  app: InstalledAppEntry,
+  options?: { asAdmin?: boolean }
+): Promise<void> {
   const res = await fetch('/__pivot_desktop/apps/uninstall', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -874,6 +877,7 @@ export async function uninstallDesktopApp(app: InstalledAppEntry): Promise<void>
       packageName: app.packageName,
       uninstallString: app.uninstallString || '',
       installLocation: app.installLocation || '',
+      asAdmin: Boolean(options?.asAdmin),
     }),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: string };
@@ -913,12 +917,16 @@ export async function scanWindowsAppLeftovers(
 }
 
 export async function cleanWindowsAppLeftovers(
-  paths: string[]
+  paths: string[],
+  options?: { useAdmin?: boolean }
 ): Promise<import('../types/files').WindowsAppDeepCleanResult> {
   const res = await fetch('/__pivot_desktop/apps/clean-leftovers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paths }),
+    body: JSON.stringify({
+      paths,
+      useAdmin: options?.useAdmin !== false,
+    }),
   });
   const json = (await res.json().catch(() => ({}))) as Partial<
     import('../types/files').WindowsAppDeepCleanResult
@@ -931,6 +939,7 @@ export async function cleanWindowsAppLeftovers(
     failedCount: Number(json.failedCount) || 0,
     freedBytes: Number(json.freedBytes) || 0,
     errors: Array.isArray(json.errors) ? json.errors : [],
+    elevated: Boolean(json.elevated),
   };
 }
 

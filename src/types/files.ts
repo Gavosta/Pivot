@@ -360,4 +360,5 @@ export interface WindowsAppDeepCleanResult {
   failedCount: number;
   freedBytes: number;
   errors: string[];
+  elevated?: boolean;
 }

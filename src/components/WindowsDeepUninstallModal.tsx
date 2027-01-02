@@ -20,6 +20,7 @@ import type {
 import { formatBytes } from '../services/fileStore';
 import {
   cleanWindowsAppLeftovers,
+  getDesktopAdminStatus,
   scanWindowsAppLeftovers,
   uninstallDesktopApp,
 } from '../services/deviceSyncService';
@@ -59,6 +60,14 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
   const [scanError, setScanError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [cleanResult, setCleanResult] = useState<WindowsAppDeepCleanResult | null>(null);
+  const [useAdmin, setUseAdmin] = useState(true);
+  const [isElevated, setIsElevated] = useState(false);
+
+  useEffect(() => {
+    void getDesktopAdminStatus()
+      .then((status) => setIsElevated(Boolean(status.isElevated)))
+      .catch(() => {});
+  }, []);
 
   const runScan = useCallback(async () => {
     setScanning(true);
@@ -135,11 +144,13 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
     setActionMessage(null);
     setScanError(null);
     try {
-      await uninstallDesktopApp(app);
+      await uninstallDesktopApp(app, { asAdmin: useAdmin });
       setUninstallerLaunched(true);
       setActionMessage(
         app.uninstallString
-          ? 'Désinstallateur officiel lancé. Une fois terminé, cliquez sur « Réanalyser les dossiers » pour supprimer les restes.'
+          ? useAdmin && !isElevated
+            ? 'Désinstallateur officiel lancé avec droits administrateur (UAC). Une fois terminé, cliquez sur « Réanalyser les dossiers ».'
+            : 'Désinstallateur officiel lancé. Une fois terminé, cliquez sur « Réanalyser les dossiers » pour supprimer les restes.'
           : 'Paramètres Windows ouverts. Une fois l’application désinstallée, cliquez sur « Réanalyser les dossiers ».'
       );
     } catch (err) {
@@ -161,11 +172,11 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
     setScanError(null);
     setActionMessage(null);
     try {
-      const res = await cleanWindowsAppLeftovers(targets);
+      const res = await cleanWindowsAppLeftovers(targets, { useAdmin });
       setCleanResult(res);
       await onUninstalled(
         res.deletedCount > 0
-          ? `${res.deletedCount} élément(s) supprimé(s) pour ${app.name} (${formatBytes(res.freedBytes)} libérés).`
+          ? `${res.deletedCount} élément(s) supprimé(s) pour ${app.name} (${formatBytes(res.freedBytes)} libérés${res.elevated ? ' · mode admin' : ''}).`
           : undefined
       );
       await runScan();
@@ -182,7 +193,7 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
+      className="fixed inset-0 z-[60] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-label={`Désinstallation approfondie de ${app.name}`}
@@ -258,6 +269,27 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
                 {actionMessage}
               </p>
             )}
+            <label className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 cursor-pointer">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck
+                  className={`w-4 h-4 shrink-0 ${
+                    isElevated ? 'text-emerald-600' : 'text-amber-600'
+                  }`}
+                />
+                <span className="text-[11px] font-semibold text-slate-700 truncate">
+                  {isElevated
+                    ? 'Droits administrateur actifs'
+                    : 'Exécuter avec droits administrateur (UAC)'}
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={isElevated ? true : useAdmin}
+                disabled={isElevated || cleaning || launchingUninstaller}
+                onChange={(e) => setUseAdmin(e.target.checked)}
+                className="h-4 w-4 accent-sky-600 rounded shrink-0"
+              />
+            </label>
           </div>
 
           {/* Cleanup result banner */}
@@ -278,6 +310,7 @@ export const WindowsDeepUninstallModal: React.FC<WindowsDeepUninstallModalProps>
                 <span>
                   {cleanResult.deletedCount} élément(s) supprimé(s) ·{' '}
                   {formatBytes(cleanResult.freedBytes)} libérés
+                  {cleanResult.elevated ? ' · Droits administrateur utilisés' : ''}
                   {cleanResult.failedCount > 0
                     ? ` · ${cleanResult.failedCount} ignoré(s) (verrouillé ou protégé)`
                     : ''}
