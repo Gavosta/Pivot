@@ -11157,9 +11157,7 @@ if (fs.existsSync(androidResDir)) {
   }
 
   if (copiedCount < densities.length * 3) {
-    const publicIcon = path.resolve('public/pivot-icon.png');
-    const rawIcon = path.resolve('public/assets/aistudio/image_da76c609_0498e661.jpg');
-    const sourceIcon = fs.existsSync(publicIcon) ? publicIcon : rawIcon;
+    const sourceIcon = path.resolve('public/pivot-icon.png');
     if (!fs.existsSync(sourceIcon)) {
       throw new Error('No Pivot launcher icon source found in scripts/android-icons or public/.');
     }
