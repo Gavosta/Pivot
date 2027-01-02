@@ -5502,7 +5502,17 @@ function isProtectedCleanerPath(targetPath) {
   if (!targetPath || typeof targetPath !== 'string') return true;
   const resolved = path.resolve(targetPath);
   const lower = resolved.toLowerCase();
+  const baseName = path.basename(resolved).toLowerCase();
   if (/^[a-z]:\\?$/i.test(resolved) || resolved === '/' || resolved.length < 6) {
+    return true;
+  }
+  if (
+    baseName === '.nomedia' ||
+    baseName === '.bashrc' ||
+    baseName === '.zshrc' ||
+    baseName === '.ssh' ||
+    baseName === '.env'
+  ) {
     return true;
   }
   if (lower.includes('pivot-user-backup') || lower.includes(`${path.sep}ota-dist`)) {
@@ -5522,6 +5532,9 @@ function isProtectedCleanerPath(targetPath) {
     'c:\\users',
     'c:\\program files',
     'c:\\program files (x86)',
+    '/system',
+    '/usr',
+    '/bin',
   ]);
   if (protectedExact.has(lower)) return true;
   return false;
@@ -5592,6 +5605,38 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
       id: 'incomplete_junk',
       title: 'Téléchargements incomplets & doublons',
       description: 'Téléchargements interrompus (.crdownload, .part), fichiers vides et copies en double.',
+      safetyLevel: 'review',
+      defaultSelected: false,
+      items: [],
+    },
+    os_metadata: {
+      id: 'os_metadata',
+      title: 'Métadonnées OS & fichiers fantômes',
+      description: 'Thumbs.db, desktop.ini, .DS_Store et fichiers AppleDouble (._*).',
+      safetyLevel: 'safe',
+      defaultSelected: true,
+      items: [],
+    },
+    old_downloads: {
+      id: 'old_downloads',
+      title: 'Téléchargements anciens (> 30 jours)',
+      description: 'Fichiers présents dans Téléchargements non modifiés depuis plus de 30 jours.',
+      safetyLevel: 'review',
+      defaultSelected: false,
+      items: [],
+    },
+    extracted_archives: {
+      id: 'extracted_archives',
+      title: 'Archives déjà extraites',
+      description: 'Fichiers .zip, .rar, .7z ou .tar.gz ayant déjà un dossier du même nom à côté.',
+      safetyLevel: 'review',
+      defaultSelected: false,
+      items: [],
+    },
+    dev_caches: {
+      id: 'dev_caches',
+      title: 'Caches de développement',
+      description: 'Dossiers .cache, .npm, .gradle, __pycache__, node_modules et .venv à vérifier.',
       safetyLevel: 'review',
       defaultSelected: false,
       items: [],
@@ -5703,8 +5748,10 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             });
           }
         } else if (ent.isFile()) {
-          if (lowerName.endsWith('.ini')) continue;
+          if (lowerName.endsWith('.ini') || lowerName === '.nomedia') continue;
           const st = await fs.promises.stat(full);
+          // 24h freshness guard on temp files
+          if (Date.now() - (st.mtimeMs || 0) < 24 * 60 * 60 * 1000) continue;
           const targetBucket =
             lowerName.endsWith('.log') || lowerName.endsWith('.dmp') || lowerName.endsWith('.wer')
               ? 'logs_dumps'
@@ -5718,7 +5765,7 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             isDirectory: false,
             categoryId: targetBucket,
             source: 'windows',
-            reason: targetBucket === 'logs_dumps' ? 'Fichier journal / vidage' : 'Fichier temporaire',
+            reason: targetBucket === 'logs_dumps' ? 'Fichier journal / vidage' : 'Fichier temporaire (> 24 h)',
             defaultSelected: true,
           });
         }
@@ -5729,10 +5776,14 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
   }
 
   // 3. Crash Dumps, WER & Logs
+  const programData = process.env.ProgramData || 'C:\\ProgramData';
   const dumpDirs = [
     path.join(localAppData, 'CrashDumps'),
     path.join(localAppData, 'Microsoft', 'Windows', 'WER', 'ReportArchive'),
     path.join(localAppData, 'Microsoft', 'Windows', 'WER', 'ReportQueue'),
+    path.join(programData, 'Microsoft', 'Windows', 'WER', 'ReportArchive'),
+    path.join(programData, 'Microsoft', 'Windows', 'WER', 'ReportQueue'),
+    path.join(winDir, 'Logs'),
     path.join(winDir, 'Minidump'),
   ];
   for (const dDir of dumpDirs) {
@@ -5853,6 +5904,31 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
       const full = path.join(dir, ent.name);
       const lower = ent.name.toLowerCase();
       if (ent.isDirectory()) {
+        const lowerDir = ent.name.toLowerCase();
+        if (
+          lowerDir === 'node_modules' ||
+          lowerDir === '.venv' ||
+          lowerDir === '__pycache__' ||
+          lowerDir === '.gradle' ||
+          lowerDir === '.cache'
+        ) {
+          const dStats = await measureDirRecursiveSafe(full, deadlineMs, 3500);
+          if (dStats.totalBytes > 0) {
+            pushItem('dev_caches', {
+              id: `win-dev-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+              name: ent.name,
+              path: full,
+              size: dStats.totalBytes,
+              modifiedAt: dStats.latestMtime,
+              isDirectory: true,
+              categoryId: 'dev_caches',
+              source: 'windows',
+              reason: `Cache développement (${dStats.count} fichiers)`,
+              defaultSelected: false,
+            });
+          }
+          continue;
+        }
         if (depth < 2) {
           userScanQueue.push({ dir: full, depth: depth + 1 });
         }
@@ -5877,16 +5953,42 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
         }
         continue;
       }
-      if (!ent.isFile() || lower.endsWith('.ini')) continue;
+      if (!ent.isFile() || lower === '.nomedia') continue;
+      if (lower === 'thumbs.db' || lower === 'desktop.ini' || lower === '.ds_store' || (lower.startsWith('._') && lower.length > 2)) {
+        try {
+          const st = await fs.promises.stat(full);
+          pushItem('os_metadata', {
+            id: `win-meta-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size || 0,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'os_metadata',
+            source: 'windows',
+            reason: lower.startsWith('._') ? 'Fichier fantôme macOS (AppleDouble)' : 'Métadonnée OS',
+            defaultSelected: true,
+          });
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
       try {
         const st = await fs.promises.stat(full);
         const ext = path.extname(lower);
+        const isFresh = Date.now() - (st.mtimeMs || 0) < 24 * 60 * 60 * 1000;
+        const isOldDownload = Date.now() - (st.mtimeMs || 0) >= 30 * 24 * 60 * 60 * 1000;
         const isIncomplete =
           ext === '.crdownload' ||
           ext === '.part' ||
           ext === '.partial' ||
           ext === '.tmp' ||
           ext === '.temp' ||
+          ext === '.bak' ||
+          ext === '.old' ||
+          ext === '.swp' ||
+          ext === '.chk' ||
           lower.startsWith('~$');
         const isInstaller =
           (ext === '.exe' ||
@@ -5894,13 +5996,27 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             ext === '.msix' ||
             ext === '.msp' ||
             ext === '.cab' ||
-            ext === '.iso') &&
-          st.size >= 2 * 1024 * 1024;
+            ext === '.iso' ||
+            ext === '.apk' ||
+            ext === '.dmg' ||
+            ext === '.deb') &&
+          st.size >= 1024 * 1024;
+        const isArchive =
+          ext === '.zip' || ext === '.rar' || ext === '.7z' || lower.endsWith('.tar.gz');
+        const archiveBase = isArchive
+          ? lower.endsWith('.tar.gz')
+            ? ent.name.slice(0, -7)
+            : ent.name.slice(0, -ext.length)
+          : '';
+        const hasExtractedSibling =
+          Boolean(archiveBase) &&
+          fs.existsSync(path.join(dir, archiveBase)) &&
+          fs.statSync(path.join(dir, archiveBase)).isDirectory();
         const isDuplicate =
           /\(\d+\)\.[^.]+$/i.test(ent.name) ||
           /-\s*copie(\s*\(\d+\))?\.[^.]+$/i.test(ent.name);
 
-        if (isIncomplete || st.size === 0) {
+        if ((isIncomplete && !isFresh) || st.size === 0) {
           pushItem('incomplete_junk', {
             id: `win-inc-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
             name: ent.name,
@@ -5910,8 +6026,21 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             isDirectory: false,
             categoryId: 'incomplete_junk',
             source: 'windows',
-            reason: st.size === 0 ? 'Fichier vide (0 octet)' : 'Téléchargement incomplet / temporaire',
+            reason: st.size === 0 ? 'Fichier vide (0 octet)' : 'Temporaire / résiduel (> 24 h)',
             defaultSelected: true,
+          });
+        } else if (hasExtractedSibling) {
+          pushItem('extracted_archives', {
+            id: `win-arch-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'extracted_archives',
+            source: 'windows',
+            reason: `Archive déjà extraite (« ${archiveBase} » présent)`,
+            defaultSelected: false,
           });
         } else if (isInstaller) {
           pushItem('installers', {
@@ -5937,6 +6066,19 @@ async function scanWindowsDeepStorageJunk(resolvedUserDir) {
             categoryId: 'incomplete_junk',
             source: 'windows',
             reason: 'Copie potentielle en double',
+            defaultSelected: false,
+          });
+        } else if (isOldDownload) {
+          pushItem('old_downloads', {
+            id: `win-olddl-${Buffer.from(full).toString('base64url').slice(0, 24)}`,
+            name: ent.name,
+            path: full,
+            size: st.size,
+            modifiedAt: st.mtimeMs || Date.now(),
+            isDirectory: false,
+            categoryId: 'old_downloads',
+            source: 'windows',
+            reason: `Dans Téléchargements depuis ${Math.floor((Date.now() - st.mtimeMs) / 86400000)} j`,
             defaultSelected: false,
           });
         }

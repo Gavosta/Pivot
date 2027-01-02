@@ -19,6 +19,7 @@ import {
   ROOT_IDS,
   deleteSyncRoot,
   detectKindFromFilename,
+  getFileBlob,
   isCrucialDeviceOrSystemFile,
   isHiddenIniFilename,
   listSyncRoots,
@@ -28,6 +29,7 @@ import {
   uint8ToBase64,
   upsertSyncedEntries,
 } from './fileStore';
+import cleanerRules from '../config/cleanerRules.json';
 import {
   isElectronDesktop,
   probeDesktopBridgeAvailability,
@@ -40,6 +42,10 @@ import {
   type SafTreeRoot,
   type ScannedDeviceFile,
 } from './pivotDevicePlugin';
+import {
+  clearThumbnailCache,
+  getThumbnailCacheStats,
+} from './thumbnailService';
 
 export interface MobileSyncSummary {
   supported: boolean;
@@ -1713,33 +1719,872 @@ export async function transferMobilePath(params: {
   };
 }
 
-function buildPivotTrashCacheCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
-  const candidates = pivotFiles.filter(
-    (f) => !f.isSystem && f.kind !== 'folder' && (f.trashed || f.isCache)
-  );
-  if (candidates.length === 0) return null;
-  const items: DeepCleanItem[] = candidates
-    .map((f) => ({
-      id: `pivot-${f.id}`,
+const FRESHNESS_GUARD_MS = (cleanerRules.freshnessGuardHours || 24) * 60 * 60 * 1000;
+const OLD_DOWNLOADS_MS = (cleanerRules.oldDownloadsDays || 30) * 24 * 60 * 60 * 1000;
+const OLD_INSTALLER_DAYS_MS = (cleanerRules.oldInstallersDays || 7) * 24 * 60 * 60 * 1000;
+const LARGE_FILE_THRESHOLD_BYTES = cleanerRules.largeFileThresholdBytes || 10 * 1024 * 1024;
+const HASH_MAX_FILE_SIZE_BYTES = cleanerRules.hashMaxFileSizeBytes || 100 * 1024 * 1024;
+const SCREENSHOT_NAME_RE = new RegExp(cleanerRules.screenshotPattern, 'i');
+
+const TEMP_EXTS = new Set(cleanerRules.extensions.temp.map((e) => e.toLowerCase()));
+const LOG_EXTS = new Set(cleanerRules.extensions.logs.map((e) => e.toLowerCase()));
+const RESIDUAL_EXTS = new Set(cleanerRules.extensions.residual.map((e) => e.toLowerCase()));
+const INSTALLER_EXTS = new Set(cleanerRules.extensions.installers.map((e) => e.toLowerCase()));
+const ARCHIVE_EXTS = cleanerRules.extensions.archives.map((e) => e.toLowerCase());
+const OS_METADATA_NAMES = new Set(cleanerRules.osMetadataNames.map((n) => n.toLowerCase()));
+const DEV_CACHE_DIRS = new Set(cleanerRules.devCacheDirs.map((d) => d.toLowerCase()));
+const MESSAGING_DIRS = new Set(cleanerRules.messagingDirs.map((d) => d.toLowerCase()));
+const EXTERNAL_TRASH_DIRS = new Set(cleanerRules.externalTrashDirs.map((d) => d.toLowerCase()));
+const PROTECTED_NAMES = new Set(cleanerRules.whitelist.protectedNames.map((n) => n.toLowerCase()));
+const PROTECTED_PATHS = cleanerRules.whitelist.protectedPaths.map((p) => p.toLowerCase());
+
+function getLowerExt(name: string): string {
+  const idx = name.lastIndexOf('.');
+  return idx >= 0 ? name.slice(idx).toLowerCase() : '';
+}
+
+function getArchiveBaseName(name: string): string | null {
+  const lower = name.toLowerCase();
+  for (const ext of ARCHIVE_EXTS) {
+    if (lower.endsWith(ext) && name.length > ext.length) {
+      return name.slice(0, name.length - ext.length).trim().toLowerCase();
+    }
+  }
+  return null;
+}
+
+function isProtectedCleanerEntry(name: string, rawPath?: string | null): boolean {
+  const lowerName = (name || '').trim().toLowerCase();
+  if (!lowerName) return true;
+  if (PROTECTED_NAMES.has(lowerName)) return true;
+  if (rawPath) {
+    const normPath = rawPath.replace(/\\/g, '/').toLowerCase();
+    for (const protectedPath of PROTECTED_PATHS) {
+      const normProt = protectedPath.replace(/\\/g, '/').toLowerCase();
+      if (normPath === normProt || normPath.startsWith(`${normProt}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function computeFileSha256Hex(fileId: string): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  try {
+    const bytes = await getFileBlob(fileId);
+    if (!bytes || bytes.byteLength === 0) return null;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', copy);
+    const view = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < view.length; i += 1) {
+      hex += view[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+function mergeCategories(categories: DeepCleanCategory[]): DeepCleanCategory[] {
+  const byId = new Map<string, DeepCleanCategory>();
+  for (const cat of categories) {
+    const existing = byId.get(cat.id);
+    if (!existing) {
+      byId.set(cat.id, {
+        ...cat,
+        items: [...(cat.items || [])],
+      });
+    } else {
+      const seenItemIds = new Set(existing.items.map((it) => it.id));
+      for (const it of cat.items || []) {
+        if (!seenItemIds.has(it.id)) {
+          existing.items.push(it);
+          seenItemIds.add(it.id);
+        }
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
+async function buildBrowserCachesCategory(pivotFiles: FileEntry[]): Promise<DeepCleanCategory | null> {
+  const items: DeepCleanItem[] = [];
+  const now = Date.now();
+
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cacheNames = await window.caches.keys();
+      for (const name of cacheNames) {
+        let size = 0;
+        let entryCount = 0;
+        try {
+          const cache = await window.caches.open(name);
+          const requests = await cache.keys();
+          entryCount = requests.length;
+          for (const req of requests.slice(0, 120)) {
+            const resp = await cache.match(req);
+            if (!resp) continue;
+            const lenHeader = Number(resp.headers.get('content-length') || 0);
+            if (Number.isFinite(lenHeader) && lenHeader > 0) {
+              size += lenHeader;
+            } else {
+              try {
+                const clone = resp.clone();
+                const blob = await clone.blob();
+                size += blob.size;
+              } catch {
+                // Opaque response size unknown
+              }
+            }
+          }
+        } catch {
+          // Ignore unreadable cache bucket
+        }
+        items.push({
+          id: `browser-cache-${name}`,
+          name: `Cache navigateur : ${name}`,
+          path: 'Cache API du navigateur',
+          size: Math.max(0, size),
+          modifiedAt: now,
+          isDirectory: true,
+          categoryId: 'app_cache',
+          source: 'browser-cache',
+          cacheName: name,
+          reason: entryCount > 0 ? `${entryCount} ressource(s) en cache` : 'Cache d’application web',
+          defaultSelected: true,
+        });
+      }
+    } catch {
+      // Cache API unavailable
+    }
+  }
+
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder' || !f.isCache) continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    items.push({
+      id: `pivot-cache-${f.id}`,
       name: f.name,
-      path: f.trashed ? 'Corbeille Pivot' : 'Cache Pivot',
+      path: 'Cache interne Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || now,
+      isDirectory: false,
+      categoryId: 'app_cache',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Donnée mise en cache par Pivot',
+      defaultSelected: true,
+    });
+  }
+
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'app_cache',
+    title: 'Caches d’applications et du navigateur',
+    description: 'Images, scripts ou données gardées pour charger plus vite (sans toucher aux mots de passe).',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildTempAndThumbnailsCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  const now = Date.now();
+
+  const thumbStats = getThumbnailCacheStats();
+  if (thumbStats.count > 0) {
+    items.push({
+      id: 'pivot-thumbnail-cache',
+      name: `Miniatures en mémoire (${thumbStats.count})`,
+      path: 'Cache d’aperçus Pivot',
+      size: thumbStats.estimatedBytes,
+      modifiedAt: now,
+      isDirectory: true,
+      categoryId: 'thumbnails',
+      source: 'thumbnail-cache',
+      reason: 'Aperçus recréés automatiquement',
+      defaultSelected: true,
+    });
+  }
+
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const ext = getLowerExt(f.name);
+    if (!TEMP_EXTS.has(ext) && !/^~\$/i.test(f.name)) continue;
+    // 24h freshness guard: skip recently modified temp files that may still be in use
+    if (now - (f.modifiedAt || 0) < FRESHNESS_GUARD_MS) continue;
+    items.push({
+      id: `pivot-temp-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Stockage Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || now,
+      isDirectory: false,
+      categoryId: 'thumbnails',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: ext === '.exo' ? 'Segment vidéo en cache (.exo)' : 'Fichier temporaire / incomplet (> 24 h)',
+      defaultSelected: true,
+    });
+  }
+
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'thumbnails',
+    title: 'Fichiers temporaires et miniatures',
+    description: 'Miniatures, .tmp, .temp, .bak, .swp, .exo et téléchargements interrompus (> 24 h).',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildLogsAndCrashReportsCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const ext = getLowerExt(f.name);
+    const isLog =
+      LOG_EXTS.has(ext) ||
+      /(crash[_\s-]?report|error[_\s-]?log|debug\.log|diagnostic)/i.test(f.name);
+    if (!isLog) continue;
+    items.push({
+      id: `pivot-log-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Stockage Pivot',
       size: Math.max(0, f.size || 0),
       modifiedAt: f.modifiedAt || Date.now(),
       isDirectory: false,
+      categoryId: 'logs_dumps',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Journal technique / rapport de plantage',
+      defaultSelected: true,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'logs_dumps',
+    title: 'Journaux système et rapports de plantage',
+    description: 'Logs techniques (.log, .dmp, .wer) et rapports de diagnostics.',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildOsMetadataCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const lower = f.name.trim().toLowerCase();
+    const isMeta = OS_METADATA_NAMES.has(lower);
+    const isAppleDouble =
+      lower.startsWith(cleanerRules.appleDoublePrefix) && lower.length > 2;
+    if (!isMeta && !isAppleDouble) continue;
+    items.push({
+      id: `pivot-meta-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Métadonnées OS',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'os_metadata',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: isAppleDouble
+        ? 'Fichier fantôme macOS (AppleDouble)'
+        : 'Métadonnée OS (.DS_Store, Thumbs.db, desktop.ini)',
+      defaultSelected: true,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'os_metadata',
+    title: 'Métadonnées OS & fichiers fantômes',
+    description: '.DS_Store, Thumbs.db, desktop.ini et fichiers fantômes macOS (._*).',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildResidualAndEmptyCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  const childCountByParent = new Map<string, number>();
+  for (const f of pivotFiles) {
+    if (f.trashed || !f.parentId) continue;
+    childCountByParent.set(f.parentId, (childCountByParent.get(f.parentId) || 0) + 1);
+  }
+
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed) continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    if (f.kind === 'folder') {
+      const lower = f.name.trim().toLowerCase();
+      if (EXTERNAL_TRASH_DIRS.has(lower)) {
+        items.push({
+          id: `pivot-ext-trash-${f.id}`,
+          name: f.name,
+          path: f.parentFolderName || 'Corbeille cachée',
+          size: Math.max(0, f.size || 0),
+          modifiedAt: f.modifiedAt || Date.now(),
+          isDirectory: true,
+          categoryId: 'empty_items',
+          source: 'pivot-idb',
+          pivotFileId: f.id,
+          reason: 'Corbeille cachée (.Trashes / .Trash-1000 / $RECYCLE.BIN)',
+          defaultSelected: false,
+        });
+        continue;
+      }
+      if ((childCountByParent.get(f.id) || 0) === 0) {
+        items.push({
+          id: `pivot-empty-dir-${f.id}`,
+          name: f.name,
+          path: f.parentFolderName || 'Dossier vide Pivot',
+          size: 0,
+          modifiedAt: f.modifiedAt || Date.now(),
+          isDirectory: true,
+          categoryId: 'empty_items',
+          source: 'pivot-idb',
+          pivotFileId: f.id,
+          reason: 'Dossier vide',
+          defaultSelected: true,
+        });
+      }
+      continue;
+    }
+    const ext = getLowerExt(f.name);
+    if (RESIDUAL_EXTS.has(ext) || (f.size || 0) === 0) {
+      items.push({
+        id: `pivot-residual-${f.id}`,
+        name: f.name,
+        path: f.parentFolderName || 'Stockage Pivot',
+        size: Math.max(0, f.size || 0),
+        modifiedAt: f.modifiedAt || Date.now(),
+        isDirectory: false,
+        categoryId: 'empty_items',
+        source: 'pivot-idb',
+        pivotFileId: f.id,
+        reason: (f.size || 0) === 0 ? 'Fichier vide (0 o)' : 'Fichier résiduel (.chk / .old)',
+        defaultSelected: true,
+      });
+    }
+  }
+
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'empty_items',
+    title: 'Fichiers résiduels et dossiers vides',
+    description: 'Dossiers sans contenu, fichiers 0 o, fragments (.chk, .old) et corbeilles externes.',
+    safetyLevel: 'safe',
+    defaultSelected: true,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildOldInstallersCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const now = Date.now();
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const ext = getLowerExt(f.name);
+    if (!INSTALLER_EXTS.has(ext) && f.kind !== 'apk') continue;
+    const ageDays = Math.max(0, Math.floor((now - (f.modifiedAt || now)) / (24 * 60 * 60 * 1000)));
+    const isOld = now - (f.modifiedAt || now) >= OLD_INSTALLER_DAYS_MS;
+    items.push({
+      id: `pivot-installer-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Stockage Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || now,
+      isDirectory: false,
+      categoryId: 'installers',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: isOld ? `Ancien installateur (${ageDays} j)` : 'Fichier d’installation',
+      defaultSelected: isOld,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'installers',
+    title: 'Anciens fichiers d’installation',
+    description: 'Anciens APK/XAPK/APKS Android et installateurs (.exe, .msi, .dmg, .deb) oubliés.',
+    safetyLevel: 'safe',
+    defaultSelected: items.some((it) => it.defaultSelected),
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildOldDownloadsCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const now = Date.now();
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    if (f.parentId !== ROOT_IDS.DOWNLOADS) continue;
+    const ageMs = now - (f.modifiedAt || now);
+    if (ageMs < OLD_DOWNLOADS_MS) continue;
+    const ageDays = Math.floor(ageMs / (24 * 60 * 60 * 1000));
+    items.push({
+      id: `pivot-old-dl-${f.id}`,
+      name: f.name,
+      path: 'Téléchargements',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || now,
+      isDirectory: false,
+      categoryId: 'old_downloads',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: `Dans Téléchargements depuis ${ageDays} j`,
+      defaultSelected: false,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'old_downloads',
+    title: 'Téléchargements anciens (> 30 jours)',
+    description: 'Fichiers présents dans Téléchargements et non modifiés depuis plus de 30 jours.',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildExtractedArchivesCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const foldersByParent = new Map<string, Set<string>>();
+  for (const f of pivotFiles) {
+    if (f.trashed || f.kind !== 'folder') continue;
+    const pKey = f.parentId || '__root__';
+    let set = foldersByParent.get(pKey);
+    if (!set) {
+      set = new Set();
+      foldersByParent.set(pKey, set);
+    }
+    set.add(f.name.trim().toLowerCase());
+  }
+
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const baseName = getArchiveBaseName(f.name);
+    if (!baseName) continue;
+    const siblings = foldersByParent.get(f.parentId || '__root__');
+    if (!siblings || !siblings.has(baseName)) continue;
+    items.push({
+      id: `pivot-arch-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Stockage Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'extracted_archives',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: `Archive déjà extraite (dossier « ${baseName} » présent)`,
+      defaultSelected: false,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'extracted_archives',
+    title: 'Archives déjà extraites',
+    description: 'Fichiers .zip, .rar, .7z ou .tar.gz ayant déjà un dossier du même nom à côté.',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildDevCachesCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind !== 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const lower = f.name.trim().toLowerCase();
+    if (!DEV_CACHE_DIRS.has(lower)) continue;
+    items.push({
+      id: `pivot-dev-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Projet / Dev',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: true,
+      categoryId: 'dev_caches',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Cache / dépendances de développement',
+      defaultSelected: false,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'dev_caches',
+    title: 'Caches de développement',
+    description: 'Dossiers .cache, .npm, .gradle, __pycache__, node_modules et .venv à vérifier.',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildMessagingMediaCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const items: DeepCleanItem[] = [];
+  for (const f of pivotFiles) {
+    if (f.isSystem || f.trashed || f.kind === 'folder') continue;
+    if (isProtectedCleanerEntry(f.name, f.devicePath)) continue;
+    const pathLower = `${f.parentFolderName || ''}/${f.devicePath || ''}`.replace(/\\/g, '/').toLowerCase();
+    const isWhatsappMedia =
+      pathLower.includes('whatsapp') &&
+      Array.from(MESSAGING_DIRS).some((dir) => pathLower.includes(`/${dir}`));
+    if (!isWhatsappMedia) continue;
+    items.push({
+      id: `pivot-msg-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Médias WhatsApp',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'messaging_media',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Média WhatsApp (Sent / .Statuses)',
+      defaultSelected: false,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'messaging_media',
+    title: 'Médias de messagerie (WhatsApp)',
+    description: 'Éléments dans Sent et statuts cachés (.Statuses) — tri manuel recommandé.',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildBrowserDataCategory(): DeepCleanCategory | null {
+  if (typeof window === 'undefined') return null;
+  const items: DeepCleanItem[] = [];
+  const now = Date.now();
+  const byteSize = (str: string) => new TextEncoder().encode(str).byteLength;
+
+  try {
+    const rawCookies = document.cookie || '';
+    if (rawCookies.trim()) {
+      const pairs = rawCookies
+        .split(';')
+        .map((c) => c.trim())
+        .filter(Boolean);
+      for (const pair of pairs) {
+        const eqIdx = pair.indexOf('=');
+        const cookieName = eqIdx > -1 ? pair.slice(0, eqIdx).trim() : pair;
+        if (!cookieName) continue;
+        items.push({
+          id: `cookie-${cookieName}`,
+          name: `Cookie : ${cookieName}`,
+          path: 'Cookies du site',
+          size: byteSize(pair),
+          modifiedAt: now,
+          isDirectory: false,
+          categoryId: 'browser_data',
+          source: 'browser-storage',
+          storageKind: 'cookie',
+          storageKey: cookieName,
+          reason: 'Peut déconnecter la session en cours',
+          defaultSelected: false,
+        });
+      }
+    }
+  } catch {
+    // Ignore cookie access errors
+  }
+
+  try {
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (!key) continue;
+      const val = window.sessionStorage.getItem(key) || '';
+      items.push({
+        id: `session-${key}`,
+        name: `Session : ${key}`,
+        path: 'Stockage de session',
+        size: byteSize(key) + byteSize(val),
+        modifiedAt: now,
+        isDirectory: false,
+        categoryId: 'browser_data',
+        source: 'browser-storage',
+        storageKind: 'sessionStorage',
+        storageKey: key,
+        reason: 'Données temporaires de session',
+        defaultSelected: false,
+      });
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key) continue;
+      if (key === 'pivot_folders_init_v1' || key === 'pivot_demo_purged_v2') continue;
+      const val = window.localStorage.getItem(key) || '';
+      const isAuthLike = /(token|oauth|auth|session|google|dropbox|onedrive|cred)/i.test(key);
+      items.push({
+        id: `local-${key}`,
+        name: key,
+        path: 'Stockage local du navigateur',
+        size: byteSize(key) + byteSize(val),
+        modifiedAt: now,
+        isDirectory: false,
+        categoryId: 'browser_data',
+        source: 'browser-storage',
+        storageKind: 'localStorage',
+        storageKey: key,
+        reason: isAuthLike
+          ? 'Session / connexion (vous déconnectera)'
+          : 'Préférence ou cache local',
+        defaultSelected: false,
+      });
+    }
+  } catch {
+    // Ignore localStorage errors
+  }
+
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'browser_data',
+    title: 'Données de navigation',
+    description: 'Cookies, sessions et données locales du navigateur (peut vous déconnecter).',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+function buildPivotTrashCategory(pivotFiles: FileEntry[]): DeepCleanCategory | null {
+  const candidates = pivotFiles.filter((f) => !f.isSystem && f.trashed);
+  if (candidates.length === 0) return null;
+  const items: DeepCleanItem[] = candidates
+    .map((f) => ({
+      id: `pivot-trash-${f.id}`,
+      name: f.name,
+      path: 'Corbeille Pivot',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: f.kind === 'folder',
       categoryId: 'pivot_trash_cache',
       source: 'pivot-idb' as const,
-      reason: f.trashed ? 'Élément dans la corbeille Pivot' : 'Cache interne Pivot',
+      reason: 'Suppression définitive de la corbeille',
       pivotFileId: f.id,
-      defaultSelected: true,
+      defaultSelected: false,
     }))
     .sort((a, b) => b.size - a.size);
   const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
   return {
     id: 'pivot_trash_cache',
-    title: 'Corbeille & cache interne Pivot',
-    description: 'Fichiers supprimés ou mis en cache dans la bibliothèque Pivot.',
-    safetyLevel: 'safe',
-    defaultSelected: true,
+    title: 'Corbeille / fichiers supprimés',
+    description: 'Suppression définitive des éléments mis de côté dans la corbeille Pivot.',
+    safetyLevel: 'review',
+    defaultSelected: false,
+    totalBytes,
+    itemCount: items.length,
+    items,
+  };
+}
+
+async function buildDuplicatesScreenshotsLargeCategory(
+  pivotFiles: FileEntry[]
+): Promise<DeepCleanCategory | null> {
+  const items: DeepCleanItem[] = [];
+  const seenIds = new Set<string>();
+  const activeFiles = pivotFiles.filter(
+    (f) =>
+      !f.isSystem &&
+      !f.trashed &&
+      f.kind !== 'folder' &&
+      !f.isCache &&
+      !isProtectedCleanerEntry(f.name, f.devicePath)
+  );
+
+  // 1. Exact duplicate detector: group by exact size first, then verify via SHA-256 hash
+  const bySize = new Map<number, FileEntry[]>();
+  for (const f of activeFiles) {
+    if (!f.size || f.size <= 0) continue;
+    const list = bySize.get(f.size);
+    if (list) list.push(f);
+    else bySize.set(f.size, [f]);
+  }
+
+  for (const [fileSize, group] of bySize.entries()) {
+    if (group.length < 2) continue;
+    const hashBuckets = new Map<string, FileEntry[]>();
+    const unhashed: FileEntry[] = [];
+
+    for (const f of group) {
+      if (fileSize <= HASH_MAX_FILE_SIZE_BYTES) {
+        const hash = await computeFileSha256Hex(f.id);
+        if (hash) {
+          const list = hashBuckets.get(hash);
+          if (list) list.push(f);
+          else hashBuckets.set(hash, [f]);
+          continue;
+        }
+      }
+      unhashed.push(f);
+    }
+
+    for (const bucket of hashBuckets.values()) {
+      if (bucket.length < 2) continue;
+      const sorted = [...bucket].sort(
+        (a, b) => (a.createdAt || a.modifiedAt) - (b.createdAt || b.modifiedAt)
+      );
+      const originalName = sorted[0].name;
+      for (const dup of sorted.slice(1)) {
+        if (seenIds.has(dup.id)) continue;
+        seenIds.add(dup.id);
+        items.push({
+          id: `pivot-dup-hash-${dup.id}`,
+          name: dup.name,
+          path: dup.parentFolderName || 'Stockage Pivot',
+          size: dup.size,
+          modifiedAt: dup.modifiedAt || Date.now(),
+          isDirectory: false,
+          categoryId: 'duplicates_large',
+          source: 'pivot-idb',
+          pivotFileId: dup.id,
+          reason: `Doublon exact SHA-256 de « ${originalName} »`,
+          defaultSelected: false,
+        });
+      }
+    }
+
+    // Fallback by normalized name + size for items whose bytes aren't readable in browser
+    const byName = new Map<string, FileEntry[]>();
+    for (const f of unhashed) {
+      const key = f.name.trim().toLowerCase();
+      const list = byName.get(key);
+      if (list) list.push(f);
+      else byName.set(key, [f]);
+    }
+    for (const bucket of byName.values()) {
+      if (bucket.length < 2) continue;
+      const sorted = [...bucket].sort(
+        (a, b) => (a.createdAt || a.modifiedAt) - (b.createdAt || b.modifiedAt)
+      );
+      for (const dup of sorted.slice(1)) {
+        if (seenIds.has(dup.id)) continue;
+        seenIds.add(dup.id);
+        items.push({
+          id: `pivot-dup-${dup.id}`,
+          name: dup.name,
+          path: dup.parentFolderName || 'Stockage Pivot',
+          size: dup.size,
+          modifiedAt: dup.modifiedAt || Date.now(),
+          isDirectory: false,
+          categoryId: 'duplicates_large',
+          source: 'pivot-idb',
+          pivotFileId: dup.id,
+          reason: 'Doublon détecté (même nom et taille)',
+          defaultSelected: false,
+        });
+      }
+    }
+  }
+
+  // 2. Screenshots
+  for (const f of activeFiles) {
+    if (seenIds.has(f.id)) continue;
+    if (f.kind !== 'image' || !SCREENSHOT_NAME_RE.test(f.name)) continue;
+    seenIds.add(f.id);
+    items.push({
+      id: `pivot-shot-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Images',
+      size: Math.max(0, f.size || 0),
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'duplicates_large',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Capture d’écran',
+      defaultSelected: false,
+    });
+  }
+
+  // 3. Large files (>= 10 Mo)
+  for (const f of activeFiles) {
+    if (seenIds.has(f.id)) continue;
+    if ((f.size || 0) < LARGE_FILE_THRESHOLD_BYTES) continue;
+    seenIds.add(f.id);
+    items.push({
+      id: `pivot-large-${f.id}`,
+      name: f.name,
+      path: f.parentFolderName || 'Stockage Pivot',
+      size: f.size,
+      modifiedAt: f.modifiedAt || Date.now(),
+      isDirectory: false,
+      categoryId: 'duplicates_large',
+      source: 'pivot-idb',
+      pivotFileId: f.id,
+      reason: 'Fichier volumineux (≥ 10 Mo)',
+      defaultSelected: false,
+    });
+  }
+
+  if (items.length === 0) return null;
+  const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
+  return {
+    id: 'duplicates_large',
+    title: 'Doublons (SHA-256), captures et gros fichiers',
+    description: 'Copies identiques vérifiées par empreinte SHA-256, captures d’écran et fichiers ≥ 10 Mo.',
+    safetyLevel: 'review',
+    defaultSelected: false,
     totalBytes,
     itemCount: items.length,
     items,
@@ -1768,16 +2613,51 @@ export async function scanDeepStorageJunk(
     categories = Array.isArray(json.categories) ? json.categories : [];
   }
 
-  const pivotCat = buildPivotTrashCacheCategory(pivotFiles);
-  if (pivotCat) {
-    categories = [...categories, pivotCat];
-  }
+  // Group 1 — safe / automatic
+  const browserCachesCat = await buildBrowserCachesCategory(pivotFiles);
+  const tempThumbCat = buildTempAndThumbnailsCategory(pivotFiles);
+  const logsCat = buildLogsAndCrashReportsCategory(pivotFiles);
+  const osMetadataCat = buildOsMetadataCategory(pivotFiles);
+  const residualCat = buildResidualAndEmptyCategory(pivotFiles);
+  const installersCat = buildOldInstallersCategory(pivotFiles);
 
-  // Normalize sorting: items descending by size, categories descending by totalBytes
+  // Group 2 — review before confirming
+  const oldDownloadsCat = buildOldDownloadsCategory(pivotFiles);
+  const extractedArchivesCat = buildExtractedArchivesCategory(pivotFiles);
+  const devCachesCat = buildDevCachesCategory(pivotFiles);
+  const messagingMediaCat = buildMessagingMediaCategory(pivotFiles);
+  const browserDataCat = buildBrowserDataCategory();
+  const pivotTrashCat = buildPivotTrashCategory(pivotFiles);
+  const duplicatesLargeCat = await buildDuplicatesScreenshotsLargeCategory(pivotFiles);
+
+  const localCats = [
+    browserCachesCat,
+    tempThumbCat,
+    logsCat,
+    osMetadataCat,
+    residualCat,
+    installersCat,
+    oldDownloadsCat,
+    extractedArchivesCat,
+    devCachesCat,
+    messagingMediaCat,
+    browserDataCat,
+    pivotTrashCat,
+    duplicatesLargeCat,
+  ].filter((c): c is DeepCleanCategory => Boolean(c));
+
+  categories = mergeCategories([...categories, ...localCats]);
+
+  // Normalize sorting & whitelist enforcement
   const normalizedCategories = categories
     .map((cat) => {
+      const allowOsMetadata = cat.id === 'os_metadata';
       const sortedItems = [...(cat.items || [])]
-        .filter((it) => it.isDirectory || !isHiddenIniFilename(it.name))
+        .filter((it) => {
+          if (isProtectedCleanerEntry(it.name, it.path)) return false;
+          if (!allowOsMetadata && !it.isDirectory && isHiddenIniFilename(it.name)) return false;
+          return true;
+        })
         .sort((a, b) => (b.size || 0) - (a.size || 0));
       const totalBytes = sortedItems.reduce((acc, it) => acc + (it.size || 0), 0);
       return {
@@ -1823,13 +2703,68 @@ export async function executeDeepStorageClean(
   const pivotItems = selectedItems.filter(
     (it) => it.source === 'pivot-idb' && it.pivotFileId
   );
+  const thumbItems = selectedItems.filter((it) => it.source === 'thumbnail-cache');
+  const cacheApiItems = selectedItems.filter(
+    (it) => it.source === 'browser-cache' && it.cacheName
+  );
+  const browserStorageItems = selectedItems.filter(
+    (it) => it.source === 'browser-storage' && it.storageKind && it.storageKey
+  );
   const windowsItems = selectedItems.filter((it) => it.source === 'windows');
   const androidItems = selectedItems.filter((it) => it.source === 'android');
 
+  if (thumbItems.length > 0) {
+    const res = clearThumbnailCache();
+    deletedCount += thumbItems.length;
+    freedBytes += res.freedBytes || thumbItems.reduce((acc, it) => acc + (it.size || 0), 0);
+  }
+
+  if (cacheApiItems.length > 0 && typeof window !== 'undefined' && 'caches' in window) {
+    for (const it of cacheApiItems) {
+      try {
+        const deleted = await window.caches.delete(it.cacheName!);
+        if (deleted) {
+          deletedCount += 1;
+          freedBytes += it.size || 0;
+        } else {
+          failedCount += 1;
+        }
+      } catch (err) {
+        failedCount += 1;
+        errors.push(
+          `Cache « ${it.cacheName} » : ${err instanceof Error ? err.message : 'erreur'}`
+        );
+      }
+    }
+  }
+
+  if (browserStorageItems.length > 0 && typeof window !== 'undefined') {
+    for (const it of browserStorageItems) {
+      try {
+        if (it.storageKind === 'localStorage') {
+          window.localStorage.removeItem(it.storageKey!);
+        } else if (it.storageKind === 'sessionStorage') {
+          window.sessionStorage.removeItem(it.storageKey!);
+        } else if (it.storageKind === 'cookie') {
+          document.cookie = `${encodeURIComponent(it.storageKey!)}=; Max-Age=0; path=/`;
+          document.cookie = `${it.storageKey!}=; Max-Age=0; path=/`;
+        }
+        deletedCount += 1;
+        freedBytes += it.size || 0;
+      } catch (err) {
+        failedCount += 1;
+        errors.push(
+          `Donnée « ${it.name} » : ${err instanceof Error ? err.message : 'erreur'}`
+        );
+      }
+    }
+  }
+
   if (pivotItems.length > 0) {
-    const ids = pivotItems.map((it) => it.pivotFileId!).filter(Boolean);
-    await permanentlyDeleteMultipleFiles(ids, { syncToDevice: false });
-    deletedCount += pivotItems.length;
+    // Delete files first, then folders (deduped) so empty parents clean cleanly
+    const uniqueIds = Array.from(new Set(pivotItems.map((it) => it.pivotFileId!).filter(Boolean)));
+    await permanentlyDeleteMultipleFiles(uniqueIds, { syncToDevice: false });
+    deletedCount += uniqueIds.length;
     freedBytes += pivotItems.reduce((acc, it) => acc + (it.size || 0), 0);
   }
 

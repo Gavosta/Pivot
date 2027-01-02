@@ -77,24 +77,12 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
 
     const stats = useMemo(() => {
       let activeCount = 0;
-      let imagesSize = 0;
-      let audioSize = 0;
-      let videosSize = 0;
-      let pdfCount = 0;
-      let pdfSize = 0;
       let totalUserBytes = 0;
 
       for (const f of files) {
         if (f.trashed || f.kind === 'folder') continue;
         activeCount += 1;
         totalUserBytes += f.size;
-        if (f.kind === 'image') imagesSize += f.size;
-        else if (f.kind === 'audio') audioSize += f.size;
-        else if (f.kind === 'video') videosSize += f.size;
-        else if (f.kind === 'pdf') {
-          pdfCount += 1;
-          pdfSize += f.size;
-        }
       }
 
       let usedBytes = totalUserBytes;
@@ -120,41 +108,12 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
           ? 100
           : 0;
 
-      const denominator = Math.max(1, totalUserBytes);
-
       return {
         activeCount,
-        imagesSize,
-        audioSize,
-        videosSize,
-        pdfCount,
-        pdfSize,
         totalUserBytes,
         usedBytes,
         totalCapacityBytes,
         percent,
-        breakdown: [
-          {
-            label: 'Images',
-            bytes: imagesSize,
-            share: Math.min(100, Math.round((imagesSize / denominator) * 100)),
-          },
-          {
-            label: 'Documents PDF',
-            bytes: pdfSize,
-            share: Math.min(100, Math.round((pdfSize / denominator) * 100)),
-          },
-          {
-            label: 'Audio',
-            bytes: audioSize,
-            share: Math.min(100, Math.round((audioSize / denominator) * 100)),
-          },
-          {
-            label: 'Vidéos',
-            bytes: videosSize,
-            share: Math.min(100, Math.round((videosSize / denominator) * 100)),
-          },
-        ],
       };
     }, [files, storageStats]);
 
@@ -356,110 +315,12 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 <div className="flex items-center gap-1 shrink-0 relative">
                   <button
                     type="button"
-                    onClick={() => {
-                      setAddMenuOpen((prev) => !prev);
-                    }}
-                    aria-label="Ajouter"
-                    className="h-9 px-3 rounded-xl bg-white text-sky-700 hover:bg-sky-50 active:scale-[0.98] text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-all whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Ajouter</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      setSearchOpen(true);
-                    }}
+                    onClick={() => setSearchOpen(true)}
                     aria-label="Rechercher des fichiers"
                     className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-white/15 active:bg-white/25 transition-colors"
                   >
                     <Search className="w-5 h-5" />
                   </button>
-
-                  {addMenuOpen && (
-                    <>
-                      <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => setAddMenuOpen(false)}
-                      />
-                      <div className="absolute right-0 top-12 z-50 w-64 bg-white text-slate-800 rounded-2xl shadow-xl border border-slate-200/80 py-1.5 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddMenuOpen(false);
-                            onImportFiles();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <Upload className="w-4 h-4 text-sky-600" />
-                          Ajouter des fichiers / PDF
-                        </button>
-                        {onImportFolder && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAddMenuOpen(false);
-                              onImportFolder();
-                            }}
-                            className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                          >
-                            <FolderUp className="w-4 h-4 text-indigo-600" />
-                            Ajouter un dossier
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddMenuOpen(false);
-                            onCreateFolder();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FolderPlus className="w-4 h-4 text-amber-600" />
-                          Nouveau dossier
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddMenuOpen(false);
-                            onCreateBlankPdf();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-rose-600" />
-                          Nouveau document PDF
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddMenuOpen(false);
-                            onCreateBlankDoc();
-                          }}
-                          className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                        >
-                          <FilePlus2 className="w-4 h-4 text-blue-600" />
-                          Nouveau document Word (.docx)
-                        </button>
-                        {onConnectNetwork && (
-                          <>
-                            <div className="my-1 border-t border-slate-100" />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAddMenuOpen(false);
-                                onConnectNetwork();
-                              }}
-                              className="w-full px-4 py-3 text-left text-sm font-medium flex items-center gap-3 hover:bg-slate-50 transition-colors"
-                            >
-                              <Wifi className="w-4 h-4 text-emerald-600" />
-                              Connecter un appareil / Wi-Fi
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </>
-                  )}
                 </div>
               </>
             )}
@@ -532,34 +393,12 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                     </div>
                   </div>
 
-                  {/* Right Breakdown Card + Nettoyer CTA */}
+                  {/* Right Nettoyer CTA */}
                   <div className="md:col-span-7 flex flex-col justify-center max-w-sm w-full mx-auto md:mx-0">
-                    <div className="rounded-2xl bg-white/14 backdrop-blur-md border border-white/20 shadow-xs p-3.5 sm:p-4 space-y-2.5">
-                      {stats.breakdown.map((row) => (
-                        <div key={row.label} className="space-y-1">
-                          <div className="flex items-center justify-between text-xs sm:text-sm">
-                            <span className="text-white/95 font-medium">{row.label}</span>
-                            <span className="font-semibold tabular-nums text-white">
-                              {formatBytes(row.bytes)}
-                            </span>
-                          </div>
-                          <div className="h-1.5 w-full rounded-full bg-white/20 overflow-hidden">
-                            <div
-                              className="h-full w-full rounded-full bg-white/95 transition-transform duration-300 ease-out"
-                              style={{
-                                transform: `scaleX(${row.bytes > 0 ? Math.max(0.04, row.share / 100) : 0})`,
-                                transformOrigin: 'left',
-                              }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
                     <button
                       type="button"
                       onClick={onOpenCleaner}
-                      className="mt-3 w-full h-10 rounded-xl bg-white text-sky-700 hover:bg-sky-50 active:scale-[0.99] text-sm font-semibold shadow-sm flex items-center justify-center gap-2 transition-all whitespace-nowrap"
+                      className="w-full h-10 rounded-xl bg-white text-sky-700 hover:bg-sky-50 active:scale-[0.99] text-sm font-semibold shadow-sm flex items-center justify-center gap-2 transition-all whitespace-nowrap"
                     >
                       <Sparkles className="w-4 h-4" />
                       Nettoyer le stockage

@@ -1149,6 +1149,12 @@ export default function App() {
   const [mobileNavStack, setMobileNavStack] = useState<
     Array<{ dirPath?: string; safTreeUri?: string; documentId?: string; rootLabel: string }>
   >([]);
+  const [mobileSearchQuery, setMobileSearchQuery] = useState('');
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileFolderSizeCache, setMobileFolderSizeCache] = useState<Record<string, number>>({});
+  const mobileFolderSizeCacheRef = useRef<Record<string, number>>({});
+  const mobileSizeCalcGenRef = useRef(0);
+  const [calculatingMobileFolderSizes, setCalculatingMobileFolderSizes] = useState(false);
   const [mobileFolderEditSession, setMobileFolderEditSession] = useState<{
     syntheticId: string;
     path?: string;
@@ -4314,6 +4320,8 @@ export default function App() {
           ]);
         }
       }
+      setMobileSearchQuery('');
+      setMobileSidebarOpen(false);
       setBrowseView({
         kind: 'mobile_folder',
         title: options.rootLabel,
@@ -4490,6 +4498,224 @@ export default function App() {
       },
     });
   }, [mobileFolderState, notify, openMobileFolderPath]);
+
+  const normalizeMobileSizeKey = useCallback((rawPath: string) => {
+    return rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  }, []);
+
+  const handleCalculateMobileFolderSizes = useCallback(async () => {
+    if (!mobileFolderState || calculatingMobileFolderSizes) return;
+    const dirs = mobileFolderState.listing.directories;
+    if (dirs.length === 0) {
+      notify('Aucun dossier à mesurer dans cet emplacement.');
+      return;
+    }
+    const currentPath = mobileFolderState.listing.currentPath;
+    const myGen = mobileSizeCalcGenRef.current + 1;
+    mobileSizeCalcGenRef.current = myGen;
+    setCalculatingMobileFolderSizes(true);
+
+    const measureDirRecursive = async (
+      target: { path?: string; safTreeUri?: string; documentId?: string },
+      visited: Set<string>,
+      depth: number,
+      budget: { remaining: number }
+    ): Promise<number> => {
+      if (depth > 8 || budget.remaining <= 0) return 0;
+      const visitKey = target.safTreeUri
+        ? `saf::${target.safTreeUri}::${target.documentId || ''}`
+        : normalizeMobileSizeKey(target.path || '');
+      if (!visitKey || visited.has(visitKey)) return 0;
+      visited.add(visitKey);
+      budget.remaining -= 1;
+
+      const listing = await listMobileDirectoryContents({
+        dirPath: target.safTreeUri ? undefined : target.path,
+        safTreeUri: target.safTreeUri,
+        documentId: target.documentId,
+      });
+      if (mobileSizeCalcGenRef.current !== myGen) return 0;
+
+      let total = 0;
+      for (const f of listing.files || []) {
+        if (Number.isFinite(f.size) && f.size > 0) {
+          total += f.size;
+        }
+      }
+      for (const sub of listing.directories || []) {
+        if (budget.remaining <= 0 || mobileSizeCalcGenRef.current !== myGen) break;
+        const subKey = sub.safTreeUri
+          ? `saf::${sub.safTreeUri}::${sub.documentId || ''}`
+          : normalizeMobileSizeKey(sub.path || '');
+        if (!subKey || visited.has(subKey)) continue;
+        const subSize = await measureDirRecursive(
+          {
+            path: sub.path,
+            safTreeUri: sub.safTreeUri || target.safTreeUri,
+            documentId: sub.documentId,
+          },
+          visited,
+          depth + 1,
+          budget
+        );
+        total += subSize;
+      }
+      return total;
+    };
+
+    try {
+      const nextCache: Record<string, number> = { ...mobileFolderSizeCacheRef.current };
+      let measuredCount = 0;
+      for (const dir of dirs) {
+        if (mobileSizeCalcGenRef.current !== myGen) return;
+        const key = dir.safTreeUri
+          ? `saf::${dir.safTreeUri}::${dir.documentId || ''}`
+          : normalizeMobileSizeKey(dir.path || dir.documentId || '');
+        if (!key) continue;
+        try {
+          const size = await measureDirRecursive(
+            {
+              path: dir.path,
+              safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+              documentId: dir.documentId,
+            },
+            new Set<string>(),
+            0,
+            { remaining: 120 }
+          );
+          if (mobileSizeCalcGenRef.current !== myGen) return;
+          nextCache[key] = size;
+          measuredCount += 1;
+        } catch {
+          // Ignore inaccessible subfolders (e.g. Android/data without SAF)
+        }
+      }
+      if (mobileSizeCalcGenRef.current !== myGen) return;
+      mobileFolderSizeCacheRef.current = nextCache;
+      setMobileFolderSizeCache(nextCache);
+      if (measuredCount > 0) {
+        notify(
+          `Taille calculée pour ${measuredCount} dossier${measuredCount > 1 ? 's' : ''}.`
+        );
+      } else {
+        notify('Impossible de mesurer les dossiers de cet emplacement.');
+      }
+    } finally {
+      if (mobileSizeCalcGenRef.current === myGen) {
+        setCalculatingMobileFolderSizes(false);
+      }
+    }
+    void currentPath;
+  }, [calculatingMobileFolderSizes, mobileFolderState, normalizeMobileSizeKey, notify]);
+
+  const handleCreateMobileBlankPdf = useCallback(() => {
+    if (!mobileFolderState || mobileFolderState.safTreeUri) return;
+    setPromptInput('Nouveau_Document.pdf');
+    setPromptDialog({
+      title: `Nouveau PDF dans ${mobileFolderState.rootLabel}`,
+      placeholder: 'Nom du document (ex. Contrat.pdf)',
+      initialValue: 'Nouveau_Document.pdf',
+      confirmLabel: 'Créer et ouvrir',
+      onConfirm: async (val) => {
+        if (!mobileFolderState || mobileFolderState.safTreeUri) return;
+        const clean = val.trim() || 'Nouveau_Document';
+        const fileName = clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`;
+        const bytes = await createBlankDocumentPdf(fileName.replace(/\.pdf$/i, ''));
+        const written = await writeMobileFileBytes({
+          dirPath: mobileFolderState.listing.currentPath,
+          name: fileName,
+          bytes,
+        });
+        await openMobileFolderPath({
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+          rootLabel: mobileFolderState.rootLabel,
+          pushHistory: false,
+        });
+        const syntheticId = `mobile-fs::${written.path || written.uri || fileName}`;
+        setMobileFolderEditSession({
+          syntheticId,
+          path: written.path,
+          uri: written.uri,
+          name: fileName,
+          mimeType: 'application/pdf',
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+        });
+        setActivePdf({
+          entry: {
+            id: syntheticId,
+            name: fileName,
+            parentId: ROOT_IDS.DOCUMENTS,
+            kind: 'pdf',
+            size: bytes.byteLength,
+            mimeType: 'application/pdf',
+            createdAt: Date.now(),
+            modifiedAt: Date.now(),
+            trashed: false,
+            devicePath: written.path,
+            deviceUri: written.uri,
+          },
+          bytes,
+        });
+      },
+    });
+  }, [mobileFolderState, openMobileFolderPath]);
+
+  const handleCreateMobileBlankWord = useCallback(() => {
+    if (!mobileFolderState || mobileFolderState.safTreeUri) return;
+    setPromptInput('Nouveau_Document.docx');
+    setPromptDialog({
+      title: `Nouveau document Word dans ${mobileFolderState.rootLabel}`,
+      placeholder: 'Nom du document (ex. Note.docx)',
+      initialValue: 'Nouveau_Document.docx',
+      confirmLabel: 'Créer et éditer',
+      onConfirm: async (val) => {
+        if (!mobileFolderState || mobileFolderState.safTreeUri) return;
+        const clean = val.trim() || 'Nouveau_Document';
+        const fileName = clean.toLowerCase().endsWith('.docx') ? clean : `${clean}.docx`;
+        const title = fileName.replace(/\.docx$/i, '');
+        const initialHtml = `<h1>${title}</h1><p>Commencez à rédiger votre document ici...</p>`;
+        const bytes = await htmlToDocxBytes(initialHtml);
+        const written = await writeMobileFileBytes({
+          dirPath: mobileFolderState.listing.currentPath,
+          name: fileName,
+          bytes,
+        });
+        await openMobileFolderPath({
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+          rootLabel: mobileFolderState.rootLabel,
+          pushHistory: false,
+        });
+        const syntheticId = `mobile-fs::${written.path || written.uri || fileName}`;
+        const mimeType =
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        setMobileFolderEditSession({
+          syntheticId,
+          path: written.path,
+          uri: written.uri,
+          name: fileName,
+          mimeType,
+          dirPath: mobileFolderState.listing.currentPath,
+          safTreeUri: mobileFolderState.safTreeUri,
+          documentId: mobileFolderState.documentId,
+        });
+        setActiveDoc({
+          target: {
+            source: 'local',
+            fileId: syntheticId,
+            name: fileName,
+            parentId: ROOT_IDS.DOCUMENTS,
+          },
+          initialHtml,
+        });
+      },
+    });
+  }, [mobileFolderState, openMobileFolderPath]);
 
   const handleRenameMobileFolderItem = useCallback(
     (item: { name: string; path?: string; uri?: string }) => {
@@ -5003,6 +5229,13 @@ export default function App() {
           f.parentId === browseView.folderId &&
           (f.kind === 'folder' || !isHiddenIniFilename(f.name))
       );
+    } else if (browseView.kind === 'home' && activeTab === 'library' && !isElectronDesktop()) {
+      list = files.filter(
+        (f) =>
+          !f.trashed &&
+          f.parentId === ROOT_IDS.PRIMARY &&
+          (f.kind === 'folder' || !isHiddenIniFilename(f.name))
+      );
     } else if (browseView.kind === 'category') {
       const cat = browseView.category;
       if (cat === 'trash') {
@@ -5085,7 +5318,7 @@ export default function App() {
       }
       return (a.modifiedAt - b.modifiedAt) * factor;
     });
-  }, [files, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById, getRecentTimestamp, isRecentEntryAvailable]);
+  }, [files, activeTab, browseView, searchQuery, sortField, sortDir, photoFolderFilter, folderNameById, getRecentTimestamp, isRecentEntryAvailable]);
 
   useEffect(() => {
     setVisibleLimit(60);
@@ -5114,6 +5347,9 @@ export default function App() {
   }, [visibleLimit, displayedItems.length]);
 
   const breadcrumbs = useMemo(() => {
+    if (browseView.kind === 'home' && activeTab === 'library' && !isElectronDesktop()) {
+      return [{ id: ROOT_IDS.PRIMARY, name: 'Stockage principal' }];
+    }
     if (browseView.kind !== 'folder') return [];
     const trail: Array<{ id: string; name: string }> = [];
     let currentId: string | null = browseView.folderId;
@@ -5130,7 +5366,7 @@ export default function App() {
       currentId = found.parentId;
     }
     return trail;
-  }, [browseView, files]);
+  }, [activeTab, browseView, files]);
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -5141,7 +5377,10 @@ export default function App() {
     }
   };
 
-  const isExploring = Boolean(searchQuery.trim()) || browseView.kind !== 'home';
+  const isLibraryExplorerDefault =
+    activeTab === 'library' && browseView.kind === 'home' && !isElectronDesktop();
+  const isExploring =
+    Boolean(searchQuery.trim()) || browseView.kind !== 'home' || isLibraryExplorerDefault;
   const isGoogleDocsView =
     !searchQuery.trim() &&
     browseView.kind === 'category' &&
@@ -5314,6 +5553,113 @@ export default function App() {
     }
     return crumbs;
   }, [desktopDriveState]);
+
+  const activeMobileRoot = useMemo(() => {
+    const fallbackRoot: DeviceStorageRoot = {
+      id: 'primary',
+      label: 'Stockage interne',
+      path: '/storage/emulated/0',
+      kind: 'internal',
+      totalBytes: storageStats?.totalBytes || 0,
+      freeBytes: storageStats?.freeBytes || 0,
+    };
+    const currPath = mobileFolderState?.listing.currentPath || '';
+    if (currPath && mobileRoots.roots.length > 0) {
+      const matched = mobileRoots.roots
+        .slice()
+        .sort((a, b) => b.path.length - a.path.length)
+        .find((r) => currPath.startsWith(r.path));
+      if (matched) return matched;
+    }
+    return mobileRoots.roots[0] || fallbackRoot;
+  }, [mobileFolderState?.listing.currentPath, mobileRoots.roots, storageStats]);
+
+  const mobileQuickAccessFolders = useMemo(() => {
+    const base = (activeMobileRoot.path || '/storage/emulated/0').replace(/\/+$/, '');
+    return [
+      { key: 'music', label: 'Musique', path: `${base}/Music` },
+      { key: 'download', label: 'Téléchargements', path: `${base}/Download` },
+      { key: 'documents', label: 'Documents', path: `${base}/Documents` },
+      { key: 'pictures', label: 'Images', path: `${base}/Pictures` },
+      { key: 'movies', label: 'Vidéos', path: `${base}/Movies` },
+      { key: 'dcim', label: 'Appareil photo', path: `${base}/DCIM` },
+    ];
+  }, [activeMobileRoot.path]);
+
+  const mobileBreadcrumbs = useMemo(() => {
+    if (!mobileFolderState) return [] as Array<{ label: string; path: string }>;
+    if (mobileFolderState.safTreeUri) {
+      return [
+        {
+          label: mobileFolderState.rootLabel || 'Dossier SAF',
+          path: mobileFolderState.listing.currentPath || '',
+        },
+      ];
+    }
+    const normRoot = (activeMobileRoot.path || '/storage/emulated/0').replace(/\/+$/, '');
+    const normCurr = (mobileFolderState.listing.currentPath || normRoot).replace(/\/+$/, '');
+    const crumbs: Array<{ label: string; path: string }> = [
+      {
+        label: activeMobileRoot.label || 'Stockage interne',
+        path: normRoot,
+      },
+    ];
+    if (!normCurr || normCurr === normRoot) return crumbs;
+    let remainder = normCurr;
+    if (normRoot && normCurr.startsWith(normRoot)) {
+      remainder = normCurr.slice(normRoot.length).replace(/^\/+/, '');
+    } else {
+      remainder = normCurr.replace(/^\/+/, '');
+    }
+    const parts = remainder.split('/').filter(Boolean);
+    let acc = normRoot && normCurr.startsWith(normRoot) ? normRoot : '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : `/${part}`;
+      crumbs.push({ label: part, path: acc });
+    }
+    return crumbs;
+  }, [activeMobileRoot.label, activeMobileRoot.path, mobileFolderState]);
+
+  const sortedMobileDirectories = useMemo(() => {
+    if (!mobileFolderState) return [];
+    const factor = sortDir === 'asc' ? 1 : -1;
+    return [...mobileFolderState.listing.directories].sort((a, b) => {
+      if (sortField === 'size') {
+        const keyA = a.safTreeUri
+          ? `saf::${a.safTreeUri}::${a.documentId || ''}`
+          : normalizeMobileSizeKey(a.path || a.documentId || '');
+        const keyB = b.safTreeUri
+          ? `saf::${b.safTreeUri}::${b.documentId || ''}`
+          : normalizeMobileSizeKey(b.path || b.documentId || '');
+        const sizeA = mobileFolderSizeCache[keyA] ?? -1;
+        const sizeB = mobileFolderSizeCache[keyB] ?? -1;
+        if (sizeA !== sizeB) return (sizeA - sizeB) * factor;
+      }
+      return a.name.localeCompare(b.name, 'fr') * factor;
+    });
+  }, [mobileFolderSizeCache, mobileFolderState, normalizeMobileSizeKey, sortDir, sortField]);
+
+  const sortedMobileFiles = useMemo(() => {
+    if (!mobileFolderState) return [];
+    const factor = sortDir === 'asc' ? 1 : -1;
+    return [...mobileFolderState.listing.files].sort((a, b) => {
+      if (sortField === 'name') return a.name.localeCompare(b.name, 'fr') * factor;
+      if (sortField === 'size') return (a.size - b.size) * factor;
+      return ((a.modifiedAt || 0) - (b.modifiedAt || 0)) * factor;
+    });
+  }, [mobileFolderState, sortDir, sortField]);
+
+  const visibleMobileDirectories = useMemo(() => {
+    const q = mobileSearchQuery.trim().toLocaleLowerCase('fr');
+    if (!q) return sortedMobileDirectories;
+    return sortedMobileDirectories.filter((d) => d.name.toLocaleLowerCase('fr').includes(q));
+  }, [mobileSearchQuery, sortedMobileDirectories]);
+
+  const visibleMobileFiles = useMemo(() => {
+    const q = mobileSearchQuery.trim().toLocaleLowerCase('fr');
+    if (!q) return sortedMobileFiles;
+    return sortedMobileFiles.filter((f) => f.name.toLocaleLowerCase('fr').includes(q));
+  }, [mobileSearchQuery, sortedMobileFiles]);
 
   const isDesktopPathSelfOrDescendant = useCallback(
     (srcPath: string, targetDirPath: string): boolean => {
@@ -6979,16 +7325,22 @@ export default function App() {
         onCreateBlankPdf={
           isDesktopDriveView && desktopDriveState
             ? handleCreateDesktopBlankPdf
+            : isMobileFolderView && mobileFolderState && !mobileFolderState.safTreeUri
+            ? handleCreateMobileBlankPdf
             : handleCreateBlankPdf
         }
         onCreateBlankDoc={
           isDesktopDriveView && desktopDriveState
             ? handleCreateDesktopBlankWord
+            : isMobileFolderView && mobileFolderState && !mobileFolderState.safTreeUri
+            ? handleCreateMobileBlankWord
             : handleCreateBlankWordDoc
         }
         onImportFiles={() =>
           isDesktopDriveView && desktopDriveState
             ? desktopFileInputRef.current?.click()
+            : isMobileFolderView && mobileFolderState && !mobileFolderState.safTreeUri
+            ? mobileFolderInputRef.current?.click()
             : fileInputRef.current?.click()
         }
         onImportFolder={
@@ -6999,6 +7351,8 @@ export default function App() {
         onCreateFolder={
           isDesktopDriveView && desktopDriveState
             ? handleCreateDesktopFolder
+            : isMobileFolderView && mobileFolderState && !mobileFolderState.safTreeUri
+            ? handleCreateMobileSubFolder
             : handleCreateFolder
         }
         onConnectNetwork={() => {
@@ -7092,25 +7446,38 @@ export default function App() {
                   setActiveTab(tab.id);
                   setBrowseView({ kind: 'home' });
                   setSearchQuery('');
-                  if (tab.id === 'library' && isElectronDesktop()) {
+                  if (tab.id === 'library') {
                     setViewMode('list');
-                    const defaultFolder =
-                      desktopUserFolders.find((folder) => folder.key === 'documents') ??
-                      desktopUserFolders[0];
-                    const targetDrive = defaultFolder
-                      ? desktopDrives.find((drive) =>
-                          defaultFolder.path
-                            .toLowerCase()
-                            .startsWith(drive.rootPath.toLowerCase())
-                        )
-                      : undefined;
-                    if (defaultFolder && targetDrive) {
-                      void openDesktopDrivePath(targetDrive, defaultFolder.path);
-                    } else if (desktopDrives[0]) {
-                      void openDesktopDrivePath(
-                        desktopDrives[0],
-                        desktopDrives[0].rootPath
-                      );
+                    if (isElectronDesktop()) {
+                      const defaultFolder =
+                        desktopUserFolders.find((folder) => folder.key === 'documents') ??
+                        desktopUserFolders[0];
+                      const targetDrive = defaultFolder
+                        ? desktopDrives.find((drive) =>
+                            defaultFolder.path
+                              .toLowerCase()
+                              .startsWith(drive.rootPath.toLowerCase())
+                          )
+                        : undefined;
+                      if (defaultFolder && targetDrive) {
+                        void openDesktopDrivePath(targetDrive, defaultFolder.path);
+                      } else if (desktopDrives[0]) {
+                        void openDesktopDrivePath(
+                          desktopDrives[0],
+                          desktopDrives[0].rootPath
+                        );
+                      }
+                    } else if (isNativeAndroidDevice()) {
+                      const primaryRoot = mobileRoots.roots[0];
+                      const baseRoot = primaryRoot?.path || '/storage/emulated/0';
+                      setMobileNavStack([]);
+                      void openMobileFolderPath({
+                        dirPath: baseRoot,
+                        rootLabel: primaryRoot?.label || 'Stockage interne',
+                        pushHistory: false,
+                      });
+                    } else {
+                      setBrowseView({ kind: 'home' });
                     }
                   }
                 }}
@@ -8704,198 +9071,93 @@ export default function App() {
           </section>
           </div>
         ) : isMobileFolderView && mobileFolderState ? (
-          /* MOBILE UNRESTRICTED FOLDER BROWSER (ALL FOLDERS WITHOUT EXCEPTION) */
-          <section className="space-y-4">
-            <div className="space-y-3 pb-3 border-b border-slate-200/80">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (mobileNavStack.length > 0) {
-                        const prevLoc = mobileNavStack[mobileNavStack.length - 1];
-                        setMobileNavStack((prev) => prev.slice(0, -1));
-                        void openMobileFolderPath({
-                          ...prevLoc,
-                          pushHistory: false,
-                        });
-                      } else if (
-                        mobileFolderState.listing.parentPath &&
-                        mobileFolderState.listing.parentPath !==
-                          mobileFolderState.listing.currentPath
-                      ) {
-                        void openMobileFolderPath({
-                          dirPath: mobileFolderState.listing.parentPath,
-                          rootLabel: mobileFolderState.rootLabel,
-                          pushHistory: false,
-                        });
-                      } else {
-                        setMobileNavStack([]);
-                        setBrowseView({ kind: 'home' });
-                      }
-                    }}
-                    aria-label="Retour"
-                    className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
-                  >
-                    <ArrowLeft className="w-5 h-5" />
-                  </button>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
-                        {mobileFolderState.rootLabel}
-                      </h2>
-                      <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
-                        {mobileFolderState.listing.directories.length} dossier
-                        {mobileFolderState.listing.directories.length > 1 ? 's' : ''} ·{' '}
-                        {mobileFolderState.listing.files.length} fichier
-                        {mobileFolderState.listing.files.length > 1 ? 's' : ''}
-                      </span>
-                    </div>
-                    <p className="text-xs font-mono text-slate-500 truncate mt-0.5">
-                      {mobileFolderState.listing.currentPath || '/storage/emulated/0'}
-                    </p>
-                  </div>
-                </div>
+          /* MOBILE UNRESTRICTED FOLDER BROWSER (MATCHES WINDOWS DESKTOP EXPLORER LAYOUT) */
+          <div className="flex flex-col lg:flex-row gap-4 items-start">
+            <div className="w-full lg:w-56 shrink-0 space-y-2">
+              <aside className="w-full rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-2 lg:grid-cols-1 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setBrowseView({ kind: 'home' })}
+                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                >
+                  <Home className="w-4 h-4 shrink-0 text-slate-500" />
+                  <span>Accueil</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBrowseView({
+                      kind: 'category',
+                      category: 'images',
+                      title: 'Images et captures',
+                    })
+                  }
+                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                >
+                  <ImageIcon className="w-4 h-4 shrink-0 text-violet-500" />
+                  <span>Galerie</span>
+                </button>
 
-                <div className="flex items-center p-1 bg-slate-200/70 rounded-xl shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('grid')}
-                    aria-label="Vue icônes"
-                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
-                      viewMode === 'grid'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Grid2x2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Icônes</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    aria-label="Vue liste"
-                    className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
-                      viewMode === 'list'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Liste</span>
-                  </button>
-                </div>
-              </div>
-
-              {mobileRoots.roots.length > 1 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                  {mobileRoots.roots.map((r) => (
+                <div className="col-span-2 lg:col-span-1 border-t border-slate-100 my-1" />
+                <p className="col-span-2 lg:col-span-1 px-2 py-1 text-[11px] font-semibold tracking-wide text-slate-500">
+                  Accès rapide
+                </p>
+                {mobileQuickAccessFolders.map((folder) => {
+                  const isActive =
+                    !mobileFolderState.safTreeUri &&
+                    mobileFolderState.listing.currentPath.replace(/\/+$/, '') ===
+                      folder.path.replace(/\/+$/, '');
+                  return (
                     <button
-                      key={r.id}
+                      key={folder.key}
+                      type="button"
+                      onClick={() => {
+                        void openMobileFolderPath({
+                          dirPath: folder.path,
+                          rootLabel: activeMobileRoot.label || 'Stockage interne',
+                        });
+                      }}
+                      className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                        isActive
+                          ? 'bg-sky-50 font-semibold text-sky-800'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      <FolderOpen className="w-4 h-4 shrink-0 text-sky-600" />
+                      <span className="truncate">{folder.label}</span>
+                    </button>
+                  );
+                })}
+
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
+                  Dossiers autorisés
+                </p>
+                {mobileRoots.safTrees.map((tree) => {
+                  const isActive = mobileFolderState.safTreeUri === tree.uri;
+                  return (
+                    <button
+                      key={tree.uri}
                       type="button"
                       onClick={() => {
                         setMobileNavStack([]);
                         void openMobileFolderPath({
-                          dirPath: r.path,
-                          rootLabel: r.label,
+                          safTreeUri: tree.uri,
+                          documentId: tree.documentId,
+                          rootLabel: tree.label,
                           pushHistory: false,
                         });
                       }}
-                      className={`h-8 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 ${
-                        mobileFolderState.listing.currentPath.startsWith(r.path)
-                          ? 'bg-sky-600 border-sky-600 text-white'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                        isActive
+                          ? 'bg-sky-50 font-semibold text-sky-800'
+                          : 'text-slate-700'
                       }`}
                     >
-                      {r.label}
+                      <FolderOpen className="w-4 h-4 shrink-0 text-emerald-600" />
+                      <span className="truncate">{tree.label}</span>
                     </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                {!mobileFolderState.safTreeUri && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => mobileFolderInputRef.current?.click()}
-                      className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      Importer ici
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCreateMobileSubFolder}
-                      className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                    >
-                      <FolderPlus className="w-3.5 h-3.5" />
-                      Dossier
-                    </button>
-                  </>
-                )}
-                {(mobileFolderState.listing.directories.length > 0 ||
-                  mobileFolderState.listing.files.length > 0) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (mobileSelectionMode) {
-                        clearSelection();
-                      } else {
-                        setMobileSelectionMode(true);
-                      }
-                    }}
-                    className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                      mobileSelectionMode
-                        ? 'bg-sky-600 border-sky-600 text-white'
-                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <CheckSquare className="w-3.5 h-3.5" />
-                    {mobileSelectionMode ? 'Terminer' : 'Sélectionner'}
-                  </button>
-                )}
-                {mobileSelectionMode && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allKeys = [
-                        ...mobileFolderState.listing.directories.map(
-                          (d) => `mobile-dir::${d.path || d.documentId}`
-                        ),
-                        ...mobileFolderState.listing.files.map(
-                          (f) => `mobile-fs::${f.path || f.uri}`
-                        ),
-                      ];
-                      if (selectedMobileKeys.size >= allKeys.length) {
-                        setSelectedMobileKeys(new Set());
-                      } else {
-                        setSelectedMobileKeys(new Set(allKeys));
-                      }
-                    }}
-                    className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
-                  >
-                    {selectedMobileKeys.size >=
-                    mobileFolderState.listing.directories.length +
-                      mobileFolderState.listing.files.length
-                      ? 'Tout désél.'
-                      : 'Tout sél.'}
-                  </button>
-                )}
-                {!mobileFolderState.listing.allFilesAccess && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void runDeviceSync({
-                        requestPermission: true,
-                        openAllFilesSettings: true,
-                      })
-                    }
-                    className="h-9 px-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    Autoriser tous les fichiers Android
-                  </button>
-                )}
+                  );
+                })}
                 <button
                   type="button"
                   onClick={async () => {
@@ -8903,809 +9165,1563 @@ export default function App() {
                     await refreshData();
                     notify(summary.message);
                   }}
-                  className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-800 hover:bg-sky-50 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-emerald-700 hover:bg-emerald-50"
                 >
-                  Ouvrir Android/data (SAF)
+                  <FolderPlus className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span className="truncate">Android/data (SAF)</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openMobileFolderPath({
-                      dirPath: mobileFolderState.listing.currentPath,
-                      safTreeUri: mobileFolderState.safTreeUri,
-                      documentId: mobileFolderState.documentId,
-                      rootLabel: mobileFolderState.rootLabel,
-                      pushHistory: false,
-                    })
-                  }
-                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${mobileFolderState.loading ? 'animate-spin' : ''}`}
-                  />
-                  Actualiser
-                </button>
-              </div>
-              {clipboardState &&
-                (clipboardState.sourceKind === 'mobile' ||
-                  clipboardState.sourceKind === 'pivot') &&
-                !mobileFolderState.safTreeUri && (
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
-                    <span className="truncate font-medium">
-                      Presse-papiers ({clipboardState.mode === 'cut' ? 'Couper' : 'Copier'}) :{' '}
-                      {clipboardState.entries.length} élément(s) prêt(s)
-                    </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
+
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
+                  Stockage mobile
+                </p>
+                {(mobileRoots.roots.length > 0
+                  ? mobileRoots.roots
+                  : [activeMobileRoot]
+                ).map((root) => {
+                  const isActive =
+                    !mobileFolderState.safTreeUri &&
+                    mobileFolderState.listing.currentPath.startsWith(root.path);
+                  return (
+                    <button
+                      key={root.id}
+                      type="button"
+                      onClick={() => {
+                        setMobileNavStack([]);
+                        void openMobileFolderPath({
+                          dirPath: root.path,
+                          rootLabel: root.label,
+                          pushHistory: false,
+                        });
+                      }}
+                      className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 ${
+                        isActive
+                          ? 'bg-sky-50 font-semibold text-sky-800'
+                          : 'text-slate-700'
+                      }`}
+                    >
+                      <Smartphone className="w-4 h-4 shrink-0 text-slate-500" />
+                      <span className="truncate flex-1">{root.label}</span>
+                    </button>
+                  );
+                })}
+
+                {networks.length > 0 && (
+                  <>
+                    <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
+                      Réseau
+                    </p>
+                    {networks.map((connection) => (
                       <button
+                        key={connection.id}
                         type="button"
-                        onClick={() =>
-                          void handlePasteClipboard({
-                            kind: 'mobile',
-                            dirPath: mobileFolderState.listing.currentPath,
-                            folderName: mobileFolderState.rootLabel,
-                          })
-                        }
-                        className="h-7 px-2.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 flex items-center gap-1"
+                        onClick={() => setActiveLanBrowser(connection)}
+                        className="min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
                       >
-                        <ClipboardPaste className="w-3.5 h-3.5" />
-                        Coller ici
+                        <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                        <span className="truncate">{connection.name}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setClipboardState(null)}
-                        className="h-7 px-2 rounded-lg bg-white border border-sky-200 text-slate-600 hover:bg-slate-50"
-                      >
-                        Vider
-                      </button>
-                    </div>
-                  </div>
+                    ))}
+                  </>
                 )}
+              </aside>
             </div>
 
-            {mobileFolderState.loading ? (
-              <div className="py-16 text-center text-sm text-slate-500">
-                Lecture des dossiers du mobile...
-              </div>
-            ) : mobileFolderState.error ? (
-              <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-rose-700 space-y-2">
-                <p className="font-semibold">Dossier protégé par Android</p>
-                <p className="text-xs">{mobileFolderState.error}</p>
-              </div>
-            ) : mobileFolderState.listing.directories.length === 0 &&
-              mobileFolderState.listing.files.length === 0 ? (
-              <div className="py-14 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
-                <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
-                <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
-              </div>
-            ) : viewMode === 'list' ? (
-              <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                {mobileFolderState.listing.directories.map((dir) => {
-                  const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
-                  const isSelected = selectedMobileKeys.has(dirKey);
-                  const dirEntry: FileEntry = {
-                    id: dirKey,
-                    name: dir.name,
-                    parentId: null,
-                    kind: 'folder',
-                    size: 0,
-                    mimeType: 'inode/directory',
-                    createdAt: Date.now(),
-                    modifiedAt: Date.now(),
-                    trashed: false,
-                    devicePath: dir.path,
-                    deviceUri: dir.uri,
-                    safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
-                    documentId: dir.documentId,
-                  };
-                  const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
-                  const isMobileDropTarget = Boolean(
-                    dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
-                  );
-                  return (
-                    <div
-                      key={dir.path || dir.documentId || dir.name}
-                      draggable={Boolean(dir.path && !dir.safTreeUri)}
-                      onDragStart={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        beginInternalDrag(e, {
-                          sourceKind: 'mobile',
-                          entries: [dirEntry],
-                          safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
-                        });
-                      }}
-                      onDragEnd={endInternalDrag}
-                      onDragOver={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        const activeDrag = dragPayloadRef.current ?? dragPayload;
-                        if (
-                          activeDrag?.sourceKind === 'mobile' &&
-                          !activeDrag.entries.some(
-                            (ent) =>
-                              ent.kind === 'folder' &&
-                              isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
-                          )
+            <section className="min-w-0 flex-1 space-y-4 min-h-[55vh] rounded-2xl w-full">
+              <div className="space-y-3 pb-3 border-b border-slate-200/80">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (mobileNavStack.length > 0) {
+                          const prevLoc = mobileNavStack[mobileNavStack.length - 1];
+                          setMobileNavStack((prev) => prev.slice(0, -1));
+                          void openMobileFolderPath({
+                            ...prevLoc,
+                            pushHistory: false,
+                          });
+                        } else if (
+                          mobileFolderState.listing.parentPath &&
+                          mobileFolderState.listing.parentPath !==
+                            mobileFolderState.listing.currentPath
                         ) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          e.dataTransfer.dropEffect =
-                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                          setDropTargetKey(mobileDropKey);
+                          void openMobileFolderPath({
+                            dirPath: mobileFolderState.listing.parentPath,
+                            rootLabel: mobileFolderState.rootLabel,
+                            pushHistory: false,
+                          });
+                        } else {
+                          setMobileNavStack([]);
+                          setBrowseView({ kind: 'home' });
                         }
                       }}
-                      onDragLeave={(e) => {
-                        if (
-                          dropTargetKey === mobileDropKey &&
-                          !e.currentTarget.contains(e.relatedTarget as Node | null)
-                        ) {
-                          setDropTargetKey(null);
+                      aria-label="Retour"
+                      title="Retour au dossier parent"
+                      className="min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-xl bg-white border border-slate-200/80 text-slate-700 hover:bg-slate-50 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors shrink-0"
+                    >
+                      <ArrowLeft className="w-5 h-5" />
+                    </button>
+                    <div className="min-w-0">
+                      {(() => {
+                        const visibleTotalCount =
+                          visibleMobileDirectories.length + visibleMobileFiles.length;
+                        const allTotalCount =
+                          sortedMobileDirectories.length + sortedMobileFiles.length;
+                        let dirTotalBytes = 0;
+                        let measuredDirs = 0;
+                        for (const d of visibleMobileDirectories) {
+                          const dKey = d.safTreeUri
+                            ? `saf::${d.safTreeUri}::${d.documentId || ''}`
+                            : normalizeMobileSizeKey(d.path || d.documentId || '');
+                          const cached = mobileFolderSizeCache[dKey];
+                          if (cached !== undefined) {
+                            dirTotalBytes += cached;
+                            measuredDirs += 1;
+                          }
                         }
-                      }}
-                      onDrop={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        const activeDrag = dragPayloadRef.current ?? dragPayload;
-                        if (activeDrag?.sourceKind === 'mobile') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleMobileDropToTarget(
-                            dir.path,
-                            dir.name,
-                            e.ctrlKey || e.metaKey || e.altKey
-                          );
+                        for (const f of visibleMobileFiles) {
+                          if (Number.isFinite(f.size) && f.size > 0) {
+                            dirTotalBytes += f.size;
+                          }
                         }
-                      }}
-                      onContextMenu={(e) => {
-                        if (!selectedMobileKeys.has(dirKey)) {
-                          setSelectedMobileKeys(new Set([dirKey]));
-                        }
-                        openContextMenu(e, {
-                          kind: 'mobile-item',
-                          itemKey: dirKey,
-                          entry: dirEntry,
-                          isDirectory: true,
-                          safTreeUri: dir.safTreeUri,
-                          rawDir: {
-                            name: dir.name,
-                            path: dir.path,
-                            uri: dir.uri,
-                            documentId: dir.documentId,
-                          },
-                        });
-                      }}
-                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
-                        isMobileDropTarget
-                          ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
-                          : isSelected
-                          ? 'bg-sky-50/70'
-                          : 'hover:bg-slate-50/80'
+                        const freeBytes =
+                          activeMobileRoot.freeBytes || storageStats?.freeBytes || 0;
+                        return (
+                          <>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
+                                {mobileFolderState.rootLabel}
+                              </h2>
+                              <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
+                                · {mobileFolderState.safTreeUri ? 'SAF' : 'Mobile'} ·{' '}
+                                {visibleTotalCount}
+                                {mobileSearchQuery.trim() && ` / ${allTotalCount}`} élément
+                                {visibleTotalCount > 1 ? 's' : ''}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 text-xs font-mono text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
+                              {mobileBreadcrumbs.map((crumb, cIdx) => (
+                                <React.Fragment key={`${crumb.path}-${cIdx}`}>
+                                  {cIdx > 0 && <span className="text-slate-300">/</span>}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (mobileFolderState.safTreeUri || !crumb.path) return;
+                                      void openMobileFolderPath({
+                                        dirPath: crumb.path,
+                                        rootLabel: activeMobileRoot.label || mobileFolderState.rootLabel,
+                                      });
+                                    }}
+                                    className={`whitespace-nowrap rounded px-1 transition-colors ${
+                                      cIdx === mobileBreadcrumbs.length - 1
+                                        ? 'text-slate-800 font-semibold'
+                                        : 'hover:text-sky-600'
+                                    }`}
+                                  >
+                                    {crumb.label}
+                                  </button>
+                                </React.Fragment>
+                              ))}
+                              {visibleTotalCount > 0 && (
+                                <span
+                                  title={`${formatSizeMbAndGb(dirTotalBytes)} · ${dirTotalBytes.toLocaleString('fr-FR')} octets`}
+                                  className="text-sky-700 font-semibold shrink-0 pl-1.5 font-sans tabular-nums"
+                                >
+                                  · Total : {formatSizeMbAndGb(dirTotalBytes)}
+                                  {visibleMobileDirectories.length > 0 &&
+                                  measuredDirs < visibleMobileDirectories.length
+                                    ? ` (${measuredDirs}/${visibleMobileDirectories.length})`
+                                    : ''}
+                                </span>
+                              )}
+                              {freeBytes > 0 && (
+                                <span className="text-slate-400 shrink-0 pl-1.5 font-sans tabular-nums">
+                                  · Restant : {formatBytes(freeBytes)}
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center p-1 bg-slate-200/70 rounded-xl shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      aria-label="Vue icônes"
+                      className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                        viewMode === 'grid'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
+                      <Grid2x2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Icônes</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('list')}
+                      aria-label="Vue liste"
+                      className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-all whitespace-nowrap ${
+                        viewMode === 'list'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Liste</span>
+                    </button>
+                  </div>
+                </div>
+
+                {mobileRoots.roots.length > 1 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                    {mobileRoots.roots.map((r) => (
                       <button
+                        key={r.id}
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleMobileSelect(dirKey);
-                        }}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
-                          isSelected
-                            ? 'text-sky-600 opacity-100'
-                            : mobileSelectionMode || selectedMobileKeys.size > 0
-                            ? 'text-slate-400 hover:text-sky-600 opacity-100'
-                            : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
-                        }`}
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="w-4 h-4" />
-                        ) : (
-                          <Square className="w-4 h-4" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
-                            e.preventDefault();
-                            toggleMobileSelect(dirKey);
-                            return;
-                          }
+                        onClick={() => {
+                          setMobileNavStack([]);
                           void openMobileFolderPath({
-                            dirPath: dir.safTreeUri ? undefined : dir.path,
-                            safTreeUri: dir.safTreeUri,
-                            documentId: dir.documentId,
-                            rootLabel: mobileFolderState.rootLabel,
+                            dirPath: r.path,
+                            rootLabel: r.label,
+                            pushHistory: false,
                           });
                         }}
-                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
-                      >
-                        <FileThumbnail entry={dirEntry} variant="compact" />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-slate-900 truncate">
-                            {dir.name}
-                          </p>
-                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                            {dir.childDirCount} dossier{dir.childDirCount > 1 ? 's' : ''} ·{' '}
-                            {dir.fileCount} fichier{dir.fileCount > 1 ? 's' : ''}
-                          </p>
-                        </div>
-                      </button>
-                      {!mobileSelectionMode && (
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
-                            aria-label="Copier"
-                            title="Copier"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
-                          >
-                            <Copy className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
-                            aria-label="Déplacer"
-                            title="Déplacer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
-                          >
-                            <FolderInput className="w-4 h-4" />
-                          </button>
-                          {!dir.safTreeUri && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleRenameMobileFolderItem({
-                                    name: dir.name,
-                                    path: dir.path,
-                                    uri: dir.uri,
-                                  })
-                                }
-                                aria-label="Renommer"
-                                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                              >
-                                <Pencil className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleDeleteMobileFolderItem({
-                                    name: dir.name,
-                                    path: dir.path,
-                                    uri: dir.uri,
-                                  })
-                                }
-                                aria-label="Supprimer"
-                                className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-                {mobileFolderState.listing.files.map((file) => {
-                  const fileKey = `mobile-fs::${file.path || file.uri}`;
-                  const isSelected = selectedMobileKeys.has(fileKey);
-                  const fileEntry: FileEntry = {
-                    id: fileKey,
-                    name: file.name,
-                    parentId: ROOT_IDS.DOCUMENTS,
-                    kind: detectKindFromFilename(file.name, file.mimeType),
-                    size: file.size,
-                    mimeType: file.mimeType,
-                    createdAt: file.modifiedAt,
-                    modifiedAt: file.modifiedAt,
-                    trashed: false,
-                    devicePath: file.path,
-                    deviceUri: file.uri,
-                    parentFolderName: file.parentFolder,
-                  };
-                  return (
-                    <div
-                      key={file.id}
-                      draggable={Boolean(file.path || file.uri)}
-                      onDragStart={(e) => {
-                        const dragEntries: FileEntry[] =
-                          selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
-                            ? mobileFolderState.listing.files
-                                .filter((f) => selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`))
-                                .map((f) => ({
-                                  id: `mobile-fs::${f.path || f.uri}`,
-                                  name: f.name,
-                                  parentId: ROOT_IDS.DOCUMENTS,
-                                  kind: detectKindFromFilename(f.name, f.mimeType),
-                                  size: f.size,
-                                  mimeType: f.mimeType,
-                                  createdAt: f.modifiedAt,
-                                  modifiedAt: f.modifiedAt,
-                                  trashed: false,
-                                  devicePath: f.path,
-                                  deviceUri: f.uri,
-                                  parentFolderName: f.parentFolder,
-                                }))
-                            : [fileEntry];
-                        beginInternalDrag(e, {
-                          sourceKind: 'mobile',
-                          entries: dragEntries,
-                          safTreeUri: mobileFolderState.safTreeUri,
-                        });
-                      }}
-                      onDragEnd={endInternalDrag}
-                      onContextMenu={(e) => {
-                        if (!selectedMobileKeys.has(fileKey)) {
-                          setSelectedMobileKeys(new Set([fileKey]));
-                        }
-                        openContextMenu(e, {
-                          kind: 'mobile-item',
-                          itemKey: fileKey,
-                          entry: fileEntry,
-                          isDirectory: false,
-                          rawFile: file,
-                        });
-                      }}
-                      className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[52px] transition-colors ${
-                        isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleMobileSelect(fileKey);
-                        }}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className={`min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
-                          isSelected
-                            ? 'text-sky-600 opacity-100'
-                            : mobileSelectionMode || selectedMobileKeys.size > 0
-                            ? 'text-slate-400 hover:text-sky-600 opacity-100'
-                            : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                        className={`h-8 px-3 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 ${
+                          !mobileFolderState.safTreeUri &&
+                          mobileFolderState.listing.currentPath.startsWith(r.path)
+                            ? 'bg-sky-600 border-sky-600 text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        {isSelected ? (
-                          <CheckSquare className="w-4 h-4" />
-                        ) : (
-                          <Square className="w-4 h-4" />
-                        )}
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                  {!mobileFolderState.safTreeUri && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => mobileFolderInputRef.current?.click()}
+                        className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Importer ici
                       </button>
                       <button
                         type="button"
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
-                            e.preventDefault();
-                            toggleMobileSelect(fileKey);
-                            return;
-                          }
-                          void handleOpenMobileFolderFile(file);
-                        }}
-                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                        onClick={handleCreateMobileBlankWord}
+                        className="h-9 px-3.5 rounded-xl bg-white border border-blue-200/80 text-blue-700 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <FileThumbnail entry={fileEntry} variant="compact" />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-slate-900 truncate">
-                            {file.name}
-                          </p>
-                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
-                            {formatBytes(file.size)} · {formatDateRelative(file.modifiedAt)}
-                          </p>
-                        </div>
+                        <FilePlus2 className="w-3.5 h-3.5" />
+                        Nouveau Doc
                       </button>
-                      {!mobileSelectionMode && (
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
-                            aria-label="Copier"
-                            title="Copier"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
-                          >
-                            <Copy className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
-                            aria-label="Déplacer"
-                            title="Déplacer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
-                          >
-                            <FolderInput className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleRenameMobileFolderItem({
-                                name: file.name,
-                                path: file.path,
-                                uri: file.uri,
-                              })
-                            }
-                            aria-label="Renommer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-                          >
-                            <Pencil className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleDeleteMobileFolderItem({
-                                name: file.name,
-                                path: file.path,
-                                uri: file.uri,
-                              })
-                            }
-                            aria-label="Supprimer"
-                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={handleCreateMobileBlankPdf}
+                        className="h-9 px-3.5 rounded-xl bg-white border border-rose-200/80 text-rose-700 hover:bg-rose-50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FilePlus2 className="w-3.5 h-3.5" />
+                        Nouveau PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCreateMobileSubFolder}
+                        className="h-9 px-3.5 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                        Dossier
+                      </button>
+                    </>
+                  )}
+                  {(visibleMobileDirectories.length > 0 || visibleMobileFiles.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (mobileSelectionMode) {
+                          clearSelection();
+                        } else {
+                          setMobileSelectionMode(true);
+                        }
+                      }}
+                      className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                        mobileSelectionMode
+                          ? 'bg-sky-600 border-sky-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" />
+                      {mobileSelectionMode ? 'Terminer' : 'Sélectionner'}
+                    </button>
+                  )}
+                  {mobileSelectionMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allKeys = [
+                          ...visibleMobileDirectories.map(
+                            (d) => `mobile-dir::${d.path || d.documentId}`
+                          ),
+                          ...visibleMobileFiles.map(
+                            (f) => `mobile-fs::${f.path || f.uri}`
+                          ),
+                        ];
+                        if (selectedMobileKeys.size >= allKeys.length) {
+                          setSelectedMobileKeys(new Set());
+                        } else {
+                          setSelectedMobileKeys(new Set(allKeys));
+                        }
+                      }}
+                      className="h-9 px-3 rounded-xl bg-slate-200/80 text-slate-800 hover:bg-slate-200 text-xs font-medium whitespace-nowrap shrink-0"
+                    >
+                      {selectedMobileKeys.size >=
+                      visibleMobileDirectories.length + visibleMobileFiles.length
+                        ? 'Tout désél.'
+                        : 'Tout sél.'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCalculateMobileFolderSizes()}
+                    disabled={
+                      calculatingMobileFolderSizes ||
+                      mobileFolderState.loading ||
+                      visibleMobileDirectories.length === 0
+                    }
+                    title="Calculer la taille réelle de chaque dossier affiché"
+                    className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-700 hover:bg-sky-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Calculator
+                      className={`w-3.5 h-3.5 ${
+                        calculatingMobileFolderSizes ? 'animate-pulse' : ''
+                      }`}
+                    />
+                    {calculatingMobileFolderSizes ? 'Calcul des tailles…' : 'Calculer tailles'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openMobileFolderPath({
+                        dirPath: mobileFolderState.listing.currentPath,
+                        safTreeUri: mobileFolderState.safTreeUri,
+                        documentId: mobileFolderState.documentId,
+                        rootLabel: mobileFolderState.rootLabel,
+                        pushHistory: false,
+                      })
+                    }
+                    className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${mobileFolderState.loading ? 'animate-spin' : ''}`}
+                    />
+                    Actualiser
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      toggleSort(
+                        sortField === 'modifiedAt'
+                          ? 'name'
+                          : sortField === 'name'
+                          ? 'size'
+                          : 'modifiedAt'
+                      )
+                    }
+                    className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <ArrowUpDown className="w-3.5 h-3.5" />
+                    {sortField === 'name' ? 'Nom' : sortField === 'size' ? 'Taille' : 'Date'}
+                  </button>
+                  {isNativeAndroidDevice() && !mobileFolderState.listing.allFilesAccess && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runDeviceSync({
+                          requestPermission: true,
+                          openAllFilesSettings: true,
+                        })
+                      }
+                      className="h-9 px-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      Autoriser tous les fichiers Android
+                    </button>
+                  )}
+                </div>
+
+                <label className="relative block mt-2.5">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={mobileSearchQuery}
+                    onChange={(e) => setMobileSearchQuery(e.target.value)}
+                    placeholder="Rechercher dans ce dossier mobile…"
+                    aria-label="Rechercher dans le dossier mobile"
+                    className="w-full h-10 pl-9 pr-10 rounded-xl border border-slate-200 bg-white text-sm text-slate-800 placeholder:text-slate-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-400"
+                  />
+                  {mobileSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setMobileSearchQuery('')}
+                      aria-label="Effacer la recherche"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </label>
+
+                {clipboardState &&
+                  (clipboardState.sourceKind === 'mobile' ||
+                    clipboardState.sourceKind === 'pivot') &&
+                  !mobileFolderState.safTreeUri && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+                      <span className="truncate font-medium">
+                        Presse-papiers ({clipboardState.mode === 'cut' ? 'Couper' : 'Copier'}) :{' '}
+                        {clipboardState.entries.length} élément(s) prêt(s)
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handlePasteClipboard({
+                              kind: 'mobile',
+                              dirPath: mobileFolderState.listing.currentPath,
+                              folderName: mobileFolderState.rootLabel,
+                            })
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 flex items-center gap-1"
+                        >
+                          <ClipboardPaste className="w-3.5 h-3.5" />
+                          Coller ici
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setClipboardState(null)}
+                          className="h-7 px-2 rounded-lg bg-white border border-sky-200 text-slate-600 hover:bg-slate-50"
+                        >
+                          Vider
+                        </button>
+                      </div>
                     </div>
-                  );
-                })}
+                  )}
               </div>
-            ) : (
-              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-                {mobileFolderState.listing.directories.map((dir) => {
-                  const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
-                  const isSelected = selectedMobileKeys.has(dirKey);
-                  const dirEntry: FileEntry = {
-                    id: dirKey,
-                    name: dir.name,
-                    parentId: null,
-                    kind: 'folder',
-                    size: 0,
-                    mimeType: 'inode/directory',
-                    createdAt: Date.now(),
-                    modifiedAt: Date.now(),
-                    trashed: false,
-                    devicePath: dir.path,
-                    deviceUri: dir.uri,
-                    safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
-                    documentId: dir.documentId,
-                  };
-                  const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
-                  const isMobileDropTarget = Boolean(
-                    dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
-                  );
-                  return (
-                    <div
-                      key={dir.path || dir.documentId || dir.name}
-                      draggable={Boolean(dir.path && !dir.safTreeUri)}
-                      onDragStart={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        beginInternalDrag(e, {
-                          sourceKind: 'mobile',
-                          entries: [dirEntry],
-                          safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
-                        });
-                      }}
-                      onDragEnd={endInternalDrag}
-                      onDragOver={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        const activeDrag = dragPayloadRef.current ?? dragPayload;
-                        if (
-                          activeDrag?.sourceKind === 'mobile' &&
-                          !activeDrag.entries.some(
-                            (ent) =>
-                              ent.kind === 'folder' &&
-                              isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
-                          )
-                        ) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          e.dataTransfer.dropEffect =
-                            e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                          setDropTargetKey(mobileDropKey);
-                        }
-                      }}
-                      onDragLeave={(e) => {
-                        if (
-                          dropTargetKey === mobileDropKey &&
-                          !e.currentTarget.contains(e.relatedTarget as Node | null)
-                        ) {
-                          setDropTargetKey(null);
-                        }
-                      }}
-                      onDrop={(e) => {
-                        if (!dir.path || dir.safTreeUri) return;
-                        const activeDrag = dragPayloadRef.current ?? dragPayload;
-                        if (activeDrag?.sourceKind === 'mobile') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleMobileDropToTarget(
-                            dir.path,
-                            dir.name,
-                            e.ctrlKey || e.metaKey || e.altKey
-                          );
-                        }
-                      }}
-                      onContextMenu={(e) => {
-                        if (!selectedMobileKeys.has(dirKey)) {
-                          setSelectedMobileKeys(new Set([dirKey]));
-                        }
-                        openContextMenu(e, {
-                          kind: 'mobile-item',
-                          itemKey: dirKey,
-                          entry: dirEntry,
-                          isDirectory: true,
-                          safTreeUri: dir.safTreeUri,
-                          rawDir: {
-                            name: dir.name,
-                            path: dir.path,
-                            uri: dir.uri,
-                            documentId: dir.documentId,
-                          },
-                        });
-                      }}
-                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
-                        isMobileDropTarget
-                          ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
-                          : isSelected
-                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleMobileSelect(dirKey);
-                        }}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
-                          isSelected
-                            ? 'border-sky-500 opacity-100'
-                            : mobileSelectionMode || selectedMobileKeys.size > 0
-                            ? 'border-slate-200 opacity-100'
-                            : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
-                        }`}
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                        ) : (
-                          <Square className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
-                            e.preventDefault();
-                            toggleMobileSelect(dirKey);
-                            return;
-                          }
-                          void openMobileFolderPath({
-                            dirPath: dir.safTreeUri ? undefined : dir.path,
-                            safTreeUri: dir.safTreeUri,
-                            documentId: dir.documentId,
-                            rootLabel: mobileFolderState.rootLabel,
+
+              {mobileFolderState.loading ? (
+                <div className="py-16 text-center text-sm text-slate-500">
+                  Lecture des dossiers du mobile...
+                </div>
+              ) : mobileFolderState.error ? (
+                <div className="p-5 rounded-2xl bg-rose-50 border border-rose-200 text-sm text-rose-700 space-y-2">
+                  <p className="font-semibold">Dossier protégé par Android</p>
+                  <p className="text-xs">{mobileFolderState.error}</p>
+                </div>
+              ) : sortedMobileDirectories.length === 0 && sortedMobileFiles.length === 0 ? (
+                <div className="py-14 px-4 text-center rounded-2xl border border-slate-200 bg-slate-50 space-y-2">
+                  <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
+                  <p className="text-sm font-medium text-slate-700">Ce dossier est vide</p>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Importez un fichier, créez un nouveau document PDF/Word ou ajoutez un sous-dossier.
+                  </p>
+                </div>
+              ) : visibleMobileDirectories.length === 0 && visibleMobileFiles.length === 0 ? (
+                <div className="py-12 px-4 text-center rounded-2xl border border-slate-200 bg-white space-y-2">
+                  <Search className="w-8 h-8 text-slate-300 mx-auto" />
+                  <p className="text-sm font-medium text-slate-700">Aucun résultat</p>
+                  <p className="text-xs text-slate-500">
+                    Aucun élément ne correspond à « {mobileSearchQuery} » dans ce dossier.
+                  </p>
+                </div>
+              ) : viewMode === 'list' ? (
+                <div className="divide-y divide-slate-100 border border-slate-200/90 rounded-xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+                  <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
+                    <span className="w-8 shrink-0" />
+                    <span className="flex-1 min-w-0">Nom</span>
+                    <span className="w-36 shrink-0">Modifié le</span>
+                    <span className="w-36 shrink-0 text-right">Taille</span>
+                    <span className="w-56 shrink-0 text-right">Actions</span>
+                  </div>
+                  {visibleMobileDirectories.map((dir) => {
+                    const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
+                    const sizeKey = dir.safTreeUri
+                      ? `saf::${dir.safTreeUri}::${dir.documentId || ''}`
+                      : normalizeMobileSizeKey(dir.path || dir.documentId || '');
+                    const cachedSize = mobileFolderSizeCache[sizeKey];
+                    const isSelected = selectedMobileKeys.has(dirKey);
+                    const dirEntry: FileEntry = {
+                      id: dirKey,
+                      name: dir.name,
+                      parentId: null,
+                      kind: 'folder',
+                      size: cachedSize ?? 0,
+                      mimeType: 'inode/directory',
+                      createdAt: Date.now(),
+                      modifiedAt: Date.now(),
+                      trashed: false,
+                      devicePath: dir.path,
+                      deviceUri: dir.uri,
+                      safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                      documentId: dir.documentId,
+                    };
+                    const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
+                    const isMobileDropTarget = Boolean(
+                      dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
+                    );
+                    return (
+                      <div
+                        key={dir.path || dir.documentId || dir.name}
+                        draggable={Boolean(dir.path && !dir.safTreeUri)}
+                        onDragStart={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          beginInternalDrag(e, {
+                            sourceKind: 'mobile',
+                            entries: [dirEntry],
+                            safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
                           });
                         }}
-                        className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
-                      >
-                        <FileThumbnail entry={dirEntry} variant="tile" />
-                        <div className="min-w-0 px-0.5">
-                          <p className="text-xs font-medium text-slate-900 truncate">
-                            {dir.name}
-                          </p>
-                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
-                            {dir.childDirCount + dir.fileCount} élément
-                            {dir.childDirCount + dir.fileCount > 1 ? 's' : ''}
-                          </p>
-                        </div>
-                      </button>
-                      {!mobileSelectionMode && (
-                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
-                            aria-label="Copier"
-                            title="Copier"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
-                          >
-                            <Copy className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
-                            aria-label="Déplacer"
-                            title="Déplacer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
-                          >
-                            <FolderInput className="w-3 h-3" />
-                          </button>
-                          {!dir.safTreeUri && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleRenameMobileFolderItem({
-                                    name: dir.name,
-                                    path: dir.path,
-                                    uri: dir.uri,
-                                  })
-                                }
-                                aria-label="Renommer"
-                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleDeleteMobileFolderItem({
-                                    name: dir.name,
-                                    path: dir.path,
-                                    uri: dir.uri,
-                                  })
-                                }
-                                aria-label="Supprimer"
-                                className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-                {mobileFolderState.listing.files.map((file) => {
-                  const fileKey = `mobile-fs::${file.path || file.uri}`;
-                  const isSelected = selectedMobileKeys.has(fileKey);
-                  const fileEntry: FileEntry = {
-                    id: fileKey,
-                    name: file.name,
-                    parentId: ROOT_IDS.DOCUMENTS,
-                    kind: detectKindFromFilename(file.name, file.mimeType),
-                    size: file.size,
-                    mimeType: file.mimeType,
-                    createdAt: file.modifiedAt,
-                    modifiedAt: file.modifiedAt,
-                    trashed: false,
-                    devicePath: file.path,
-                    deviceUri: file.uri,
-                    parentFolderName: file.parentFolder,
-                  };
-                  return (
-                    <div
-                      key={file.id}
-                      draggable={Boolean(file.path || file.uri)}
-                      onDragStart={(e) => {
-                        const dragEntries: FileEntry[] =
-                          selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
-                            ? mobileFolderState.listing.files
-                                .filter((f) => selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`))
-                                .map((f) => ({
-                                  id: `mobile-fs::${f.path || f.uri}`,
-                                  name: f.name,
-                                  parentId: ROOT_IDS.DOCUMENTS,
-                                  kind: detectKindFromFilename(f.name, f.mimeType),
-                                  size: f.size,
-                                  mimeType: f.mimeType,
-                                  createdAt: f.modifiedAt,
-                                  modifiedAt: f.modifiedAt,
-                                  trashed: false,
-                                  devicePath: f.path,
-                                  deviceUri: f.uri,
-                                  parentFolderName: f.parentFolder,
-                                }))
-                            : [fileEntry];
-                        beginInternalDrag(e, {
-                          sourceKind: 'mobile',
-                          entries: dragEntries,
-                          safTreeUri: mobileFolderState.safTreeUri,
-                        });
-                      }}
-                      onDragEnd={endInternalDrag}
-                      onContextMenu={(e) => {
-                        if (!selectedMobileKeys.has(fileKey)) {
-                          setSelectedMobileKeys(new Set([fileKey]));
-                        }
-                        openContextMenu(e, {
-                          kind: 'mobile-item',
-                          itemKey: fileKey,
-                          entry: fileEntry,
-                          isDirectory: false,
-                          rawFile: file,
-                        });
-                      }}
-                      className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
-                        isSelected
-                          ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
-                          : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleMobileSelect(fileKey);
+                        onDragEnd={endInternalDrag}
+                        onDragOver={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          const activeDrag = dragPayloadRef.current ?? dragPayload;
+                          if (
+                            activeDrag?.sourceKind === 'mobile' &&
+                            !activeDrag.entries.some(
+                              (ent) =>
+                                ent.kind === 'folder' &&
+                                isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
+                            )
+                          ) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect =
+                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                            setDropTargetKey(mobileDropKey);
+                          }
                         }}
-                        aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
-                        className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
-                          isSelected
-                            ? 'border-sky-500 opacity-100'
-                            : mobileSelectionMode || selectedMobileKeys.size > 0
-                            ? 'border-slate-200 opacity-100'
-                            : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                        onDragLeave={(e) => {
+                          if (
+                            dropTargetKey === mobileDropKey &&
+                            !e.currentTarget.contains(e.relatedTarget as Node | null)
+                          ) {
+                            setDropTargetKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          const activeDrag = dragPayloadRef.current ?? dragPayload;
+                          if (activeDrag?.sourceKind === 'mobile') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleMobileDropToTarget(
+                              dir.path,
+                              dir.name,
+                              e.ctrlKey || e.metaKey || e.altKey
+                            );
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          if (!selectedMobileKeys.has(dirKey)) {
+                            setSelectedMobileKeys(new Set([dirKey]));
+                          }
+                          openContextMenu(e, {
+                            kind: 'mobile-item',
+                            itemKey: dirKey,
+                            entry: dirEntry,
+                            isDirectory: true,
+                            safTreeUri: dir.safTreeUri,
+                            rawDir: {
+                              name: dir.name,
+                              path: dir.path,
+                              uri: dir.uri,
+                              documentId: dir.documentId,
+                            },
+                          });
+                        }}
+                        className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[56px] sm:min-h-[52px] transition-colors ${
+                          isMobileDropTarget
+                            ? 'bg-sky-100/90 ring-2 ring-inset ring-sky-500'
+                            : isSelected
+                            ? 'bg-sky-50/70'
+                            : 'hover:bg-slate-50/80'
                         }`}
                       >
-                        {isSelected ? (
-                          <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
-                        ) : (
-                          <Square className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
-                            e.preventDefault();
-                            toggleMobileSelect(fileKey);
-                            return;
-                          }
-                          void handleOpenMobileFolderFile(file);
-                        }}
-                        className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
-                      >
-                        <FileThumbnail entry={fileEntry} variant="tile" />
-                        <div className="min-w-0 px-0.5">
-                          <p className="text-xs font-medium text-slate-900 truncate">
-                            {file.name}
-                          </p>
-                          <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
-                            {formatBytes(file.size)}
-                          </p>
-                        </div>
-                      </button>
-                      {!mobileSelectionMode && (
-                        <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
-                            aria-label="Copier"
-                            title="Copier"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
-                          >
-                            <Copy className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
-                            aria-label="Déplacer"
-                            title="Déplacer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
-                          >
-                            <FolderInput className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleDeleteMobileFolderItem({
-                                name: file.name,
-                                path: file.path,
-                                uri: file.uri,
-                              })
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleMobileSelect(dirKey);
+                          }}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className={`min-w-[36px] min-h-[36px] sm:min-w-[32px] sm:min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                            isSelected
+                              ? 'text-sky-600 opacity-100'
+                              : mobileSelectionMode || selectedMobileKeys.size > 0
+                              ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                              : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                              e.preventDefault();
+                              toggleMobileSelect(dirKey);
+                              return;
                             }
-                            aria-label="Supprimer"
-                            className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                            void openMobileFolderPath({
+                              dirPath: dir.safTreeUri ? undefined : dir.path,
+                              safTreeUri: dir.safTreeUri,
+                              documentId: dir.documentId,
+                              rootLabel: mobileFolderState.rootLabel,
+                            });
+                          }}
+                          className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                        >
+                          <FileThumbnail entry={dirEntry} variant="compact" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </p>
+                            <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                              {cachedSize !== undefined
+                                ? formatSizeCompactMbGb(cachedSize)
+                                : calculatingMobileFolderSizes
+                                ? 'Calcul…'
+                                : `${dir.childDirCount} doss. · ${dir.fileCount} fich.`}
+                            </p>
+                          </div>
+                        </button>
+                        <span className="hidden sm:block w-36 shrink-0 text-xs text-slate-400 tabular-nums truncate">
+                          {dir.childDirCount} doss. · {dir.fileCount} fich.
+                        </span>
+                        <span className="hidden sm:block w-36 shrink-0 text-right text-xs text-slate-500 tabular-nums">
+                          {cachedSize !== undefined ? (
+                            <span
+                              title={`${formatSizeMbAndGb(cachedSize)} · ${cachedSize.toLocaleString('fr-FR')} octets`}
+                              className="text-sky-800 font-semibold whitespace-nowrap"
+                            >
+                              {formatSizeMbAndGb(cachedSize)}
+                            </span>
+                          ) : calculatingMobileFolderSizes ? (
+                            <span className="text-sky-600">Calcul…</span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </span>
+                        {!mobileSelectionMode && (
+                          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0 sm:w-56 sm:justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
+                              aria-label="Copier"
+                              title="Copier"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                            >
+                              <Copy className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
+                              aria-label="Déplacer"
+                              title="Déplacer"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
+                            >
+                              <FolderInput className="w-4 h-4" />
+                            </button>
+                            {!dir.safTreeUri && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRenameMobileFolderItem({
+                                      name: dir.name,
+                                      path: dir.path,
+                                      uri: dir.uri,
+                                    })
+                                  }
+                                  aria-label="Renommer"
+                                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleDeleteMobileFolderItem({
+                                      name: dir.name,
+                                      path: dir.path,
+                                      uri: dir.uri,
+                                    })
+                                  }
+                                  aria-label="Supprimer"
+                                  className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {visibleMobileFiles.map((file) => {
+                    const fileKey = `mobile-fs::${file.path || file.uri}`;
+                    const isSelected = selectedMobileKeys.has(fileKey);
+                    const fileEntry: FileEntry = {
+                      id: fileKey,
+                      name: file.name,
+                      parentId: ROOT_IDS.DOCUMENTS,
+                      kind: detectKindFromFilename(file.name, file.mimeType),
+                      size: file.size,
+                      mimeType: file.mimeType,
+                      createdAt: file.modifiedAt,
+                      modifiedAt: file.modifiedAt,
+                      trashed: false,
+                      devicePath: file.path,
+                      deviceUri: file.uri,
+                      parentFolderName: file.parentFolder,
+                    };
+                    return (
+                      <div
+                        key={file.id}
+                        draggable={Boolean(file.path || file.uri)}
+                        onDragStart={(e) => {
+                          const dragEntries: FileEntry[] =
+                            selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
+                              ? visibleMobileFiles
+                                  .filter((f) =>
+                                    selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`)
+                                  )
+                                  .map((f) => ({
+                                    id: `mobile-fs::${f.path || f.uri}`,
+                                    name: f.name,
+                                    parentId: ROOT_IDS.DOCUMENTS,
+                                    kind: detectKindFromFilename(f.name, f.mimeType),
+                                    size: f.size,
+                                    mimeType: f.mimeType,
+                                    createdAt: f.modifiedAt,
+                                    modifiedAt: f.modifiedAt,
+                                    trashed: false,
+                                    devicePath: f.path,
+                                    deviceUri: f.uri,
+                                    parentFolderName: f.parentFolder,
+                                  }))
+                              : [fileEntry];
+                          beginInternalDrag(e, {
+                            sourceKind: 'mobile',
+                            entries: dragEntries,
+                            safTreeUri: mobileFolderState.safTreeUri,
+                          });
+                        }}
+                        onDragEnd={endInternalDrag}
+                        onContextMenu={(e) => {
+                          if (!selectedMobileKeys.has(fileKey)) {
+                            setSelectedMobileKeys(new Set([fileKey]));
+                          }
+                          openContextMenu(e, {
+                            kind: 'mobile-item',
+                            itemKey: fileKey,
+                            entry: fileEntry,
+                            isDirectory: false,
+                            rawFile: file,
+                          });
+                        }}
+                        className={`group flex items-center justify-between gap-2.5 px-3 py-2 min-h-[56px] sm:min-h-[52px] transition-colors ${
+                          isSelected ? 'bg-sky-50/70' : 'hover:bg-slate-50/80'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleMobileSelect(fileKey);
+                          }}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className={`min-w-[36px] min-h-[36px] sm:min-w-[32px] sm:min-h-[32px] flex items-center justify-center rounded-lg shrink-0 transition-opacity ${
+                            isSelected
+                              ? 'text-sky-600 opacity-100'
+                              : mobileSelectionMode || selectedMobileKeys.size > 0
+                              ? 'text-slate-400 hover:text-sky-600 opacity-100'
+                              : 'text-slate-300 group-hover:text-slate-500 hover:!text-sky-600'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-4 h-4" />
+                          ) : (
+                            <Square className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                              e.preventDefault();
+                              toggleMobileSelect(fileKey);
+                              return;
+                            }
+                            void handleOpenMobileFolderFile(file);
+                          }}
+                          className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                        >
+                          <FileThumbnail entry={fileEntry} variant="compact" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium text-slate-900 truncate">
+                              {file.name}
+                            </p>
+                            <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                              {formatSizeCompactMbGb(file.size)} ·{' '}
+                              {formatDateRelative(file.modifiedAt)}
+                            </p>
+                          </div>
+                        </button>
+                        <span className="hidden sm:block w-36 shrink-0 text-xs text-slate-500 tabular-nums truncate">
+                          {formatDateRelative(file.modifiedAt)}
+                        </span>
+                        <span className="hidden sm:block w-36 shrink-0 text-right text-xs text-slate-500 tabular-nums">
+                          {formatSizeCompactMbGb(file.size)}
+                        </span>
+                        {!mobileSelectionMode && (
+                          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0 sm:w-56 sm:justify-end">
+                            {fileEntry.kind === 'pdf' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenMobileFolderFile(file)}
+                                aria-label="Lire ou signer le PDF"
+                                className="hidden md:flex h-9 px-2.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-semibold items-center gap-1.5 whitespace-nowrap"
+                              >
+                                <PenTool className="w-3.5 h-3.5" />
+                                <span>Signer</span>
+                              </button>
+                            )}
+                            {fileEntry.kind === 'word' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenMobileFolderFile(file)}
+                                aria-label="Lire ou éditer le document"
+                                className="hidden md:flex h-9 px-2.5 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold items-center gap-1.5 whitespace-nowrap"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Éditer</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
+                              aria-label="Copier"
+                              title="Copier"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50"
+                            >
+                              <Copy className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
+                              aria-label="Déplacer"
+                              title="Déplacer"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-sky-600 hover:bg-sky-50"
+                            >
+                              <FolderInput className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const b = await readMobileFileBytes({
+                                  path: file.path,
+                                  uri: file.uri,
+                                });
+                                await downloadOrShareFile(fileEntry, b);
+                              }}
+                              aria-label="Partager ou télécharger"
+                              title="Partager ou télécharger"
+                              className="min-w-[38px] min-h-[38px] hidden sm:flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                            >
+                              <Download className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRenameMobileFolderItem({
+                                  name: file.name,
+                                  path: file.path,
+                                  uri: file.uri,
+                                })
+                              }
+                              aria-label="Renommer"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleDeleteMobileFolderItem({
+                                  name: file.name,
+                                  path: file.path,
+                                  uri: file.uri,
+                                })
+                              }
+                              aria-label="Supprimer"
+                              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-2.5">
+                  {visibleMobileDirectories.map((dir) => {
+                    const dirKey = `mobile-dir::${dir.path || dir.documentId}`;
+                    const sizeKey = dir.safTreeUri
+                      ? `saf::${dir.safTreeUri}::${dir.documentId || ''}`
+                      : normalizeMobileSizeKey(dir.path || dir.documentId || '');
+                    const cachedSize = mobileFolderSizeCache[sizeKey];
+                    const isSelected = selectedMobileKeys.has(dirKey);
+                    const dirEntry: FileEntry = {
+                      id: dirKey,
+                      name: dir.name,
+                      parentId: null,
+                      kind: 'folder',
+                      size: cachedSize ?? 0,
+                      mimeType: 'inode/directory',
+                      createdAt: Date.now(),
+                      modifiedAt: Date.now(),
+                      trashed: false,
+                      devicePath: dir.path,
+                      deviceUri: dir.uri,
+                      safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                      documentId: dir.documentId,
+                    };
+                    const mobileDropKey = `mobile::${dir.path || dir.documentId || dir.name}`;
+                    const isMobileDropTarget = Boolean(
+                      dir.path && !dir.safTreeUri && dropTargetKey === mobileDropKey
+                    );
+                    return (
+                      <div
+                        key={dir.path || dir.documentId || dir.name}
+                        draggable={Boolean(dir.path && !dir.safTreeUri)}
+                        onDragStart={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          beginInternalDrag(e, {
+                            sourceKind: 'mobile',
+                            entries: [dirEntry],
+                            safTreeUri: dir.safTreeUri || mobileFolderState.safTreeUri,
+                          });
+                        }}
+                        onDragEnd={endInternalDrag}
+                        onDragOver={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          const activeDrag = dragPayloadRef.current ?? dragPayload;
+                          if (
+                            activeDrag?.sourceKind === 'mobile' &&
+                            !activeDrag.entries.some(
+                              (ent) =>
+                                ent.kind === 'folder' &&
+                                isMobilePathSelfOrDescendant(ent.devicePath, dir.path)
+                            )
+                          ) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect =
+                              e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
+                            setDropTargetKey(mobileDropKey);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (
+                            dropTargetKey === mobileDropKey &&
+                            !e.currentTarget.contains(e.relatedTarget as Node | null)
+                          ) {
+                            setDropTargetKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!dir.path || dir.safTreeUri) return;
+                          const activeDrag = dragPayloadRef.current ?? dragPayload;
+                          if (activeDrag?.sourceKind === 'mobile') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleMobileDropToTarget(
+                              dir.path,
+                              dir.name,
+                              e.ctrlKey || e.metaKey || e.altKey
+                            );
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          if (!selectedMobileKeys.has(dirKey)) {
+                            setSelectedMobileKeys(new Set([dirKey]));
+                          }
+                          openContextMenu(e, {
+                            kind: 'mobile-item',
+                            itemKey: dirKey,
+                            entry: dirEntry,
+                            isDirectory: true,
+                            safTreeUri: dir.safTreeUri,
+                            rawDir: {
+                              name: dir.name,
+                              path: dir.path,
+                              uri: dir.uri,
+                              documentId: dir.documentId,
+                            },
+                          });
+                        }}
+                        className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                          isMobileDropTarget
+                            ? 'border-sky-600 ring-2 ring-sky-500 bg-sky-50'
+                            : isSelected
+                            ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                            : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleMobileSelect(dirKey);
+                          }}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                            isSelected
+                              ? 'border-sky-500 opacity-100'
+                              : mobileSelectionMode || selectedMobileKeys.size > 0
+                              ? 'border-slate-200 opacity-100'
+                              : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                              e.preventDefault();
+                              toggleMobileSelect(dirKey);
+                              return;
+                            }
+                            void openMobileFolderPath({
+                              dirPath: dir.safTreeUri ? undefined : dir.path,
+                              safTreeUri: dir.safTreeUri,
+                              documentId: dir.documentId,
+                              rootLabel: mobileFolderState.rootLabel,
+                            });
+                          }}
+                          className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
+                        >
+                          <FileThumbnail entry={dirEntry} variant="tile" />
+                          <div className="min-w-0 px-0.5">
+                            <p className="text-xs font-medium text-slate-900 truncate">
+                              {dir.name}
+                            </p>
+                            <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                              {cachedSize !== undefined
+                                ? `${formatSizeCompactMbGb(cachedSize)}`
+                                : calculatingMobileFolderSizes
+                                ? 'Calcul…'
+                                : `${dir.childDirCount + dir.fileCount} élément${
+                                    dir.childDirCount + dir.fileCount > 1 ? 's' : ''
+                                  }`}
+                            </p>
+                          </div>
+                        </button>
+                        {!mobileSelectionMode && (
+                          <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([dirEntry], undefined, 'copy')}
+                              aria-label="Copier"
+                              title="Copier"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([dirEntry], undefined, 'move')}
+                              aria-label="Déplacer"
+                              title="Déplacer"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
+                            >
+                              <FolderInput className="w-3 h-3" />
+                            </button>
+                            {!dir.safTreeUri && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRenameMobileFolderItem({
+                                      name: dir.name,
+                                      path: dir.path,
+                                      uri: dir.uri,
+                                    })
+                                  }
+                                  aria-label="Renommer"
+                                  className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleDeleteMobileFolderItem({
+                                      name: dir.name,
+                                      path: dir.path,
+                                      uri: dir.uri,
+                                    })
+                                  }
+                                  aria-label="Supprimer"
+                                  className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {visibleMobileFiles.map((file) => {
+                    const fileKey = `mobile-fs::${file.path || file.uri}`;
+                    const isSelected = selectedMobileKeys.has(fileKey);
+                    const fileEntry: FileEntry = {
+                      id: fileKey,
+                      name: file.name,
+                      parentId: ROOT_IDS.DOCUMENTS,
+                      kind: detectKindFromFilename(file.name, file.mimeType),
+                      size: file.size,
+                      mimeType: file.mimeType,
+                      createdAt: file.modifiedAt,
+                      modifiedAt: file.modifiedAt,
+                      trashed: false,
+                      devicePath: file.path,
+                      deviceUri: file.uri,
+                      parentFolderName: file.parentFolder,
+                    };
+                    return (
+                      <div
+                        key={file.id}
+                        draggable={Boolean(file.path || file.uri)}
+                        onDragStart={(e) => {
+                          const dragEntries: FileEntry[] =
+                            selectedMobileKeys.has(fileKey) && selectedMobileKeys.size > 1
+                              ? visibleMobileFiles
+                                  .filter((f) =>
+                                    selectedMobileKeys.has(`mobile-fs::${f.path || f.uri}`)
+                                  )
+                                  .map((f) => ({
+                                    id: `mobile-fs::${f.path || f.uri}`,
+                                    name: f.name,
+                                    parentId: ROOT_IDS.DOCUMENTS,
+                                    kind: detectKindFromFilename(f.name, f.mimeType),
+                                    size: f.size,
+                                    mimeType: f.mimeType,
+                                    createdAt: f.modifiedAt,
+                                    modifiedAt: f.modifiedAt,
+                                    trashed: false,
+                                    devicePath: f.path,
+                                    deviceUri: f.uri,
+                                    parentFolderName: f.parentFolder,
+                                  }))
+                              : [fileEntry];
+                          beginInternalDrag(e, {
+                            sourceKind: 'mobile',
+                            entries: dragEntries,
+                            safTreeUri: mobileFolderState.safTreeUri,
+                          });
+                        }}
+                        onDragEnd={endInternalDrag}
+                        onContextMenu={(e) => {
+                          if (!selectedMobileKeys.has(fileKey)) {
+                            setSelectedMobileKeys(new Set([fileKey]));
+                          }
+                          openContextMenu(e, {
+                            kind: 'mobile-item',
+                            itemKey: fileKey,
+                            entry: fileEntry,
+                            isDirectory: false,
+                            rawFile: file,
+                          });
+                        }}
+                        className={`group relative rounded-xl border transition-all flex flex-col overflow-hidden ${
+                          isSelected
+                            ? 'border-sky-500 ring-2 ring-sky-500/30 bg-sky-50/30'
+                            : 'border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-sky-300 hover:shadow-sm'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleMobileSelect(fileKey);
+                          }}
+                          aria-label={isSelected ? 'Désélectionner' : 'Sélectionner'}
+                          className={`absolute top-2 left-2 z-10 w-6 h-6 rounded-md bg-white/95 shadow-sm border flex items-center justify-center transition-opacity ${
+                            isSelected
+                              ? 'border-sky-500 opacity-100'
+                              : mobileSelectionMode || selectedMobileKeys.size > 0
+                              ? 'border-slate-200 opacity-100'
+                              : 'border-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                          }`}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-sky-600" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.ctrlKey || e.metaKey || e.shiftKey || mobileSelectionMode) {
+                              e.preventDefault();
+                              toggleMobileSelect(fileKey);
+                              return;
+                            }
+                            void handleOpenMobileFolderFile(file);
+                          }}
+                          className="p-2 pb-1.5 text-left flex flex-col gap-1.5 flex-1"
+                        >
+                          <FileThumbnail entry={fileEntry} variant="tile" />
+                          <div className="min-w-0 px-0.5">
+                            <p className="text-xs font-medium text-slate-900 truncate">
+                              {file.name}
+                            </p>
+                            <p className="text-[10px] text-slate-500 tabular-nums mt-0.5 truncate">
+                              {formatSizeCompactMbGb(file.size)}
+                            </p>
+                          </div>
+                        </button>
+                        {!mobileSelectionMode && (
+                          <div className="flex items-center justify-end gap-0.5 px-1.5 pb-1.5 pt-0.5 border-t border-slate-50">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([fileEntry], undefined, 'copy')}
+                              aria-label="Copier"
+                              title="Copier"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenMoveModal([fileEntry], undefined, 'move')}
+                              aria-label="Déplacer"
+                              title="Déplacer"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-sky-600 hover:bg-sky-50"
+                            >
+                              <FolderInput className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleDeleteMobileFolderItem({
+                                  name: file.name,
+                                  path: file.path,
+                                  uri: file.uri,
+                                })
+                              }
+                              aria-label="Supprimer"
+                              className="min-w-[28px] min-h-[28px] flex items-center justify-center rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
         ) : isExploring ? (
+          <div className="flex flex-col lg:flex-row gap-4 items-start">
+          <aside
+            className={`w-full ${
+              isLibraryExplorerDefault && !searchQuery.trim() ? '' : 'lg:w-56'
+            } shrink-0 rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-2 lg:grid-cols-1 gap-1`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setActiveTab('local');
+                setBrowseView({ kind: 'home' });
+              }}
+              className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+            >
+              <Home className="w-4 h-4 shrink-0 text-slate-500" />
+              <span>Accueil</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'category',
+                  category: 'images',
+                  title: 'Images et captures',
+                });
+              }}
+              className={`col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                browseView.kind === 'category' && browseView.category === 'images'
+                  ? 'bg-sky-50 font-semibold text-sky-800'
+                  : 'text-slate-700'
+              }`}
+            >
+              <ImageIcon className="w-4 h-4 shrink-0 text-violet-500" />
+              <span>Galerie</span>
+            </button>
+
+            <div className="col-span-2 lg:col-span-1 border-t border-slate-100 my-1" />
+            <p className="col-span-2 lg:col-span-1 px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              Accès rapide
+            </p>
+            {[
+              { id: ROOT_IDS.MUSIC, label: 'Musique' },
+              { id: ROOT_IDS.DOWNLOADS, label: 'Téléchargements' },
+              { id: ROOT_IDS.DOCUMENTS, label: 'Documents' },
+              { id: ROOT_IDS.DCIM, label: 'Images' },
+              { id: ROOT_IDS.VIDEOS, label: 'Vidéos' },
+            ].map((folder) => {
+              const isActive =
+                !searchQuery.trim() &&
+                browseView.kind === 'folder' &&
+                browseView.folderId === folder.id;
+              return (
+                <button
+                  key={folder.id}
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setBrowseView({
+                      kind: 'folder',
+                      folderId: folder.id,
+                      title: folder.label,
+                    });
+                  }}
+                  className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                    isActive ? 'bg-sky-50 font-semibold text-sky-800' : 'text-slate-700'
+                  }`}
+                >
+                  <FolderOpen className="w-4 h-4 shrink-0 text-sky-600" />
+                  <span className="truncate">{folder.label}</span>
+                </button>
+              );
+            })}
+
+            <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              Outils &amp; catégories
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'category',
+                  category: 'documents',
+                  title: 'Documents (PDF & Word)',
+                });
+              }}
+              className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                browseView.kind === 'category' && browseView.category === 'documents'
+                  ? 'bg-sky-50 font-semibold text-sky-800'
+                  : 'text-slate-700'
+              }`}
+            >
+              <FileText className="w-4 h-4 shrink-0 text-indigo-600" />
+              <span className="truncate">PDF &amp; Word</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'category',
+                  category: 'google_docs',
+                  title: 'Google Docs & Drive',
+                });
+              }}
+              className="min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+            >
+              <Cloud className="w-4 h-4 shrink-0 text-blue-600" />
+              <span className="truncate">Google Docs</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'category',
+                  category: 'apps',
+                  title: 'Applications',
+                });
+                if (isElectronDesktop() && installedApps.length === 0) {
+                  void listInstalledDesktopApps(true)
+                    .then((apps) => setInstalledApps(apps))
+                    .catch(() => {});
+                }
+              }}
+              className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                browseView.kind === 'category' && browseView.category === 'apps'
+                  ? 'bg-sky-50 font-semibold text-sky-800'
+                  : 'text-slate-700'
+              }`}
+            >
+              <Package className="w-4 h-4 shrink-0 text-lime-600" />
+              <span className="truncate">Applications</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'category',
+                  category: 'trash',
+                  title: 'Corbeille',
+                });
+              }}
+              className={`min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
+                browseView.kind === 'category' && browseView.category === 'trash'
+                  ? 'bg-sky-50 font-semibold text-sky-800'
+                  : 'text-slate-700'
+              }`}
+            >
+              <Trash2 className="w-4 h-4 shrink-0 text-slate-500" />
+              <span className="truncate">Corbeille</span>
+            </button>
+
+            <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              {isNativeAndroidDevice() ? 'Stockage mobile' : 'Stockage'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setBrowseView({
+                  kind: 'folder',
+                  folderId: ROOT_IDS.PRIMARY,
+                  title: 'Stockage principal',
+                });
+              }}
+              className={`col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 ${
+                !searchQuery.trim() &&
+                browseView.kind === 'folder' &&
+                browseView.folderId === ROOT_IDS.PRIMARY
+                  ? 'bg-sky-50 font-semibold text-sky-800'
+                  : 'text-slate-700'
+              }`}
+            >
+              <HardDrive className="w-4 h-4 shrink-0 text-slate-500" />
+              <span className="truncate">Stockage principal</span>
+            </button>
+            {isNativeAndroidDevice() && (
+              <>
+                {(mobileRoots.roots.length > 0
+                  ? mobileRoots.roots
+                  : [
+                      {
+                        id: 'primary',
+                        label: 'Stockage interne',
+                        path: '/storage/emulated/0',
+                        kind: 'internal' as const,
+                        totalBytes: 0,
+                        freeBytes: 0,
+                      },
+                    ]
+                ).map((root) => (
+                  <button
+                    key={root.id}
+                    type="button"
+                    onClick={() => {
+                      setMobileNavStack([]);
+                      void openMobileFolderPath({
+                        dirPath: root.path,
+                        rootLabel: root.label,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                  >
+                    <Smartphone className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span className="truncate">{root.label}</span>
+                  </button>
+                ))}
+                {mobileRoots.safTrees.map((tree) => (
+                  <button
+                    key={tree.uri}
+                    type="button"
+                    onClick={() => {
+                      setMobileNavStack([]);
+                      void openMobileFolderPath({
+                        safTreeUri: tree.uri,
+                        documentId: tree.documentId,
+                        rootLabel: tree.label,
+                        pushHistory: false,
+                      });
+                    }}
+                    className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                  >
+                    <FolderOpen className="w-4 h-4 shrink-0 text-emerald-600" />
+                    <span className="truncate">{tree.label}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const summary = await linkAndroidSafFolder();
+                    await refreshData();
+                    notify(summary.message);
+                  }}
+                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-emerald-700 hover:bg-emerald-50"
+                >
+                  <FolderPlus className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span className="truncate">Android/data (SAF)</span>
+                </button>
+              </>
+            )}
+
+            {networks.length > 0 && (
+              <>
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Réseau
+                </p>
+                {networks.map((connection) => (
+                  <button
+                    key={connection.id}
+                    type="button"
+                    onClick={() => setActiveLanBrowser(connection)}
+                    className="min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                  >
+                    <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                    <span className="truncate">{connection.name}</span>
+                  </button>
+                ))}
+              </>
+            )}
+          </aside>
+
+          {!(isLibraryExplorerDefault && !searchQuery.trim()) && (
           <section
             onDragOver={(e) => {
               const activeDrag = dragPayloadRef.current ?? dragPayload;
@@ -9752,7 +10768,7 @@ export default function App() {
                 browseView.kind === 'folder' ? browseView.title : 'Stockage principal';
               void handleExternalDropToPivotFolder(e, targetFolderId, label);
             }}
-            className={`space-y-4 min-h-[55vh] rounded-2xl transition-all ${
+            className={`min-w-0 flex-1 w-full space-y-4 min-h-[55vh] rounded-2xl transition-all ${
               dropTargetKey === 'pivot-current-bg'
                 ? 'ring-2 ring-sky-500 ring-offset-4 bg-sky-50/40'
                 : ''
@@ -9851,17 +10867,20 @@ export default function App() {
                           ? `Résultats pour « ${searchQuery} »`
                           : browseView.kind !== 'home'
                           ? browseView.title
-                          : ''}
+                          : 'Stockage principal'}
                       </h2>
                       <span className="text-xs font-medium text-slate-500 tabular-nums shrink-0">
-                        {displayedItems.length} élément{displayedItems.length > 1 ? 's' : ''}
+                        · {displayedItems.length} élément{displayedItems.length > 1 ? 's' : ''}
                       </span>
                     </div>
                     {!searchQuery.trim() && breadcrumbs.length > 0 && (
-                      <div className="flex items-center gap-1.5 text-xs text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-mono text-slate-500 overflow-x-auto no-scrollbar mt-0.5">
                         <button
                           type="button"
-                          onClick={() => setBrowseView({ kind: 'home' })}
+                          onClick={() => {
+                            setActiveTab('local');
+                            setBrowseView({ kind: 'home' });
+                          }}
                           className="hover:text-sky-600 whitespace-nowrap"
                         >
                           Accueil
@@ -9994,7 +11013,7 @@ export default function App() {
                       className="h-9 px-3.5 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 shadow-xs"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      Importer
+                      Importer ici
                     </button>
                     <button
                       type="button"
@@ -10012,7 +11031,7 @@ export default function App() {
                       <FilePlus2 className="w-3.5 h-3.5" />
                       Nouveau PDF
                     </button>
-                    {browseView.kind === 'folder' && (
+                    {(browseView.kind === 'folder' || isLibraryExplorerDefault) && (
                       <button
                         type="button"
                         onClick={handleCreateFolder}
@@ -10022,6 +11041,31 @@ export default function App() {
                         Dossier
                       </button>
                     )}
+                    {!isNativeAndroidDevice() &&
+                      !isElectronDesktop() &&
+                      ((browseView.kind === 'folder' && browseView.folderId === ROOT_IDS.PRIMARY) ||
+                        isLibraryExplorerDefault) && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await linkAndSyncWebDeviceFolder();
+                              await refreshData();
+                              if (res.linked) {
+                                notify(`${res.folderName} connecté (${res.filesSynced} fichiers).`);
+                              }
+                            } catch (err) {
+                              if (err instanceof Error && err.name !== 'AbortError') {
+                                notify(err.message);
+                              }
+                            }
+                          }}
+                          className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-700 hover:bg-sky-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          Connecter dossier
+                        </button>
+                      )}
                   </>
                 )}
 
@@ -10067,6 +11111,15 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() => void refreshData()}
+                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Actualiser
+                </button>
+
+                <button
+                  type="button"
                   onClick={() =>
                     toggleSort(sortField === 'modifiedAt' ? 'name' : 'modifiedAt')
                   }
@@ -10077,6 +11130,28 @@ export default function App() {
                   {sortField === 'name' ? 'Nom' : 'Date'}
                 </button>
               </div>
+
+              <label className="relative block mt-2.5">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Rechercher dans ce dossier…"
+                  aria-label="Rechercher dans ce dossier"
+                  className="w-full h-10 pl-9 pr-10 rounded-xl border border-slate-200 bg-white text-sm text-slate-800 placeholder:text-slate-400 shadow-sm focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-400"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Effacer la recherche"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </label>
 
               {/* Unified Photo Album Filter Bar when browsing Photos */}
               {browseView.kind === 'category' &&
@@ -10369,279 +11444,7 @@ export default function App() {
               )}
             </div>
 
-            {/* Embedded Complete Device Directory inside Stockage principal */}
-            {browseView.kind === 'folder' &&
-              browseView.folderId === ROOT_IDS.PRIMARY &&
-              !searchQuery.trim() && (
-                <div className="p-3.5 rounded-2xl border border-amber-200/90 bg-gradient-to-br from-amber-50/80 to-white space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center shrink-0">
-                        <Folder className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                          Répertoire complet du mobile
-                        </p>
-                        <p className="text-[11px] text-slate-600 truncate">
-                          {isNativeAndroidDevice()
-                            ? 'Tous les dossiers et sous-dossiers de l’appareil (/storage/emulated/0, SD, SAF)'
-                            : isElectronDesktop()
-                            ? 'Tous vos disques et dossiers PC Windows'
-                            : 'Connectez un dossier complet de l’appareil'}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {isNativeAndroidDevice() ? (
-                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                      {(mobileRoots.roots.length > 0
-                        ? mobileRoots.roots
-                        : [
-                            {
-                              id: 'primary',
-                              label: 'Stockage interne (/storage/emulated/0)',
-                              path: '/storage/emulated/0',
-                              kind: 'internal' as const,
-                              totalBytes: 0,
-                              freeBytes: 0,
-                            },
-                          ]
-                      ).map((root) => (
-                        <button
-                          key={root.id}
-                          type="button"
-                          onClick={() => {
-                            setMobileNavStack([]);
-                            void openMobileFolderPath({
-                              dirPath: root.path,
-                              rootLabel: root.label,
-                              pushHistory: false,
-                            });
-                          }}
-                          className="h-9 px-3 rounded-xl bg-white border border-amber-300 text-amber-950 hover:bg-amber-50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <Smartphone className="w-3.5 h-3.5 text-amber-600" />
-                          {root.label}
-                        </button>
-                      ))}
-                      {mobileRoots.safTrees.map((tree) => (
-                        <button
-                          key={tree.uri}
-                          type="button"
-                          onClick={() => {
-                            setMobileNavStack([]);
-                            void openMobileFolderPath({
-                              safTreeUri: tree.uri,
-                              documentId: tree.documentId,
-                              rootLabel: tree.label,
-                              pushHistory: false,
-                            });
-                          }}
-                          className="h-9 px-3 rounded-xl bg-white border border-sky-200 text-sky-900 hover:bg-sky-50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5 text-sky-600" />
-                          {tree.label}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const summary = await linkAndroidSafFolder();
-                          await refreshData();
-                          notify(summary.message);
-                        }}
-                        className="h-9 px-3 rounded-xl bg-amber-100/70 border border-dashed border-amber-400 text-amber-950 hover:bg-amber-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Android/data / SD / OTG
-                      </button>
-                    </div>
-                  ) : isElectronDesktop() ? (
-                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-                      {desktopUserFolders.map((uf) => {
-                        const targetDrive =
-                          desktopDrives.find((d) =>
-                            uf.path.toLowerCase().startsWith(d.rootPath.toLowerCase())
-                          ) ||
-                          desktopDrives[0] || {
-                            letter: uf.path.slice(0, 2) || 'C:',
-                            rootPath: uf.path.slice(0, 3) || 'C:\\',
-                            label: 'Disque local',
-                            driveType: 'fixed',
-                            mediaKind: 'SSD/HDD',
-                            fileSystem: 'NTFS',
-                            totalBytes: 0,
-                            freeBytes: 0,
-                            usedBytes: 0,
-                          };
-                        const ufDropKey = `pivot-pc-uf::${uf.path}`;
-                        return (
-                          <button
-                            key={uf.key}
-                            type="button"
-                            onClick={() => void openDesktopDrivePath(targetDrive, uf.path)}
-                            onDragOver={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect = 'copy';
-                                setDropTargetKey(ufDropKey);
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect =
-                                  e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                                setDropTargetKey(ufDropKey);
-                              }
-                            }}
-                            onDragLeave={(e) => {
-                              if (
-                                dropTargetKey === ufDropKey &&
-                                !e.currentTarget.contains(e.relatedTarget as Node | null)
-                              ) {
-                                setDropTargetKey(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                void handleExternalDropToDesktopDir(e, uf.path, uf.label);
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handlePivotDropToDesktopTarget(
-                                  uf.path,
-                                  e.ctrlKey || e.metaKey || e.altKey,
-                                  uf.label
-                                );
-                              }
-                            }}
-                            className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
-                              dropTargetKey === ufDropKey
-                                ? 'bg-sky-600 border-sky-600 text-white ring-2 ring-sky-400'
-                                : 'bg-amber-50 border-amber-200 text-amber-950 hover:bg-amber-100'
-                            }`}
-                          >
-                            <Folder className={`w-3.5 h-3.5 ${dropTargetKey === ufDropKey ? 'text-white' : 'text-amber-600'}`} />
-                            {uf.label}
-                          </button>
-                        );
-                      })}
-                      {desktopDrives.map((drive) => {
-                        const isMtpDrive = Boolean(
-                          drive.isMtp || drive.driveType === 'mobile-usb'
-                        );
-                        const drvDropKey = `pivot-pc-drv::${drive.rootPath}`;
-                        const driveTitle = isMtpDrive
-                          ? drive.label
-                          : `${drive.label} (${drive.letter})`;
-                        return (
-                          <button
-                            key={drive.rootPath}
-                            type="button"
-                            onClick={() => void openDesktopDrivePath(drive, drive.rootPath)}
-                            onDragOver={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect = 'copy';
-                                setDropTargetKey(drvDropKey);
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                e.dataTransfer.dropEffect =
-                                  e.ctrlKey || e.metaKey || e.altKey ? 'copy' : 'move';
-                                setDropTargetKey(drvDropKey);
-                              }
-                            }}
-                            onDragLeave={(e) => {
-                              if (
-                                dropTargetKey === drvDropKey &&
-                                !e.currentTarget.contains(e.relatedTarget as Node | null)
-                              ) {
-                                setDropTargetKey(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              const activeDrag = dragPayloadRef.current ?? dragPayload;
-                              if (isExternalFileDrag(e, Boolean(activeDrag))) {
-                                void handleExternalDropToDesktopDir(
-                                  e,
-                                  drive.rootPath,
-                                  driveTitle
-                                );
-                                return;
-                              }
-                              if (activeDrag?.sourceKind === 'pivot') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handlePivotDropToDesktopTarget(
-                                  drive.rootPath,
-                                  e.ctrlKey || e.metaKey || e.altKey,
-                                  driveTitle
-                                );
-                              }
-                            }}
-                            className={`h-9 px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
-                              dropTargetKey === drvDropKey
-                                ? 'bg-sky-600 border-sky-600 text-white ring-2 ring-sky-400'
-                                : isMtpDrive
-                                ? 'bg-emerald-50 border-emerald-200 text-emerald-950 hover:bg-emerald-100'
-                                : 'bg-white border-sky-200 text-slate-900 hover:bg-sky-50'
-                            }`}
-                          >
-                            {isMtpDrive ? (
-                              <Smartphone
-                                className={`w-3.5 h-3.5 ${
-                                  dropTargetKey === drvDropKey ? 'text-white' : 'text-emerald-600'
-                                }`}
-                              />
-                            ) : (
-                              <HardDrive
-                                className={`w-3.5 h-3.5 ${
-                                  dropTargetKey === drvDropKey ? 'text-white' : 'text-sky-600'
-                                }`}
-                              />
-                            )}
-                            {driveTitle}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          const res = await linkAndSyncWebDeviceFolder();
-                          await refreshData();
-                          if (res.linked) {
-                            notify(`${res.folderName} connecté (${res.filesSynced} fichiers).`);
-                          }
-                        } catch (err) {
-                          if (err instanceof Error && err.name !== 'AbortError') {
-                            notify(err.message);
-                          }
-                        }
-                      }}
-                      className="h-9 px-3.5 rounded-xl bg-white border border-amber-300 text-amber-950 hover:bg-amber-50 text-xs font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
-                      Connecter le répertoire complet de l’appareil
-                    </button>
-                  )}
-                </div>
-              )}
+            {/* Directory controls live in the left sidebar and action toolbar above */}
 
             {/* File List or Grid */}
             {displayedItems.length === 0 ? (
@@ -10716,8 +11519,15 @@ export default function App() {
                     openContextMenu(e, { kind: 'pivot-bg', folderId: browseView.folderId });
                   }
                 }}
-                className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden"
+                className="divide-y divide-slate-100 border border-slate-200/90 rounded-xl bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden"
               >
+                <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-500">
+                  <span className="w-8 shrink-0" />
+                  <span className="flex-1 min-w-0">Nom</span>
+                  <span className="w-36 shrink-0">Modifié le</span>
+                  <span className="w-28 shrink-0 text-right">Taille</span>
+                  <span className="w-44 shrink-0 text-right">Actions</span>
+                </div>
                 {visibleItems.map((item, idx) => {
                   const childCount =
                     item.kind === 'folder' ? folderChildCountMap.get(item.id) ?? 0 : 0;
@@ -10865,30 +11675,30 @@ export default function App() {
                           <p className="text-sm font-medium text-slate-900 truncate">
                             {item.name}
                           </p>
-                          <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                          <p className="sm:hidden text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                             {item.kind === 'folder'
                               ? `${childCount} élément${childCount > 1 ? 's' : ''} · ${formatSizeMbAndGb(folderTotalSize)}`
                               : formatSizeCompactMbGb(item.size)}
                             <span className="mx-1.5">·</span>
                             {formatDateRelative(item.modifiedAt)}
-                            {(item.source === 'android-device' ||
-                              item.source === 'desktop-device' ||
-                              item.source === 'folder-sync') && (
-                              <>
-                                <span className="mx-1.5">·</span>
-                                <span className="text-sky-600 font-medium">
-                                  {item.parentFolderName ||
-                                    (item.source === 'desktop-device' ? 'PC' : 'Mobile')}
-                                </span>
-                              </>
-                            )}
                           </p>
                         </div>
                       </div>
 
+                      <span className="hidden sm:block w-36 shrink-0 text-xs text-slate-500 tabular-nums truncate">
+                        {formatDateRelative(item.modifiedAt)}
+                      </span>
+                      <span className="hidden sm:block w-28 shrink-0 text-right text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        {item.kind === 'folder'
+                          ? folderTotalSize > 0
+                            ? formatSizeCompactMbGb(folderTotalSize)
+                            : '—'
+                          : formatSizeCompactMbGb(item.size)}
+                      </span>
+
                       {/* Row Actions */}
                       {!selectionMode && (
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0 sm:w-44 sm:justify-end">
                           {item.kind === 'pdf' && !item.trashed && (
                             <button
                               type="button"
@@ -11414,6 +12224,8 @@ export default function App() {
               </div>
             )}
           </section>
+          )}
+          </div>
         ) : activeTab === 'local' ? (
           /* RÉCENTS TAB — Aperçus récents uniquement */
           <section className="space-y-4">

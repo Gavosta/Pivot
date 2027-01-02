@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Code2,
   Copy,
   FileText,
   Folder,
+  Globe,
   HardDrive,
   Image as ImageIcon,
   Loader2,
+  MessageCircle,
   Package,
   RefreshCw,
   ShieldAlert,
@@ -44,15 +49,30 @@ interface CleanerModalProps {
 function CategoryIcon({ categoryId }: { categoryId: string }) {
   switch (categoryId) {
     case 'app_cache':
-    case 'pivot_trash_cache':
       return <HardDrive className="w-4 h-4 text-sky-600 shrink-0" />;
+    case 'browser_data':
+      return <Globe className="w-4 h-4 text-rose-600 shrink-0" />;
+    case 'pivot_trash_cache':
+      return <Trash2 className="w-4 h-4 text-rose-600 shrink-0" />;
     case 'thumbnails':
+    case 'temp_files':
+    case 'temp_logs':
       return <ImageIcon className="w-4 h-4 text-indigo-600 shrink-0" />;
     case 'logs_dumps':
       return <FileText className="w-4 h-4 text-amber-600 shrink-0" />;
+    case 'os_metadata':
+      return <FileText className="w-4 h-4 text-slate-500 shrink-0" />;
     case 'installers':
     case 'apks_installers':
       return <Package className="w-4 h-4 text-orange-600 shrink-0" />;
+    case 'old_downloads':
+      return <Clock className="w-4 h-4 text-amber-600 shrink-0" />;
+    case 'extracted_archives':
+      return <Archive className="w-4 h-4 text-violet-600 shrink-0" />;
+    case 'dev_caches':
+      return <Code2 className="w-4 h-4 text-slate-700 shrink-0" />;
+    case 'messaging_media':
+      return <MessageCircle className="w-4 h-4 text-emerald-600 shrink-0" />;
     case 'incomplete_junk':
     case 'duplicates_large':
       return <Copy className="w-4 h-4 text-purple-600 shrink-0" />;
@@ -87,8 +107,9 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
       const res = await scanDeepStorageJunk(files);
       const filteredCategories = res.categories
         .map((cat) => {
+          const allowOsMeta = cat.id === 'os_metadata';
           const items = cat.items.filter(
-            (it) => it.isDirectory || !isHiddenIniFilename(it.name)
+            (it) => allowOsMeta || it.isDirectory || !isHiddenIniFilename(it.name)
           );
           const totalBytes = items.reduce((sum, it) => sum + (it.size || 0), 0);
           return {
@@ -428,7 +449,7 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
                 )}
               </div>
 
-              {/* Categories List (Sorted Descending by Total Size) */}
+              {/* Categories List (Grouped: Nettoyage recommandé vs À vérifier avant de valider) */}
               {!scanResult || scanResult.categories.length === 0 ? (
                 <div className="py-10 text-center rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2">
                   <ShieldCheck className="w-9 h-9 text-emerald-600 mx-auto" />
@@ -436,63 +457,87 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
                     Votre stockage est déjà propre
                   </p>
                   <p className="text-xs text-slate-500">
-                    Aucun fichier inutile ou résidu volumineux détecté pour le moment.
+                    Aucun cache, temporaire, journal, dossier vide, installateur ou doublon détecté pour le moment.
                   </p>
                 </div>
               ) : (
-                <div className="space-y-2.5">
-                  {scanResult.categories.map((cat) => {
-                    const isExpanded = expandedCats.has(cat.id);
-                    const catSelectedItems = cat.items.filter((it) =>
-                      selectedIds.has(it.id)
-                    );
-                    const catSelectedBytes = catSelectedItems.reduce(
-                      (acc, it) => acc + (it.size || 0),
-                      0
-                    );
-                    const allChecked =
-                      cat.items.length > 0 &&
-                      catSelectedItems.length === cat.items.length;
-                    const someChecked =
-                      catSelectedItems.length > 0 && !allChecked;
+                <div className="space-y-4">
+                  {[
+                    {
+                      key: 'safe',
+                      heading: 'Nettoyage recommandé',
+                      subtitle: 'Caches, temporaires (> 24 h), miniatures, journaux, métadonnées OS, dossiers vides et anciens installateurs.',
+                      items: scanResult.categories.filter((c) => c.safetyLevel === 'safe'),
+                    },
+                    {
+                      key: 'review',
+                      heading: 'À vérifier avant de valider',
+                      subtitle: 'Doublons SHA-256, téléchargements > 30 j, archives extraites, caches dev, médias WhatsApp, données de navigation et corbeille.',
+                      items: scanResult.categories.filter((c) => c.safetyLevel !== 'safe'),
+                    },
+                  ]
+                    .filter((group) => group.items.length > 0)
+                    .map((group) => (
+                      <div key={group.key} className="space-y-2">
+                        <div className="px-1">
+                          <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                            {group.heading}
+                          </h3>
+                          <p className="text-[11px] text-slate-500">{group.subtitle}</p>
+                        </div>
+                        <div className="space-y-2.5">
+                          {group.items.map((cat) => {
+                            const isExpanded = expandedCats.has(cat.id);
+                            const catSelectedItems = cat.items.filter((it) =>
+                              selectedIds.has(it.id)
+                            );
+                            const catSelectedBytes = catSelectedItems.reduce(
+                              (acc, it) => acc + (it.size || 0),
+                              0
+                            );
+                            const allChecked =
+                              cat.items.length > 0 &&
+                              catSelectedItems.length === cat.items.length;
+                            const someChecked =
+                              catSelectedItems.length > 0 && !allChecked;
 
-                    return (
-                      <div
-                        key={cat.id}
-                        className="rounded-2xl border border-slate-200 bg-white overflow-hidden"
-                      >
-                        <div className="flex items-center gap-2.5 px-3.5 py-3 bg-slate-50/60 hover:bg-slate-50 transition-colors">
-                          <button
-                            type="button"
-                            onClick={() => toggleCategoryAll(cat)}
-                            aria-label={`Tout sélectionner ou garder dans ${cat.title}`}
-                            className="w-7 h-7 rounded-lg flex items-center justify-center text-sky-600 hover:bg-sky-50 shrink-0"
-                          >
-                            {allChecked ? (
-                              <CheckSquare className="w-4.5 h-4.5 text-sky-600" />
-                            ) : someChecked ? (
-                              <div className="w-4 h-4 rounded border-2 border-sky-600 bg-sky-100 flex items-center justify-center">
-                                <div className="w-2 h-0.5 bg-sky-700" />
-                              </div>
-                            ) : (
-                              <Square className="w-4.5 h-4.5 text-slate-400" />
-                            )}
-                          </button>
+                            return (
+                              <div
+                                key={cat.id}
+                                className="rounded-2xl border border-slate-200 bg-white overflow-hidden"
+                              >
+                                <div className="flex items-center gap-2.5 px-3.5 py-3 bg-slate-50/60 hover:bg-slate-50 transition-colors">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCategoryAll(cat)}
+                                    aria-label={`Tout sélectionner ou garder dans ${cat.title}`}
+                                    className="w-7 h-7 rounded-lg flex items-center justify-center text-sky-600 hover:bg-sky-50 shrink-0"
+                                  >
+                                    {allChecked ? (
+                                      <CheckSquare className="w-4.5 h-4.5 text-sky-600" />
+                                    ) : someChecked ? (
+                                      <div className="w-4 h-4 rounded border-2 border-sky-600 bg-sky-100 flex items-center justify-center">
+                                        <div className="w-2 h-0.5 bg-sky-700" />
+                                      </div>
+                                    ) : (
+                                      <Square className="w-4.5 h-4.5 text-slate-400" />
+                                    )}
+                                  </button>
 
-                          <button
-                            type="button"
-                            onClick={() => toggleExpandCategory(cat.id)}
-                            className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left"
-                          >
-                            <div className="flex items-start gap-2.5 min-w-0">
-                              <div className="mt-0.5">
-                                <CategoryIcon categoryId={cat.id} />
-                              </div>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
-                                    {cat.title}
-                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpandCategory(cat.id)}
+                                    className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left"
+                                  >
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      <div className="mt-0.5">
+                                        <CategoryIcon categoryId={cat.id} />
+                                      </div>
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <p className="text-xs sm:text-sm font-semibold text-slate-900 truncate">
+                                            {cat.title}
+                                          </p>
                                   {cat.safetyLevel === 'safe' ? (
                                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
                                       <ShieldCheck className="w-2.5 h-2.5" />
@@ -584,6 +629,24 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
                       </div>
                     );
                   })}
+                        </div>
+                      </div>
+                    ))}
+
+                  <div className="px-1 text-[11px] text-slate-500 space-y-1">
+                    <p className="flex items-start gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      <span>
+                        Liste blanche active : <span className="font-mono text-[10px]">.nomedia</span>, <span className="font-mono text-[10px]">System32</span>, <span className="font-mono text-[10px]">/System</span>, <span className="font-mono text-[10px]">/Android/obb</span>, <span className="font-mono text-[10px]">/DCIM/Camera</span>, <span className="font-mono text-[10px]">.env</span> et les fichiers temporaires de moins de 24 h sont exclus.
+                      </span>
+                    </p>
+                    <p className="flex items-start gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        Les entrées du registre Windows et les caches privés des autres applis Android modernes ne sont pas modifiés automatiquement afin d’éviter tout bug système.
+                      </span>
+                    </p>
+                  </div>
                 </div>
               )}
             </>

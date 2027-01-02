@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "freshnessGuardHours": 24,
+  "oldDownloadsDays": 30,
+  "oldInstallersDays": 7,
+  "largeFileThresholdBytes": 10485760,
+  "hashMaxFileSizeBytes": 104857600,
+  "extensions": {
+    "temp": [".tmp", ".temp", ".bak", ".crdownload", ".part", ".partial", ".download", ".swp", ".swo", ".exo"],
+    "logs": [".log", ".dmp", ".mdmp", ".err", ".crash", ".trace", ".etl", ".wer"],
+    "residual": [".chk", ".old", ".gid", ".~"],
+    "installers": [".apk", ".xapk", ".apkm", ".exe", ".msi", ".msix", ".msp", ".dmg", ".pkg", ".deb", ".cab", ".iso"],
+    "archives": [".zip", ".rar", ".7z", ".tar.gz", ".tgz"]
+  },
+  "osMetadataNames": [".ds_store", "thumbs.db", "desktop.ini"],
+  "appleDoublePrefix": "._",
+  "devCacheDirs": [".cache", ".npm", ".gradle", "__pycache__", "node_modules", ".venv"],
+  "messagingDirs": ["sent", ".statuses"],
+  "externalTrashDirs": [".trashes", ".trash-1000", "$recycle.bin"],
+  "screenshotPattern": "(screenshot|screen[_\\s-]?shot|capture[_\\s-]?d[’']?[eé]cran|capture|cap_\\d)",
+  "riskLevels": {
+    "app_cache": "safe",
+    "thumbnails": "safe",
+    "temp_files": "safe",
+    "temp_logs": "safe",
+    "logs_dumps": "safe",
+    "empty_items": "safe",
+    "os_metadata": "safe",
+    "installers": "moderate",
+    "apks_installers": "moderate",
+    "old_downloads": "moderate",
+    "extracted_archives": "manual",
+    "dev_caches": "manual",
+    "messaging_media": "manual",
+    "browser_data": "manual",
+    "pivot_trash_cache": "manual",
+    "duplicates_large": "manual",
+    "incomplete_junk": "manual"
+  },
+  "whitelist": {
+    "protectedNames": [".nomedia", ".bashrc", ".zshrc", ".ssh", ".env"],
+    "protectedPaths": [
+      "c:\\windows\\system32",
+      "c:\\program files",
+      "c:\\program files (x86)",
+      "/system",
+      "/usr",
+      "/bin",
+      "/android/obb",
+      "/dcim/camera"
+    ]
+  }
+}

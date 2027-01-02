@@ -293,9 +293,18 @@ export interface DeepCleanItem {
   modifiedAt: number;
   isDirectory?: boolean;
   categoryId: string;
-  source: 'windows' | 'android' | 'pivot-idb';
+  source:
+    | 'windows'
+    | 'android'
+    | 'pivot-idb'
+    | 'browser-cache'
+    | 'browser-storage'
+    | 'thumbnail-cache';
   reason?: string;
   pivotFileId?: string;
+  cacheName?: string;
+  storageKind?: 'localStorage' | 'sessionStorage' | 'cookie';
+  storageKey?: string;
   defaultSelected: boolean;
 }
 

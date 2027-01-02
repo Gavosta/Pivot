@@ -106,6 +106,45 @@ export function invalidateThumbnailCache(entryId: string): void {
   }
 }
 
+export function getThumbnailCacheStats(): { count: number; estimatedBytes: number } {
+  let count = 0;
+  let estimatedBytes = 0;
+  const estimate = (item: ThumbnailData) => {
+    count += 1;
+    if (item.url) {
+      estimatedBytes += item.url.startsWith('data:') ? item.url.length : 16 * 1024;
+    }
+    if (item.lines) {
+      estimatedBytes += item.lines.join('').length * 2;
+    }
+    if (item.title) {
+      estimatedBytes += item.title.length * 2;
+    }
+  };
+  for (const item of cache.values()) estimate(item);
+  for (const item of remoteCache.values()) estimate(item);
+  return { count, estimatedBytes };
+}
+
+export function clearThumbnailCache(): { clearedCount: number; freedBytes: number } {
+  const stats = getThumbnailCacheStats();
+  const clearMap = (map: Map<string, ThumbnailData>) => {
+    for (const item of map.values()) {
+      if (item.url && item.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(item.url);
+        } catch {
+          // Ignore invalid blob URL cleanup
+        }
+      }
+    }
+    map.clear();
+  };
+  clearMap(cache);
+  clearMap(remoteCache);
+  return { clearedCount: stats.count, freedBytes: stats.estimatedBytes };
+}
+
 export function getCachedRemoteThumbnailSync(key: string): ThumbnailData | null {
   const hit = remoteCache.get(key);
   if (!hit) return null;

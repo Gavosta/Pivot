@@ -7607,6 +7607,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
         String trimmed = rawPath.trim();
         if (trimmed.equals("/") || trimmed.length() < 6) return true;
         String lower = trimmed.toLowerCase(Locale.US);
+        String baseName = new File(trimmed).getName().toLowerCase(Locale.US);
+        if (baseName.equals(".nomedia") || baseName.equals(".bashrc") || baseName.equals(".zshrc") || baseName.equals(".ssh") || baseName.equals(".env")) return true;
         if (lower.contains("ota-bundles") || lower.contains("pivot-user-backup")) return true;
         File extRoot = Environment.getExternalStorageDirectory();
         if (extRoot != null && trimmed.equals(extRoot.getAbsolutePath())) return true;
@@ -7615,13 +7617,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
             if (trimmed.equals(filesRoot)) return true;
         }
         String[] protectedSubdirs = new String[] {
-            "/dcim", "/pictures", "/movies", "/music", "/documents", "/download", "/downloads", "/android", "/android/data", "/android/obb"
+            "/dcim", "/dcim/camera", "/pictures", "/movies", "/music", "/documents", "/download", "/downloads", "/android", "/android/data", "/android/obb"
         };
         if (extRoot != null) {
             String baseLower = extRoot.getAbsolutePath().toLowerCase(Locale.US);
             for (String sub : protectedSubdirs) {
                 if (lower.equals(baseLower + sub)) return true;
             }
+            if (lower.startsWith(baseLower + "/android/obb/")) return true;
         }
         return false;
     }
@@ -7664,6 +7667,8 @@ public class PivotDeviceSyncPlugin extends Plugin {
                 buckets.put("app_cache", new ArrayList<>());
                 buckets.put("thumbnails", new ArrayList<>());
                 buckets.put("temp_logs", new ArrayList<>());
+                buckets.put("os_metadata", new ArrayList<>());
+                buckets.put("messaging_media", new ArrayList<>());
                 buckets.put("apks_installers", new ArrayList<>());
                 buckets.put("duplicates_large", new ArrayList<>());
                 buckets.put("empty_items", new ArrayList<>());
@@ -7771,16 +7776,26 @@ public class PivotDeviceSyncPlugin extends Plugin {
                                     depthQueue.add(depth + 1);
                                 }
                             } else if (ch.isFile()) {
-                                if (lower.endsWith(".ini")) continue;
+                                if (lower.equals(".nomedia") || (lower.endsWith(".ini") && !lower.equals("desktop.ini"))) continue;
+                                if (isProtectedAndroidCleanerPath(chAbs)) continue;
                                 long size = Math.max(0L, ch.length());
                                 long lm = ch.lastModified();
-                                if (size == 0L) {
+                                String lowerAbs = chAbs.toLowerCase(Locale.US);
+                                boolean isFresh = lm > 0 && (System.currentTimeMillis() - lm) < (24L * 60L * 60L * 1000L);
+                                boolean isWhatsappTempMedia = lowerAbs.contains("whatsapp/media/") && (lowerAbs.contains("/sent/") || lowerAbs.contains("/.statuses/"));
+                                if (lower.equals("thumbs.db") || lower.equals(".ds_store") || lower.equals("desktop.ini") || lower.startsWith("._")) {
+                                    addCleanerRecord(buckets, seenPaths, "os_metadata", name, chAbs, size, lm, false, lower.startsWith("._") ? "Fichier fantôme macOS (AppleDouble)" : "Métadonnée système OS", true);
+                                } else if (isWhatsappTempMedia) {
+                                    addCleanerRecord(buckets, seenPaths, "messaging_media", name, chAbs, size, lm, false, lowerAbs.contains("/.statuses/") ? "Statut WhatsApp caché" : "Média WhatsApp envoyé (Sent)", false);
+                                } else if (size == 0L) {
                                     addCleanerRecord(buckets, seenPaths, "empty_items", name, chAbs, 0L, lm, false, "Fichier vide (0 octet)", true);
-                                } else if (lower.startsWith(".trashed-") || lower.equals("thumbs.db") || lower.equals(".ds_store") || lower.endsWith(".thm")) {
+                                } else if (lower.startsWith(".trashed-") || lower.endsWith(".thm")) {
                                     addCleanerRecord(buckets, seenPaths, "thumbnails", name, chAbs, size, lm, false, "Miniature / corbeille système", true);
-                                } else if (lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".log") || lower.endsWith(".dmp") || lower.endsWith(".bak") || lower.endsWith(".crdownload") || lower.endsWith(".part") || lower.endsWith(".partial")) {
-                                    addCleanerRecord(buckets, seenPaths, "temp_logs", name, chAbs, size, lm, false, "Temporaire / journal / incomplet", true);
-                                } else if (lower.endsWith(".apk") || lower.endsWith(".xapk") || lower.endsWith(".apks") || lower.endsWith(".aab") || lower.endsWith(".obb")) {
+                                } else if (lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".log") || lower.endsWith(".dmp") || lower.endsWith(".bak") || lower.endsWith(".old") || lower.endsWith(".swp") || lower.endsWith(".chk") || lower.endsWith(".exo") || lower.endsWith(".crdownload") || lower.endsWith(".part") || lower.endsWith(".partial")) {
+                                    boolean isTempExt = lower.endsWith(".tmp") || lower.endsWith(".temp") || lower.endsWith(".bak") || lower.endsWith(".old") || lower.endsWith(".swp") || lower.endsWith(".exo");
+                                    if (isTempExt && isFresh) continue;
+                                    addCleanerRecord(buckets, seenPaths, "temp_logs", name, chAbs, size, lm, false, lower.endsWith(".exo") ? "Chunk vidéo temporaire (.exo)" : "Temporaire / journal / résidu", true);
+                                } else if (lower.endsWith(".apk") || lower.endsWith(".xapk") || lower.endsWith(".apks") || lower.endsWith(".aab")) {
                                     addCleanerRecord(buckets, seenPaths, "apks_installers", name, chAbs, size, lm, false, "Installateur Android (" + cur.getName() + ")", false);
                                 } else if (name.matches(".*\\\\(\\\\d+\\\\)\\\\.[^.]+$") || lower.matches(".*-\\\\s*copie(\\\\s*\\\\(\\\\d+\\\\))?\\\\.[^.]+$") || ((lower.endsWith(".iso") || lower.endsWith(".img") || lower.endsWith(".bin")) && size > 50L * 1024L * 1024L)) {
                                     addCleanerRecord(buckets, seenPaths, "duplicates_large", name, chAbs, size, lm, false, name.matches(".*\\\\(\\\\d+\\\\)\\\\.[^.]+$") ? "Copie en double probable" : "Gros fichier image disque", false);
@@ -7792,12 +7807,14 @@ public class PivotDeviceSyncPlugin extends Plugin {
 
                 // Category metadata descriptors
                 String[][] catDefs = new String[][] {
-                    { "app_cache", "Caches d’applications & Pivot", "Caches temporaires des applications (sans supprimer vos comptes ni vos médias).", "safe", "1" },
-                    { "thumbnails", "Miniatures & fichiers cachés", "Vignettes de galerie et éléments résiduels (.thumbnails, .trashed).", "safe", "1" },
-                    { "temp_logs", "Temporaires, journaux & incomplets", "Fichiers .tmp, .log, .bak et téléchargements interrompus.", "safe", "1" },
-                    { "apks_installers", "Installateurs & paquets (.APK)", "Fichiers d’installation APK déjà téléchargés (vérifiez avant de supprimer).", "review", "0" },
+                    { "app_cache", "Caches d’applications & Pivot", "Caches temporaires accessibles (les caches privés d’autres apps restent gérés par Android).", "safe", "1" },
+                    { "thumbnails", "Miniatures & fichiers cachés", "Vignettes de galerie et éléments résiduels (.thumbnails, .trashed, .nomedia protégé).", "safe", "1" },
+                    { "temp_logs", "Temporaires, journaux & incomplets", "Fichiers .tmp, .temp, .log, .bak, .old, .swp, .chk, .exo (> 24 h) et téléchargements interrompus.", "safe", "1" },
+                    { "os_metadata", "Métadonnées OS & fichiers fantômes", "Fichiers .DS_Store, Thumbs.db, desktop.ini et AppleDouble (._*).", "safe", "1" },
+                    { "messaging_media", "Médias de messagerie (Sent / .Statuses)", "Fichiers envoyés et statuts WhatsApp à trier manuellement avant suppression.", "review", "0" },
+                    { "apks_installers", "Installateurs & paquets (.APK)", "Fichiers .apk, .xapk, .apks téléchargés (les données /Android/obb sont protégées).", "review", "0" },
                     { "duplicates_large", "Doublons & gros résidus", "Fichiers en double (1), (2) et gros fichiers image disque.", "review", "0" },
-                    { "empty_items", "Dossiers vides & fichiers 0 octet", "Éléments vides qui encombrent vos répertoires.", "safe", "1" }
+                    { "empty_items", "Dossiers vides & fichiers 0 octet", "Dossiers orphelins (/storage/emulated/0, /Android/media) et fichiers vides (.nomedia protégé).", "safe", "1" }
                 };
 
                 List<JSObject> categoryObjects = new ArrayList<>();
