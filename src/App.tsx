@@ -138,7 +138,6 @@ import {
   syncLinkedWebFolders,
   transferMobilePath,
   uninstallAndroidApp,
-  uninstallDesktopApp,
   unlinkWebFolder,
   writeDesktopDragStagingFile,
   writeDesktopFileBytes,
@@ -187,6 +186,7 @@ import {
 import { CxHeroHeader } from './components/CxHeroHeader';
 import { AudioEditorTab } from './components/AudioEditorTab';
 import { CleanerModal } from './components/CleanerModal';
+import { WindowsDeepUninstallModal } from './components/WindowsDeepUninstallModal';
 import { PdfEditorModal } from './components/PdfEditorModal';
 import { DocEditorModal, type DocEditorTarget } from './components/DocEditorModal';
 import { FilePreviewModal } from './components/FilePreviewModal';
@@ -521,6 +521,7 @@ export default function App() {
   const [isClearingDesktopImages, setIsClearingDesktopImages] = useState(false);
 
   const [cleanerOpen, setCleanerOpen] = useState(false);
+  const [deepUninstallApp, setDeepUninstallApp] = useState<InstalledAppEntry | null>(null);
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
   const [networkInitialProtocol, setNetworkInitialProtocol] =
     useState<NetworkConnection['protocol']>('Wi-Fi (LAN)');
@@ -1767,29 +1768,13 @@ export default function App() {
   }, []);
 
   const lastAutoLanScanAtRef = useRef(0);
-  useEffect(() => {
-    if (!isElectronDesktop()) return;
-    const timer = window.setTimeout(() => {
-      if (lastAutoLanScanAtRef.current === 0) {
-        lastAutoLanScanAtRef.current = Date.now();
-        void runLocalWifiScan();
-      }
-    }, 700);
-    return () => window.clearTimeout(timer);
-  }, [runLocalWifiScan]);
 
   useEffect(() => {
-    if (activeTab === 'network' && browseView.kind === 'home') {
-      if (isNativeAndroidDevice() || isElectronDesktop()) {
-        void startWifiShareServer(8765).catch(() => {});
-      }
-      const nowTs = Date.now();
-      if (nowTs - lastAutoLanScanAtRef.current >= 12_000) {
-        lastAutoLanScanAtRef.current = nowTs;
-        void runLocalWifiScan();
-      }
+    const isNetworkHome = activeTab === 'network' && browseView.kind === 'home';
+    if (isNetworkHome && (isNativeAndroidDevice() || isElectronDesktop())) {
+      void startWifiShareServer(8765).catch(() => {});
     }
-  }, [activeTab, browseView.kind, runLocalWifiScan]);
+  }, [activeTab, browseView.kind]);
 
   useEffect(() => {
     const unsubscribe = initGoogleAuth(
@@ -2577,20 +2562,12 @@ export default function App() {
         void listDesktopDrives(true)
           .then((drv) => setDesktopDrives(drv))
           .catch(() => {});
-        const nowTs = Date.now();
-        if (
-          !lanScanning &&
-          (discoveredLanHosts.length === 0 || nowTs - lastAutoLanScanAtRef.current >= 25_000)
-        ) {
-          lastAutoLanScanAtRef.current = nowTs;
-          void runLocalWifiScan();
-        }
       }
       setMoveModalDefaultTab(preferredTab);
       setMoveModalDefaultMode(preferredMode);
       setMoveModalItems(movable);
     },
-    [discoveredLanHosts.length, lanScanning, runLocalWifiScan]
+    []
   );
 
   const prepareAudioEntriesForDrag = useCallback(
@@ -5019,7 +4996,7 @@ export default function App() {
         previewCandidates.push(f);
       }
 
-      if (f.kind === 'image') {
+      if (f.kind === 'image' || detectKindFromFilename(f.name, f.mimeType) === 'image') {
         stats.imagesCount += 1;
         stats.imagesBytes += f.size;
       } else if (f.kind === 'audio') {
@@ -5189,7 +5166,14 @@ export default function App() {
     }
     const counts = new Map<string, number>();
     for (const f of files) {
-      if (f.trashed || f.kind !== 'image' || isCrucialDeviceOrSystemFile(f)) continue;
+      if (
+        f.trashed ||
+        f.kind === 'folder' ||
+        isCrucialDeviceOrSystemFile(f) ||
+        !(f.kind === 'image' || detectKindFromFilename(f.name, f.mimeType) === 'image')
+      ) {
+        continue;
+      }
       const folderLabel =
         f.parentFolderName ||
         (f.parentId && idNameMap.get(f.parentId)) ||
@@ -5223,12 +5207,25 @@ export default function App() {
           (f.kind === 'folder' || (!isCrucialDeviceOrSystemFile(f) && !isHiddenIniFilename(f.name)))
       );
     } else if (browseView.kind === 'folder') {
-      list = files.filter(
-        (f) =>
-          !f.trashed &&
-          f.parentId === browseView.folderId &&
-          (f.kind === 'folder' || !isHiddenIniFilename(f.name))
-      );
+      if (browseView.folderId === ROOT_IDS.DCIM) {
+        list = files.filter((f) => {
+          if (f.trashed) return false;
+          if (f.kind === 'folder') return f.parentId === ROOT_IDS.DCIM;
+          if (isCrucialDeviceOrSystemFile(f)) return false;
+          return (
+            f.parentId === ROOT_IDS.DCIM ||
+            f.kind === 'image' ||
+            detectKindFromFilename(f.name, f.mimeType) === 'image'
+          );
+        });
+      } else {
+        list = files.filter(
+          (f) =>
+            !f.trashed &&
+            f.parentId === browseView.folderId &&
+            (f.kind === 'folder' || !isHiddenIniFilename(f.name))
+        );
+      }
     } else if (browseView.kind === 'home' && activeTab === 'library' && !isElectronDesktop()) {
       list = files.filter(
         (f) =>
@@ -5250,7 +5247,14 @@ export default function App() {
             ? photoFolderFilter
             : 'ALL';
         list = files.filter((f) => {
-          if (f.trashed || f.kind !== 'image' || isCrucialDeviceOrSystemFile(f)) return false;
+          if (
+            f.trashed ||
+            f.kind === 'folder' ||
+            isCrucialDeviceOrSystemFile(f) ||
+            !(f.kind === 'image' || detectKindFromFilename(f.name, f.mimeType) === 'image')
+          ) {
+            return false;
+          }
           if (activePhotoFilter === 'ALL') return true;
           const folderLabel =
             f.parentFolderName ||
@@ -5376,6 +5380,34 @@ export default function App() {
       setSortDir(field === 'name' ? 'asc' : 'desc');
     }
   };
+
+  const libraryNetworkEntries = useMemo<NetworkConnection[]>(() => {
+    const seen = new Set(
+      networks.map((n) => `${n.host.trim().toLowerCase()}:${n.port}`)
+    );
+    const discoveredExtras: NetworkConnection[] = discoveredLanHosts
+      .filter((item) => item.shareAvailable !== false)
+      .filter((item) => !seen.has(`${item.host.trim().toLowerCase()}:${item.port}`))
+      .map((item) => {
+        const rawName = (item.name || item.host).trim();
+        const displayName =
+          item.protocol === 'SMB' && !/\(smb\)/i.test(rawName)
+            ? `${rawName} (SMB)`
+            : rawName;
+        return {
+          id: `discovered-${item.id}`,
+          name: displayName,
+          protocol: item.protocol,
+          host: item.host,
+          port: item.port,
+          username: 'anonymous',
+          anonymous: true,
+          connected: true,
+          lastSyncedAt: Date.now(),
+        };
+      });
+    return [...networks, ...discoveredExtras];
+  }, [discoveredLanHosts, networks]);
 
   const isLibraryExplorerDefault =
     activeTab === 'library' && browseView.kind === 'home' && !isElectronDesktop();
@@ -9112,6 +9144,16 @@ export default function App() {
                       key={folder.key}
                       type="button"
                       onClick={() => {
+                        if (folder.key === 'pictures') {
+                          setSearchQuery('');
+                          setPhotoFolderFilter('ALL');
+                          setBrowseView({
+                            kind: 'category',
+                            category: 'images',
+                            title: 'Images',
+                          });
+                          return;
+                        }
                         void openMobileFolderPath({
                           dirPath: folder.path,
                           rootLabel: activeMobileRoot.label || 'Stockage interne',
@@ -9205,23 +9247,37 @@ export default function App() {
                   );
                 })}
 
-                {networks.length > 0 && (
-                  <>
-                    <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
-                      Réseau
-                    </p>
-                    {networks.map((connection) => (
-                      <button
-                        key={connection.id}
-                        type="button"
-                        onClick={() => setActiveLanBrowser(connection)}
-                        className="min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
-                      >
-                        <Server className="w-4 h-4 shrink-0 text-indigo-600" />
-                        <span className="truncate">{connection.name}</span>
-                      </button>
-                    ))}
-                  </>
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Réseau
+                </p>
+                {libraryNetworkEntries.length > 0 ? (
+                  libraryNetworkEntries.map((connection) => (
+                    <button
+                      key={connection.id}
+                      type="button"
+                      onClick={() => setActiveLanBrowser(connection)}
+                      className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                    >
+                      <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                      <span className="truncate">{connection.name}</span>
+                    </button>
+                  ))
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNetworkInitialProtocol('SMB');
+                      setNetworkInitialHost('');
+                      setNetworkInitialName('');
+                      setNetworkModalOpen(true);
+                    }}
+                    className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-600 hover:bg-sky-50 hover:text-sky-800"
+                  >
+                    <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                    <span className="truncate">
+                      {lanScanning ? 'Recherche sur le réseau...' : 'Connecter un PC (SMB)'}
+                    </span>
+                  </button>
                 )}
               </aside>
             </div>
@@ -10461,39 +10517,6 @@ export default function App() {
               isLibraryExplorerDefault && !searchQuery.trim() ? '' : 'lg:w-56'
             } shrink-0 rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-2 lg:grid-cols-1 gap-1`}
           >
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setActiveTab('local');
-                setBrowseView({ kind: 'home' });
-              }}
-              className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-slate-700 hover:bg-sky-50 hover:text-sky-800"
-            >
-              <Home className="w-4 h-4 shrink-0 text-slate-500" />
-              <span>Accueil</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setBrowseView({
-                  kind: 'category',
-                  category: 'images',
-                  title: 'Images et captures',
-                });
-              }}
-              className={`col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 hover:text-sky-800 ${
-                browseView.kind === 'category' && browseView.category === 'images'
-                  ? 'bg-sky-50 font-semibold text-sky-800'
-                  : 'text-slate-700'
-              }`}
-            >
-              <ImageIcon className="w-4 h-4 shrink-0 text-violet-500" />
-              <span>Galerie</span>
-            </button>
-
-            <div className="col-span-2 lg:col-span-1 border-t border-slate-100 my-1" />
             <p className="col-span-2 lg:col-span-1 px-2 py-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
               Accès rapide
             </p>
@@ -10506,14 +10529,25 @@ export default function App() {
             ].map((folder) => {
               const isActive =
                 !searchQuery.trim() &&
-                browseView.kind === 'folder' &&
-                browseView.folderId === folder.id;
+                (folder.id === ROOT_IDS.DCIM
+                  ? (browseView.kind === 'category' && browseView.category === 'images') ||
+                    (browseView.kind === 'folder' && browseView.folderId === ROOT_IDS.DCIM)
+                  : browseView.kind === 'folder' && browseView.folderId === folder.id);
               return (
                 <button
                   key={folder.id}
                   type="button"
                   onClick={() => {
                     setSearchQuery('');
+                    if (folder.id === ROOT_IDS.DCIM) {
+                      setPhotoFolderFilter('ALL');
+                      setBrowseView({
+                        kind: 'category',
+                        category: 'images',
+                        title: 'Images',
+                      });
+                      return;
+                    }
                     setBrowseView({
                       kind: 'folder',
                       folderId: folder.id,
@@ -10611,32 +10645,11 @@ export default function App() {
               <span className="truncate">Corbeille</span>
             </button>
 
-            <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
-              {isNativeAndroidDevice() ? 'Stockage mobile' : 'Stockage'}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setBrowseView({
-                  kind: 'folder',
-                  folderId: ROOT_IDS.PRIMARY,
-                  title: 'Stockage principal',
-                });
-              }}
-              className={`col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs hover:bg-sky-50 ${
-                !searchQuery.trim() &&
-                browseView.kind === 'folder' &&
-                browseView.folderId === ROOT_IDS.PRIMARY
-                  ? 'bg-sky-50 font-semibold text-sky-800'
-                  : 'text-slate-700'
-              }`}
-            >
-              <HardDrive className="w-4 h-4 shrink-0 text-slate-500" />
-              <span className="truncate">Stockage principal</span>
-            </button>
             {isNativeAndroidDevice() && (
               <>
+                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Stockage mobile
+                </p>
                 {(mobileRoots.roots.length > 0
                   ? mobileRoots.roots
                   : [
@@ -10686,38 +10699,40 @@ export default function App() {
                     <span className="truncate">{tree.label}</span>
                   </button>
                 ))}
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const summary = await linkAndroidSafFolder();
-                    await refreshData();
-                    notify(summary.message);
-                  }}
-                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-emerald-700 hover:bg-emerald-50"
-                >
-                  <FolderPlus className="w-4 h-4 shrink-0 text-emerald-600" />
-                  <span className="truncate">Android/data (SAF)</span>
-                </button>
               </>
             )}
 
-            {networks.length > 0 && (
-              <>
-                <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                  Réseau
-                </p>
-                {networks.map((connection) => (
-                  <button
-                    key={connection.id}
-                    type="button"
-                    onClick={() => setActiveLanBrowser(connection)}
-                    className="min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
-                  >
-                    <Server className="w-4 h-4 shrink-0 text-indigo-600" />
-                    <span className="truncate">{connection.name}</span>
-                  </button>
-                ))}
-              </>
+            <p className="col-span-2 lg:col-span-1 px-2 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+              Réseau
+            </p>
+            {libraryNetworkEntries.length > 0 ? (
+              libraryNetworkEntries.map((connection) => (
+                <button
+                  key={connection.id}
+                  type="button"
+                  onClick={() => setActiveLanBrowser(connection)}
+                  className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                >
+                  <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                  <span className="truncate">{connection.name}</span>
+                </button>
+              ))
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setNetworkInitialProtocol('SMB');
+                  setNetworkInitialHost('');
+                  setNetworkInitialName('');
+                  setNetworkModalOpen(true);
+                }}
+                className="col-span-2 lg:col-span-1 min-w-0 min-h-[40px] lg:min-h-0 flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-600 hover:bg-sky-50 hover:text-sky-800"
+              >
+                <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                <span className="truncate">
+                  {lanScanning ? 'Recherche sur le réseau...' : 'Connecter un PC (SMB)'}
+                </span>
+              </button>
             )}
           </aside>
 
@@ -12190,18 +12205,17 @@ export default function App() {
                                 Ouvrir
                               </button>
                             )}
-                            {(isNativeAndroidDevice() || app.uninstallString) && (
+                            {(isNativeAndroidDevice() || isElectronDesktop() || app.uninstallString) && (
                               <button
                                 type="button"
                                 onClick={async () => {
+                                  if (isElectronDesktop()) {
+                                    setDeepUninstallApp(app);
+                                    return;
+                                  }
                                   try {
-                                    if (isElectronDesktop()) {
-                                      await uninstallDesktopApp(app);
-                                      notify(`Désinstallation lancée pour ${app.name}.`);
-                                    } else {
-                                      await uninstallAndroidApp(app.packageName);
-                                      notify(`Désinstallation demandée pour ${app.name}.`);
-                                    }
+                                    await uninstallAndroidApp(app.packageName);
+                                    notify(`Désinstallation demandée pour ${app.name}.`);
                                   } catch (err) {
                                     notify(
                                       err instanceof Error
@@ -13170,6 +13184,43 @@ export default function App() {
                   </p>
                 </div>
               </button>
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="px-1 text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500">
+                  Réseau
+                </h3>
+                <div className="rounded-2xl border border-slate-200 bg-white p-2 space-y-1">
+                  {libraryNetworkEntries.length > 0 ? (
+                    libraryNetworkEntries.map((connection) => (
+                      <button
+                        key={connection.id}
+                        type="button"
+                        onClick={() => setActiveLanBrowser(connection)}
+                        className="w-full min-w-0 min-h-[40px] flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+                      >
+                        <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                        <span className="truncate">{connection.name}</span>
+                      </button>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNetworkInitialProtocol('SMB');
+                        setNetworkInitialHost('');
+                        setNetworkInitialName('');
+                        setNetworkModalOpen(true);
+                      }}
+                      className="w-full min-w-0 min-h-[40px] flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-slate-600 hover:bg-sky-50 hover:text-sky-800"
+                    >
+                      <Server className="w-4 h-4 shrink-0 text-indigo-600" />
+                      <span className="truncate">
+                        {lanScanning ? 'Recherche sur le réseau...' : 'Connecter un PC (SMB)'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </section>
             </div>
@@ -14182,6 +14233,22 @@ export default function App() {
           }}
           onRequestAllFilesAccess={async () => {
             await runDeviceSync({ requestPermission: true, openAllFilesSettings: true });
+          }}
+        />
+      )}
+
+      {deepUninstallApp && (
+        <WindowsDeepUninstallModal
+          app={deepUninstallApp}
+          onClose={() => setDeepUninstallApp(null)}
+          onUninstalled={async (message) => {
+            if (message) notify(message);
+            try {
+              const refreshed = await listInstalledDesktopApps(true);
+              setInstalledApps(refreshed);
+            } catch {
+              // Ignore refresh errors
+            }
           }}
         />
       )}

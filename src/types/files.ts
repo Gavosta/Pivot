@@ -44,6 +44,7 @@ export interface InstalledAppEntry {
   lastUpdateTime: number;
   canLaunch: boolean;
   launchPath?: string;
+  installLocation?: string;
   uninstallString?: string;
   publisher?: string;
 }
@@ -330,6 +331,31 @@ export interface DeepCleanScanResult {
 }
 
 export interface DeepCleanDeleteResult {
+  deletedCount: number;
+  failedCount: number;
+  freedBytes: number;
+  errors: string[];
+}
+
+export interface WindowsAppLeftoverItem {
+  id: string;
+  path: string;
+  kind: 'install' | 'appdata' | 'localappdata' | 'programdata' | 'programfiles' | 'temp' | 'userprofile' | 'shortcut';
+  kindLabel: string;
+  size: number;
+  isDirectory: boolean;
+  defaultSelected: boolean;
+}
+
+export interface WindowsAppLeftoverScanResult {
+  appName: string;
+  publisher: string;
+  installLocation: string;
+  items: WindowsAppLeftoverItem[];
+  totalBytes: number;
+}
+
+export interface WindowsAppDeepCleanResult {
   deletedCount: number;
   failedCount: number;
   freedBytes: number;

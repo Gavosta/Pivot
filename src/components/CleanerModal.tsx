@@ -37,7 +37,12 @@ import {
   executeDeepStorageClean,
   scanDeepStorageJunk,
 } from '../services/deviceSyncService';
-import { formatBytes, isHiddenIniFilename } from '../services/fileStore';
+import {
+  detectKindFromFilename,
+  formatBytes,
+  isHiddenIniFilename,
+} from '../services/fileStore';
+import { FileThumbnail } from './FileThumbnail';
 
 interface CleanerModalProps {
   files: FileEntry[];
@@ -169,6 +174,75 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
     if (!scanResult) return [] as DeepCleanItem[];
     return scanResult.categories.flatMap((c) => c.items);
   }, [scanResult]);
+
+  const previewEntryByItemId = useMemo(() => {
+    const byId = new Map<string, FileEntry>();
+    const byPath = new Map<string, FileEntry>();
+    for (const f of files) {
+      byId.set(f.id, f);
+      if (f.devicePath) {
+        byPath.set(f.devicePath.replace(/\\/g, '/').toLowerCase(), f);
+      }
+    }
+    const map = new Map<string, FileEntry | null>();
+    for (const item of allItems) {
+      if (
+        item.source === 'browser-cache' ||
+        item.source === 'browser-storage' ||
+        item.source === 'thumbnail-cache'
+      ) {
+        map.set(item.id, null);
+        continue;
+      }
+      const matched =
+        (item.pivotFileId && byId.get(item.pivotFileId)) ||
+        (item.path ? byPath.get(item.path.replace(/\\/g, '/').toLowerCase()) : undefined);
+      if (matched) {
+        if (matched.kind !== 'folder' && !item.isDirectory) {
+          const detected = detectKindFromFilename(matched.name, matched.mimeType);
+          if (detected === 'image' && matched.kind !== 'image') {
+            map.set(item.id, { ...matched, kind: 'image' });
+            continue;
+          }
+        }
+        map.set(item.id, matched);
+        continue;
+      }
+      const isFolder = Boolean(item.isDirectory);
+      const kind: FileEntry['kind'] = isFolder
+        ? 'folder'
+        : detectKindFromFilename(item.name);
+      map.set(item.id, {
+        id: `clean-preview::${item.source}::${item.path || item.id}`,
+        name: item.name,
+        parentId: null,
+        kind,
+        size: item.size || 0,
+        mimeType:
+          kind === 'pdf'
+            ? 'application/pdf'
+            : kind === 'image'
+            ? /\.png$/i.test(item.name)
+              ? 'image/png'
+              : 'image/jpeg'
+            : 'application/octet-stream',
+        createdAt: item.modifiedAt || 0,
+        modifiedAt: item.modifiedAt || 0,
+        trashed: false,
+        source:
+          item.source === 'windows'
+            ? 'desktop-device'
+            : item.source === 'android'
+            ? 'android-device'
+            : 'local',
+        devicePath:
+          item.source === 'windows' || item.source === 'android'
+            ? item.path
+            : undefined,
+      });
+    }
+    return map;
+  }, [allItems, files]);
 
   const selectedItems = useMemo(
     () => allItems.filter((it) => selectedIds.has(it.id)),
@@ -581,6 +655,7 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
                           <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto border-t border-slate-100">
                             {cat.items.map((item) => {
                               const checked = selectedIds.has(item.id);
+                              const previewEntry = previewEntryByItemId.get(item.id) ?? null;
                               return (
                                 <label
                                   key={item.id}
@@ -597,6 +672,13 @@ export const CleanerModal: React.FC<CleanerModalProps> = ({
                                       onChange={() => toggleItem(item.id)}
                                       className="w-4 h-4 accent-rose-600 rounded shrink-0"
                                     />
+                                    {previewEntry ? (
+                                      <FileThumbnail entry={previewEntry} variant="compact" />
+                                    ) : (
+                                      <div className="w-9 h-9 rounded-lg bg-slate-100 ring-1 ring-inset ring-slate-200/80 flex items-center justify-center shrink-0">
+                                        <CategoryIcon categoryId={cat.id} />
+                                      </div>
+                                    )}
                                     <div className="min-w-0 flex-1">
                                       <p className="text-xs font-medium text-slate-900 truncate">
                                         {item.name}

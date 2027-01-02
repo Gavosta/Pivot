@@ -252,7 +252,7 @@ export function detectKindFromFilename(name: string, mimeType = ''): FileKind {
     return 'apk';
   }
   if (
-    /\.(png|jpe?g|webp|gif|svg|bmp|heic|heif|avif|raw|dng|ico|tiff?)$/.test(lower) ||
+    /\.(png|jpe?g|jpe|jfif|jp2|j2k|webp|gif|svg|bmp|heic|heif|avif|raw|dng|ico|tiff?)$/.test(lower) ||
     mimeType.startsWith('image/')
   ) {
     return 'image';

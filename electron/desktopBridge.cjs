@@ -7066,6 +7066,39 @@ async function handleDesktopBridgeRoute(req, res, pathname, reqUrl, options = {}
     return true;
   }
 
+  if (pathname === '/__pivot_desktop/apps/scan-leftovers' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await findWindowsAppLeftovers(payload || {});
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible d’analyser les dossiers résiduels.',
+      });
+    }
+    return true;
+  }
+
+  if (pathname === '/__pivot_desktop/apps/clean-leftovers' && req.method === 'POST') {
+    const payload = await getJsonBody();
+    try {
+      const result = await deleteWindowsAppLeftovers(payload || {});
+      cachedWindowsApps = null;
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 400, {
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de supprimer les dossiers sélectionnés.',
+      });
+    }
+    return true;
+  }
+
   if (pathname === '/__pivot_desktop/fs/open-external' && req.method === 'POST') {
     const payload = await getJsonBody();
     try {
@@ -7782,6 +7815,7 @@ foreach ($p in $paths) {
       lastUpdateTime = $ts
       canLaunch = (-not [string]::IsNullOrWhiteSpace($launchPath))
       launchPath = $launchPath
+      installLocation = $installLoc
       uninstallString = $uninst
       publisher = [string]$_.Publisher
     })
@@ -7811,6 +7845,7 @@ $sorted | ConvertTo-Json -Compress -Depth 3
       lastUpdateTime: Number(a.lastUpdateTime) || 0,
       canLaunch: Boolean(a.canLaunch && a.launchPath),
       launchPath: String(a.launchPath || ''),
+      installLocation: String(a.installLocation || ''),
       uninstallString: String(a.uninstallString || ''),
       publisher: String(a.publisher || ''),
     }));
@@ -7846,6 +7881,737 @@ async function uninstallWindowsApp({ uninstallString }) {
     `Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c','${escapePsSingleQuoted(raw)}')`,
     6000
   );
+}
+
+const scannedLeftoverPaths = new Map();
+const LEFTOVER_ALLOWLIST_TTL_MS = 30 * 60 * 1000;
+const LEFTOVER_ALLOWLIST_MAX = 500;
+
+const GENERIC_APP_TOKENS = new Set([
+  'app',
+  'apps',
+  'application',
+  'pro',
+  'the',
+  'for',
+  'and',
+  'windows',
+  'win',
+  'win32',
+  'win64',
+  'x64',
+  'x86',
+  'arm64',
+  '64bit',
+  '32bit',
+  'bit',
+  'desktop',
+  'client',
+  'studio',
+  'update',
+  'updater',
+  'launcher',
+  'setup',
+  'installer',
+  'uninstall',
+  'microsoft',
+  'system',
+  'edition',
+  'free',
+  'lite',
+  'plus',
+  'home',
+  'community',
+  'personal',
+  'enterprise',
+  'version',
+  'release',
+  'preview',
+  'beta',
+  'inc',
+  'llc',
+  'ltd',
+  'corp',
+  'corporation',
+  'software',
+  'technologies',
+  'foundation',
+  'official',
+  'portable',
+  'package',
+  'tools',
+  'tool',
+  'core',
+  'runtime',
+  'redistributable',
+]);
+
+const PROTECTED_DIR_BASENAMES = new Set([
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'users',
+  'appdata',
+  'local',
+  'roaming',
+  'locallow',
+  'temp',
+  'tmp',
+  'programs',
+  'desktop',
+  'documents',
+  'downloads',
+  'pictures',
+  'music',
+  'videos',
+  'saved games',
+  'onedrive',
+  'start menu',
+  'common files',
+  'packages',
+  'windowsapps',
+  'microsoft',
+  'system32',
+  'syswow64',
+  'recovery',
+  'boot',
+  '$recycle.bin',
+  'system volume information',
+  'cache',
+  'caches',
+  'google',
+  'adobe',
+  'apple',
+  'nvidia',
+  'nvidia corporation',
+  'intel',
+  'amd',
+  'realtek',
+  'public',
+  'default',
+  'all users',
+]);
+
+function recordAllowedLeftoverPath(resolvedPath) {
+  const now = Date.now();
+  for (const [k, exp] of scannedLeftoverPaths.entries()) {
+    if (exp < now) scannedLeftoverPaths.delete(k);
+  }
+  while (scannedLeftoverPaths.size >= LEFTOVER_ALLOWLIST_MAX) {
+    const firstKey = scannedLeftoverPaths.keys().next().value;
+    if (firstKey === undefined) break;
+    scannedLeftoverPaths.delete(firstKey);
+  }
+  scannedLeftoverPaths.set(resolvedPath.toLowerCase(), now + LEFTOVER_ALLOWLIST_TTL_MS);
+}
+
+function getWindowsProtectedRoots() {
+  const home = os.homedir();
+  const winDir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const progW6432 = process.env.ProgramW6432 || progFiles;
+  const progData = process.env.PROGRAMDATA || 'C:\\ProgramData';
+  const userProfile = process.env.USERPROFILE || home;
+  const appData = process.env.APPDATA || path.join(userProfile, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(userProfile, 'AppData', 'Local');
+  const localLow = path.join(userProfile, 'AppData', 'LocalLow');
+  const tempDir = process.env.TEMP || process.env.TMP || os.tmpdir();
+  const publicDir = process.env.PUBLIC || 'C:\\Users\\Public';
+
+  const exactRoots = new Set();
+  const addExact = (p) => {
+    if (!p || typeof p !== 'string') return;
+    exactRoots.add(path.resolve(p).toLowerCase().replace(/[\\/]+$/, ''));
+  };
+
+  [
+    winDir,
+    path.join(winDir, 'System32'),
+    path.join(winDir, 'SysWOW64'),
+    progFiles,
+    progFilesX86,
+    progW6432,
+    path.join(progFiles, 'Common Files'),
+    path.join(progFilesX86, 'Common Files'),
+    path.join(progFiles, 'WindowsApps'),
+    progData,
+    path.join(progData, 'Microsoft'),
+    path.join(progData, 'Microsoft', 'Windows'),
+    path.join(progData, 'Microsoft', 'Windows', 'Start Menu'),
+    path.join(progData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    'C:\\Users',
+    path.dirname(userProfile),
+    userProfile,
+    home,
+    publicDir,
+    path.join(publicDir, 'Desktop'),
+    path.join(userProfile, 'AppData'),
+    appData,
+    path.join(appData, 'Microsoft'),
+    path.join(appData, 'Microsoft', 'Windows'),
+    path.join(appData, 'Microsoft', 'Windows', 'Start Menu'),
+    path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    localAppData,
+    path.join(localAppData, 'Programs'),
+    path.join(localAppData, 'Microsoft'),
+    path.join(localAppData, 'Packages'),
+    localLow,
+    tempDir,
+    path.join(userProfile, 'Desktop'),
+    path.join(userProfile, 'Documents'),
+    path.join(userProfile, 'Downloads'),
+    path.join(userProfile, 'Pictures'),
+    path.join(userProfile, 'Music'),
+    path.join(userProfile, 'Videos'),
+    path.join(userProfile, 'Saved Games'),
+    path.join(userProfile, 'OneDrive'),
+  ].forEach(addExact);
+
+  const blockedTrees = [
+    winDir,
+    path.join(winDir, 'System32'),
+    path.join(winDir, 'SysWOW64'),
+    path.dirname(process.execPath),
+    process.cwd(),
+    path.resolve(__dirname, '..'),
+  ]
+    .filter(Boolean)
+    .map((p) => path.resolve(p).toLowerCase().replace(/[\\/]+$/, ''));
+
+  return {
+    winDir,
+    progFiles,
+    progFilesX86,
+    progData,
+    userProfile,
+    appData,
+    localAppData,
+    localPrograms: path.join(localAppData, 'Programs'),
+    localLow,
+    tempDir,
+    publicDir,
+    exactRoots,
+    blockedTrees,
+  };
+}
+
+function isSafeAppLeftoverPath(targetPath, roots) {
+  if (!targetPath || typeof targetPath !== 'string' || targetPath.includes('\0')) {
+    return false;
+  }
+  const trimmed = targetPath.trim();
+  if (trimmed.length < 10 || !path.isAbsolute(trimmed)) return false;
+  let resolved;
+  try {
+    resolved = path.resolve(trimmed).replace(/[\\/]+$/, '');
+  } catch {
+    return false;
+  }
+  if (resolved.length < 10) return false;
+  if (/^[a-z]:\\?$/i.test(resolved) || resolved === '/') return false;
+  const lower = resolved.toLowerCase();
+
+  // Never allow deleting inside protected system or Pivot own directories
+  const cfg = roots || getWindowsProtectedRoots();
+  for (const tree of cfg.blockedTrees) {
+    if (!tree || tree.length < 4) continue;
+    if (lower === tree || lower.startsWith(tree + path.sep)) {
+      return false;
+    }
+  }
+  if (lower.includes('pivot-user-backup') || lower.includes(`${path.sep}ota-dist`)) {
+    return false;
+  }
+  if (
+    lower.includes(`${path.sep}system32${path.sep}`) ||
+    lower.includes(`${path.sep}syswow64${path.sep}`) ||
+    lower.includes(`${path.sep}$recycle.bin`) ||
+    lower.includes(`${path.sep}system volume information`)
+  ) {
+    return false;
+  }
+  if (cfg.exactRoots.has(lower)) {
+    return false;
+  }
+
+  // Reject deleting an ancestor of any exact protected root (e.g. C:\Users\Bob\AppData)
+  for (const root of cfg.exactRoots) {
+    if (root.startsWith(lower + path.sep)) {
+      return false;
+    }
+  }
+
+  const baseLower = path.basename(resolved).toLowerCase();
+  if (PROTECTED_DIR_BASENAMES.has(baseLower)) {
+    return false;
+  }
+
+  return true;
+}
+
+function normalizeAppTokenString(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b(v?\d+(\.\d+)+|\d+\s*bit|x64|x86|arm64)\b/gi, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildAppSearchTokens(appName) {
+  const cleanedPhrase = normalizeAppTokenString(appName);
+  const rawTokens = cleanedPhrase
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !GENERIC_APP_TOKENS.has(t) && !/^\d+$/.test(t));
+  const uniqueTokens = Array.from(new Set(rawTokens));
+  const compactPhrase = uniqueTokens.join('');
+  const rawCompact = cleanedPhrase.replace(/\s+/g, '');
+  const fullNormalized = String(appName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+  return {
+    cleanedPhrase,
+    tokens: uniqueTokens,
+    compactPhrase: compactPhrase.length >= 3 ? compactPhrase : '',
+    rawCompact: rawCompact.length >= 3 ? rawCompact : '',
+    fullNormalized: fullNormalized.length >= 3 ? fullNormalized : '',
+  };
+}
+
+function entryMatchesAppTokens(entryName, info, options = {}) {
+  const { exactOnly = false, isShortcut = false } = options;
+  if (!entryName) return false;
+  let base = String(entryName);
+  if (isShortcut) {
+    base = base.replace(/\.(lnk|url)$/i, '');
+  }
+  const lower = base.toLowerCase().trim();
+  const strippedDot = lower.replace(/^\.+/, '');
+  const entryCompact = strippedDot.replace(/[^a-z0-9]+/g, '');
+  const entryWords = strippedDot
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2);
+
+  if (!entryCompact || entryCompact.length < 3) return false;
+  if (PROTECTED_DIR_BASENAMES.has(strippedDot)) return false;
+
+  // Exact compact match with cleaned/full name
+  if (
+    (info.fullNormalized && entryCompact === info.fullNormalized) ||
+    (info.rawCompact && entryCompact === info.rawCompact) ||
+    (info.compactPhrase && entryCompact === info.compactPhrase)
+  ) {
+    return true;
+  }
+
+  if (exactOnly) {
+    if (info.tokens.length === 1 && info.tokens[0].length >= 4 && entryCompact === info.tokens[0]) {
+      return true;
+    }
+    return false;
+  }
+
+  // Strong phrase prefix/contains match for distinctive multi-char names
+  if (info.compactPhrase && info.compactPhrase.length >= 5) {
+    if (
+      entryCompact.startsWith(info.compactPhrase) ||
+      entryCompact.includes(info.compactPhrase)
+    ) {
+      return true;
+    }
+  }
+
+  // All significant tokens present in entry name
+  if (info.tokens.length >= 2 && info.tokens.every((t) => entryWords.includes(t) || entryCompact.includes(t))) {
+    return true;
+  }
+
+  // Single strong token (len >= 5) matching a word boundary
+  if (info.tokens.length === 1 && info.tokens[0].length >= 5) {
+    const tok = info.tokens[0];
+    if (entryWords.includes(tok) || entryCompact.startsWith(tok)) {
+      return true;
+    }
+  }
+
+  // First distinctive token for shortcuts/temp files (len >= 6)
+  if ((isShortcut || options.allowSingleTokenPrefix) && info.tokens.length >= 1) {
+    const primary = info.tokens[0];
+    if (primary.length >= 6 && (entryWords.includes(primary) || entryCompact.startsWith(primary))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function publisherMatchesName(dirName, publisher) {
+  if (!dirName || !publisher) return false;
+  const pubInfo = buildAppSearchTokens(publisher);
+  if (pubInfo.tokens.length === 0 && !pubInfo.compactPhrase) return false;
+  return entryMatchesAppTokens(dirName, pubInfo, { exactOnly: false });
+}
+
+async function computeLeftoverEntrySizeSafe(resolvedPath, deadlineMs) {
+  let lstat;
+  try {
+    lstat = await fs.promises.lstat(resolvedPath);
+  } catch {
+    return null;
+  }
+  if (lstat.isSymbolicLink()) {
+    return { size: 0, isDirectory: false };
+  }
+  if (lstat.isFile()) {
+    return { size: Number(lstat.size) || 0, isDirectory: false };
+  }
+  if (lstat.isDirectory()) {
+    const perItemDeadline = Math.min(deadlineMs, Date.now() + 900);
+    const measured = await measureDirRecursiveSafe(resolvedPath, perItemDeadline, 8000);
+    return { size: Number(measured.totalBytes) || 0, isDirectory: true };
+  }
+  return null;
+}
+
+async function findWindowsAppLeftovers(payload) {
+  const appName = String(payload?.name || payload?.appName || '').trim();
+  const publisher = String(payload?.publisher || '').trim();
+  const rawInstallLoc = String(payload?.installLocation || '').trim().replace(/^"+|"+$/g, '');
+  const rawLaunchPath = String(payload?.launchPath || '').trim().replace(/^"+|"+$/g, '');
+
+  if (process.platform !== 'win32') {
+    return {
+      appName,
+      publisher,
+      installLocation: rawInstallLoc,
+      items: [],
+      totalBytes: 0,
+    };
+  }
+  if (!appName && !rawInstallLoc) {
+    throw new Error('Nom d’application requis pour l’analyse.');
+  }
+
+  const roots = getWindowsProtectedRoots();
+  const appInfo = buildAppSearchTokens(appName);
+  const deadlineMs = Date.now() + 4000;
+  const candidates = new Map();
+
+  const addCandidate = (candPath, kind, kindLabel, defaultSelected = true) => {
+    if (!candPath || typeof candPath !== 'string') return;
+    if (!isSafeAppLeftoverPath(candPath, roots)) return;
+    const resolved = path.resolve(candPath).replace(/[\\/]+$/, '');
+    const key = resolved.toLowerCase();
+    if (!candidates.has(key)) {
+      candidates.set(key, {
+        path: resolved,
+        kind,
+        kindLabel,
+        defaultSelected,
+      });
+    }
+  };
+
+  // 1. Official installLocation (only inside known app roots or matching app tokens)
+  const knownAppRootLowers = [
+    roots.progFiles,
+    roots.progFilesX86,
+    roots.localPrograms,
+    roots.localAppData,
+    roots.appData,
+    roots.progData,
+  ]
+    .filter(Boolean)
+    .map((r) => path.resolve(r).toLowerCase());
+
+  if (
+    rawInstallLoc &&
+    !rawInstallLoc.startsWith('shell:') &&
+    isSafeAppLeftoverPath(rawInstallLoc, roots)
+  ) {
+    const instLower = path.resolve(rawInstallLoc).toLowerCase();
+    const instBase = path.basename(rawInstallLoc);
+    const insideKnownRoot = knownAppRootLowers.some((r) =>
+      instLower.startsWith(r + path.sep)
+    );
+    if (
+      insideKnownRoot ||
+      (appInfo.tokens.length > 0 &&
+        entryMatchesAppTokens(instBase, appInfo, { exactOnly: false }))
+    ) {
+      addCandidate(rawInstallLoc, 'install', 'Dossier d’installation', true);
+    }
+  }
+
+  // 2. Parent directory of launchPath (.exe) if distinct & safe
+  if (
+    rawLaunchPath &&
+    !rawLaunchPath.startsWith('shell:') &&
+    /\.exe$/i.test(rawLaunchPath)
+  ) {
+    const parentDir = path.dirname(rawLaunchPath);
+    if (isSafeAppLeftoverPath(parentDir, roots)) {
+      const parentBase = path.basename(parentDir);
+      const parentLower = path.resolve(parentDir).toLowerCase();
+      const insideKnownAppRoot = knownAppRootLowers.some((r) =>
+        parentLower.startsWith(r + path.sep)
+      );
+      if (insideKnownAppRoot || entryMatchesAppTokens(parentBase, appInfo, { exactOnly: false })) {
+        addCandidate(parentDir, 'install', 'Dossier d’installation', true);
+      }
+    }
+  }
+
+  // 3. Scan standard roots (direct match & publisher-nested app match)
+  const scanRoots = [
+    { dir: roots.appData, kind: 'appdata', label: 'AppData (Roaming)', allowPubNest: true },
+    { dir: roots.localAppData, kind: 'localappdata', label: 'AppData (Local)', allowPubNest: true },
+    { dir: roots.localPrograms, kind: 'localappdata', label: 'Programmes utilisateur', allowPubNest: true },
+    { dir: roots.progData, kind: 'programdata', label: 'ProgramData', allowPubNest: true },
+    { dir: roots.progFiles, kind: 'programfiles', label: 'Program Files', allowPubNest: true },
+    { dir: roots.progFilesX86, kind: 'programfiles', label: 'Program Files (x86)', allowPubNest: true },
+  ];
+
+  const seenRootDirs = new Set();
+  for (const spec of scanRoots) {
+    if (Date.now() >= deadlineMs) break;
+    if (!spec.dir) continue;
+    const normRoot = path.resolve(spec.dir).toLowerCase();
+    if (seenRootDirs.has(normRoot)) continue;
+    seenRootDirs.add(normRoot);
+    let entries;
+    try {
+      entries = await fs.promises.readdir(spec.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (Date.now() >= deadlineMs) break;
+      if (!ent.isDirectory()) continue;
+      const fullPath = path.join(spec.dir, ent.name);
+      if (entryMatchesAppTokens(ent.name, appInfo, { exactOnly: false })) {
+        if (isSafeAppLeftoverPath(fullPath, roots)) {
+          addCandidate(fullPath, spec.kind, spec.label, true);
+        }
+        continue;
+      }
+      // Never delete publisher folders as a whole — only inspect matching app subfolders inside them
+      if (spec.allowPubNest && publisher && publisherMatchesName(ent.name, publisher)) {
+        let subEntries;
+        try {
+          subEntries = await fs.promises.readdir(fullPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const sub of subEntries) {
+          if (Date.now() >= deadlineMs) break;
+          if (!sub.isDirectory()) continue;
+          if (entryMatchesAppTokens(sub.name, appInfo, { exactOnly: false })) {
+            const subPath = path.join(fullPath, sub.name);
+            if (isSafeAppLeftoverPath(subPath, roots)) {
+              addCandidate(subPath, spec.kind, spec.label, true);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Scan %TEMP% for matching leftover files/folders
+  if (Date.now() < deadlineMs && roots.tempDir) {
+    try {
+      const tempEntries = await fs.promises.readdir(roots.tempDir, { withFileTypes: true });
+      for (const ent of tempEntries) {
+        if (Date.now() >= deadlineMs) break;
+        if (
+          entryMatchesAppTokens(ent.name, appInfo, {
+            exactOnly: false,
+            allowSingleTokenPrefix: true,
+          })
+        ) {
+          const full = path.join(roots.tempDir, ent.name);
+          addCandidate(full, 'temp', 'Fichiers temporaires', true);
+        }
+      }
+    } catch {
+      // Ignore unreadable temp folder
+    }
+  }
+
+  // 5. Scan %USERPROFILE% for exact app/.app folders
+  if (Date.now() < deadlineMs && roots.userProfile) {
+    try {
+      const homeEntries = await fs.promises.readdir(roots.userProfile, { withFileTypes: true });
+      for (const ent of homeEntries) {
+        if (Date.now() >= deadlineMs) break;
+        if (!ent.isDirectory()) continue;
+        if (entryMatchesAppTokens(ent.name, appInfo, { exactOnly: true })) {
+          const full = path.join(roots.userProfile, ent.name);
+          addCandidate(full, 'userprofile', 'Dossier utilisateur', false);
+        }
+      }
+    } catch {
+      // Ignore unreadable user profile
+    }
+  }
+
+  // 6. Scan Start Menu & Desktop shortcuts (.lnk / .url)
+  const shortcutDirs = [
+    path.join(roots.appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    path.join(roots.progData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    path.join(roots.userProfile, 'Desktop'),
+    path.join(roots.publicDir, 'Desktop'),
+  ];
+  for (const scDir of shortcutDirs) {
+    if (Date.now() >= deadlineMs) break;
+    let entries;
+    try {
+      entries = await fs.promises.readdir(scDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (Date.now() >= deadlineMs) break;
+      const full = path.join(scDir, ent.name);
+      if (ent.isFile() && /\.(lnk|url)$/i.test(ent.name)) {
+        if (entryMatchesAppTokens(ent.name, appInfo, { isShortcut: true })) {
+          addCandidate(full, 'shortcut', 'Raccourci', true);
+        }
+      } else if (ent.isDirectory() && scDir.toLowerCase().includes('start menu')) {
+        if (entryMatchesAppTokens(ent.name, appInfo, { exactOnly: false })) {
+          addCandidate(full, 'shortcut', 'Raccourci (Menu Démarrer)', true);
+        }
+      }
+    }
+  }
+
+  // Remove redundant child paths when an ancestor folder is already queued
+  const sortedKeys = Array.from(candidates.keys()).sort((a, b) => a.length - b.length);
+  const deduped = [];
+  const acceptedKeys = [];
+  for (const key of sortedKeys) {
+    const hasAncestor = acceptedKeys.some((parentKey) => key.startsWith(parentKey + path.sep));
+    if (hasAncestor) continue;
+    acceptedKeys.push(key);
+    deduped.push(candidates.get(key));
+  }
+
+  // Verify existence, measure sizes within deadline, and register in server allowlist
+  const items = [];
+  let totalBytes = 0;
+  for (let i = 0; i < deduped.length; i += 1) {
+    const cand = deduped[i];
+    const info = await computeLeftoverEntrySizeSafe(cand.path, deadlineMs);
+    if (!info) continue;
+    recordAllowedLeftoverPath(cand.path);
+    totalBytes += info.size;
+    items.push({
+      id: `leftover-${i}-${Buffer.from(cand.path).toString('base64url').slice(0, 16)}`,
+      path: cand.path,
+      kind: cand.kind,
+      kindLabel: cand.kindLabel,
+      size: info.size,
+      isDirectory: info.isDirectory,
+      defaultSelected: cand.defaultSelected,
+    });
+  }
+
+  const kindOrder = {
+    install: 0,
+    appdata: 1,
+    localappdata: 2,
+    programdata: 3,
+    programfiles: 4,
+    userprofile: 5,
+    temp: 6,
+    shortcut: 7,
+  };
+  items.sort((a, b) => {
+    const ka = kindOrder[a.kind] ?? 99;
+    const kb = kindOrder[b.kind] ?? 99;
+    if (ka !== kb) return ka - kb;
+    return b.size - a.size;
+  });
+
+  return {
+    appName,
+    publisher,
+    installLocation: rawInstallLoc,
+    items,
+    totalBytes,
+  };
+}
+
+async function deleteWindowsAppLeftovers(payload) {
+  if (process.platform !== 'win32') {
+    throw new Error('Nettoyage approfondi Windows uniquement disponible sous Windows.');
+  }
+  const rawPaths = Array.isArray(payload?.paths) ? payload.paths : [];
+  if (rawPaths.length === 0) {
+    return { deletedCount: 0, failedCount: 0, freedBytes: 0, errors: [] };
+  }
+
+  const roots = getWindowsProtectedRoots();
+  const now = Date.now();
+  const deadlineMs = now + 8000;
+  let deletedCount = 0;
+  let failedCount = 0;
+  let freedBytes = 0;
+  const errors = [];
+
+  for (const raw of rawPaths.slice(0, 150)) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) {
+      failedCount += 1;
+      errors.push('Chemin invalide ignoré.');
+      continue;
+    }
+    const resolved = path.resolve(raw.trim()).replace(/[\\/]+$/, '');
+    const key = resolved.toLowerCase();
+
+    // Enforce both server-side scan allowlist and strict path safety guard
+    const exp = scannedLeftoverPaths.get(key);
+    if (!exp || exp < now) {
+      failedCount += 1;
+      errors.push(`Refusé (non analysé) : ${resolved}`);
+      continue;
+    }
+    if (!isSafeAppLeftoverPath(resolved, roots)) {
+      failedCount += 1;
+      errors.push(`Refusé (dossier protégé) : ${resolved}`);
+      continue;
+    }
+
+    let sizeBefore = 0;
+    try {
+      const info = await computeLeftoverEntrySizeSafe(resolved, deadlineMs);
+      if (!info) {
+        scannedLeftoverPaths.delete(key);
+        continue;
+      }
+      sizeBefore = info.size;
+    } catch {
+      // Proceed to attempt removal
+    }
+
+    try {
+      await fs.promises.rm(resolved, { recursive: true, force: true });
+      scannedLeftoverPaths.delete(key);
+      deletedCount += 1;
+      freedBytes += sizeBefore;
+    } catch (err) {
+      failedCount += 1;
+      const msg =
+        err && typeof err === 'object' && 'code' in err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')
+          ? `Fichier verrouillé ou accès refusé : ${resolved}`
+          : `Échec de suppression : ${resolved}`;
+      errors.push(msg);
+    }
+  }
+
+  return { deletedCount, failedCount, freedBytes, errors };
 }
 
 async function openExternalTargetWithOs(target, isUri) {

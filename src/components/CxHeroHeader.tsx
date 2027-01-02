@@ -181,6 +181,16 @@ export const CxHeroHeader: React.FC<CxHeroHeaderProps> = React.memo(
                 <div className="flex items-center gap-1.5 shrink-0 relative">
                   <button
                     type="button"
+                    onClick={onOpenCleaner}
+                    aria-label="Nettoyer"
+                    className="h-9 px-3 rounded-lg bg-white/14 hover:bg-white/22 border border-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>Nettoyer</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => {
                       setAddMenuOpen((prev) => !prev);
                     }}

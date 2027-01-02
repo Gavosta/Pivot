@@ -873,12 +873,65 @@ export async function uninstallDesktopApp(app: InstalledAppEntry): Promise<void>
     body: JSON.stringify({
       packageName: app.packageName,
       uninstallString: app.uninstallString || '',
+      installLocation: app.installLocation || '',
     }),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok || json.error) {
     throw new Error(json.error || 'Impossible de lancer la désinstallation.');
   }
+}
+
+export async function scanWindowsAppLeftovers(
+  app: InstalledAppEntry
+): Promise<import('../types/files').WindowsAppLeftoverScanResult> {
+  const res = await fetch('/__pivot_desktop/apps/scan-leftovers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: app.name,
+      packageName: app.packageName,
+      publisher: app.publisher || '',
+      installLocation: app.installLocation || '',
+      launchPath: app.launchPath || '',
+      uninstallString: app.uninstallString || '',
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Partial<
+    import('../types/files').WindowsAppLeftoverScanResult
+  > & { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible d’analyser les dossiers résiduels.');
+  }
+  return {
+    appName: String(json.appName || app.name),
+    publisher: String(json.publisher || app.publisher || ''),
+    installLocation: String(json.installLocation || app.installLocation || ''),
+    items: Array.isArray(json.items) ? json.items : [],
+    totalBytes: Number(json.totalBytes) || 0,
+  };
+}
+
+export async function cleanWindowsAppLeftovers(
+  paths: string[]
+): Promise<import('../types/files').WindowsAppDeepCleanResult> {
+  const res = await fetch('/__pivot_desktop/apps/clean-leftovers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paths }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Partial<
+    import('../types/files').WindowsAppDeepCleanResult
+  > & { error?: string };
+  if (!res.ok || json.error) {
+    throw new Error(json.error || 'Impossible de supprimer les dossiers sélectionnés.');
+  }
+  return {
+    deletedCount: Number(json.deletedCount) || 0,
+    failedCount: Number(json.failedCount) || 0,
+    freedBytes: Number(json.freedBytes) || 0,
+    errors: Array.isArray(json.errors) ? json.errors : [],
+  };
 }
 
 export interface ExternalOpenPlatformInfo {
